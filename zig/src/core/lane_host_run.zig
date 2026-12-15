@@ -15,6 +15,7 @@ const lane_trace = @import("lane_trace.zig");
 const admit = @import("lane_host_admit.zig");
 
 pub fn run(h: *LaneHost) void {
+    defer if (h.on_thread_exit) |t| t.run(t.ctx);
     defer scoring.close(h);
     if (!@import("lane_thread.zig").start(h)) return;
     // a family planner: prompt pieces and decode rows in one pass; else whole or `prefill_step` chunked prompts
@@ -27,6 +28,9 @@ pub fn run(h: *LaneHost) void {
 /// The engine thread's loop; `memory` adds the folded-memory ops (a poll between rounds, idle answers, idle wake).
 fn loop(comptime memory: bool, h: *LaneHost) void {
     while (true) {
+        // R3 W3 N6: wave-boundary co-resident pause & R4 W1: engine-thread adapter mount/unmount.
+        h.checkPaused();
+        h.serviceAdapterOp();
         @import("lane_host_backlog.zig").step(h); // holds precede activity: waits are idle
         var activity = @import("lane_activity.zig").Work.enter(h);
         defer activity.end();

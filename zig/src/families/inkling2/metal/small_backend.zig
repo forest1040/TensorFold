@@ -1,6 +1,7 @@
 //! Inkling 2 Small EXL3 behind the lane engine: exact prompt reuse, multi-stream batching and window rollback.
 const std = @import("std");
 const builtin = @import("builtin");
+const platform = @import("sys");
 const mtl = @import("metal");
 const lanes = @import("lanes");
 const st = @import("small_state.zig");
@@ -18,8 +19,60 @@ pub const SavedSnap = struct {
     dspark: ?small_dspark_state.Snap = null,
 };
 
-pub const Options = struct { capacity: usize, streams: u32 = 4, budget: u64 };
-const shared_widths = [_]usize{ 24, 32 };
+pub const ImageEncoder = struct {
+    ctx: *anyopaque,
+    encode: *const fn (ctx: *anyopaque, image: lanes.stream.Image) anyerror!mtl.Buffer,
+};
+
+const SmallImageRows = struct {
+    gpa: std.mem.Allocator,
+    whole: []fwd.ImageRows,
+    made: usize = 0,
+    part: []fwd.ImageRows,
+
+    fn init(gpa: std.mem.Allocator, encoder: ?ImageEncoder, stream: *const lanes.Stream, first: usize) !SmallImageRows {
+        const prompt_len = stream.prompt().len;
+        const whole = try gpa.alloc(fwd.ImageRows, stream.images.len);
+        const part = gpa.alloc(fwd.ImageRows, stream.images.len) catch |err| {
+            gpa.free(whole);
+            return err;
+        };
+        var self: SmallImageRows = .{ .gpa = gpa, .whole = whole, .part = part };
+        errdefer self.deinit();
+        for (stream.images) |im| {
+            if (im.at > prompt_len or im.tokens > prompt_len - im.at) return error.BadInklingImageRows;
+            if (im.at + im.tokens <= first) continue;
+            const e = encoder orelse return error.InklingVisionDisabled;
+            if (im.tokens != @as(u64, im.gh) * im.gw) return error.BadInklingImageGrid;
+            const buffer = try e.encode(e.ctx, im);
+            self.whole[self.made] = .{ .row = im.at, .rows = im.tokens, .buf = buffer };
+            self.made += 1;
+            if (buffer.length() < @as(usize, im.tokens) * st.hidden * 2) return error.BadInklingImageRows;
+        }
+        return self;
+    }
+
+    fn chunk(self: *SmallImageRows, start: usize, end: usize) []const fwd.ImageRows {
+        var count: usize = 0;
+        for (self.whole[0..self.made]) |im| {
+            const from = @max(start, im.row);
+            const to = @min(end, im.row + im.rows);
+            if (from >= to) continue;
+            self.part[count] = .{ .row = @intCast(from - start), .rows = @intCast(to - from), .buf = im.buf, .off = im.off + (from - im.row) * st.hidden * 2 };
+            count += 1;
+        }
+        return self.part[0..count];
+    }
+
+    fn deinit(self: *SmallImageRows) void {
+        for (self.whole[0..self.made]) |im| im.buf.deinit();
+        self.gpa.free(self.whole);
+        self.gpa.free(self.part);
+    }
+};
+
+pub const Options = struct { capacity: usize, streams: u32 = 4, budget: u64, images: ?ImageEncoder = null };
+const shared_widths = [_]usize{ 4, 8, 12, 16, 20, 24, 28, 32 };
 const ring = 4096;
 
 /// The prompt cache gets the bytes left by live streams and never evicts the state being restored.
@@ -122,6 +175,7 @@ pub const Metal = struct {
             .max_streams = self.options.streams,
             .streams_exact = true,
             .window_costs = self.costs[0..self.timed],
+            .window_costs_lone = self.shared_timed > 0,
             .shared_costs = self.shared[0..self.shared_timed],
         };
     }
@@ -223,9 +277,13 @@ pub const Metal = struct {
 
     fn feed(self: *Metal, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream) !void {
         const base = cache.len;
+        const dump_path = if (stream != null) platform.getenv("TF_INK2_SMALL_DUMP_LOGITS") else null;
+        var pictures: ?SmallImageRows = if (stream) |sm| if (sm.images.len > 0) try SmallImageRows.init(self.gpa, self.options.images, sm, base) else null else null;
+        defer if (pictures) |*p| p.deinit();
         var at: usize = 0;
         while (at < ids.len) {
-            var end = @min(ids.len, at + self.prompt_rows);
+            const step_cap = if (dump_path != null) self.batch_rows else self.prompt_rows;
+            var end = @min(ids.len, at + step_cap);
             if (stream) |sm| {
                 if (sm.isCancelled()) return error.Cancelled;
                 for (sm.chunks) |x| if (x > base + at and x < base + end) {
@@ -239,7 +297,28 @@ pub const Metal = struct {
             const capture = self.prepared and stream != null;
             if (capture) _ = self.nextTapGeneration();
             const taps: ?st.Ref = if (capture) .{ .buf = s.taps.? } else null;
-            try fwd.run(self.model, s, cache, ids[at..end], .{ .taps = taps });
+            const ims = if (pictures) |*p| p.chunk(base + at, base + end) else &.{};
+            const dump = dump_path != null;
+            try fwd.run(self.model, s, cache, ids[at..end], .{ .all = dump, .taps = taps, .images = ims });
+            if (dump) {
+                const rows = end - at;
+                const vn = self.vocab();
+                const all_f = s.logits_all.slice(f32, rows * vn);
+                @memcpy(cache.logits.slice(f32, vn), all_f[(rows - 1) * vn ..][0..vn]);
+                const zpath = try self.gpa.dupeSentinel(u8, dump_path.?, 0);
+                defer self.gpa.free(zpath);
+                const fd = platform.c.open(zpath, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(platform.c.mode_t, 0o644));
+                if (fd >= 0) {
+                    defer _ = platform.c.close(fd);
+                    const raw = std.mem.sliceAsBytes(all_f);
+                    var written: usize = 0;
+                    while (written < raw.len) {
+                        const n = platform.c.write(fd, raw.ptr + written, raw.len - written);
+                        if (n <= 0) break;
+                        written += @intCast(n);
+                    }
+                }
+            }
             if (capture) {
                 const rows = end - at;
                 if (self.sink) |k| try k.take(k.ptr, stream.?, .{
@@ -258,6 +337,8 @@ pub const Metal = struct {
                     const bytes = s.taps.?.slice(u8, rows * st.feature_row_bytes);
                     @memcpy(cache.last_tap.?.slice(u8, st.feature_row_bytes), bytes[(rows - 1) * st.feature_row_bytes ..][0..st.feature_row_bytes]);
                     cache.tap = .{ .buf = cache.last_tap, .start = @intCast(cache.len + rows - 1), .rows = 1 };
+                } else {
+                    cache.tap = .{ .buf = s.taps, .start = @intCast(cache.len), .rows = rows, .gen = self.tap_gen };
                 }
             }
             cache.len += end - at;
@@ -339,6 +420,7 @@ pub const Metal = struct {
         }
         self.shared_timed = 0;
         if (self.options.streams > 1) {
+            var prev_ms: f64 = 0;
             for (shared_widths) |rows| {
                 if (rows > self.batch_rows) continue;
                 const seg_rows = rows / 4;
@@ -348,14 +430,17 @@ pub const Metal = struct {
                     .{ .cache = &caches[2], .rows = seg_rows },
                     .{ .cache = &caches[3], .rows = seg_rows },
                 };
-                var ms: f64 = 0;
-                for (0..2) |attempt| {
+                var best_ms: f64 = std.math.inf(f64);
+                for (0..3) |attempt| {
                     for (caches[0..4]) |*c| c.len = 0;
                     const t0 = now();
                     try fwd.runShared(self.model, &self.scratch, &segs, ids[0..rows], .{ .all = true });
-                    if (attempt == 1) ms = now() - t0;
+                    const dt = now() - t0;
+                    if (attempt > 0 and dt < best_ms) best_ms = dt;
                 }
-                self.shared[self.shared_timed] = .{ .width = @intCast(rows), .ms = ms };
+                if (best_ms < prev_ms) best_ms = prev_ms;
+                prev_ms = best_ms;
+                self.shared[self.shared_timed] = .{ .width = @intCast(rows), .ms = best_ms };
                 self.shared_timed += 1;
             }
         }
@@ -381,6 +466,19 @@ pub const Metal = struct {
             self.costs[rows - 1] = .{ .width = @intCast(rows), .ms = ms };
         }
         self.timed = max_w;
+        if (fwd.profEnabled()) {
+            var pp_ms: f64 = 0;
+            {
+                cache.len = 0;
+                const t0 = now();
+                try fwd.run(self.model, &self.prompt, &cache, ids[0..self.prompt_rows], .{});
+                pp_ms = now() - t0;
+            }
+            std.log.info("[SMALL_PROF] warm pp{d}={d:.2}ms ({d:.1} tok/s)", .{ self.prompt_rows, pp_ms, @as(f64, @floatFromInt(self.prompt_rows)) * 1e3 / @max(pp_ms, 1e-3) });
+            for (self.costs[0..self.timed]) |c| {
+                std.log.info("[SMALL_PROF] target_M={d:2} {d:.2}ms ({d:.1} row/s)", .{ c.width, c.ms, @as(f64, @floatFromInt(c.width)) * 1e3 / @max(c.ms, 1e-3) });
+            }
+        }
     }
 
     fn now() f64 {

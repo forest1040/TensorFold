@@ -71,3 +71,56 @@ test "Ergo tokenizer omits dummy prefix (#6924), splits whitespace-run added tok
     try std.testing.expectEqualStrings("   ", tok.decodeToken(15));
     try std.testing.expectEqualStrings("<ctrl0>", tok.decodeToken(10));
 }
+
+test "Ergo HTTP EOS filter never emits <ctrl100>, <end_of_turn>, or <ctrl2> reasoning marker" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [128]u8 = undefined;
+    const tmp_dir = try std.fmt.bufPrint(&tmp_buf, "/tmp/tf-ergo-eos-test-{d}", .{std.testing.random_seed});
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    const ergo_json =
+        \\{
+        \\  "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+        \\  "pre_tokenizer": null,
+        \\  "added_tokens": [
+        \\    {"id": 1, "content": "<eos>", "special": true},
+        \\    {"id": 7, "content": "<ctrl0>", "special": true},
+        \\    {"id": 8, "content": "<ctrl1>", "special": true},
+        \\    {"id": 9, "content": "<ctrl2>", "special": true},
+        \\    {"id": 106, "content": "<start_of_turn>", "special": false},
+        \\    {"id": 107, "content": "<end_of_turn>", "special": false},
+        \\    {"id": 248, "content": "<ctrl100>", "special": true}
+        \\  ],
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {
+        \\      "Answer": 10, ":": 11, "▁437": 12
+        \\    },
+        \\    "merges": []
+        \\  }
+        \\}
+    ;
+    try writeFixture(tmp_dir, ergo_json);
+    var tok = try tok_mod.Tokenizer.load(a, tmp_dir);
+    defer tok.deinit();
+
+    // HTTP response detokenizer strips <ctrl100> and <end_of_turn> even if present in token stream
+    try std.testing.expect(tok_mod.Tokenizer.isEosPiece("<ctrl100>"));
+    try std.testing.expect(tok_mod.Tokenizer.isEosPiece("<end_of_turn>"));
+    try std.testing.expect(tok_mod.Tokenizer.isEosPiece("<eos>"));
+    try std.testing.expect(!tok_mod.Tokenizer.isEosPiece("Answer"));
+
+    const resp1 = try tok.decodeResponseText(a, &.{ 10, 11, 12, 248, 1 }, &.{1});
+    defer a.free(resp1);
+    try std.testing.expectEqualStrings("Answer: 437", resp1);
+
+    const resp2 = try tok.decodeResponseText(a, &.{ 10, 11, 12, 107 }, &.{});
+    defer a.free(resp2);
+    try std.testing.expectEqualStrings("Answer: 437", resp2);
+
+    // Reasoning prefix + <ctrl2> + final answer + <ctrl100> emits only the clean final answer
+    const resp3 = try tok.decodeResponseText(a, &.{ 10, 9, 10, 11, 12, 248 }, &.{ 1, 248 });
+    defer a.free(resp3);
+    try std.testing.expectEqualStrings("Answer: 437", resp3);
+}

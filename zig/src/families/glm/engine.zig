@@ -27,6 +27,24 @@ const lanes = @import("lanes");
 
 const types = @import("engine_types.zig");
 
+var persist_mu: std.atomic.Mutex = .unlocked;
+var persist_kernels: ?*kernels.Kernels = null;
+var persist_frags_ok: std.atomic.Value(bool) = .init(false);
+var persist_has_wide: bool = false;
+var persist_has_tfq3: bool = false;
+var persist_has_sioq_hint: bool = false;
+var persist_hot_opens: std.atomic.Value(u32) = .init(0);
+
+fn persistPipelinesEnabled() bool {
+    const raw = platform.c.getenv("TF_SIOQ_PERSIST_PIPELINES") orelse return true;
+    const s = std.mem.span(raw);
+    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false"));
+}
+
+pub fn isHotSwitchOpen() bool {
+    return persist_hot_opens.load(.acquire) > 0;
+}
+
 pub const Reason = types.Reason;
 pub const Result = types.Result;
 pub const Out = types.Out;
@@ -154,18 +172,40 @@ pub const Engine = struct {
             }
             break :blk s;
         } else null;
-        e.k = try kernels.load(gpa, e.device);
-        errdefer {
+        const t_k0 = platform.c.mach_absolute_time();
+        const use_persist = persistPipelinesEnabled();
+        var owns_kernels = true;
+        if (use_persist) {
+            while (!persist_mu.tryLock()) std.atomic.spinLoopHint();
+            defer persist_mu.unlock();
+            if (persist_kernels) |pk| {
+                e.k = pk;
+                owns_kernels = false;
+            } else {
+                e.k = try kernels.load(std.heap.page_allocator, e.device);
+                persist_kernels = e.k;
+                owns_kernels = false;
+            }
+        } else {
+            e.k = try kernels.load(gpa, e.device);
+        }
+        errdefer if (owns_kernels) {
             e.k.deinit();
             gpa.destroy(e.k);
+        };
+        if (!persist_frags_ok.load(.acquire)) {
+            try frags.check(e.device, e.queue, gpa); // the fragment layout nax.h gives GLM's prompt and attention kernels
+            persist_frags_ok.store(true, .release);
         }
-        try frags.check(e.device, e.queue, gpa); // the fragment layout nax.h gives GLM's prompt and attention kernels
+        platform.switch_timers.addKernelMs((platform.c.mach_absolute_time() - t_k0) / 24_000);
+        const t_p0 = platform.c.mach_absolute_time();
         const chunked = if (platform.c.getenv("GLM_PROMPT")) |v| v[0] != '0' else true;
         e.limit = try load_plan.loadLimit(e.device);
         const limit = e.limit.bytes;
         // --vision: the image tower and its rows count against the limit beside the weights and caches
         const tower = if (vision) |lim| vision_mod.planBytes(lim, e.c.hidden) else 0;
         var plan_bytes = try load_plan.planBytes(gpa, e.device, dir, &e.c);
+        platform.switch_timers.addPlanMs((platform.c.mach_absolute_time() - t_p0) / 24_000);
         const LeanPlan = struct {
             gpa: std.mem.Allocator,
             device: mtl.Device,
@@ -208,15 +248,41 @@ pub const Engine = struct {
                 if (d.dropped > 0) std.log.info("glm: dropped {d:.1} GiB of the checkpoint from the file cache, the {d:.1} GiB free memory lacked for the load ({d:.2} s)", .{ @as(f64, @floatFromInt(d.dropped)) / (1 << 30), @as(f64, @floatFromInt(d.deficit)) / (1 << 30), @as(f64, @floatFromInt(platform.machAbsoluteTime() - dropped_at)) / 24e6 });
             } else |err| std.log.warn("glm: could not drop the checkpoint's cached pages ({s}); the load reads beside them", .{@errorName(err)});
         }
+        const t_m0 = platform.c.mach_absolute_time();
         e.w = try wts.load(gpa, e.device, dir, &e.c, 16, false);
         errdefer {
             e.w.deinit();
             gpa.destroy(e.w);
         }
-        if (!wts.native(e.w, &e.c)) try e.k.widen(gpa, e.device); // a width, split stack or layout past the 4/64 kernels
-        if (e.w.has_tfq3) try e.k.enableTfq3(gpa, e.device);
+        platform.switch_timers.addMapMs((platform.c.mach_absolute_time() - t_m0) / 24_000);
+        const t_k2 = platform.c.mach_absolute_time();
+        // Skip ~80 unused affine/FP8 widen() pipelines on pure SiOQ-HINT models, and compile optional sets at most once when persisted (S2.2)
+        const need_wide = !wts.native(e.w, &e.c) and !e.w.has_sioq_hint;
+        if (use_persist) {
+            while (!persist_mu.tryLock()) std.atomic.spinLoopHint();
+            defer persist_mu.unlock();
+            if (need_wide and !persist_has_wide) {
+                try e.k.widen(std.heap.page_allocator, e.device);
+                persist_has_wide = true;
+            }
+            if (e.w.has_tfq3 and !persist_has_tfq3) {
+                try e.k.enableTfq3(std.heap.page_allocator, e.device);
+                persist_has_tfq3 = true;
+            }
+            if (e.w.has_sioq_hint and !persist_has_sioq_hint) {
+                try e.k.enableSioqHint(std.heap.page_allocator, e.device);
+                persist_has_sioq_hint = true;
+            }
+        } else {
+            if (need_wide) try e.k.widen(gpa, e.device);
+            if (e.w.has_tfq3) try e.k.enableTfq3(gpa, e.device);
+            if (e.w.has_sioq_hint) try e.k.enableSioqHint(gpa, e.device);
+        }
+        platform.switch_timers.addKernelMs((platform.c.mach_absolute_time() - t_k2) / 24_000);
+        const t_i0 = platform.c.mach_absolute_time();
         try @import("draft_head_q4.zig").maybeMakeFromEnv(gpa, e.device, e.w, &e.c, external_drafter, e.w.bytes + e.arena.bytes + tower, limit);
         try e.prepare();
+        platform.switch_timers.addInitMs((platform.c.mach_absolute_time() - t_i0) / 24_000);
         if (link) |s| {
             const rows = e.c.byRows();
             var me: ep_mod.Identity = .{ .layers = e.c.layers, .run = e.c.run, .mtp = @intFromBool(e.w.mtp != null), .experts = if (rows) e.c.moe_inter else e.c.experts, .own_lo = if (rows) e.c.inter[0] else e.c.own[0], .own_hi = if (rows) e.c.inter[1] else e.c.own[1], .cap = cap, .model = model };
@@ -228,15 +294,22 @@ pub const Engine = struct {
         errdefer if (e.ep) |ep| ep.deinit(gpa); // a failed warm-up closes the link: its thread, sockets and buffers
         if (vision) |lim| try vision_mod.attach(e, gpa, dir, f.bytes[0..f.size], lim); // --vision: the tower and its rows
         errdefer if (e.vision) |v| v.deinit();
-        // a process's first prompt pays a one-time cost: every rank of a pair pays it here at the same step
-        if (e.pr != null and cap >= 128 and platform.c.getenv("GLM_NO_WARMUP") == null) {
+        // Skip duplicate engine-level warmup when glm_host runs right after (defer_residency == true) or on hot switches (S2.2)
+        if (!defer_residency and e.pr != null and cap >= 128 and platform.c.getenv("GLM_NO_WARMUP") == null) {
+            const t_w0 = platform.c.mach_absolute_time();
             var ids: [64]u32 = undefined;
             for (&ids, 0..) |*t, i| t.* = @intCast(1000 + i);
             var quiet: Quiet = .{};
             _ = try e.generate(&ids, 2, &.{}, 0, .{ .ctx = &quiet, .prefilled = Quiet.prefilled, .tokens = Quiet.tokens, .cancelled = Quiet.cancelled });
+            platform.switch_timers.addWarmMs((platform.c.mach_absolute_time() - t_w0) / 24_000);
         }
+        _ = persist_hot_opens.fetchAdd(1, .acq_rel);
         e.load_seconds = @as(f64, @floatFromInt(platform.machAbsoluteTime() - t0)) / 24e6;
-        if (!defer_residency) residency.wire(e, io);
+        if (!defer_residency) {
+            const t_r0 = platform.machAbsoluteTime();
+            residency.wire(e, io);
+            platform.switch_timers.addResidencyMs((platform.machAbsoluteTime() - t_r0) / 24_000);
+        }
         return e;
     }
 
@@ -275,8 +348,15 @@ pub const Engine = struct {
         e.arena.deinit();
         e.w.deinit();
         gpa.destroy(e.w);
-        e.k.deinit();
-        gpa.destroy(e.k);
+        const is_persisted = blk: {
+            while (!persist_mu.tryLock()) std.atomic.spinLoopHint();
+            defer persist_mu.unlock();
+            break :blk (persist_kernels != null and e.k == persist_kernels.?);
+        };
+        if (!is_persisted) {
+            e.k.deinit();
+            gpa.destroy(e.k);
+        }
         e.event.deinit();
         e.queue.deinit();
         e.device.deinit();

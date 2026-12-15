@@ -24,6 +24,7 @@ pub const Pipelines = struct {
     p: [2][2][2]mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
+        // Stock FP32-staged fp8_tile beats M3_OPT half-MMA by -2.2 ms on M3 Ultra rows>=6 (no xbuf/simd_all/dual-branch reg bloat).
         return loadSource(device, sources.dsv41.fp8_tile);
     }
 
@@ -83,6 +84,12 @@ pub fn minRows(c: Call, launches: u32) u32 {
 /// Whether the decode forward runs a call here (by its rows and columns only); a row's bits are the same either way.
 pub fn takes(c: Call, launches: u32) bool {
     return c.rows >= minRows(c, launches) and fits(c) and valid(c, formFor(c.k, c.n, launches));
+}
+
+/// M3_OPT half-MMA keeps the proven 6/7 crossover (4-row was +0.7ms slower due to 50% dead tile padding).
+pub fn takesOpt(c: Call, launches: u32, m3_opt: bool) bool {
+    _ = m3_opt;
+    return takes(c, launches);
 }
 
 /// X [rows][K] bf16, W [N][K] E4M3, S [N/32][K/32] E8M0, Y [rows][N]; equal to fp8_rows at any row count or form.

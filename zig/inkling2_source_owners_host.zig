@@ -1,4 +1,4 @@
-//! Independent byte identity receipt for the reviewed assembled libraries.
+//! Pinned main library identities, plus the explicitly rebased DFlash2 libraries.
 const std = @import("std");
 const ink = @import("inkling2_metal");
 const ks = @import("kernel_sources");
@@ -99,18 +99,22 @@ test "unchanged libraries and old prompt prefixes equal main; new depth suffix i
     try equal(ink.glue, 51347, "eeb96d4d1a9c056dcc49efdd050e5a46ff6b0ae2f2adf7ced91b51d9c793d502");
     try equal(ink.experts, 40741, "5dff5235b0ff5b3c033113043969c3b4d857a9c1751733c5824f6967b0c0db10");
     try equal(ink.experts_units, 75820, "62306b93de9cbfe1ce27ea205762986ae76ca12dbcdc6b18ad65c8e2b322ebc4");
-    try equal(ink.experts_mma, 54957, "dd04bd9b6cd695404966f9b182831a35a987fb7db81aaf44ee6c440d231bca86");
+    try equal(ink.experts_mma, 55000, "ada60779ec330aa47c2a467ab91278efd642cefd36fadba85386215c1f8fb2e2");
     try equal(ink.dense_mma, 5389, "6d0b015dd66035efbd110ae4d8dd690ca677ed9c500a83837aee7269161b334a");
     try equal(ink.dense_tiled, 13947, "fff3ea42444f09a9dd72e01ad529daa4fcbde61124ffd5bdb0c11b2386a3b32d");
     try equal(ink.loop, 23276, "a2ff3b3901994f2f9b7a2fa35a60f6352b0c5e6e2dcca378459c9d65e09de3ce");
     try equal(ink.loop_mma, 28425, "afff41e7bd3576edf3b156f89d7200b235ac7bfdb20342df268badb37b82f3e3");
     try equal(ink.runtime, 7891, "9f3cff7027ad7b6b5229956688ae2f4b5e00af30e0bd1761a94f0c4c81fa7b01");
-    try equal(ink.tree, 4183, "03cd2b1384788b46a6de79aacc8edcc854f9a978c81ac3cd2336ae979aab7d69");
+    try equal(ink.tree, 5449, "2743ef909ebeea13fd03c80943ed53c3de2a111da9e5f9507f5fa5f391352b3b");
     try equal(ink.inkling2_dspark, 34958, "280e181c0ea975da90252417352bd2cbbde2a653951e4e12ecb3dc436b882cb9");
     try equal(ink.inkling2_dspark_units, 21503, "1c9084aefb3891c2388f368469b11ae1f2a683bb66471d3c92c88fb924351ad9");
     try equal(ink.inkling2_dspark_pre_m5, 34982, "ed6e11de7d7f14e4821132f3598c7fee0c63f1b211682726911769b2cd042932");
     try equal(ink.vision, 40124, "f3bccee002e5b0d7572dc25316538b384e397a4f5dba3f4ac99839e434d848c6");
-    try equal(ink.inkling2_dflash2, 22370, "74a5e9a2324b5875a754e931243203bf19b426758fe6a2a524c62f6809f96dbd");
+    try equal(ink.inkling2_dflash2, 24617, "97ecd25c5c6cddb4434b5ee3659d7350b912a7c196eb3c3c15dbbd62aee53026");
+    try equal(ink.inkling2_dflash2_fast, 18845, "0cce41cae8741519f4101fef93cb100ff3d27d64832e05e380554ee6cf7cf0a6");
+    try std.testing.expectEqualStrings(ks.inkling2.inkling2_dflash2_fast, ink.inkling2_dflash2_fast);
+    try equal(ink.inkling2_dflash2_fast_pre_m5, 18869, "2ee0696ee283f759274519873d3cf8203906a114048baa1a8bee8f416c882ee6");
+    try std.testing.expectEqualStrings(ks.inkling2.inkling2_dflash2_fast_pre_m5, ink.inkling2_dflash2_fast_pre_m5);
     try equal(ink.sample, 10443, "747835e5a84d76d7d838958e2677aa5af62e4ebf2e612520bfc759e967d44c81");
     try equal(ks.inkling2_glue, 27084, "2156f0af99830ddf87b307fc14fe057e53c0bfa08fa930f270494a540bb5f029");
     try equal(ks.inkling2_sample, 10443, "747835e5a84d76d7d838958e2677aa5af62e4ebf2e612520bfc759e967d44c81");

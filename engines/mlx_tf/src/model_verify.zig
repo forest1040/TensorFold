@@ -11,15 +11,27 @@ const executeForward = owner_mod.Model.executeForward;
 
 pub const Methods = struct {
     pub fn verifyChain(self: *Model, tokens: []const u32) ![]const u32 {
+        return verifyChainOpt(self, tokens, true);
+    }
+
+    pub fn verifyChainGreedy(self: *Model, tokens: []const u32) ![]const u32 {
+        return verifyChainOpt(self, tokens, false);
+    }
+
+    fn verifyChainOpt(self: *Model, tokens: []const u32, need_full_logits: bool) ![]const u32 {
         if (tokens.len == 0) return error.EmptyPrompt;
         if (tokens.len > self.verify_rows) return error.BatchTooLarge;
         const rows: u32 = @intCast(tokens.len);
         var parents: [128]i32 = undefined;
         for (0..rows) |r| parents[r] = @as(i32, @intCast(r)) - 1;
-        return self.verifyTree(tokens, parents[0..rows], false);
+        return verifyTreeOpt(self, tokens, parents[0..rows], false, need_full_logits);
     }
 
     pub fn verifyTree(self: *Model, tokens: []const u32, parents: []const i32, is_tree: bool) ![]const u32 {
+        return verifyTreeOpt(self, tokens, parents, is_tree, true);
+    }
+
+    fn verifyTreeOpt(self: *Model, tokens: []const u32, parents: []const i32, is_tree: bool, need_full_logits: bool) ![]const u32 {
         if (tokens.len == 0) return error.EmptyPrompt;
         if (tokens.len > self.verify_rows or parents.len != tokens.len) return error.BatchTooLarge;
         const rows: u32 = @intCast(tokens.len);
@@ -79,7 +91,7 @@ pub const Methods = struct {
             break :blk @as(u32, 0);
         };
 
-        try self.executeForward(rows, true, false, true, true, is_tree, slots_needed, t_start);
+        try self.executeForward(rows, true, false, true, need_full_logits, is_tree, slots_needed, t_start);
         return self.out_tok_buf.slice(u32, rows);
     }
 

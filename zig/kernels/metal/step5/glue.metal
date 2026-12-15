@@ -161,3 +161,91 @@ inline void s5_norm_row(const device float* R, const device float* w, device bfl
     constant s5_args& a [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
   if (p.x < a.width && p.y < a.rows) R[(size_t)p.y * a.width + p.x] = float(X[(size_t)p.y * a.width + p.x]);
 }
+
+// One SIMD group per expert. Preserve increasing original slot order across ballots.
+[[kernel]] void gx_route_counts(const device int* picks [[buffer(0)]], constant s5_args& a [[buffer(1)]],
+    device uint* counts [[buffer(2)]], uint lane [[thread_index_in_simdgroup]], uint expert [[threadgroup_position_in_grid]]) {
+  uint count = 0;
+  for (uint i = lane; i < a.rows; i += 32) count += picks[i] == int(expert);
+  const uint total = simd_sum(count);
+  if (lane == 0) counts[expert] = total;
+}
+
+[[kernel]] void gx_route_order(const device int* picks [[buffer(0)]], constant s5_args& a [[buffer(1)]],
+    const device uint* counts [[buffer(2)]], device int* offsets [[buffer(3)]], device int* order [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]], uint expert [[threadgroup_position_in_grid]]) {
+  uint preceding = 0;
+  for (uint e = lane; e < expert; e += 32) preceding += counts[e];
+  uint at = simd_sum(preceding);
+  if (lane == 0) offsets[expert] = int(at);
+  for (uint start = 0; start < a.rows; start += 32) {
+    const uint i = start + lane;
+    const uint selected = i < a.rows && picks[i] == int(expert);
+    const uint local_rank = simd_prefix_exclusive_sum(selected);
+    if (selected) order[at + local_rank] = int(i);
+    at += simd_sum(selected);
+  }
+}
+
+// Stable counting sort for 256 routed experts. Each assignment gets its rank
+// in its own tile, then prefixes concatenate tiles in original input order.
+[[kernel]] void gx_route_tile(const device int* picks [[buffer(0)]], constant s5_args& a [[buffer(1)]],
+    device uint* rank [[buffer(2)]], device uint* counts [[buffer(3)]],
+    uint t [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint tile [[threadgroup_position_in_grid]]) {
+    threadgroup atomic_uint hist[8][256];
+    for (uint i=0;i<8;++i) atomic_store_explicit(&hist[i][t],0u,memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint i=tile*256+t;
+    const uint e=i<a.rows ? uint(picks[i]) : 256u;
+    if(e<256) atomic_fetch_add_explicit(&hist[sg][e],1u,memory_order_relaxed);
+    uint peers=~0u;
+    for (uint bit=1;bit<256;bit<<=1) {
+        const bool one=(e&bit)!=0;
+        const uint mask=uint(ulong(simd_vote::vote_t(simd_ballot(one))));
+        peers &= one ? mask : ~mask;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint before=popcount(peers & ((1u<<lane)-1u)), total=0;
+    for(uint s=0;s<8;++s) {
+        if(e<256 && s<sg) before+=atomic_load_explicit(&hist[s][e],memory_order_relaxed);
+        total+=atomic_load_explicit(&hist[s][t],memory_order_relaxed);
+    }
+    if(i<a.rows) rank[i]=before;
+    counts[tile*256+t]=total;
+}
+
+[[kernel]] void gx_route_prefix(device uint* counts [[buffer(0)]], constant s5_args& a [[buffer(1)]],
+    device uint* totals [[buffer(2)]], uint lane [[thread_index_in_simdgroup]], uint e [[threadgroup_position_in_grid]]) {
+    const uint tiles=(a.rows+255)/256;
+    uint base=0;
+    for(uint i=0;i<tiles;i+=32) {
+        const uint at=(i+lane)*256+e;
+        const uint n=i+lane<tiles ? counts[at] : 0;
+        const uint start=base+simd_prefix_exclusive_sum(n);
+        if(i+lane<tiles) counts[at]=start;
+        base+=simd_sum(n);
+    }
+    if(lane==0) totals[e]=base;
+}
+
+[[kernel]] void gx_route_scatter(const device int* picks [[buffer(0)]], constant s5_args& a [[buffer(1)]],
+    const device uint* rank [[buffer(2)]], const device uint* counts [[buffer(3)]], const device uint* totals [[buffer(4)]],
+    device uint* offsets [[buffer(5)]], device int* order [[buffer(6)]],
+    uint t [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint tile [[threadgroup_position_in_grid]]) {
+    threadgroup uint sums[8], starts[256];
+    const uint n=totals[t], p=simd_prefix_exclusive_sum(n), sum=simd_sum(n);
+    if(lane==0) sums[sg]=sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint first=p;
+    for(uint j=0;j<sg;++j) first+=sums[j];
+    starts[t]=first;
+    if(tile==0) offsets[t]=first;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint i=tile*256+t;
+    if(i<a.rows) {
+        const uint e=uint(picks[i]);
+        order[starts[e]+counts[tile*256+e]+rank[i]]=int(i);
+    }
+}

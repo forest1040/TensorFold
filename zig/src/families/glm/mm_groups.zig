@@ -36,10 +36,16 @@ fn tiles(rows: u32, experts: u32, bm: u32) u32 {
 }
 
 /// affine_mm.gatherGlu's activations (expert-sorted pairs, pair i: x row order[i] / topk) in column groups.
+pub const Indirect = struct { pipe: mtl.Pipeline, args: mtl.Buffer, offset: usize, threads: usize = 128 };
+
 pub fn gatherGlu(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, act: anytype, rows: u32, experts: u32, topk: u32, limit: f32) void {
+    gatherGluScheduled(e,p,x,sums,gate,up,offsets,order,act,rows,experts,topk,limit,null);
+}
+
+pub fn gatherGluScheduled(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, act: anytype, rows: u32, experts: u32, topk: u32, limit: f32, launch: ?Indirect) void {
     std.debug.assert(gate.n % (32 * group) == 0 and gate.k % 64 == 0 and gate.n == up.n and gate.k == up.k);
     const bm: u32 = if (rows / experts < glu_32_below) 32 else 64;
-    e.setPipeline(p[if (bm == 64) 1 else 0]);
+    e.setPipeline(if (launch) |v| v.pipe else p[if (bm == 64) 1 else 0]);
     bind(e, 0, x);
     bind(e, 1, gate.w);
     bind(e, 2, gate.s);
@@ -53,14 +59,18 @@ pub fn gatherGlu(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gat
     bind(e, 10, up.s);
     bind(e, 11, up.b);
     e.setValue([2]f32{ @floatFromInt(topk), limit }, 12);
-    e.dispatchGroups(mtl.Size.of(tiles(rows, experts, bm) * (gate.n / 32), 1, 1), mtl.Size.of(128, 1, 1));
+    if (launch) |v| e.dispatchIndirect(v.args,v.offset,mtl.Size.of(v.threads,1,1)) else e.dispatchGroups(mtl.Size.of(tiles(rows, experts, bm) * (gate.n / 32), 1, 1), mtl.Size.of(128, 1, 1));
 }
 
 /// affine_mm.gatherTo (sorted row i's outputs to row dst[i] of y) in column groups.
 pub fn gatherTo(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, offsets: anytype, y: anytype, dst: anytype, rows: u32, experts: u32) void {
+    gatherToScheduled(e,p,x,sums,q,offsets,y,dst,rows,experts,null);
+}
+
+pub fn gatherToScheduled(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, offsets: anytype, y: anytype, dst: anytype, rows: u32, experts: u32, launch: ?Indirect) void {
     std.debug.assert(q.n % (64 * group) == 0 and q.k % 64 == 0);
     const bm: u32 = if (rows / experts < down_32_below) 32 else 64;
-    e.setPipeline(p[if (bm == 64) 3 else 2]);
+    e.setPipeline(if (launch) |v| v.pipe else p[if (bm == 64) 3 else 2]);
     bind(e, 0, x);
     bind(e, 1, q.w);
     bind(e, 2, q.s);
@@ -70,7 +80,7 @@ pub fn gatherTo(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: a
     bind(e, 6, y);
     bind(e, 7, offsets);
     bind(e, 8, dst);
-    e.dispatchGroups(mtl.Size.of(tiles(rows, experts, bm) * (q.n / 64), 1, 1), mtl.Size.of(128, 1, 1));
+    if (launch) |v| e.dispatchIndirect(v.args,v.offset,mtl.Size.of(v.threads,1,1)) else e.dispatchGroups(mtl.Size.of(tiles(rows, experts, bm) * (q.n / 64), 1, 1), mtl.Size.of(128, 1, 1));
 }
 
 /// affine_mm.denseBatch at one batch (y = x W^T, pitches `s`) in column groups.

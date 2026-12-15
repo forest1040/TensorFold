@@ -65,7 +65,7 @@ pub const Drafted = struct {
         x.firsts.deinit(x.gpa);
     }
 
-    const legacy_vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .probabilities = probabilities, .tree = tree, .release = release };
+    const legacy_vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .probabilities = probabilities, .tree = tree, .release = release, .mount_adapter = mountAdapter, .unmount_adapter = unmountAdapter };
     pub fn backend(x: *Drafted) be.Backend {
         const planned = if (x.drafter.proposal_head) |service| service.mode != .legacy and x.drafter.vtable.hold_planned != null and x.drafter.vtable.clear_proposals != null else false;
         return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft or x.drafter.lazy, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows, x.target.vtable.first_masked != null) };
@@ -103,6 +103,16 @@ pub const Drafted = struct {
     fn cancelPrefill(ptr: *anyopaque, s: *Stream) anyerror!void {
         const target = self(ptr).target;
         try target.vtable.cancel_prefill.?(target.ptr, s);
+    }
+
+    fn mountAdapter(ptr: *anyopaque, slot_id: u8, bytes: []const u8) anyerror!void {
+        const target = self(ptr).target;
+        if (target.vtable.mount_adapter) |f| try f(target.ptr, slot_id, bytes);
+    }
+
+    fn unmountAdapter(ptr: *anyopaque, slot_id: u8) void {
+        const target = self(ptr).target;
+        if (target.vtable.unmount_adapter) |f| f(target.ptr, slot_id);
     }
 
     /// The target's facts with the drafter's depth, step cost, prior, guard, batching and copy match; chains late.
@@ -226,8 +236,19 @@ pub const Drafted = struct {
         try refuseBusy(x, s); // admission, before the target's first step runs
         const step = x.target.vtable.prefill_step.?;
         if (!s.drafts) return step(x.target.ptr, s, max_rows);
+        if (s.images.len > 0 and x.target.vtable.prefill_features != null) {
+            try prefill(ptr, s);
+            return true;
+        }
         errdefer x.dropStream(s);
-        const done = try step(x.target.ptr, s, max_rows);
+        // Defer prompt-cache save hook until after the drafter absorbs this step's rows so target and drafter snapshots stay aligned.
+        const saved_hook = s.reuse.hook;
+        s.reuse.hook = null;
+        const done = step(x.target.ptr, s, max_rows) catch |err| {
+            s.reuse.hook = saved_hook;
+            return err;
+        };
+        s.reuse.hook = saved_hook;
         if (!x.lanes.contains(s)) { // the target's lane is open now: the drafter that keeps its stream's rows finds it
             try x.lanes.ensureUnusedCapacity(x.gpa, 1);
             try x.drafter.open(s);
@@ -237,14 +258,19 @@ pub const Drafted = struct {
         const from = lane.stepped orelse passFrom(s); // a resumed pass starts at its kept state, or re-runs it
         const to: u64 = if (done) s.prompt().len else if (s.fed > 0) s.fed else s.fill_at.load(.monotonic);
         lane.stepped = if (done) null else to;
-        if (!drafting(s) or x.restored(s)) return done;
-        if (to > from and !done and x.waits(s, from)) {
-            if (lane.prompt_from == null) lane.prompt_from = from; // absorbed with the last chunk's rows
-        } else if (to > from) {
-            const kept = lane.prompt_from orelse from;
-            lane.prompt_from = null;
-            try x.absorbPrompt(s, kept, to);
+        if (drafting(s) and !x.restored(s)) {
+            if (to > from and !done and x.waits(s, from)) {
+                if (lane.prompt_from == null) lane.prompt_from = from; // absorbed with the last chunk's rows
+            } else if (to > from) {
+                const kept = lane.prompt_from orelse from;
+                lane.prompt_from = null;
+                try x.absorbPrompt(s, kept, to);
+            }
         }
+        if (saved_hook) |k| if (to > from and to <= std.math.maxInt(u32)) {
+            const at_pos: u32 = @intCast(to);
+            if (std.mem.indexOfScalar(u32, s.reuse.marks, at_pos) != null) k.at(k.ptr, s, at_pos);
+        };
         return done;
     }
 

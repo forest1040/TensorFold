@@ -12,6 +12,7 @@ const model_mod = @import("model.zig");
 const tok_mod = @import("tokenizer.zig");
 const spec_mod = @import("speculate.zig");
 const draft_mod = @import("drafter.zig");
+const ergo_dspark_mod = @import("ergo_dspark.zig");
 const cross_mod = @import("cross_draft.zig");
 const samp_mod = @import("sampler.zig");
 const batch_mod = @import("batch.zig");
@@ -52,7 +53,7 @@ const TCP_NODELAY: c_int = 1;
 const SIGPIPE: c_int = 13;
 const SIG_IGN: usize = 1;
 
-pub const DraftKind = enum { none, dflash2, cross_model };
+pub const DraftKind = enum { none, dflash2, ergo_dspark, cross_model };
 
 pub const StopMatcher = struct {
     stops: [8][]const u8 = undefined,
@@ -109,6 +110,7 @@ pub const ServerEngine = struct {
     model_name: []const u8,
     draft_kind: DraftKind = .none,
     dflash_dec: ?*draft_mod.HybridDFlashDecoder = null,
+    ergo_dspark_dec: ?*ergo_dspark_mod.ErgoDsparkDecoder = null,
     cross_dec: ?*cross_mod.CrossModelDecoder = null,
     copy_dec: spec_mod.AdaptiveSpecDecoder,
     prefix_cache: ?pcache_mod.HybridPrefixCache = null,
@@ -116,6 +118,10 @@ pub const ServerEngine = struct {
     vision: ?*vision_mod.VisionEncoder = null,
     max_streams: usize = 16,
     max_suffix: u32 = 2048,
+    metrics_running: u64 = 0,
+    metrics_requests_ok: u64 = 0,
+    metrics_requests_err: u64 = 0,
+    metrics_decode_secs: f64 = 0.0,
 
     pub fn init(
         a: std.mem.Allocator,
@@ -124,6 +130,7 @@ pub const ServerEngine = struct {
         tok: *Tokenizer,
         model_name: []const u8,
         dflash_dec: ?*draft_mod.HybridDFlashDecoder,
+        ergo_dspark_dec: ?*ergo_dspark_mod.ErgoDsparkDecoder,
         cross_dec: ?*cross_mod.CrossModelDecoder,
         vision: ?*vision_mod.VisionEncoder,
         max_streams: usize,
@@ -146,8 +153,9 @@ pub const ServerEngine = struct {
             .model = model,
             .tok = tok,
             .model_name = model_name,
-            .draft_kind = if (dflash_dec != null) .dflash2 else if (cross_dec != null) .cross_model else .none,
+            .draft_kind = if (ergo_dspark_dec != null) .ergo_dspark else if (dflash_dec != null) .dflash2 else if (cross_dec != null) .cross_model else .none,
             .dflash_dec = dflash_dec,
+            .ergo_dspark_dec = ergo_dspark_dec,
             .cross_dec = cross_dec,
             .copy_dec = try spec_mod.AdaptiveSpecDecoder.init(a, 127),
             .prefix_cache = pcache,
@@ -278,6 +286,20 @@ pub const ServerEngine = struct {
             return;
         }
 
+        if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/metrics")) {
+            const txt = try std.fmt.allocPrint(
+                self.a,
+                "tensorfold:requests_running {d}\ntensorfold:requests_waiting 0\ntensorfold:kv_cache_usage_ratio 0.0\ntensorfold:request_decode_seconds_sum {d:.6}\ntensorfold:requests_total{{status=\"200\"}} {d}\ntensorfold:requests_total{{status=\"500\"}} {d}\n",
+                .{ self.metrics_running, self.metrics_decode_secs, self.metrics_requests_ok, self.metrics_requests_err },
+            );
+            defer self.a.free(txt);
+            var hdr_buf: [256]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{txt.len}) catch return;
+            _ = writeAll(fd, hdr);
+            _ = writeAll(fd, txt);
+            return;
+        }
+
         if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models")) {
             const txt = try std.fmt.allocPrint(self.a, "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"tensorfold\",\"arch\":\"{s}\",\"vision\":{},\"context_length\":{d}}}]}}", .{
                 self.model_name, self.arch(), self.vision != null, self.maxContext(),
@@ -289,7 +311,17 @@ pub const ServerEngine = struct {
 
         if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/chat/completions") or std.mem.eql(u8, path, "/v1/completions"))) {
             const is_chat = std.mem.eql(u8, path, "/v1/chat/completions");
-            try self.handleCompletion(fd, body, is_chat);
+            self.metrics_running += 1;
+            const t_req = nowMs();
+            defer {
+                if (self.metrics_running > 0) self.metrics_running -= 1;
+                self.metrics_decode_secs += (nowMs() - t_req) / 1000.0;
+            }
+            self.handleCompletion(fd, body, is_chat) catch |err| {
+                self.metrics_requests_err += 1;
+                return err;
+            };
+            self.metrics_requests_ok += 1;
             return;
         }
 
@@ -404,6 +436,13 @@ pub fn getJsonF32(obj: std.json.ObjectMap, key: []const u8, fallback: f32) f32 {
         .integer => |i| @floatFromInt(i),
         else => fallback,
     };
+}
+
+pub fn isSuppressedEosToken(tok: *const Tokenizer, model: ?*const Model, tok_id: u32) bool {
+    if (model) |m| {
+        if (m.c.isEos(tok_id)) return true;
+    }
+    return Tokenizer.isEosPiece(tok.decodeToken(tok_id));
 }
 
 pub fn getJsonBool(obj: std.json.ObjectMap, key: []const u8, fallback: bool) bool {

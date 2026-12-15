@@ -112,6 +112,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try cuda.launch.launch(self.best_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &a);
             }
 
+            pub fn bestErased(ctx: *const anyopaque, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, out: u64) anyerror!void {
+                const self: *const Verify = @ptrCast(@alignCast(ctx));
+                return self.best(stream, scores, v, ld, rows, out);
+            }
+
             pub fn draws(self: *const Verify, gpa: std.mem.Allocator, stream: cuda.Stream, d: *mtp.Draft, sm: ?mtp.Sampling, masks: []const u32, out: []u32) !void {
                 return mtp_draw.draws(self, stream, gpa, d, sm, masks, out);
             }
@@ -157,6 +162,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// Lone target verify pass over `ids` capturing rollback state + target taps.
         pub fn verify(comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, d: *mtp.Draft, taps: batch.Taps, ids: []const u32) !void {
+            return verifyWithTail(Tri, tri, e, stream, seq, d, taps, ids, null);
+        }
+
+        pub fn verifyWithTail(comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, d: *mtp.Draft, taps: batch.Taps, ids: []const u32, verify_ops: ?*const Verify) !void {
+            const graph_tail = @import("cuda_graph_tail.zig").NS(S);
             e.round_graph.clear();
             const n = ids.len;
             if (!mtp.rowsOk(n)) return error.WindowTooWide;
@@ -168,16 +178,38 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             d.rows = n;
             d.history = seq.history;
             @memcpy(d.ids[0..n], ids);
-            const hooks: batch.Hooks = .{
+            const ahead = d.best_ahead and verify_ops != null;
+            d.best_ahead = false;
+            d.best_queued = false;
+            var hooks: batch.Hooks = .{
                 .logits = .all,
                 .logits_out = d.logits.ptr,
                 .keep = if (keeps) &d.keep else null,
                 .taps = taps,
                 .host_logits = parts.verifyHostLogits(),
             };
-            if (keeps) try copyAsync(stream, d.saved.ptr + d.layout.tail_at, seq.tail.ptr, wt.ple_tail_n * wt.wide * 2);
-            try e.forward(Tri, tri, seq, ids, hooks);
-            if (keeps) try copyAsync(stream, d.saved.ptr + d.layout.nrow_at, e.batch_s.?.ple_nrow, n * wt.wide * 2);
+            if (graph_tail.on() and e.collective == null) {
+                var tail: graph_tail.Tail = .{};
+                if (keeps) {
+                    tail.before = .{ .dst = d.saved.ptr + d.layout.tail_at, .src = seq.tail.ptr, .n = wt.ple_tail_n * wt.wide * 2 };
+                    tail.after = .{ .dst = d.saved.ptr + d.layout.nrow_at, .n = n * wt.wide * 2 };
+                }
+                if (ahead) {
+                    tail.best_ctx = verify_ops.?;
+                    tail.best_fn = Verify.bestErased;
+                    tail.scores = d.logits.ptr;
+                    tail.vocab = wt.vocab;
+                    tail.rows = n;
+                    tail.best = d.best.ptr;
+                }
+                hooks.tail = &tail;
+                try e.forward(Tri, tri, seq, ids, hooks);
+                d.best_queued = ahead;
+            } else {
+                if (keeps) try copyAsync(stream, d.saved.ptr + d.layout.tail_at, seq.tail.ptr, wt.ple_tail_n * wt.wide * 2);
+                try e.forward(Tri, tri, seq, ids, hooks);
+                if (keeps) try copyAsync(stream, d.saved.ptr + d.layout.nrow_at, e.batch_s.?.ple_nrow, n * wt.wide * 2);
+            }
             d.open = keeps;
         }
 

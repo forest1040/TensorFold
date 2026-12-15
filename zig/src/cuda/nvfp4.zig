@@ -7,6 +7,7 @@ const stream_ = @import("stream.zig");
 const kernels = @import("kernels.zig");
 const abi = @import("abi.zig");
 const qmmf = @import("qmmf.zig");
+const memory = @import("memory.zig");
 const sys = @import("sys");
 
 const Driver = driver.Driver;
@@ -56,9 +57,159 @@ pub fn packScales(out: []u8, scales: []const u8, n: usize, k: usize) void {
     };
 }
 
+/// Volta sm_70 QPN2 layout for NVFP4 dense projections (exact same byte size as packWords, 0 B extra VRAM):
+///   codes [npad/32][k/16][32] uint2 (2 x u32 = 8 bytes = 16 nibbles per lane).
+pub fn packWordsQpn2(out: []u32, codes: []const u8, n: usize, k: usize) void {
+    const npad = padded(n);
+    const kg = k / 16;
+    const half_k = k / 2;
+    std.debug.assert(out.len == npad * (k / 8) and codes.len == n * half_k and k % 16 == 0);
+    const out_bytes = std.mem.sliceAsBytes(out);
+    @memset(out_bytes, 0);
+    for (0..npad / 32) |t| {
+        for (0..kg) |g| {
+            for (0..32) |lane| {
+                const qp = (lane >> 2) & 3;
+                const row = t * 32 + qp * 8 + (lane & 3) + (if ((lane & 16) != 0) @as(usize, 4) else 0);
+                if (row < n) {
+                    const dst_off = ((t * kg + g) * 32 + lane) * 8;
+                    const src_off = row * half_k + g * 8;
+                    @memcpy(out_bytes[dst_off .. dst_off + 8], codes[src_off .. src_off + 8]);
+                }
+            }
+        }
+    }
+}
+
+/// Volta sm_70 QPN2 scale layout for NVFP4 dense projections: [npad/32][k/16][32] u8 (E4M3FN).
+pub fn packScalesQpn2(out: []u8, scales: []const u8, n: usize, k: usize) void {
+    const npad = padded(n);
+    const kg = k / 16;
+    std.debug.assert(out.len == npad * kg and scales.len == n * kg);
+    @memset(out, 0);
+    for (0..npad / 32) |t| {
+        for (0..kg) |g| {
+            for (0..32) |lane| {
+                const qp = (lane >> 2) & 3;
+                const row = t * 32 + qp * 8 + (lane & 3) + (if ((lane & 16) != 0) @as(usize, 4) else 0);
+                if (row < n) {
+                    out[(t * kg + g) * 32 + lane] = scales[row * kg + g];
+                }
+            }
+        }
+    }
+}
+
 /// The lane matmul's view of a packed NVFP4 projection.
 pub fn weight(words: u64, scales: u64, global_scale: f32, n: usize, k: usize) qmmf.Weight {
     return .{ .mode = .fp4, .codes = words, .scales = scales, .scale = global_scale, .n = @intCast(n), .k = @intCast(k), .npad = @intCast(padded(n)) };
+}
+
+/// Owned Volta sm_70 QPN2 NVFP4 weight quantized from a device BF16 matrix (e.g. drafter lm_head).
+pub const OwnedQpn2 = struct {
+    codes: memory.DeviceBuffer,
+    scales: memory.DeviceBuffer,
+    w: qmmf.Weight,
+
+    pub fn deinit(self: *OwnedQpn2) void {
+        self.scales.free();
+        self.codes.free();
+        self.* = undefined;
+    }
+};
+
+fn f32ToE4M3Fn(v: f32) u8 {
+    const x = @min(@max(v, 0.0), 448.0);
+    if (x < 0.015625) {
+        const m: u32 = @intFromFloat(@round(x * 512.0));
+        return @intCast(@min(m, 8));
+    }
+    const bits: u32 = @bitCast(x);
+    var e: i32 = @as(i32, @intCast((bits >> 23) & 0xFF)) - 127 + 7;
+    const mant23: u32 = bits & 0x7FFFFF;
+    var m: u32 = (mant23 + 0x07FFFF + ((mant23 >> 20) & 1)) >> 20;
+    if (m >= 8) {
+        m = 0;
+        e += 1;
+    }
+    if (e > 15 or (e == 15 and m > 6)) return 0x7E;
+    return @intCast((@as(u32, @intCast(e)) << 3) | m);
+}
+
+fn e4m3FnToF32(b: u8) f32 {
+    const e: u32 = (b >> 3) & 0xF;
+    const m: u32 = b & 7;
+    if (e == 0) return @as(f32, @floatFromInt(m)) / 512.0;
+    return @bitCast(((e + 120) << 23) | (m << 20));
+}
+
+fn f32ToE2M1(v: f32) u4 {
+    const sign: u4 = if (v < 0.0) 8 else 0;
+    const a = @abs(v);
+    const mag: u4 = if (a < 0.25) 0 else if (a < 0.75) 1 else if (a < 1.25) 2 else if (a < 1.75) 3 else if (a < 2.5) 4 else if (a < 3.5) 5 else if (a < 5.0) 6 else 7;
+    return sign | mag;
+}
+
+/// Quantize a contiguous row-major device BF16 [n, k] matrix into Volta sm_70 QPN2 NVFP4 on GPU.
+pub fn quantizeBf16DeviceQpn2(gpa: std.mem.Allocator, d: *const Driver, src_bf16_dev: u64, n: usize, k: usize) !OwnedQpn2 {
+    std.debug.assert(k % 32 == 0 and n > 0);
+    const npad = padded(n);
+    const kg = k / 16;
+    const host_bf16 = try gpa.alloc(u16, n * k);
+    defer gpa.free(host_bf16);
+    try d.check(d.api.cuMemcpyDtoH_v2(host_bf16.ptr, src_bf16_dev, host_bf16.len * 2), "cuMemcpyDtoH");
+
+    var amax: f32 = 0.0;
+    for (host_bf16) |b| {
+        const f: f32 = @bitCast(@as(u32, b) << 16);
+        const a = @abs(f);
+        if (a > amax) amax = a;
+    }
+    const gscale: f32 = if (amax > 0.0) amax / (6.0 * 448.0) else 1.0;
+    const inv_gscale: f32 = 1.0 / gscale;
+
+    const q_codes = try gpa.alloc(u8, npad * (k / 2));
+    defer gpa.free(q_codes);
+    const q_scales = try gpa.alloc(u8, npad * kg);
+    defer gpa.free(q_scales);
+    @memset(q_codes, 0);
+    @memset(q_scales, 0);
+
+    for (0..npad / 32) |t| {
+        for (0..kg) |g| {
+            for (0..32) |lane| {
+                const qp = (lane >> 2) & 3;
+                const row = t * 32 + qp * 8 + (lane & 3) + (if ((lane & 16) != 0) @as(usize, 4) else 0);
+                if (row >= n) continue;
+                const src = host_bf16[row * k + g * 16 ..][0..16];
+                var vals: [16]f32 = undefined;
+                var bmax: f32 = 0.0;
+                for (0..16) |j| {
+                    const f: f32 = @bitCast(@as(u32, src[j]) << 16);
+                    vals[j] = f;
+                    const a = @abs(f);
+                    if (a > bmax) bmax = a;
+                }
+                const sb = f32ToE4M3Fn((bmax / 6.0) * inv_gscale);
+                const s_idx = (t * kg + g) * 32 + lane;
+                q_scales[s_idx] = sb;
+                const eff = e4m3FnToF32(sb) * gscale;
+                const inv_eff: f32 = if (eff > 0.0) 1.0 / eff else 0.0;
+                const dst = q_codes[s_idx * 8 ..][0..8];
+                for (0..8) |j| {
+                    const lo: u8 = f32ToE2M1(vals[j * 2] * inv_eff);
+                    const hi: u8 = f32ToE2M1(vals[j * 2 + 1] * inv_eff);
+                    dst[j] = lo | (hi << 4);
+                }
+            }
+        }
+    }
+
+    var d_codes = try memory.DeviceBuffer.fromHost(d, q_codes);
+    errdefer d_codes.free();
+    var d_scales = try memory.DeviceBuffer.fromHost(d, q_scales);
+    errdefer d_scales.free();
+    return .{ .codes = d_codes, .scales = d_scales, .w = weight(d_codes.ptr, d_scales.ptr, gscale, n, k) };
 }
 
 /// prompt16.cu's PROMPT_TILE 4 (FP4, per-tensor FP8; 128 x 128), a small-row FP8 tile, and prompt_lean.

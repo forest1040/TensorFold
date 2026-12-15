@@ -4,12 +4,13 @@ const mtl = @import("metal");
 const exl3_proj = @import("core").exl3_projection;
 const plan = @import("../plan.zig");
 const ap = @import("attention_plan.zig");
+const experts_plan = @import("experts_plan.zig");
 const small_plan = @import("inkling2_small_ops_plan");
 
 pub const window_rows = 16;
 pub const batch_rows = 32;
-pub const prompt_rows = 256;
-pub const max_rows = 256;
+pub const prompt_rows = 1024;
+pub const max_rows = 1024;
 pub const max_segments = batch_rows;
 pub const max_attention_stride = 64;
 pub const hidden = small_plan.hidden;
@@ -277,7 +278,7 @@ pub const fields = [_][]const u8{
     "v_raw",        "rel_raw",       "sink",    "gate",   "k_conv",     "v_conv",    "q_prep",
     "rel_prep",     "part_o",        "part_ml", "att",    "attn_dense", "attn_conv", "mlp_normed",
     "route_ids",    "route_weights", "gu_raw",  "gu",     "down",       "mlp_out",   "mlp_conv",
-    "exl3_scratch", "logits_all",
+    "exl3_scratch", "expert_group",  "logits_all", "route_scores", "block_inv_rms",
 };
 
 fn sizes(rows: usize, vocab: usize) [fields.len]usize {
@@ -287,14 +288,15 @@ fn sizes(rows: usize, vocab: usize) [fields.len]usize {
     const kv = kv_width;
     const bf = 2;
     const fp = 4;
-    const exl3_b = exl3_proj.scratchBytes(h, h, r * experts_per_token) catch unreachable;
+    const exl3_b = exl3_proj.scratchBytes(h, h, @min(r, batch_rows) * experts_per_token) catch unreachable;
+    const group_b = experts_plan.groupBytes(experts_plan.max_grouped_rows, experts_per_token);
     return .{
         r * 4,                     r * 4,                                               r * 4,                                     max_segments * @sizeOf(ap.Seg),            r * h * bf,                     r * block_slots * h * bf, r * h * fp,
         3 * r * h * fp,            r * h * fp,                                          r * h * bf,                                r * h * bf,                                r * h * bf,                     r * q * bf,               r * kv * bf,
         r * kv * bf,               r * rel_width * bf,                                  r * heads * bf,                            r * q * bf,                                r * kv * bf,                    r * kv * bf,              r * q * bf,
         r * rel_width * bf,        r * heads * max_attention_stride * ap.head_dim * fp, r * heads * max_attention_stride * 2 * fp, r * q * bf,                                r * h * bf,                     r * h * bf,               r * h * bf,
-        r * experts_per_token * 4, r * experts_per_token * fp,                          r * experts_per_token * h * bf,            r * experts_per_token * intermediate * bf, r * experts_per_token * h * bf, r * h * bf,               r * h * bf,
-        exl3_b,                    r * vocab * fp,
+        r * experts_per_token * 4, r * experts_per_token * fp,                          @min(r, batch_rows) * experts_per_token * h * bf, r * experts_per_token * intermediate * bf, r * experts_per_token * h * bf, r * h * bf,               r * h * bf,
+        exl3_b,                    group_b,                                             @min(r, batch_rows) * vocab * fp,          r * expert_count * fp,                     r * block_slots * fp,
     };
 }
 
@@ -341,7 +343,10 @@ pub const Scratch = struct {
     mlp_out: mtl.Buffer,
     mlp_conv: mtl.Buffer,
     exl3_scratch: mtl.Buffer,
+    expert_group: mtl.Buffer,
     logits_all: mtl.Buffer,
+    route_scores: mtl.Buffer,
+    block_inv_rms: mtl.Buffer,
     taps: ?mtl.Buffer = null,
     rows: usize,
     vocab: usize,
@@ -375,5 +380,5 @@ pub const Scratch = struct {
 };
 
 comptime {
-    if (sliding_ring != 1280 or conv_bytes != 3244032) @compileError("Inkling 2 Small cache geometry drift");
+    if (sliding_ring != 2048 or conv_bytes != 3244032) @compileError("Inkling 2 Small cache geometry drift");
 }

@@ -59,9 +59,11 @@ pub const moe_exl3 = @import("moe_exl3.zig");
 pub const exl3_fixture = @import("exl3_fixture.zig");
 pub const tail_input = @import("tail_input.zig");
 pub const tail_target = @import("tail_target.zig");
+pub const sioq_dynamoe = @import("sioq_dynamoe.zig");
 
 test {
     _ = fsr;
+    _ = sioq_dynamoe;
     _ = @import("published_admission_test.zig");
     _ = tail_input;
     std.testing.refAllDecls(@This());
@@ -80,6 +82,7 @@ test {
     _ = @import("round_prof.zig");
     _ = pool;
     _ = pool_bufs;
+    _ = pipelines.topk_bounded;
 }
 
 test {

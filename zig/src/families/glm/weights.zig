@@ -10,6 +10,7 @@ const layout = @import("names.zig");
 const load_plan = @import("load_plan.zig");
 const fp8 = @import("fp8.zig");
 const tfq3 = @import("tfq3.zig");
+const sioq_hint = @import("sioq_hint.zig");
 
 pub const Width = quant.Width;
 
@@ -64,6 +65,7 @@ pub const Weights = struct {
     buffers: std.ArrayList(mtl.Buffer) = .empty,
     tfq3_maps: std.ArrayList(tfq3.MappedShard) = .empty,
     has_tfq3: bool = false,
+    has_sioq_hint: bool = false,
     bytes: usize = 0,
     gpa: std.mem.Allocator,
 
@@ -533,6 +535,10 @@ pub fn load(gpa: std.mem.Allocator, device: mtl.Device, dir: []const u8, c: *con
         w.deinit();
         gpa.destroy(w);
     }
+    if (sioq_hint.hasContainer(dir)) {
+        try sioq_hint.loadWeights(gpa, device, dir, c, w, dry);
+        return w;
+    }
     var l: Loader = .{ .gpa = gpa, .arena = arena_state.allocator(), .device = device, .c = c, .w = w, .dir = dir, .dry = dry };
     defer l.shards.deinit(gpa);
     defer l.copies.deinit(gpa);
@@ -577,7 +583,7 @@ pub fn tally(w: *const Weights, c: *const cfg.Config) affine.Tally {
 
 /// Whether every loaded matrix takes the generated 4/64 kernels (no other width's pipelines needed).
 pub fn native(w: *const Weights, c: *const cfg.Config) bool {
-    if (w.has_tfq3 or !affine.allNative(.{ w.embed, w.head, w.mtp })) return false;
+    if (w.has_tfq3 or w.has_sioq_hint or !affine.allNative(.{ w.embed, w.head, w.mtp })) return false;
     if (w.mtp) |m| if (m.eh_bf16 != null) return false;
     for (w.layers[0..c.run]) |l| if (!layerNative(l)) return false;
     return w.mtp == null or layerNative(w.layers[c.layers]);

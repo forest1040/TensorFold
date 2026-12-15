@@ -11,6 +11,7 @@
 #include "tiles/gemm.hpp"
 #include "tiles/gemm_kp.hpp"
 #include "tiles/matrix_gemm.hpp"
+#include "tiles/matrix_gemm_iu8.hpp"
 #include "tiles/matrix_item.hpp"
 #include "tiles/stream.hpp"
 #include "tiles/wmma12_affine.hpp"
@@ -44,6 +45,19 @@ __global__ void __launch_bounds__(256) affine_wmma_gemm(Affine a) {
 template <int BITS>
 __global__ void __launch_bounds__(256) affine_wmma_skew(Affine a) {
     wmma_gemm_tile<MlxDecoder<BITS>, BF16Act, WmmaBF16, GemmOut<WmmaBF16>, true>(a);
+}
+
+// ---- Wave32 iu8 WMMA prefill tile (A8W4 / A8W6, BM=128, BN=128, BK=64, 2x BF16 WMMA TOPS on gfx1151) ----
+
+template <int BITS>
+__global__ void __launch_bounds__(256) affine_wmma_iu8(Affine a) {
+    wmma_iu8_gemm_tile<MlxDecoder<BITS>, BF16Act, GemmOut<WmmaBF16>>(a);
+}
+
+template <int BITS>
+__global__ void __launch_bounds__(256) affine_wmma_iu8_hoisted(Affine a, const int8_t* x_i8, const float* x_sc,
+                                                               const float* x_sum) {
+    wmma_iu8_hoisted_tile<MlxDecoder<BITS>, BF16Act, GemmOut<WmmaBF16>>(a, x_i8, x_sc, x_sum);
 }
 
 // ---- the prefill GEMM tile on the matrix cores of gfx12 ----

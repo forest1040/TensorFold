@@ -546,10 +546,8 @@ pub const Methods = struct {
             }
         }
         if (is_ergo) {
-            if (cfg.eos_count == 0) {
-                addEos(&cfg, 1);
-                addEos(&cfg, 248);
-            }
+            addEos(&cfg, 1);
+            if (cfg.vocab_size > 248) addEos(&cfg, 248); // Ergo <ctrl100> turn-end EOS
         } else if (is_nemotron) {
             addEos(&cfg, 2);
             addEos(&cfg, 11); // Nemotron-3.5 <|im_end|>

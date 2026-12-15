@@ -28,6 +28,12 @@ pub const Region = struct {
     carry: ?mtl.Buffer = null,
     /// the ratio-2 compressor's inputs of the last launch: kv [rows][head_dim] then score [rows][head_dim], fp32
     inputs: ?mtl.Buffer = null,
+    /// cached static GPU base addresses (set once in `make()`, eliminates 1,120 ObjC gpuAddress() calls/round)
+    window_addr: u64 = 0,
+    pool_base: u64 = 0,
+    keys_base: u64 = 0,
+    carry_addr: u64 = 0,
+    inputs_addr: u64 = 0,
 };
 
 const Ref = pipelines.glue.Ref;
@@ -71,6 +77,8 @@ pub const Slot = struct {
     a: std.mem.Allocator,
     /// the last launch's DSpark taps (null without targets): row r, target t at (r * targets + t) * hidden
     taps: ?mtl.Buffer = null,
+    /// true once this slot's buffers have joined the queue's residency set (allows skipping per-CB useResources)
+    resident: bool = false,
 
     /// Every backbone layer's regions for positions [0, limit) and the taps, zeroed; the carry's scores start at -inf.
     pub fn init(a: std.mem.Allocator, device: mtl.Device, c: *const Config, limit: u32) !Slot {
@@ -103,6 +111,7 @@ pub const Slot = struct {
             const layer: u32 = @intCast(l);
             const wbytes = if (layer >= first_layer) 2 * @as(usize, windowSlots(c)) * c.head_dim * 2 else 256;
             r.* = .{ .window = try device.buffer(wbytes, opts), .owned = shared == null };
+            r.window_addr = r.window.gpuAddress();
             made = l + 1;
             @memset(r.window.contents()[0..wbytes], 0);
             if (!c.isKvSource(layer) or !tailUsesSource(c, first_layer, layer)) continue;
@@ -116,10 +125,14 @@ pub const Slot = struct {
                 r.keys = try device.buffer(@as(usize, rows) * index_key_bytes, opts);
                 @memset(r.keys.?.contents()[0 .. @as(usize, rows) * index_key_bytes], 0);
             }
+            r.pool_base = r.pool.?.gpuAddress();
+            r.keys_base = r.keys.?.gpuAddress();
             if (c.compressRatio(layer) > 1) {
                 r.carry = try device.buffer(4 * @as(usize, c.head_dim) * 4, opts);
+                r.carry_addr = r.carry.?.gpuAddress();
                 resetCarry(r, c);
                 r.inputs = try device.buffer(inputBytes(c), opts);
+                r.inputs_addr = r.inputs.?.gpuAddress();
                 @memset(r.inputs.?.contents()[0..inputBytes(c)], 0);
             }
         }

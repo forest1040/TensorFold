@@ -33,7 +33,13 @@ pub fn feedChunk(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*la
     if (capture) _ = self.nextTapGeneration();
     const taps: ?st.Ref = if (capture) .{ .buf = s.taps.? } else null;
     const rows_of: []const fwd.ImageRows = if (pictures) |p| p.chunk(base, base + end) else &.{};
-    try fwd.run(self.model, s, cache, ids[0..end], .{ .taps = taps, .images = rows_of, .prompt = true });
+    const prof_ptr = if (self.profile_prefill) (if (self.profile) |*p| p else null) else null;
+    const t0 = if (prof_ptr != null) @import("profile.zig").now() else 0;
+    try fwd.run(self.model, s, cache, ids[0..end], .{ .taps = taps, .images = rows_of, .prompt = true, .profile = prof_ptr });
+    if (prof_ptr) |p| {
+        _ = p.step(@import("profile.zig").now() - t0);
+        p.report();
+    }
     if (capture) {
         const rows = end;
         if (self.sink) |k| try k.take(k.ptr, stream.?, .{
@@ -97,6 +103,12 @@ pub fn opening(self: anytype, stream: *lanes.Stream) !*st.Cache {
                 stream.reuse_failed = true;
             }
         } else stream.reuse_failed = true;
+    } else if (stream.images.len == 0) {
+        if (self.siokv) |store| {
+            if (store.tryColdRestore(self.model.device, self.model.queue, cache, self.drafter, stream, ids)) |restored_at| {
+                stream.cached = @intCast(restored_at);
+            }
+        }
     }
     return cache;
 }

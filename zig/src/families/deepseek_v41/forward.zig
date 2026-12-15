@@ -138,6 +138,8 @@ pub const Forward = struct {
     progress: ?*@import("round_progress.zig").Progress = null,
     grammar: ?Grammar = null, // structured output (grammar_gpu.zig): grammar masks applied to "w.logits" before a pick
     calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
+    /// SiOQ v0.9.3 EP cold CPT-I8 + optional DynaMoE hot MXFP4 runtime (owned by Model)
+    sioq_moe: ?*@import("sioq_dynamoe_cuda.zig").DynaMoE = null,
 
     pub fn init(gpa: std.mem.Allocator, cfg: *const Config, widths: *const block.Widths, opts: block.Options, runner: *run.Runner, comm: tp.collective.Collective) Forward {
         var o = opts;
@@ -275,7 +277,8 @@ pub const Forward = struct {
         const prev_phase = f.hash_phase;
         f.hash_phase = .prefill;
         defer f.hash_phase = prev_phase;
-        return (try hooks.prefill()).prompt(f, ids);
+        try (try hooks.prefill()).prompt(f, ids);
+        if (f.sioq_moe) |dm| dm.stepAndCommit(f.runner.stream, true);
     }
 
     /// One decode window: `ids` at the slot's position. This rank's logits stay in the runner's "w.logits".
@@ -420,6 +423,7 @@ pub const Forward = struct {
         }
         f.slot.pos = p.start + accepted + 1;
         f.slot.pending = null;
+        if (f.sioq_moe) |dm| dm.stepAndCommit(f.runner.stream, false);
         if (f.sess) |x| try x.commit(x.ptr, f.ids[0 .. accepted + 1]);
     }
 

@@ -31,12 +31,20 @@ pub fn feed(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*lanes.S
         const taps: ?st.Ref = if (capture) .{ .buf = s.taps.? } else null;
         const rows_of: []const fwd.ImageRows = if (pictures) |p| p.chunk(base + at, base + end) else &.{};
         const hook = if (stream) |sm| std.mem.indexOfScalar(u32, sm.reuse.marks, @intCast(base + end)) != null and sm.reuse.hook != null else false;
-        if (enabled) {
+        const prof_ptr = if (self.profile_prefill) (if (self.profile) |*p| p else null) else null;
+        if (enabled and prof_ptr == null) {
             const entry = try batch.prepare(self.model.device, s);
             try fwd.run(self.model, &entry.scratch, cache, ids[at..end], .{ .taps = taps, .images = rows_of, .logits = chunks.needsLogits(end == ids.len, false, false), .flight = &entry.pieces });
             batch.submitted(entry);
             if (chunks.needsRead(end == ids.len, capture and self.sink != null, hook)) try batch.drain();
-        } else try fwd.run(self.model, s, cache, ids[at..end], .{ .taps = taps, .images = rows_of });
+        } else {
+            const t0 = if (prof_ptr != null) @import("profile.zig").now() else 0;
+            try fwd.run(self.model, s, cache, ids[at..end], .{ .taps = taps, .images = rows_of, .profile = prof_ptr });
+            if (prof_ptr) |p| {
+                _ = p.step(@import("profile.zig").now() - t0);
+                p.report();
+            }
+        }
         if (capture) {
             const rows = end - at;
             try recordCapturedTap(self, cache, stream.?, s.taps.?, rows);

@@ -47,13 +47,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// x [m, k] times w: the native lane, the 16-row tile, or the prompt tile.
         pub fn matmul(k: *const Kernels, stream: cuda.Stream, x: u64, xs: u64, w: Q4, out: u64, part: u64, native_part: u64, m: usize, sk: usize, reduced_ok: bool) !usize {
+            return matmulF16(k, stream, x, 0, xs, w, out, part, native_part, m, sk, reduced_ok);
+        }
+
+        /// x [m, k] times w with optional sm_70 FP16 fast-lane input `x_f16`.
+        pub fn matmulF16(k: *const Kernels, stream: cuda.Stream, x: u64, x_f16: u64, xs: u64, w: Q4, out: u64, part: u64, native_part: u64, m: usize, sk: usize, reduced_ok: bool) !usize {
             if (w.isNative()) {
                 if (sk == 1) {
-                    try k.projectionMatmul(stream, x, w.k, m, w, out, native_part, .bf16);
+                    try k.projectionMatmulF16(stream, x, x_f16, w.k, m, w, out, native_part, .bf16);
                     return 1;
                 }
                 // native lane reduced its slices into one fp32 slice; readers add old zero slice +0
-                try k.projectionMatmul(stream, x, w.k, m, w, part, native_part, .f32);
+                try k.projectionMatmulF16(stream, x, x_f16, w.k, m, w, part, native_part, .f32);
                 if (reduced_ok) return reduced;
                 // a captured writeback has no +0 variant: the old zero slice's clear, and its two slices summed
                 const bytes = m * w.n * 4;

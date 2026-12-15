@@ -386,6 +386,18 @@ TF_TILES(5)
 TF_TILES(6)
 TF_TILES(8)
 
+template __global__ void affine_wmma_iu8<4>(Affine);
+template __global__ void affine_wmma_iu8<6>(Affine);
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_affine_wmma_iu8_hoisted_4(Affine a, const int8_t* x_i8, const float* x_sc, const float* x_sum) {
+    wmma_iu8_hoisted_tile<MlxDecoder<4>, BF16Act, GemmOut<WmmaBF16>>(a, x_i8, x_sc, x_sum);
+}
+extern "C" __global__ void __launch_bounds__(256)
+tf_affine_wmma_iu8_hoisted_6(Affine a, const int8_t* x_i8, const float* x_sc, const float* x_sum) {
+    wmma_iu8_hoisted_tile<MlxDecoder<6>, BF16Act, GemmOut<WmmaBF16>>(a, x_i8, x_sc, x_sum);
+}
+
 // The BF16 dense GEMM on every build (its body traps where there is no BF16 dot2), so every image has the symbol.
 template __global__ void dense_gemm_block<DotBF16, GemmShape<DotBF16>::rt>(Affine);
 template __global__ void dense_decode_wave<DotBF16, 1>(Affine);

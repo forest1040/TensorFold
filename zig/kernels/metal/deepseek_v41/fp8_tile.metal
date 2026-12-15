@@ -5,6 +5,9 @@ using namespace metal;
 #ifndef TF_CTL
 #define TF_CTL 0
 #endif
+#ifndef TF_DSV41_M3_OPT
+#define TF_DSV41_M3_OPT 0
+#endif
 
 struct TfDsv41Fp8TileArgs {
   uint K, N, R, groups, per, sgs;
@@ -12,7 +15,11 @@ struct TfDsv41Fp8TileArgs {
 };
 
 #define TF_TLD 36  // staged row stride of one column's 32 decoded K values (floats)
+#if TF_DSV41_M3_OPT
+#define TF_TLV 7   // pair-tree levels (max_per = 64 for K=15360 -> needs log2(64)+1 = 7 levels!)
+#else
 #define TF_TLV 10  // pair-tree levels a simdgroup's slice holds (up to 512 groups)
+#endif
 
 inline float tf_dsv41_tile_e4m3(uint code) {
   const float v = float(as_type<half>(ushort((code & 0x7Fu) << 7))) * 256.0f;
@@ -53,6 +60,29 @@ inline void tf_dsv41_tile_w8(uint2 q, uint code, thread float (&v)[8]) {
   }
 }
 
+inline bool tf_dsv41_tile_bf16_half_exact(uint bits) {
+  const uint mag = bits & 0x7FFFu;
+  return mag == 0u || (mag >= 0x3880u && mag <= 0x477Fu);
+}
+
+inline void tf_dsv41_tile_w8_h(uint2 q, thread half4 (&v)[2]) {
+  const uint2 mag = q & 0x7F7F7F7Fu;
+  if (any(((mag + 0x01010101u) & 0x80808080u) != 0u)) {
+    half tmp[8];
+    for (uint b = 0; b < 8; ++b) {
+      const uint c = ((b < 4 ? q.x : q.y) >> (8 * (b % 4))) & 0xFFu;
+      tmp[b] = (c & 0x7Fu) == 0x7Fu ? half(NAN) : as_type<half>(ushort(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8)));
+    }
+    v[0] = half4(tmp[0], tmp[1], tmp[2], tmp[3]);
+    v[1] = half4(tmp[4], tmp[5], tmp[6], tmp[7]);
+    return;
+  }
+  const half2 a0 = tf_dsv41_tile_h2(q.x), b0 = tf_dsv41_tile_h2(q.x >> 8);
+  const half2 a1 = tf_dsv41_tile_h2(q.y), b1 = tf_dsv41_tile_h2(q.y >> 8);
+  v[0] = half4(a0.x, b0.x, a0.y, b0.y);
+  v[1] = half4(a1.x, b1.x, a1.y, b1.y);
+}
+
 // Simdgroup sg: groups [sg * per, +per) of 8 * NJ columns, each from zero in 4 MMA steps, roots in one pair tree.
 template <uint RT, uint NJ, typename T>
 [[kernel, max_total_threads_per_threadgroup(512)]] void tf_dsv41_fp8_tile(
@@ -63,7 +93,12 @@ template <uint RT, uint NJ, typename T>
     uint tid [[thread_index_in_threadgroup]]) {
   constexpr uint CB = 8 * NJ;
   constexpr uint LQ = 32 / CB;  // lanes a column's 32 bytes are read by
+#if TF_DSV41_M3_OPT
+  constexpr uint TGM_HALVES = 128u * TF_TLD; // 4608 halves (9.2 KiB) fits both weight staging & roots[2048 floats]!
+  threadgroup half tgm_h[TGM_HALVES];
+#else
   threadgroup float tgm[128 * TF_TLD];
+#endif
   const device ushort* X = (const device ushort*)(X0 + long(tg.y) * a.xs);
   const device uchar* W = W0 + long(tg.y) * a.ws;
   const device uchar* S = S0 + long(tg.y) * a.ss;
@@ -72,8 +107,13 @@ template <uint RT, uint NJ, typename T>
   const uint fm = (qid & 4) + ((lane / 2) % 4);
   const uint fn = (qid & 2) * 2 + (lane % 2) * 2;
   const uint n0 = tg.x * CB;
+#if TF_DSV41_M3_OPT
+  threadgroup half* wt = tgm_h + sg * CB * TF_TLD;
+  threadgroup half4* dst_h = (threadgroup half4*)(wt + (lane / LQ) * TF_TLD + (lane % LQ) * (32 / LQ));
+#else
   threadgroup float* wt = tgm + sg * CB * TF_TLD;
   threadgroup float4* dst = (threadgroup float4*)(wt + (lane / LQ) * TF_TLD + (lane % LQ) * (32 / LQ));
+#endif
   const device uchar* Wl = W + ulong(n0 + lane / LQ) * a.K + (lane % LQ) * (32 / LQ);
   const device uchar* Sn = S + ulong(n0 / 32) * a.groups;
   const device ushort* xr[RT];
@@ -93,14 +133,101 @@ template <uint RT, uint NJ, typename T>
     for (uint j = 0; j < NJ; ++j) chain[t][j][0] = chain[t][j][1] = 0.0f;
   uint2 q[NJ];
   uint code = 0;
-  for (uint h = 0; h < NJ; ++h) q[h] = g0 < end ? *(const device uint2*)(Wl + g0 * 32 + 8 * h) : uint2(0);
-  if (g0 < end) code = Sn[g0];
+  if (g0 < end) {
+    if (NJ == 2) {
+      const uint4 q4 = *(const device uint4*)(Wl + g0 * 32);
+      q[0] = q4.xy; q[1] = q4.zw;
+    } else {
+      q[0] = *(const device uint2*)(Wl + g0 * 32);
+    }
+    code = Sn[g0];
+  }
   for (uint i = 0; i < a.per; ++i) {
     const uint g = g0 + i;
     float cur[RT][NJ][2];
     for (uint t = 0; t < RT; ++t)
       for (uint j = 0; j < NJ; ++j) cur[t][j][0] = cur[t][j][1] = 0.0f;
     if (g < end) {
+#if TF_DSV41_M3_OPT
+      const uint cur_code = code;
+      for (uint h = 0; h < NJ; ++h) {
+        half4 vh[2];
+        tf_dsv41_tile_w8_h(q[h], vh);
+        dst_h[2 * h] = vh[0];
+        dst_h[2 * h + 1] = vh[1];
+      }
+      if (g + 1 < end) {
+        if (NJ == 2) {
+          const uint4 q4 = *(const device uint4*)(Wl + (g + 1) * 32);
+          q[0] = q4.xy; q[1] = q4.zw;
+        } else {
+          q[0] = *(const device uint2*)(Wl + (g + 1) * 32);
+        }
+        code = Sn[g + 1];
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      uint xbuf[RT][4];
+      bool x_ok = (cur_code >= 24u && cur_code <= 230u);
+      for (uint s = 0; s < 4; ++s) {
+        for (uint t = 0; t < RT; ++t) {
+          const uint xb = live[t] ? *(const device uint*)(xr[t] + g * 32 + 8 * s) : 0u;
+          xbuf[t][s] = xb;
+          x_ok = x_ok && tf_dsv41_tile_bf16_half_exact(xb & 0xFFFFu) && tf_dsv41_tile_bf16_half_exact(xb >> 16);
+        }
+      }
+      simdgroup_matrix<float, 8, 8> acc[RT][NJ];
+      for (uint t = 0; t < RT; ++t)
+        for (uint j = 0; j < NJ; ++j) acc[t][j] = simdgroup_matrix<float, 8, 8>(0.0f);
+      const bool use_half = simd_all(x_ok);
+      if (use_half) {
+        for (uint s = 0; s < 4; ++s) {
+          simdgroup_matrix<half, 8, 8> wb[NJ];
+          for (uint j = 0; j < NJ; ++j) simdgroup_load(wb[j], wt + 8 * j * TF_TLD + 8 * s, TF_TLD, ulong2(0, 0), true);
+          for (uint t = 0; t < RT; ++t) {
+            const uint xb = xbuf[t][s];
+            simdgroup_matrix<half, 8, 8> xa;
+            xa.thread_elements()[0] = half(tf_dsv41_tile_x(xb & 0xFFFFu));
+            xa.thread_elements()[1] = half(tf_dsv41_tile_x(xb >> 16));
+            for (uint j = 0; j < NJ; ++j) simdgroup_multiply_accumulate(acc[t][j], xa, wb[j], acc[t][j]);
+          }
+        }
+        const float x256 = tf_dsv41_tile_e8m0(cur_code) * 256.0f;
+        for (uint t = 0; t < RT; ++t)
+          for (uint j = 0; j < NJ; ++j)
+            for (uint e = 0; e < 2; ++e) {
+              const float r = acc[t][j].thread_elements()[e] * x256;
+              cur[t][j][e] = TF_CTL == 3 ? float(half(r)) : r;
+            }
+      } else {
+        const float sc_e = tf_dsv41_tile_e8m0(cur_code);
+        const float x256 = cur_code <= 247u ? (sc_e * 256.0f) : 1.0f;
+        for (uint s = 0; s < 4; ++s) {
+          simdgroup_matrix<float, 8, 8> wb[NJ];
+          for (uint j = 0; j < NJ; ++j) {
+            simdgroup_matrix<half, 8, 8> wbh;
+            simdgroup_load(wbh, wt + 8 * j * TF_TLD + 8 * s, TF_TLD, ulong2(0, 0), true);
+            const float w0 = float(wbh.thread_elements()[0]);
+            const float w1 = float(wbh.thread_elements()[1]);
+            wb[j].thread_elements()[0] = cur_code <= 247u ? (w0 * x256) : ((w0 * 256.0f) * sc_e);
+            wb[j].thread_elements()[1] = cur_code <= 247u ? (w1 * x256) : ((w1 * 256.0f) * sc_e);
+          }
+          for (uint t = 0; t < RT; ++t) {
+            const uint xb = xbuf[t][s];
+            simdgroup_matrix<float, 8, 8> xa;
+            xa.thread_elements()[0] = tf_dsv41_tile_x(xb & 0xFFFFu);
+            xa.thread_elements()[1] = tf_dsv41_tile_x(xb >> 16);
+            for (uint j = 0; j < NJ; ++j) simdgroup_multiply_accumulate(acc[t][j], xa, wb[j], acc[t][j]);
+          }
+        }
+        for (uint t = 0; t < RT; ++t)
+          for (uint j = 0; j < NJ; ++j)
+            for (uint e = 0; e < 2; ++e) {
+              const float r = acc[t][j].thread_elements()[e];
+              cur[t][j][e] = TF_CTL == 3 ? float(half(r)) : r;
+            }
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+#else
       for (uint h = 0; h < NJ; ++h) {
         float v[8];
         tf_dsv41_tile_w8(q[h], code, v);
@@ -108,7 +235,12 @@ template <uint RT, uint NJ, typename T>
         dst[2 * h + 1] = float4(v[4], v[5], v[6], v[7]);
       }
       if (g + 1 < end) {
-        for (uint h = 0; h < NJ; ++h) q[h] = *(const device uint2*)(Wl + (g + 1) * 32 + 8 * h);
+        if (NJ == 2) {
+          const uint4 q4 = *(const device uint4*)(Wl + (g + 1) * 32);
+          q[0] = q4.xy; q[1] = q4.zw;
+        } else {
+          q[0] = *(const device uint2*)(Wl + (g + 1) * 32);
+        }
         code = Sn[g + 1];
       }
       simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -133,6 +265,7 @@ template <uint RT, uint NJ, typename T>
             const float r = acc[t][j].thread_elements()[e];
             cur[t][j][e] = TF_CTL == 3 ? float(half(r)) : r;
           }
+#endif
     }
     if (TF_CTL == 2) {
       for (uint t = 0; t < RT; ++t)
@@ -151,7 +284,11 @@ template <uint RT, uint NJ, typename T>
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // roots [sg][column][row]: the staging blocks are free once every simdgroup has passed the barrier
+#if TF_DSV41_M3_OPT
+  threadgroup float* roots = (threadgroup float*)tgm_h;
+#else
   threadgroup float* roots = tgm;
+#endif
   for (uint t = 0; t < RT; ++t)
     for (uint j = 0; j < NJ; ++j)
       for (uint e = 0; e < 2; ++e)

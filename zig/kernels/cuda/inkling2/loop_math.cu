@@ -1,7 +1,9 @@
 // Inkling 2 Mini: raw block residuals, two-bank messages, rank-64 gates and three-input QKV projection.
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include "common/cp_async.cuh"
+#include "common/qmm_frag.cuh"
 
 namespace ink2l {
 
@@ -378,6 +380,120 @@ __device__ __forceinline__ void qkvRows(const uint16_t* __restrict__ uq, const u
                                         const uint16_t* __restrict__ wk, const uint16_t* __restrict__ wv,
                                         uint16_t* __restrict__ raw_q, uint16_t* __restrict__ raw_k,
                                         uint16_t* __restrict__ raw_v, int rows, int c, int q_width, int kv_width) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // Volta sm_70 HMMA.884 WPT_K=8 (256 threads) + tight grid (nq + 2*nkv, 1) + 32B coalesced sector loads!
+    if constexpr (R >= 4) {
+        const int nq = (q_width + 31) >> 5;
+        const int nkv = (kv_width + 31) >> 5;
+        int role, j0;
+        if (gridDim.y == 1) {
+            const int bx = static_cast<int>(blockIdx.x);
+            if (bx < nq) { role = 0; j0 = bx * 32; }
+            else if (bx < nq + nkv) { role = 1; j0 = (bx - nq) * 32; }
+            else { role = 2; j0 = (bx - nq - nkv) * 32; }
+        } else {
+            role = static_cast<int>(blockIdx.y);
+            j0 = static_cast<int>(blockIdx.x) * 32;
+        }
+        const int width = role == 0 ? q_width : kv_width;
+        if (j0 >= width) return;
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int qp = (lane >> 2) & 3;
+        const int r8 = (lane & 3) + ((lane & 16) ? 4 : 0);
+        const int col_id = j0 + qp * 8 + r8;
+        const bool wvalid = (col_id < width);
+        const uint16_t* x = role == 0 ? uq : role == 1 ? uk : uv;
+        const uint16_t* w = role == 0 ? wq : role == 1 ? wk : wv;
+        const uint16_t* wrow = wvalid ? (w + static_cast<size_t>(col_id) * c) : w;
+        constexpr int RGRP = (R + 7) / 8;
+        auto bf2h2 = [](uint32_t u) -> uint32_t {
+            const __half2 h = __floats2half2_rn(__uint_as_float((u & 0xFFFFu) << 16), __uint_as_float(u & 0xFFFF0000u));
+            return *reinterpret_cast<const uint32_t*>(&h);
+        };
+        float acc[RGRP][8];
+#pragma unroll
+        for (int rg = 0; rg < RGRP; ++rg)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[rg][i] = 0.0f;
+        const int wpt = blockDim.x >> 5; // 8 when launched with 256 threads, 1 if 32
+        for (int k = warp * 16; k < c; k += wpt * 16) {
+            const uint4 uw0 = wvalid ? __ldg(reinterpret_cast<const uint4*>(wrow + k))     : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 uw1 = wvalid ? __ldg(reinterpret_cast<const uint4*>(wrow + k + 8)) : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t b0 = bf2h2(uw0.x), b1 = bf2h2(uw0.y), b2 = bf2h2(uw0.z), b3 = bf2h2(uw0.w);
+            const uint32_t b4 = bf2h2(uw1.x), b5 = bf2h2(uw1.y), b6 = bf2h2(uw1.z), b7 = bf2h2(uw1.w);
+#pragma unroll
+            for (int rg = 0; rg < RGRP; ++rg) {
+                const int rr = rg * 8 + r8;
+                const uint4 ux0 = (rr < rows) ? __ldg(reinterpret_cast<const uint4*>(x + static_cast<size_t>(rr) * c + k))
+                                              : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 ux1 = (rr < rows) ? __ldg(reinterpret_cast<const uint4*>(x + static_cast<size_t>(rr) * c + k + 8))
+                                              : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t a0 = bf2h2(ux0.x), a1 = bf2h2(ux0.y), a2 = bf2h2(ux0.z), a3 = bf2h2(ux0.w);
+                asm volatile(
+                    "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                    : "+f"(acc[rg][0]), "+f"(acc[rg][1]), "+f"(acc[rg][2]), "+f"(acc[rg][3]),
+                      "+f"(acc[rg][4]), "+f"(acc[rg][5]), "+f"(acc[rg][6]), "+f"(acc[rg][7])
+                    : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+                asm volatile(
+                    "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                    : "+f"(acc[rg][0]), "+f"(acc[rg][1]), "+f"(acc[rg][2]), "+f"(acc[rg][3]),
+                      "+f"(acc[rg][4]), "+f"(acc[rg][5]), "+f"(acc[rg][6]), "+f"(acc[rg][7])
+                    : "r"(a2), "r"(a3), "r"(b2), "r"(b3));
+                const uint32_t a4 = bf2h2(ux1.x), a5 = bf2h2(ux1.y), a6 = bf2h2(ux1.z), a7 = bf2h2(ux1.w);
+                asm volatile(
+                    "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                    : "+f"(acc[rg][0]), "+f"(acc[rg][1]), "+f"(acc[rg][2]), "+f"(acc[rg][3]),
+                      "+f"(acc[rg][4]), "+f"(acc[rg][5]), "+f"(acc[rg][6]), "+f"(acc[rg][7])
+                    : "r"(a4), "r"(a5), "r"(b4), "r"(b5));
+                asm volatile(
+                    "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                    : "+f"(acc[rg][0]), "+f"(acc[rg][1]), "+f"(acc[rg][2]), "+f"(acc[rg][3]),
+                      "+f"(acc[rg][4]), "+f"(acc[rg][5]), "+f"(acc[rg][6]), "+f"(acc[rg][7])
+                    : "r"(a6), "r"(a7), "r"(b6), "r"(b7));
+            }
+        }
+        uint16_t* out = role == 0 ? raw_q : role == 1 ? raw_k : raw_v;
+        if (wpt == 1) {
+#pragma unroll
+            for (int rg = 0; rg < RGRP; ++rg) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int rr = rg * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+                    const int jj = j0 + qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+                    if (rr < rows && jj < width) out[static_cast<size_t>(rr) * width + jj] = tobf(acc[rg][i]);
+                }
+            }
+            return;
+        }
+        __shared__ float cs[8][RGRP * 256];
+#pragma unroll
+        for (int rg = 0; rg < RGRP; ++rg) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int rr = rg * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+                const int c32 = qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+                if (rr < rows) cs[warp][rr * 32 + c32] = acc[rg][i];
+            }
+        }
+        __syncthreads();
+        const int tot = rows * 32;
+        for (int idx = threadIdx.x; idx < tot; idx += blockDim.x) {
+            const int rr = idx >> 5, c32 = idx & 31;
+            if (j0 + c32 < width) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int wi = 0; wi < 8; ++wi) sum += cs[wi][idx];
+                out[static_cast<size_t>(rr) * width + j0 + c32] = tobf(sum);
+            }
+        }
+        return;
+    }
+#endif
     constexpr int kStride = 72;  // 64 columns + 8: a thread's 16-byte row reads fall in distinct banks
     __shared__ __align__(16) uint16_t ws[32 * kStride];
     __shared__ __align__(16) uint16_t xs[R * 64];
@@ -442,6 +558,19 @@ __device__ __forceinline__ void qkvRows(const uint16_t* __restrict__ uq, const u
 
 }  // namespace ink2l
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define TF_INK2_QKV_ROWS_SM70(NAME, R, LB)                                                                           \
+    extern "C" __global__ void __launch_bounds__(LB)                                                                 \
+        NAME(const uint16_t* __restrict__ uq, const uint16_t* __restrict__ uk, const uint16_t* __restrict__ uv,     \
+             const uint16_t* __restrict__ wq, const uint16_t* __restrict__ wk, const uint16_t* __restrict__ wv,     \
+             uint16_t* __restrict__ raw_q, uint16_t* __restrict__ raw_k, uint16_t* __restrict__ raw_v, int rows,     \
+             int c, int q_width, int kv_width) {                                                                     \
+        ink2l::qkvRows<R>(uq, uk, uv, wq, wk, wv, raw_q, raw_k, raw_v, rows, c, q_width, kv_width);                 \
+    }
+TF_INK2_QKV_ROWS_SM70(tf_ink2_loop_qkv_rows1, 1, 32)
+TF_INK2_QKV_ROWS_SM70(tf_ink2_loop_qkv_rows4, 8, 256)
+TF_INK2_QKV_ROWS_SM70(tf_ink2_loop_qkv_rows16, 16, 256)
+#else
 #define TF_INK2_QKV_ROWS(NAME, R)                                                                                    \
     extern "C" __global__ void __launch_bounds__(32)                                                                 \
         NAME(const uint16_t* __restrict__ uq, const uint16_t* __restrict__ uk, const uint16_t* __restrict__ uv,     \
@@ -454,6 +583,7 @@ __device__ __forceinline__ void qkvRows(const uint16_t* __restrict__ uq, const u
 TF_INK2_QKV_ROWS(tf_ink2_loop_qkv_rows1, 1)
 TF_INK2_QKV_ROWS(tf_ink2_loop_qkv_rows4, 4)
 TF_INK2_QKV_ROWS(tf_ink2_loop_qkv_rows16, 16)
+#endif
 
 // Prompt QKV, rows > 128, c % 32 == 0: 128x128 tiles, a thread 8 rows x 8 outputs, each one fmaf chain over k in order
 extern "C" __global__ void __launch_bounds__(256, 2)
@@ -463,9 +593,111 @@ extern "C" __global__ void __launch_bounds__(256, 2)
                                     uint16_t* __restrict__ raw_q, uint16_t* __restrict__ raw_k,
                                     uint16_t* __restrict__ raw_v, int rows, int c, int q_width, int kv_width) {
     constexpr int kRows = 128, kOuts = 128, kSlice = 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    constexpr int kS = 64;
+    __shared__ union {
+        struct {
+            __align__(16) uint32_t xs_h2[kRows][kS / 2 + 2];
+            __align__(16) uint32_t ws_h2[kOuts][kS / 2 + 2];
+        } tc;
+        struct {
+            __align__(16) float xs[2][kSlice][kRows];
+            __align__(16) float ws[2][kSlice][kOuts];
+            __align__(16) uint4 raw[2][256];
+        } fb;
+    } sm;
+    // Volta sm_70 zero-A/B-shuffle Tensor Core path (4 mma884 per reduce-scatter, kS=64, 34.8 KiB smem).
+    if ((c & 63) == 0 && ((reinterpret_cast<uintptr_t>(uq) | reinterpret_cast<uintptr_t>(uk) |
+                           reinterpret_cast<uintptr_t>(uv) | reinterpret_cast<uintptr_t>(wq) |
+                           reinterpret_cast<uintptr_t>(wk) | reinterpret_cast<uintptr_t>(wv)) & 15) == 0) {
+        auto& xs_h2 = sm.tc.xs_h2;
+        auto& ws_h2 = sm.tc.ws_h2;
+        const int nq = (q_width + kOuts - 1) / kOuts, nkv = (kv_width + kOuts - 1) / kOuts;
+        const int by = static_cast<int>(blockIdx.y);
+        const int role = by < nq ? 0 : by < nq + nkv ? 1 : 2;
+        const int width = role == 0 ? q_width : kv_width;
+        const int row0 = static_cast<int>(blockIdx.x) * kRows;
+        const int j0 = (role == 0 ? by : role == 1 ? by - nq : by - nq - nkv) * kOuts;
+        const uint16_t* x = role == 0 ? uq : role == 1 ? uk : uv;
+        const uint16_t* w = role == 0 ? wq : role == 1 ? wk : wv;
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        const int wr = warp >> 1, wc = warp & 1;  // 4x2 warps -> each warp owns 32x64 (4x8 tiles of 8x8)
+        const int q = (lane >> 2) & 3;
+        const int idx = (lane & 3) + 4 * (lane >= 16);
+        const int g = lane >> 2, tl = lane & 3;
+        const int want_q = ((g >> 1) & 1) | ((tl >> 1) << 1);
+        const int out_src = ((g >> 2) << 4) | (want_q << 2) | ((tl & 1) << 1) | (g & 1);
+        float acc[4][8][2] = {};
+        for (int k0 = 0; k0 < c; k0 += kS) {
+#pragma unroll
+            for (int e = threadIdx.x; e < kRows * (kS / 8); e += 256) {
+                const int rr = e >> 3, ch = e & 7;
+                const int gr = row0 + rr, gj = j0 + rr;
+                uint4 vx = (gr < rows) ? __ldg(reinterpret_cast<const uint4*>(x + static_cast<size_t>(gr) * c + k0 + ch * 8))
+                                       : make_uint4(0u, 0u, 0u, 0u);
+                uint4 vw = (gj < width) ? __ldg(reinterpret_cast<const uint4*>(w + static_cast<size_t>(gj) * c + k0 + ch * 8))
+                                        : make_uint4(0u, 0u, 0u, 0u);
+                uint32_t* dx = xs_h2[rr] + ch * 4;
+                uint32_t* dw = ws_h2[rr] + ch * 4;
+                dx[0] = qmm_frag::bf2_to_h2_clamped_sm70(vx.x);
+                dx[1] = qmm_frag::bf2_to_h2_clamped_sm70(vx.y);
+                dx[2] = qmm_frag::bf2_to_h2_clamped_sm70(vx.z);
+                dx[3] = qmm_frag::bf2_to_h2_clamped_sm70(vx.w);
+                dw[0] = qmm_frag::bf2_to_h2_clamped_sm70(vw.x);
+                dw[1] = qmm_frag::bf2_to_h2_clamped_sm70(vw.y);
+                dw[2] = qmm_frag::bf2_to_h2_clamped_sm70(vw.z);
+                dw[3] = qmm_frag::bf2_to_h2_clamped_sm70(vw.w);
+            }
+            __syncthreads();
+#pragma unroll 1
+            for (int mi = 0; mi < 4; ++mi) {
+                const uint32_t* xr = xs_h2[wr * 32 + mi * 8 + idx];
+                const uint2 a0 = *reinterpret_cast<const uint2*>(xr + 0 + q * 2);
+                const uint2 a1 = *reinterpret_cast<const uint2*>(xr + 8 + q * 2);
+                const uint2 a2 = *reinterpret_cast<const uint2*>(xr + 16 + q * 2);
+                const uint2 a3 = *reinterpret_cast<const uint2*>(xr + 24 + q * 2);
+#pragma unroll
+                for (int nj = 0; nj < 8; ++nj) {
+                    const uint32_t* wrp = ws_h2[wc * 64 + nj * 8 + idx];
+                    const uint2 b0 = *reinterpret_cast<const uint2*>(wrp + 0 + q * 2);
+                    const uint2 b1 = *reinterpret_cast<const uint2*>(wrp + 8 + q * 2);
+                    const uint2 b2 = *reinterpret_cast<const uint2*>(wrp + 16 + q * 2);
+                    const uint2 b3 = *reinterpret_cast<const uint2*>(wrp + 24 + q * 2);
+                    float dm[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    qmm_frag::mma884_sm70(dm, a0.x, a0.y, b0.x, b0.y);
+                    qmm_frag::mma884_sm70(dm, a1.x, a1.y, b1.x, b1.y);
+                    qmm_frag::mma884_sm70(dm, a2.x, a2.y, b2.x, b2.y);
+                    qmm_frag::mma884_sm70(dm, a3.x, a3.y, b3.x, b3.y);
+                    float v0, v1;
+                    qmm_frag::mma884_reduce_scatter_sm70(dm, q, v0, v1);
+                    acc[mi][nj][0] += __shfl_sync(0xffffffffu, v0, out_src);
+                    acc[mi][nj][1] += __shfl_sync(0xffffffffu, v1, out_src);
+                }
+            }
+            __syncthreads();
+        }
+        uint16_t* out = role == 0 ? raw_q : role == 1 ? raw_k : raw_v;
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            const int row = row0 + wr * 32 + mi * 8 + g;
+            if (row >= rows) continue;
+#pragma unroll
+            for (int nj = 0; nj < 8; ++nj) {
+                const int col = j0 + wc * 64 + nj * 8 + 2 * tl;
+                if (col < width) out[static_cast<size_t>(row) * width + col] = ink2l::tobf(acc[mi][nj][0]);
+                if (col + 1 < width) out[static_cast<size_t>(row) * width + col + 1] = ink2l::tobf(acc[mi][nj][1]);
+            }
+        }
+        return;
+    }
+    auto& xs = sm.fb.xs;
+    auto& ws = sm.fb.ws;
+    auto& raw = sm.fb.raw;
+#else
     __shared__ __align__(16) float xs[2][kSlice][kRows];
     __shared__ __align__(16) float ws[2][kSlice][kOuts];
     __shared__ __align__(16) uint4 raw[2][256];  // a thread's x piece, then its w piece
+#endif
     // grid y: q's 128-output blocks, then k's, then v's (no idle blocks)
     const int nq = (q_width + kOuts - 1) / kOuts, nkv = (kv_width + kOuts - 1) / kOuts;
     const int by = static_cast<int>(blockIdx.y);

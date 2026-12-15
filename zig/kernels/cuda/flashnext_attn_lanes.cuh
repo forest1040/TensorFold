@@ -13,6 +13,17 @@ __device__ __forceinline__ __nv_bfloat16* at(const unsigned long long* LP, int l
 }
 }  // namespace fn_lanes
 
+// fn_attn_prep over a shared round's rows (fp4_e4m3_block16 cache).
+extern "C" __global__ void __launch_bounds__(256)
+    fn_attn_prep_lanes_fp4(const __nv_bfloat16* P, const unsigned long long* LP,
+                           const int* LI, const float* QW, const float* KW,
+                           const float* IW, const float* INV, __nv_bfloat16* Q,
+                           __nv_bfloat16* IQ, float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) { flashnext_pdl::enter();
+    const int l = fn_lanes::lane(LI, blockIdx.x);
+    fn_attn_prep_body<false, true>(P, fn_lanes::shift(LI, l), QW, KW, IW, INV, Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1),
+                                   IQ, fn_lanes::at(LP, l, 2), eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0, 0, Pg{});
+}
+
 // fn_attn_prep over a shared round's rows: each row's caches and position from its lane.
 extern "C" __global__ void __launch_bounds__(256)
     fn_attn_prep_lanes(const __nv_bfloat16* P, const unsigned long long* LP,
@@ -31,6 +42,17 @@ extern "C" __global__ void __launch_bounds__(128)
     const int l = blockIdx.y;
     fn_qsa_pool_body<false>(fn_lanes::at(LP, l, 2), fn_lanes::at(LP, l, 3), fn_lanes::pos(LI, l), W, INV, eps,
                             fn_lanes::rows(LI, l), DI, HALF, RATIO, nullptr, 0, 0, Pg{});
+}
+
+// fn_attn_chunks_fp4 over a shared round's rows: each row's fp4 keys and values from its lane.
+extern "C" __global__ void __launch_bounds__(128)
+    fn_attn_chunks_lanes_fp4(const __nv_bfloat16* Q, const unsigned long long* LP,
+                             const int* LI, float* PO, float* PM, float* PL,
+                             const int* IDS, const int* NKR, const int* SPR, int H,
+                             int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA) { flashnext_pdl::enter();
+    const int l = fn_lanes::lane(LI, blockIdx.x);
+    attn_chunks<1, false, false, false, true>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l), PO, PM, PL, IDS, NKR, SPR,
+                                              H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
 
 // fn_attn_chunks_ahead over a shared round's rows: each row's keys and values from its lane.

@@ -35,10 +35,10 @@ test "K32 expert tile: actual launch preserves every pointer, scalar and ragged 
     Mock.calls = 0;
     Mock.failed = false;
     try k.run(stream, .up, .{ .x = 10, .stride = 2560, .slots = 9 }, layer, plan, 110, 5, 128);
-    try t.expectEqual([7]u32{ 15, 1, 1, 128, 1, 1, 34816 }, Mock.cfg);
+    try t.expectEqual([7]u32{ 15, 1, 1, 128, 1, 1, tile.Tile.shared[0] }, Mock.cfg);
     try t.expectEqual([14]u64{ 10, 2560, 9, 20, 40, 80, 10, 60, 70, 80, 110, 320, @as(u32, @bitCast(@as(f32, 3))), 128 }, Mock.values);
     try k.run(stream, .down_f32, .{ .x = 120, .stride = 320, .slots = 9 }, layer, plan, 130, 5, -1);
-    try t.expectEqual([7]u32{ 11, 1, 1, 128, 1, 1, 19200 }, Mock.cfg);
+    try t.expectEqual([7]u32{ 11, 1, 1, 128, 1, 1, tile.Tile.shared[1] }, Mock.cfg);
     try t.expectEqual([14]u64{ 120, 320, 0, 30, 50, 10, 80, 60, 70, 80, 130, 2560, 0, 0xffffffff }, Mock.values);
     const calls = Mock.calls;
     try k.run(stream, .up, .{ .x = 10, .stride = 2560 }, layer, plan, 110, 0, -1);

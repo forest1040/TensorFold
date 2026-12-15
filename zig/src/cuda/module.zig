@@ -72,7 +72,13 @@ pub const Function = struct {
     }
 
     pub fn setAttribute(self: Function, a: abi.FunctionAttribute, value: c_int) Error!void {
-        try self.d.check(self.d.api.cuFuncSetAttribute(self.handle, a, value), "cuFuncSetAttribute");
+        const res = self.d.api.cuFuncSetAttribute(self.handle, a, value);
+        if (res != abi.success) {
+            var static_smem: c_int = -1;
+            _ = self.d.api.cuFuncGetAttribute(&static_smem, .shared_size_bytes, self.handle);
+            std.log.err("cuFuncSetAttribute failed: attr={s} value={d} static_smem={d}", .{ @tagName(a), value, static_smem });
+        }
+        try self.d.check(res, "cuFuncSetAttribute");
     }
 
     /// Resident blocks an SM holds of this kernel at `threads` a block and `shared` dynamic bytes.

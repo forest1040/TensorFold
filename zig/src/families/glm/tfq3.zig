@@ -52,7 +52,7 @@ pub const MappedShard = struct {
     bytes: []align(std.heap.page_size_min) u8,
 
     pub fn deinit(self: MappedShard) void {
-        std.posix.munmap(self.bytes);
+        mtl.sioq_standby.release(self.bytes);
     }
 };
 

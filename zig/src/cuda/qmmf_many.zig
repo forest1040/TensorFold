@@ -27,6 +27,7 @@ pub fn locate(counts: []const usize, block: usize) ?struct { part: usize, tile: 
 }
 
 pub fn eligible(l: q.Lane, rows: usize, parts: []const Many) bool {
+    if (l.sm70_cublas != null) return false;
     if (rows == 0 or rows > 128 or parts.len < 2 or parts.len > 4) return false;
     const first = parts[0].w;
     const sk = q.slices(first);

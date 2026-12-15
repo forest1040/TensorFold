@@ -50,16 +50,23 @@ const Region = struct { offset: usize, len: usize };
 fn regions(c: *const cache.Caches, at: usize, ratio: usize, out: *std.ArrayList(Region), gpa: std.mem.Allocator) !void {
     const l = c.layout;
     const kv_heads = l.kv_heads;
-    const hd_bytes = l.head_dim * l.act;
+    const hd_bytes = if (l.kv_q8) l.head_dim else l.head_dim * l.act;
+    const hs_bytes = if (l.kv_q8) (l.head_dim / 32) * 2 else 0;
+    const kv_total = l.kv_bytes + l.kv_scale_bytes;
     const di_bytes = l.index_dim * l.act;
     var base: usize = 0;
     for (0..l.sparse) |_| {
-        for (0..2) |kv| for (0..kv_heads) |h| {
-            try out.append(gpa, .{ .offset = base + kv * l.kv_bytes + h * l.cap * hd_bytes, .len = at * hd_bytes });
-        };
-        try out.append(gpa, .{ .offset = base + 2 * l.kv_bytes, .len = at * di_bytes });
-        try out.append(gpa, .{ .offset = base + 2 * l.kv_bytes + l.raw_bytes, .len = at / ratio * di_bytes });
-        base += 2 * l.kv_bytes + l.raw_bytes + l.pooled_bytes;
+        for (0..2) |kv| {
+            for (0..kv_heads) |h| {
+                try out.append(gpa, .{ .offset = base + kv * kv_total + h * l.cap * hd_bytes, .len = at * hd_bytes });
+            }
+            if (l.kv_q8) for (0..kv_heads) |h| {
+                try out.append(gpa, .{ .offset = base + kv * kv_total + l.kv_bytes + h * l.cap * hs_bytes, .len = at * hs_bytes });
+            };
+        }
+        try out.append(gpa, .{ .offset = base + 2 * kv_total, .len = at * di_bytes });
+        try out.append(gpa, .{ .offset = base + 2 * kv_total + l.raw_bytes, .len = at / ratio * di_bytes });
+        base += 2 * kv_total + l.raw_bytes + l.pooled_bytes;
     }
     try out.append(gpa, .{ .offset = base, .len = l.bytes() - base });
 }
@@ -222,4 +229,47 @@ pub fn drop(gpa: std.mem.Allocator, saved: *Saved) void {
     give(saved.main, gpa);
     give(saved.head, gpa);
     gpa.destroy(saved);
+}
+
+/// Allocate an empty Saved image of exact `main_len` and `head_len` bytes for disk restore (`rows.Image.blank`).
+pub fn blank(gpa: std.mem.Allocator, main_len: usize, head_len: usize, at: u32, ratio: usize) !*Saved {
+    const out = try gpa.create(Saved);
+    errdefer gpa.destroy(out);
+    const main = try take(main_len, gpa);
+    errdefer give(main, gpa);
+    const head = try take(head_len, gpa);
+    out.* = .{
+        .at = at,
+        .pooled = if (ratio > 0) at / ratio else 0,
+        .history = .{ 0, 0 },
+        .main = main,
+        .head = head,
+    };
+    return out;
+}
+
+/// Describe a cache layout's saved regions as `rows.image.Part`s matching `regions()` byte-for-byte.
+pub fn appendLayoutParts(
+    l: cache.Layout,
+    at: u32,
+    ratio: usize,
+    out: *std.ArrayList(@import("engine_api").prompt_cache.rows.image.Part),
+    a: std.mem.Allocator,
+) !void {
+    const hd_bytes = if (l.kv_q8) l.head_dim else l.head_dim * l.act;
+    const hs_bytes = if (l.kv_q8) (l.head_dim / 32) * 2 else 0;
+    const di_bytes = l.index_dim * l.act;
+    for (0..l.sparse) |_| {
+        for (0..2) |_| {
+            for (0..l.kv_heads) |_| {
+                try out.append(a, .{ .bytes = @as(u64, at) * hd_bytes, .row = @intCast(hd_bytes) });
+            }
+            if (l.kv_q8) for (0..l.kv_heads) |_| {
+                try out.append(a, .{ .bytes = @as(u64, at) * hs_bytes, .row = @intCast(hs_bytes) });
+            };
+        }
+        try out.append(a, .{ .bytes = @as(u64, at) * di_bytes, .row = @intCast(di_bytes) });
+        try out.append(a, .{ .bytes = @as(u64, at / ratio) * di_bytes, .row = @intCast(di_bytes), .per = @intCast(ratio) });
+    }
+    try out.append(a, .{ .bytes = l.restBytes() });
 }

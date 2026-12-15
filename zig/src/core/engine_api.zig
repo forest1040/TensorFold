@@ -181,6 +181,7 @@ pub const Info = struct {
     prefill_anchor: bool = false,
     prompt_cache: bool = false, // the engine keeps prompt states between requests, so ``prefilled`` counts restored tokens
     cache_salt: bool = false, // requests may carry cache_salt: the prompt cache goes by Request.cacheKey() (the lane host's), apart per salt
+    lora_cache_isolated: bool = false, // backend isolates single-LoRA alias slots from the base prompt cache (e.g. dsv41-metal bypass)
     confidential_keep: bool = false, // --confidential-keep-seconds wires a bound, a wipe and a per-key salt into its kept states
     /// Startup cache budget and the smallest state admitted by the family's existing keep plan.
     prompt_cache_capacity: ?PromptCacheCapacity = null,
@@ -352,6 +353,13 @@ pub const Engine = struct {
         /// TensorFold Myelin live telemetry and control API when opened with --myelin; null otherwise.
         myelin: ?*const fn (ctx: *anyopaque) ?MyelinApi = null,
         configure_stall: ?*const fn (*anyopaque, stall.Config) anyerror!void = null, // --stall-seconds, once after open; null: refused
+        /// R4 W1: Synchronously mount raw adapter bytes into GPU bank slot `1..16` on the engine thread.
+        mount_adapter: ?*const fn (ctx: *anyopaque, slot_id: u8, bytes: []const u8) anyerror!void = null,
+        /// R4 W1: Synchronously unmount adapter from GPU bank slot `1..16` on the engine thread.
+        unmount_adapter: ?*const fn (ctx: *anyopaque, slot_id: u8) void = null,
+        /// R4 W3 N6: Wave-boundary pause/resume for co-resident preemption & KV park handoff.
+        pause_lanes: ?*const fn (ctx: *anyopaque, timeout_ms: u64) bool = null,
+        resume_lanes: ?*const fn (ctx: *anyopaque) void = null,
     };
     pub fn info(e: Engine) Info {
         var out = e.vtable.info(e.ctx);

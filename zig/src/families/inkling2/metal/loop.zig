@@ -28,12 +28,41 @@ pub const Pipelines = struct {
     roles_scratch: mtl.Buffer,
     /// The gates of eight rows a threadgroup on simdgroup matrices.
     gates_mma: ?mtl.Pipeline = null,
+    nax_norm: ?mtl.Pipeline = null,
+    nax_down: ?mtl.Pipeline = null,
+    nax_blend: ?mtl.Pipeline = null,
+    nax_messages: ?mtl.Pipeline = null,
 
     pub fn load(device: mtl.Device) !Pipelines {
         var out = try loadSource(device, sources.loop);
         errdefer out.deinit();
         try out.loadMma(device, sources.loop_mma);
+        if (device.tensorUnits() and std.c.getenv("TF_INK2_LOOP_LEGACY") == null) {
+            try out.loadNax(device, sources.loop_nax);
+        }
         return out;
+    }
+
+    pub fn loadNax(p: *Pipelines, device: mtl.Device, text: []const u8) !void {
+        const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
+        defer lib.deinit();
+        const n_norm = try mtl.Pipeline.init(device, lib, "tf_inkling2_loop_nax_norm", false);
+        errdefer n_norm.deinit();
+        const n_down = try mtl.Pipeline.init(device, lib, "tf_inkling2_loop_nax_down", false);
+        errdefer n_down.deinit();
+        const n_blend = try mtl.Pipeline.init(device, lib, "tf_inkling2_loop_nax_blend", false);
+        errdefer n_blend.deinit();
+        const n_msg = try mtl.Pipeline.init(device, lib, "tf_inkling2_loop_messages_fast", false);
+        errdefer n_msg.deinit();
+        if (n_norm.maxThreads() < 256 or n_down.maxThreads() < 128 or n_blend.maxThreads() < 32 or n_msg.maxThreads() < 256) return error.LoopThreads;
+        if (p.nax_norm) |old| old.deinit();
+        if (p.nax_down) |old| old.deinit();
+        if (p.nax_blend) |old| old.deinit();
+        if (p.nax_messages) |old| old.deinit();
+        p.nax_norm = n_norm;
+        p.nax_down = n_down;
+        p.nax_blend = n_blend;
+        p.nax_messages = n_msg;
     }
     /// The simdgroup-matrix gates from `text`; the contract's controls pass an edited one.
     pub fn loadMma(p: *Pipelines, device: mtl.Device, text: []const u8) !void {
@@ -60,6 +89,10 @@ pub const Pipelines = struct {
         return .{ .roles_norm = pipes[5], .roles_zeta = pipes[6], .roles_blend = pipes[7], .roles_scratch = scratch, .messages = pipes[0], .gates = pipes[1], .gates_roles = pipes[8], .gates_chains2 = pipes[9], .norm = pipes[2], .down = pipes[3], .apply = pipes[4] };
     }
     pub fn deinit(p: *Pipelines) void {
+        if (p.nax_messages) |pipe| pipe.deinit();
+        if (p.nax_blend) |pipe| pipe.deinit();
+        if (p.nax_down) |pipe| pipe.deinit();
+        if (p.nax_norm) |pipe| pipe.deinit();
         p.roles_scratch.deinit();
         p.roles_blend.deinit();
         p.roles_zeta.deinit();
@@ -83,6 +116,13 @@ fn bind(e: anytype, refs: []const Ref) void {
 /// Output layout is [token][12 core layers][q,k,v,mlp][H], all binary32.
 pub fn crossPassMessageAttention(p: *const Pipelines, e: mtl.ComputeEncoder, bank0: Ref, bank1: Ref, q_mlp: Ref, kv: Ref, out: Ref, rows: u32) void {
     std.debug.assert(rows > 0 and rows <= max_rows);
+    if (p.nax_messages) |pipe| {
+        e.setPipeline(pipe);
+        bind(e, &.{ bank0, bank1, q_mlp, kv, out });
+        e.setValue(RowsArgs{ .rows = rows }, 5);
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+        return;
+    }
     e.setPipeline(p.messages);
     bind(e, &.{ bank0, bank1, q_mlp, kv, out });
     e.setValue(RowsArgs{ .rows = rows }, 5);
@@ -188,6 +228,32 @@ pub fn gatesEach(p: *const Pipelines, e: mtl.ComputeEncoder, items: []const Gate
     bind(e, &.{ slot0.h, slot1.h, slot2.h, slot0.m, slot1.m, slot2.m, zeta_ref, slot0.forget, slot1.forget, slot2.forget, slot0.gain, slot1.gain, slot2.gain, slot0.out, slot1.out, slot2.out });
     e.setValue(args, 16);
     e.dispatchThreads(mtl.Size.of(hidden, rows, roles), mtl.Size.of(32, 1, 1));
+}
+
+/// Metal 4.1 NAX controller gates for 1..3 roles across all M=1..1024 (fixed SK=4).
+pub fn gatesNax(p: *const Pipelines, e: mtl.ComputeEncoder, items: []const Gate, rows: u32, m_stride: u32) void {
+    std.debug.assert(rows > 0 and rows <= max_rows and items.len > 0 and items.len <= max_gates);
+    const roles: u32 = @intCast(items.len);
+    const args = GateArgs{ .rows = rows, .stride = m_stride, .roles = roles };
+    const slot0 = items[0];
+    const slot1 = if (items.len > 1) items[1] else slot0;
+    const slot2 = if (items.len > 2) items[2] else slot0;
+    const norm_ref = normalizedOf(p, 0);
+    const zeta_ref = zetaOf(p, 0);
+    e.setPipeline(p.nax_norm.?);
+    bind(e, &.{ slot0.h, slot1.h, slot2.h, slot0.m, slot1.m, slot2.m, norm_ref });
+    e.setValue(args, 7);
+    e.dispatchGroups(mtl.Size.of(rows, 1, roles), mtl.Size.of(256, 1, 1));
+    e.barrier();
+    e.setPipeline(p.nax_down.?);
+    bind(e, &.{ norm_ref, slot0.down, slot1.down, slot2.down, zeta_ref });
+    e.setValue(args, 5);
+    e.dispatchGroups(mtl.Size.of(rank / 32, (rows + 15) / 16, roles), mtl.Size.of(128, 1, 1));
+    e.barrier();
+    e.setPipeline(p.nax_blend.?);
+    bind(e, &.{ slot0.h, slot1.h, slot2.h, slot0.m, slot1.m, slot2.m, zeta_ref, slot0.forget, slot1.forget, slot2.forget, slot0.gain, slot1.gain, slot2.gain, slot0.out, slot1.out, slot2.out });
+    e.setValue(args, 16);
+    e.dispatchGroups(mtl.Size.of(hidden / 32, (rows + 15) / 16, roles), mtl.Size.of(32, 1, 1));
 }
 
 fn normalizedOf(p: *const Pipelines, tuple: usize) Ref {

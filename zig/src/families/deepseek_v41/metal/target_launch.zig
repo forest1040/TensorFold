@@ -14,7 +14,7 @@ const lanes = host.lanes;
 const R = pipelines.max_rows;
 
 /// One chain of a launch: the state it runs on, its ids from position `start`, the Engram ids before them.
-pub const Run = struct { kv: *const kv.Slot, ids: []const u32, start: u32, lookback: []const u32 };
+pub const Run = struct { kv: *const kv.Slot, ids: []const u32, start: u32, lookback: []const u32, lora_on: bool = false };
 
 /// One launch of the decode forward over the runs' rows, in order (at most R rows).
 pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*round_prof.Round) !void {
@@ -24,22 +24,36 @@ pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*r
     var spans: [R]scratch.Span = undefined;
     var segs: [R]ctx_.Seg = undefined;
     var r0: u32 = 0;
+    var lora_mask: u32 = 0;
+    var all_resident: bool = t.joined;
     for (runs, 0..) |g, i| {
         const n: u32 = @intCast(g.ids.len);
         pieces[i] = .{ .ids = g.ids, .lookback = g.lookback };
         spans[i] = .{ .p0 = g.start, .n = n };
         segs[i] = .{ .slot = g.kv, .p0 = g.start, .r0 = r0, .n = n };
+        if (!g.kv.resident) all_resident = false;
+        if (g.lora_on) {
+            var k: u32 = 0;
+            while (k < n) : (k += 1) lora_mask |= (@as(u32, 1) << @intCast(r0 + k));
+        }
         r0 += n;
     }
-    // the Engram rows' reads start now; each layer's rows land as its command buffer comes up (Hook.rows)
+    // Single cross-slot hash pass + batched NVMe prefetch (1 issue per Engram layer, zero redundant hashing in Hook.rows!)
     const look_up = try forward.prepareIds(&t.b, c, pieces[0..runs.len], e.lookup);
-    if (look_up) |l| forward.prefetchRows(pieces[0..runs.len], l);
+    var flat_engram: forward.FlatEngram = .{};
+    if (look_up) |l| {
+        if (forward.buildEngramIndices(c, pieces[0..runs.len], l, &flat_engram)) {
+            forward.prefetchFlat(l, &flat_engram);
+        } else {
+            forward.prefetchRows(pieces[0..runs.len], l);
+        }
+    }
     try e.s.writeSpans(c, spans[0..runs.len]);
     if (rec) |r| r.lap(.prepare);
-    const x: ctx_.Ctx = .{ .c = c, .p = e.p, .s = e.s, .slot = segs[0].slot, .tables = e.tables, .p0 = segs[0].p0, .rows = r0, .segs = segs[0..runs.len] };
+    const x: ctx_.Ctx = .{ .c = c, .p = e.p, .s = e.s, .slot = segs[0].slot, .tables = e.tables, .p0 = segs[0].p0, .rows = r0, .segs = segs[0..runs.len], .lora = e.lora, .lora_mask = lora_mask, .resident = all_resident, .dynamoe = e.model.dynamoe };
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
-    var hook: Hook = .{ .t = t, .group = group, .pieces = pieces[0..runs.len], .look_up = look_up };
+    var hook: Hook = .{ .t = t, .group = group, .pieces = pieces[0..runs.len], .look_up = look_up, .flat = flat_engram };
     try forward.runTimed(&x, e.queue, e.model, &t.b, .{ .ctx = &hook, .rows = if (look_up != null) Hook.rows else null, .then = if (t.behind != null and group.len > 0) Hook.then else null }, rec);
 }
 
@@ -49,10 +63,15 @@ const Hook = struct {
     group: []const iface.Segment,
     pieces: []const forward.Piece,
     look_up: ?forward.Lookup,
+    flat: forward.FlatEngram = .{},
 
     fn rows(ctx: *anyopaque, li: usize) anyerror!void {
         const h: *Hook = @ptrCast(@alignCast(ctx));
-        try forward.fillRows(&h.t.b, h.t.env.c, h.pieces, h.look_up.?, li);
+        if (h.flat.valid) {
+            try forward.fillRowsFlat(&h.t.b, h.t.env.c, h.look_up.?, li, &h.flat);
+        } else {
+            try forward.fillRows(&h.t.b, h.t.env.c, h.pieces, h.look_up.?, li);
+        }
     }
 
     fn then(ctx: *anyopaque) void {
@@ -80,6 +99,40 @@ pub fn prefetchNext(t: *const Target, l: forward.Lookup, g: iface.Segment, out: 
     const at: usize = @intCast(g.start + acc + 1);
     const look = t.env.c.engram_max_ngram - 1;
     forward.prefetchRows(&.{.{ .ids = out[acc..][0..1], .lookback = hist[at -| look..at] }}, l);
+}
+
+/// Batched prefetchNext across all slots in a round: 1 hash pass + 1 issue per Engram layer instead of N serial locks!
+pub fn prefetchNextBatch(t: *const Target, l: forward.Lookup, group: []const iface.Segment, choices: []const []const u32) void {
+    if (t.env.c.engram_layers.len == 0 or group.len == 0) return;
+    const look = t.env.c.engram_max_ngram - 1;
+    var pieces: [R]forward.Piece = undefined;
+    var n: usize = 0;
+    for (group, choices) |g, out| {
+        if (n >= R) break;
+        var acc: usize = 0;
+        while (acc + 1 < g.tokens.len and g.tokens[acc + 1] == out[acc]) acc += 1;
+        const hist = t.slots[g.slot].hist.items;
+        const at: usize = @intCast(g.start + acc + 1);
+        pieces[n] = .{ .ids = out[acc..][0..1], .lookback = hist[at -| look..at] };
+        n += 1;
+    }
+    if (n > 0) forward.prefetchRows(pieces[0..n], l);
+}
+
+/// 1-step-ahead speculative Engram prefetch: launches L1/L14 NVMe reads immediately when DSpark emits draft tokens.
+pub fn prefetchWarm(t: *const Target, l: forward.Lookup, items: []const iface.Warm) void {
+    if (t.env.c.engram_layers.len == 0 or items.len == 0) return;
+    const look = t.env.c.engram_max_ngram - 1;
+    var pieces: [R]forward.Piece = undefined;
+    var n: usize = 0;
+    for (items) |w| {
+        if (w.slot >= t.slots.len or w.ids.len == 0 or n >= R) continue;
+        const hist = t.slots[w.slot].hist.items;
+        const at: usize = @min(@as(usize, @intCast(w.start)), hist.len);
+        pieces[n] = .{ .ids = w.ids, .lookback = hist[at -| look..at] };
+        n += 1;
+    }
+    if (n > 0) forward.prefetchRows(pieces[0..n], l);
 }
 
 /// The serial reference without lanes: the prompt, then one row a step, each drawn at its own position.

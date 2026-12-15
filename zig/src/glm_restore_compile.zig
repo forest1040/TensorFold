@@ -3,6 +3,7 @@ pub const safetensors = @import("core/safetensors.zig");
 pub const checkpoint_host = @import("core/checkpoint.zig");
 pub const Checkpoint = checkpoint_host.Checkpoint;
 pub const checkpoint_metal = @import("core/checkpoint_metal.zig");
+pub const dflash_checkpoint = @import("core/dflash_checkpoint.zig");
 pub const quant = @import("core/quant/quant.zig");
 pub const row_projection = @import("core/row_projection.zig");
 pub const lane_projection = @import("core/lane_projection.zig");

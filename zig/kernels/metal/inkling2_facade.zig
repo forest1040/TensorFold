@@ -2,17 +2,24 @@
 const owner = @import("kernel_sources").inkling2;
 
 pub const attention = owner.attention;
+pub const attention_q8 = owner.attention_q8;
 pub const prompt_attention = owner.prompt_attention;
 pub const prompt_attention_pre_m5 = owner.prompt_attention_pre_m5;
+pub const prompt_attention_sliding_nax = owner.prompt_attention_sliding_nax;
+pub const prompt_attention_q8 = owner.prompt_attention_q8;
+pub const prompt_attention_q8_pre_m5 = owner.prompt_attention_q8_pre_m5;
 pub const glue = owner.glue;
+pub const router_nax = owner.router_nax;
 pub const affine4 = owner.affine4;
 pub const experts = owner.experts;
 pub const experts_mma = owner.experts_mma;
 pub const experts_units = owner.experts_units;
+pub const experts_nax = owner.experts_nax;
 pub const dense_mma = owner.dense_mma;
 pub const dense_tiled = owner.dense_tiled;
 pub const loop = owner.loop;
 pub const loop_mma = owner.loop_mma;
+pub const loop_nax = owner.loop_nax;
 pub const runtime = owner.runtime;
 pub const tree = owner.tree;
 pub const small_ops = owner.small_ops;
@@ -24,3 +31,6 @@ pub const inkling2_small_dspark_pre_m5 = owner.inkling2_small_dspark_pre_m5;
 pub const vision = owner.vision;
 pub const inkling2_dflash2 = owner.inkling2_dflash2;
 pub const sample = owner.sample;
+
+pub const inkling2_dflash2_fast = owner.inkling2_dflash2_fast;
+pub const inkling2_dflash2_fast_pre_m5 = owner.inkling2_dflash2_fast_pre_m5;

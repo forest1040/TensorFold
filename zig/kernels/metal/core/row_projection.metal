@@ -12,18 +12,18 @@ using namespace metal;
 // RPS columns of MB rows at x.x[b], K split by 16 (512 a pass); 3 or SHARED hold bf16, 4+ else in pairs; same sums.
 template <int MB> struct TfRpRows { const device bfloat* x[MB]; };
 
-template <int RPS, int MB, int BITS, bool BF16SUM, bool SHARED = false>
+template <int RPS, int MB, int BITS, bool BF16SUM, bool SHARED = false, bool DICTIONARY = false>
 inline void tf_rp_rows_at(const device uint8_t* w, const device bfloat* sc, const device bfloat* bi, thread const TfRpRows<MB>& x,
                           int K, int GS, uint lane, thread float (*acc)[RPS]) {
   typedef typename metal::conditional<(MB >= 3), bfloat, float>::type X;
-  static_assert(MB <= 3 || MB % 2 == 0, "4+ rows run in pairs");
+  static_assert(SHARED || MB <= 3 || MB % 2 == 0, "the paired path needs an even number of rows above three");
   const int KB = K * BITS / 8;
   const int KG = K / GS;
   const int FULL = K / 512 * 512;
   const int per_lane = GS / 16;
   w += lane * (16 * BITS / 8);
   sc += lane / per_lane;
-  bi += lane / per_lane;
+  if (!DICTIONARY) bi += lane / per_lane;
   const int xl = int(lane) * 16;
   float col[MB];
   for (int j = 0; j < RPS; j++)
@@ -48,11 +48,18 @@ inline void tf_rp_rows_at(const device uint8_t* w, const device bfloat* sc, cons
       for (int b = 0; b < MB; b++) sum[b] = tf_rp_load16<BITS, BF16SUM>(x.x[b] + xl + k0, xt[b]);
       for (int j = 0; j < RPS; j++) {
         for (int b = 0; b < MB; b++) col[b] = acc[b][j];
-        tf_rp_qdot16<MB, BITS>(w + j * KB, xt, float(sc[j * KG]), float(bi[j * KG]), sum, col);
+        bfloat2 pair;
+        if (DICTIONARY) {
+          const ushort index = ((const device ushort*)sc)[j * KG];
+          pair = as_type<bfloat2>(((const device uint*)bi)[index]);
+        } else {
+          pair = bfloat2(sc[j * KG], bi[j * KG]);
+        }
+        tf_rp_qdot16<MB, BITS>(w + j * KB, xt, float(pair.x), float(pair.y), sum, col);
         for (int b = 0; b < MB; b++) acc[b][j] = col[b];
       }
     }
-    w += 512 * BITS / 8; sc += 512 / GS; bi += 512 / GS;
+    w += 512 * BITS / 8; sc += 512 / GS; if (!DICTIONARY) bi += 512 / GS;
   }
   for (int j = 0; j < RPS; j++)
     for (int b = 0; b < MB; b++) acc[b][j] = simd_sum(acc[b][j]);

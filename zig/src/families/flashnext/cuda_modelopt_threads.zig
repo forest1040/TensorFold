@@ -11,7 +11,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const slice = core.nvfp4_slice;
         const environment = @import("sys").environment;
 
-        pub const default_threads = 8;
+        pub const default_threads = 16;
         pub const max_threads = 32;
 
         /// Pinned bytes a load stages at most, a whole number of experts' words at a time.
@@ -130,6 +130,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             up: []u32,
             down: []u32,
             width: usize,
+            full_width: usize = 0,
+            cut_from: usize = 0,
             dims: usize,
             lo: usize,
             hi: usize,
@@ -145,24 +147,70 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const count = w.views.len / 3;
                 const up_words = w.up.len / count;
                 const down_words = w.down.len / count;
-                const each = @max(w.width * (w.dims / 16), w.dims * (w.width / 16));
+                const fw = if (w.full_width != 0) w.full_width else w.width;
+                const each = @max(fw * (w.dims / 16), w.dims * (fw / 16));
                 const bufs = try std.heap.page_allocator.alloc(u8, 3 * each);
                 defer std.heap.page_allocator.free(bufs);
+                const sharded = w.width < fw;
+                var empty_u8: [0]u8 = .{};
+                const down_cut_codes: []u8 = if (sharded) try std.heap.page_allocator.alloc(u8, w.dims * (w.width / 2)) else &empty_u8;
+                defer if (sharded) std.heap.page_allocator.free(down_cut_codes);
+                const down_cut_scales: []u8 = if (sharded) try std.heap.page_allocator.alloc(u8, w.dims * (w.width / 16)) else &empty_u8;
+                defer if (sharded) std.heap.page_allocator.free(down_cut_scales);
                 for (w.lo..w.hi) |i| {
                     const g = w.views[3 * i];
                     const u = w.views[3 * i + 1];
                     const o = w.views[3 * i + 2];
-                    const gs = try scalesOf(g, w.width, w.dims, bufs[0..each]);
-                    const us = try scalesOf(u, w.width, w.dims, bufs[each..][0..each]);
-                    const os = try scalesOf(o, w.dims, w.width, bufs[2 * each ..][0..each]);
-                    ex.packGateUp(w.up[i * up_words ..][0..up_words], .{ g.codes, gs }, .{ u.codes, us }, w.width, w.dims);
-                    ex.packOne(w.down[i * down_words ..][0..down_words], o.codes, os, w.dims, w.width);
+                    const gs = try scalesOf(g, fw, w.dims, bufs[0..each]);
+                    const us = try scalesOf(u, fw, w.dims, bufs[each..][0..each]);
+                    const os = try scalesOf(o, w.dims, fw, bufs[2 * each ..][0..each]);
+                    const use_qpn2 = cuda.kernels.built_sm != null and cuda.kernels.built_sm.? == 70;
+                    if (!sharded) {
+                        if (use_qpn2) {
+                            ex.packGateUpQpn2(w.up[i * up_words ..][0..up_words], .{ g.codes, gs }, .{ u.codes, us }, w.width, w.dims);
+                            ex.packOneQpn2(w.down[i * down_words ..][0..down_words], o.codes, os, w.dims, w.width);
+                        } else {
+                            ex.packGateUp(w.up[i * up_words ..][0..up_words], .{ g.codes, gs }, .{ u.codes, us }, w.width, w.dims);
+                            ex.packOne(w.down[i * down_words ..][0..down_words], o.codes, os, w.dims, w.width);
+                        }
+                    } else {
+                        const row_c = w.dims / 2;
+                        const row_s = w.dims / 16;
+                        const gc = g.codes[w.cut_from * row_c ..][0 .. w.width * row_c];
+                        const gsc = gs[w.cut_from * row_s ..][0 .. w.width * row_s];
+                        const uc = u.codes[w.cut_from * row_c ..][0 .. w.width * row_c];
+                        const usc = us[w.cut_from * row_s ..][0 .. w.width * row_s];
+                        if (use_qpn2) {
+                            ex.packGateUpQpn2(w.up[i * up_words ..][0..up_words], .{ gc, gsc }, .{ uc, usc }, w.width, w.dims);
+                        } else {
+                            ex.packGateUp(w.up[i * up_words ..][0..up_words], .{ gc, gsc }, .{ uc, usc }, w.width, w.dims);
+                        }
+                        const full_c = fw / 2;
+                        const cut_c = w.width / 2;
+                        const off_c = w.cut_from / 2;
+                        const full_s = fw / 16;
+                        const cut_s = w.width / 16;
+                        const off_s = w.cut_from / 16;
+                        for (0..w.dims) |r| {
+                            @memcpy(down_cut_codes[r * cut_c ..][0..cut_c], o.codes[r * full_c + off_c ..][0..cut_c]);
+                            @memcpy(down_cut_scales[r * cut_s ..][0..cut_s], os[r * full_s + off_s ..][0..cut_s]);
+                        }
+                        if (use_qpn2) {
+                            ex.packOneQpn2(w.down[i * down_words ..][0..down_words], down_cut_codes, down_cut_scales, w.dims, w.width);
+                        } else {
+                            ex.packOne(w.down[i * down_words ..][0..down_words], down_cut_codes, down_cut_scales, w.dims, w.width);
+                        }
+                    }
                 }
             }
         };
 
         /// Every expert's gate / up and down words, split over `n` threads.
         pub fn pack(views: []const View, up: []u32, down: []u32, width: usize, dims: usize, n: usize) !void {
+            return packCut(views, up, down, width, width, 0, dims, n);
+        }
+
+        pub fn packCut(views: []const View, up: []u32, down: []u32, width: usize, full_width: usize, cut_from: usize, dims: usize, n: usize) !void {
             const count = views.len / 3;
             if (count == 0 or views.len != 3 * count or up.len % count != 0 or down.len % count != 0) return error.UnexpectedTensor;
             const t_n = @max(1, @min(n, max_threads, count));
@@ -170,7 +218,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var works: [max_threads]Work = undefined;
             var handles: [max_threads]?std.Thread = @splat(null);
             for (0..t_n) |t| {
-                works[t] = .{ .views = views, .up = up, .down = down, .width = width, .dims = dims, .lo = @min(count, t * per), .hi = @min(count, (t + 1) * per) };
+                works[t] = .{ .views = views, .up = up, .down = down, .width = width, .full_width = full_width, .cut_from = cut_from, .dims = dims, .lo = @min(count, t * per), .hi = @min(count, (t + 1) * per) };
                 handles[t] = std.Thread.spawn(.{}, Work.run, .{&works[t]}) catch blk: {
                     works[t].run();
                     break :blk null;
@@ -182,19 +230,38 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// A layer's planes borrowed with pages read ahead, packed on `n` threads.
         pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, count: usize, n: usize) !experts.Owned {
-            return loadChunked(a, d, store, prefix, dims, width, count, n, staging_bytes);
+            return loadRangeChunked(a, d, store, prefix, dims, width, 0, count, n, staging_bytes);
+        }
+
+        pub fn loadRange(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, first: usize, count: usize, n: usize) !experts.Owned {
+            return loadRangeChunked(a, d, store, prefix, dims, width, first, count, n, staging_bytes);
+        }
+
+        pub fn loadCutRange(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, full_width: usize, cut_from: usize, width: usize, first: usize, count: usize, n: usize) !experts.Owned {
+            if (comptime @hasDecl(std.meta.Child(@TypeOf(store)), "sources")) {
+                if (core.direct_gather.enabled()) return loadModeCutRange(a, d, store, prefix, dims, full_width, cut_from, width, first, count, n, staging_bytes, true);
+            }
+            return loadModeCutRange(a, d, store, prefix, dims, full_width, cut_from, width, first, count, n, staging_bytes, false);
         }
 
         pub fn loadChunked(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, count: usize, n: usize, stage_cap: usize) !experts.Owned {
+            return loadRangeChunked(a, d, store, prefix, dims, width, 0, count, n, stage_cap);
+        }
+
+        pub fn loadRangeChunked(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, first: usize, count: usize, n: usize, stage_cap: usize) !experts.Owned {
             // a store that names its mapped shards reads them past the page cache
             if (comptime @hasDecl(std.meta.Child(@TypeOf(store)), "sources")) {
-                if (core.direct_gather.enabled()) return loadMode(a, d, store, prefix, dims, width, count, n, stage_cap, true);
+                if (core.direct_gather.enabled()) return loadModeCutRange(a, d, store, prefix, dims, width, 0, width, first, count, n, stage_cap, true);
             }
-            return loadMode(a, d, store, prefix, dims, width, count, n, stage_cap, false);
+            return loadModeCutRange(a, d, store, prefix, dims, width, 0, width, first, count, n, stage_cap, false);
         }
 
         /// loadChunked with its planes read through the mapping (`direct` false) or gathered past the page cache.
         pub fn loadMode(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, count: usize, n: usize, stage_cap: usize, comptime direct: bool) !experts.Owned {
+            return loadModeCutRange(a, d, store, prefix, dims, width, 0, width, 0, count, n, stage_cap, direct);
+        }
+
+        pub fn loadModeCutRange(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, full_width: usize, cut_from: usize, width: usize, first: usize, count: usize, n: usize, stage_cap: usize, comptime direct: bool) !experts.Owned {
             const up_bytes = try experts.packedBytes(width, dims, 2);
             const down_bytes = try experts.packedBytes(dims, width, 1);
             const up_total = std.math.mul(usize, count, up_bytes) catch return error.UnexpectedTensor;
@@ -206,9 +273,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             defer store.release();
             var buf: [512]u8 = undefined;
             for (0..count) |i| {
-                views[3 * i] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.gate_proj", .{ prefix, i }), width, dims, direct);
-                views[3 * i + 1] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.up_proj", .{ prefix, i }), width, dims, direct);
-                views[3 * i + 2] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.down_proj", .{ prefix, i }), dims, width, direct);
+                const e = first + i;
+                views[3 * i] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.gate_proj", .{ prefix, e }), full_width, dims, direct);
+                views[3 * i + 1] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.up_proj", .{ prefix, e }), full_width, dims, direct);
+                views[3 * i + 2] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.down_proj", .{ prefix, e }), dims, full_width, direct);
             }
             // two arenas: chunk k packs from one while chunk k + 1 is gathered into the other
             var pair = core.direct_gather.Pair.init(a, direct_readers);
@@ -230,14 +298,40 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             errdefer up.free();
             var down = try cuda.DeviceBuffer.alloc(d, down_total);
             errdefer down.free();
-            // the store's pinned staging, kept across a load's layers
-            const chunk = @max(1, @min(count, stage_cap / (up_bytes + down_bytes)));
-            const stage = try store.pinned(d, chunk * (up_bytes + down_bytes));
+            // Double-buffered pinned staging: overlap CPU packCut(k+1) with async H2D DMA(k) when supported.
+            const one_expert_bytes = up_bytes + down_bytes;
+            const half_cap = @max(one_expert_bytes, stage_cap / 2);
+            const use_async = (!@import("builtin").is_test and count > 1);
+            var copy_stream: cuda.abi.Stream = null;
+            var ev: [2]cuda.abi.Event = .{ null, null };
+            var async_ready = false;
+            if (use_async) {
+                if (d.api.cuStreamCreate(&copy_stream, 1) == 0) {
+                    if (d.api.cuEventCreate(&ev[0], 2) == 0 and d.api.cuEventCreate(&ev[1], 2) == 0) {
+                        async_ready = true;
+                    }
+                }
+            }
+            defer {
+                if (copy_stream != null) {
+                    _ = d.api.cuStreamSynchronize(copy_stream);
+                    if (ev[0] != null) _ = d.api.cuEventDestroy_v2(ev[0]);
+                    if (ev[1] != null) _ = d.api.cuEventDestroy_v2(ev[1]);
+                    _ = d.api.cuStreamDestroy_v2(copy_stream);
+                } else {
+                    if (ev[0] != null) _ = d.api.cuEventDestroy_v2(ev[0]);
+                    if (ev[1] != null) _ = d.api.cuEventDestroy_v2(ev[1]);
+                }
+            }
+            const chunk = @max(1, @min(count, (if (async_ready) half_cap else stage_cap) / one_expert_bytes));
+            const slot_bytes = chunk * one_expert_bytes;
+            const stage_all = try store.pinned(d, if (async_ready) 2 * slot_bytes else slot_bytes);
             if (sources) |src| {
                 mark(store, true, 0);
                 try pair.read(src, planes(views[0 .. 3 * @min(chunk, count)], ptrs));
             }
             var marker: Marker(@TypeOf(store)) = .{ .store = store };
+            var slot_busy: [2]bool = .{ false, false };
             var lo: usize = 0;
             var k: usize = 0;
             while (lo < count) : ({
@@ -245,6 +339,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 k += 1;
             }) {
                 const m = @min(chunk, count - lo);
+                const slot = if (async_ready) (k & 1) else 0;
+                const stage = stage_all[slot * slot_bytes ..][0 .. m * one_expert_bytes];
+                // Wait only for this slot's previous DMA before reusing its pinned buffer.
+                if (async_ready and slot_busy[slot]) {
+                    try d.check(d.api.cuEventSynchronize(ev[slot]), "cuEventSynchronize pinned experts");
+                    slot_busy[slot] = false;
+                }
                 // the next chunk's gather runs while this one packs
                 defer pair.wait() catch {};
                 if (sources != null and lo + chunk < count) {
@@ -253,16 +354,25 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const ahead = planes(views[3 * (lo + chunk) ..][0 .. 3 * @min(chunk, count - lo - chunk)], ptrs);
                     try pair.start(sources.?, ahead, hook);
                 }
-                const up_words = std.mem.bytesAsSlice(u32, stage[0 .. m * up_bytes]);
+                const up_words: []u32 = @alignCast(std.mem.bytesAsSlice(u32, stage[0 .. m * up_bytes]));
                 const down_words: []u32 = @alignCast(std.mem.bytesAsSlice(u32, stage[m * up_bytes ..][0 .. m * down_bytes]));
-                try pack(views[3 * lo ..][0 .. 3 * m], up_words, down_words, width, dims, n);
+                try packCut(views[3 * lo ..][0 .. 3 * m], up_words, down_words, width, full_width, cut_from, dims, n);
                 mark(store, false, k);
-                // synchronous from pinned memory, as cuda_pocket.zig's staged
-                try d.check(d.api.cuMemcpyHtoD_v2(try up.at(lo * up_bytes), stage.ptr, m * up_bytes), "cuMemcpyHtoD pinned experts");
-                try d.check(d.api.cuMemcpyHtoD_v2(try down.at(lo * down_bytes), stage.ptr + m * up_bytes, m * down_bytes), "cuMemcpyHtoD pinned experts");
+                if (async_ready) {
+                    try d.check(d.api.cuMemcpyHtoDAsync_v2(try up.at(lo * up_bytes), stage.ptr, m * up_bytes, copy_stream), "cuMemcpyHtoDAsync pinned experts");
+                    try d.check(d.api.cuMemcpyHtoDAsync_v2(try down.at(lo * down_bytes), stage.ptr + m * up_bytes, m * down_bytes, copy_stream), "cuMemcpyHtoDAsync pinned experts");
+                    try d.check(d.api.cuEventRecord(ev[slot], copy_stream), "cuEventRecord pinned experts");
+                    slot_busy[slot] = true;
+                } else {
+                    try d.check(d.api.cuMemcpyHtoD_v2(try up.at(lo * up_bytes), stage.ptr, m * up_bytes), "cuMemcpyHtoD pinned experts");
+                    try d.check(d.api.cuMemcpyHtoD_v2(try down.at(lo * down_bytes), stage.ptr + m * up_bytes, m * down_bytes), "cuMemcpyHtoD pinned experts");
+                }
                 try pair.wait();
                 // the next chunk's gather reuses these views' memory: only their globals are read after this
                 for (views[3 * lo ..][0 .. 3 * m]) |*v| v.* = .{ .codes = &.{}, .global = v.global };
+            }
+            if (async_ready) {
+                try d.check(d.api.cuStreamSynchronize(copy_stream), "cuStreamSynchronize pinned experts");
             }
             const up_globals = try a.alloc(f32, 2 * count);
             defer a.free(up_globals);
@@ -276,7 +386,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var us = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(up_globals));
             errdefer us.free();
             const ds = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(down_globals));
-            return .{ .up = up, .down = down, .up_scale = us, .down_scale = ds, .width = width, .dims = dims, .count = count };
+            return .{ .up = up, .down = down, .up_scale = us, .down_scale = ds, .width = width, .dims = dims, .count = count, .first = first };
         }
 
         test "Flash Next expert loader: TF_FLASHNEXT_LOAD_THREADS takes 1 to 32 and refuses the rest" {

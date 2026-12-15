@@ -47,7 +47,8 @@ pub const Bound = struct {
         errdefer for (prefix[0..prefix_open]) |e| if (e.file) |f| f.close(io);
         prefix[0] = try openSmallEntry(a, io, dir, "config.json");
         prefix_open = 1;
-        prefix[1] = try openSmallEntry(a, io, dir, "model.safetensors.index.json");
+        const sioq_idx = try openSmallEntry(a, io, dir, "model.sioq.index.json");
+        prefix[1] = if (sioq_idx.file != null) sioq_idx else try openSmallEntry(a, io, dir, "model.safetensors.index.json");
         prefix_open = 2;
         const names = try id.shardsFromText(a, io, dir, prefix[1].stamp_bytes);
         const entries = try a.alloc(Entry, names.len + 2);
@@ -241,14 +242,10 @@ pub const Bound = struct {
     }
 };
 
-fn headerHandle(io: Io, a: std.mem.Allocator, file: Io.File, size: u64) ![]u8 {
-    var head: [8]u8 = undefined;
-    if (try file.readPositionalAll(io, &head, 0) != 8) return error.BadHeader;
-    const n = std.mem.readInt(u64, &head, .little);
-    const length = @import("safetensors.zig").headerSize(n, size) catch return error.BadHeader;
-    const text = try a.alloc(u8, length);
-    if (try file.readPositionalAll(io, text, 8) != text.len) return error.BadHeader;
-    return text;
+fn headerHandle(io: Io, a: std.mem.Allocator, file: Io.File, size: u64) ![]const u8 {
+    const sz = std.math.cast(usize, size) orelse return error.BadHeader;
+    const span = @import("safetensors.zig").readHeaderFromFile(a, a, io, file, sz) catch return error.BadHeader;
+    return span.json;
 }
 
 fn hashHandle(io: Io, file: Io.File, h: *Sha256, buf: []u8) !void {

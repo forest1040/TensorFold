@@ -11,6 +11,7 @@ pub const Pipelines = struct {
     conv_static: mtl.Pipeline,
     conv_dynamic: mtl.Pipeline,
     keep_kv: mtl.Pipeline,
+    keep_kv_q8: ?mtl.Pipeline = null,
     keep_conv: mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
@@ -33,11 +34,13 @@ pub const Pipelines = struct {
             made += 1;
             if (pipe.maxThreads() < req) return error.TreeThreads;
         }
-        return .{ .conv_static = pipes[0], .conv_dynamic = pipes[1], .keep_kv = pipes[2], .keep_conv = pipes[3] };
+        const kv_q8 = mtl.Pipeline.init(device, lib, "tf_ink2_keep_kv_q8", false) catch null;
+        return .{ .conv_static = pipes[0], .conv_dynamic = pipes[1], .keep_kv = pipes[2], .keep_kv_q8 = kv_q8, .keep_conv = pipes[3] };
     }
 
     pub fn deinit(p: *Pipelines) void {
         p.keep_conv.deinit();
+        if (p.keep_kv_q8) |pipe| pipe.deinit();
         p.keep_kv.deinit();
         p.conv_dynamic.deinit();
         p.conv_static.deinit();
@@ -64,6 +67,14 @@ pub fn convDynamic(p: *const Pipelines, e: mtl.ComputeEncoder, taps: Ref, input:
 pub fn keepKv(p: *const Pipelines, e: mtl.ComputeEncoder, kv: Ref, args: plan.KeepKvArgs) void {
     std.debug.assert(args.path_len > 0 and args.path_len <= plan.window_rows);
     e.setPipeline(p.keep_kv);
+    e.setBuffer(kv.buf, kv.off, 0);
+    e.setValue(args, 1);
+    e.dispatchGroups(mtl.Size.of(plan.visit_slots, plan.kv_heads, 1), mtl.Size.of(plan.head_dim, 1, 1));
+}
+
+pub fn keepKvQ8(p: *const Pipelines, e: mtl.ComputeEncoder, kv: Ref, args: plan.KeepKvArgs) void {
+    std.debug.assert(args.path_len > 0 and args.path_len <= plan.window_rows);
+    e.setPipeline(p.keep_kv_q8 orelse p.keep_kv);
     e.setBuffer(kv.buf, kv.off, 0);
     e.setValue(args, 1);
     e.dispatchGroups(mtl.Size.of(plan.visit_slots, plan.kv_heads, 1), mtl.Size.of(plan.head_dim, 1, 1));

@@ -67,15 +67,19 @@ pub const release_images = struct {
     pub const proj: []const u8 = &Blob("dsv41_fatbin_dsv41_rel").bytes;
     pub const glue: []const u8 = &Blob("dsv41_fatbin_dsv41_rel_glue").bytes;
     pub const ex: []const u8 = &Blob("dsv41_fatbin_dsv41_rel_ex").bytes;
+    pub const sioq_cpt: []const u8 = &Blob("dsv41_fatbin_dsv41_sioq_cpt").bytes;
 };
 
 /// The release kernels' modules and functions, loaded beside the EXL3 set only for a release_fp8 checkpoint.
 pub const Release = struct {
     mods: [3]cuda.Module,
+    sioq_mod: ?cuda.Module = null,
     f: release.Functions,
     ex: release.ex.Functions,
+    sioq: ?release.sioq.Functions = null,
 
     pub fn unload(r: *Release) void {
+        if (r.sioq_mod) |*m| m.unload();
         for (&r.mods) |*m| m.unload();
     }
 };
@@ -149,7 +153,21 @@ pub const Kernels = struct {
         errdefer r.mods[2].unload();
         r.f = try release.Functions.resolve(r.mods[0], r.mods[1]);
         r.ex = try release.ex.Functions.resolve(r.mods[2]);
+        r.sioq_mod = null;
+        r.sioq = null;
+        if (release_images.sioq_cpt.len > 0) {
+            r.sioq_mod = try cuda.Module.load(ctx.d, release_images.sioq_cpt);
+            errdefer r.sioq_mod.?.unload();
+            r.sioq = try release.sioq.Functions.resolve(r.sioq_mod.?);
+        }
         k.rel = r;
+    }
+
+    /// The SiOQ CPT-I8 + hot MXFP4 launches on one stream (after `loadRelease`).
+    pub fn releaseSioqOps(k: *const Kernels, s: cuda.Stream) !release.sioq.Ops {
+        const rel = &(k.rel orelse return error.ReleaseKernelsNotLoaded);
+        const f = &(rel.sioq orelse return error.SioqKernelsNotBuilt);
+        return .{ .f = f, .s = s };
     }
 
     /// Whether logits keep every fp32 bit (a release checkpoint, its kernels loaded): top-k takes 48-bit keys.

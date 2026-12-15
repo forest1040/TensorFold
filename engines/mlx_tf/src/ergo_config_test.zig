@@ -161,3 +161,12 @@ test "Ergo config: geometry checks leave other model families unchanged" {
     try std.testing.expectEqual(@as(usize, 9), cfg.num_heads);
     try std.testing.expectEqual(@as(usize, 8), cfg.num_kv_heads);
 }
+
+test "Ergo config: eos_token_id=1 still registers <ctrl100> (248) as EOS" {
+    const json = try changed("eos_token_id", .{ .integer = 1 });
+    defer std.testing.allocator.free(json);
+    const cfg = try parse(json);
+    try std.testing.expect(cfg.isEos(1));
+    try std.testing.expect(cfg.isEos(248));
+    try std.testing.expect(!cfg.isEos(42));
+}

@@ -144,10 +144,14 @@ pub const ComputePass = struct {
 
     /// Reusable descriptor; Metal snapshots it when creating an encoder. All timing encoders are serial.
     pub fn init() !ComputePass {
+        return initWithDispatch(.serial);
+    }
+
+    pub fn initWithDispatch(dispatch: types.DispatchType) !ComputePass {
         const allocated = objc.msg(?objc.Id, objc.class("MTLComputePassDescriptor"), "alloc", .{}) orelse
             return error.CounterPassCreationFailed;
         const id = objc.msg(?objc.Id, allocated, "init", .{}) orelse return error.CounterPassCreationFailed;
-        objc.msg(void, id, "setDispatchType:", .{@backingInt(types.DispatchType.serial)});
+        objc.msg(void, id, "setDispatchType:", .{@backingInt(dispatch)});
         const array = objc.msg(objc.Id, id, "sampleBufferAttachments", .{});
         const attachment = objc.msg(objc.Id, array, "objectAtIndexedSubscript:", .{@as(usize, 0)});
         return .{ .id = id, .attachment = attachment };

@@ -4,6 +4,7 @@ const ErgoPipes = owner_mod.ErgoPipes;
 const Pipeline = owner_mod.Pipeline;
 const Tfq3Pipes = owner_mod.Tfq3Pipes;
 const Tfq5Pipes = owner_mod.Tfq5Pipes;
+const Sioq7Pipes = owner_mod.Sioq7Pipes;
 const cfg_mod = owner_mod.cfg_mod;
 const mtl = owner_mod.mtl;
 const shaders = owner_mod.shaders;
@@ -14,9 +15,11 @@ pub const Pipelines = struct {
     mamba_lib: ?mtl.Library = null,
     moe_lib: ?mtl.Library = null,
     qk_m5_lib: ?mtl.Library = null,
+    qk8_lib: ?mtl.Library = null,
     qk_prefill_lib: ?mtl.Library = null,
     tfq3: ?Tfq3Pipes = null,
     tfq5: ?Tfq5Pipes = null,
+    sioq7: ?Sioq7Pipes = null,
     ergo: ?ErgoPipes = null,
     has_tensor_ops: bool = false,
     qk_16: ?Pipeline = null,
@@ -25,6 +28,25 @@ pub const Pipelines = struct {
     qk_64: ?Pipeline = null,
     qk_64_nosplit: ?Pipeline = null,
     moe_expert_qk16_batched: ?Pipeline = null,
+    q8_nax_16: ?Pipeline = null,
+    q8_nax_16_sk8: ?Pipeline = null,
+    q8_nax_16_argmax: ?Pipeline = null,
+    q8_nax_16_argmax_sk8: ?Pipeline = null,
+    q8_nax_32: ?Pipeline = null,
+    q8_nax_64: ?Pipeline = null,
+    q6_nax_16: ?Pipeline = null,
+    q6_nax_16_sk8: ?Pipeline = null,
+    q6_nax_32: ?Pipeline = null,
+    q6_nax_64: ?Pipeline = null,
+    q6_nax_a8_32: ?Pipeline = null,
+    q6_nax_a8_64: ?Pipeline = null,
+    qmv_q8_1: ?Pipeline = null,
+    qmv_q8_1_sk4: ?Pipeline = null,
+    ergo_relu2_sparse_index: ?Pipeline = null,
+    sparse_q8_nm_gemv: ?Pipeline = null,
+    q8_nm_nax_32: ?Pipeline = null,
+    q8_nm_nax_i8_32: ?Pipeline = null,
+    bf16_nax_32: ?Pipeline = null,
     moe_expert_qk64_batched: ?Pipeline = null,
     moe_swiglu_qk64_batched: ?Pipeline = null,
     qmm_simd_8: Pipeline,
@@ -40,7 +62,6 @@ pub const Pipelines = struct {
     qmm_affine_any: Pipeline,
     bf16_linear_mv1: Pipeline,
     bf16_linear_mm: Pipeline,
-    bf16_linear_mm_fma: Pipeline, // Ergo: rows summed in bf16_linear_mv1's order
     embed_lookup_any: Pipeline,
     embed_lookup: Pipeline,
     rms_norm_sums: Pipeline,
@@ -112,7 +133,7 @@ pub const Pipelines = struct {
     moe_shared_gate_scalar: ?Pipeline = null,
     moe_combine_swiglu: ?Pipeline = null,
 
-    pub fn compile(ctx: *mtl.Context, arch: cfg_mod.Arch, has_tfq3: bool, has_tfq5: bool, has_swiglu_moe: bool) !Pipelines {
+    pub fn compile(ctx: *mtl.Context, arch: cfg_mod.Arch, has_tfq3: bool, has_tfq5: bool, has_sioq7: bool, has_swiglu_moe: bool) !Pipelines {
         const l_qku = try ctx.compileSource(shaders.qk_universal, .fast);
         const l_norm = try ctx.compileSource(shaders.norm_ops, .fast);
         const l_attn = try ctx.compileSource(shaders.attention, .fast);
@@ -169,9 +190,91 @@ pub const Pipelines = struct {
         }
         ctx.has_tensor_ops = has_tensor_ops;
 
+        var qk8_lib: ?mtl.Library = null;
+        var q8_nax_16: ?Pipeline = null;
+        var q8_nax_16_sk8: ?Pipeline = null;
+        var q8_nax_16_argmax: ?Pipeline = null;
+        var q8_nax_16_argmax_sk8: ?Pipeline = null;
+        var q8_nax_32: ?Pipeline = null;
+        var q8_nax_64: ?Pipeline = null;
+        var q6_nax_16: ?Pipeline = null;
+        var q6_nax_16_sk8: ?Pipeline = null;
+        var q6_nax_32: ?Pipeline = null;
+        var q6_nax_64: ?Pipeline = null;
+        var q6_nax_a8_32: ?Pipeline = null;
+        var q6_nax_a8_64: ?Pipeline = null;
+        var qmv_q8_1: ?Pipeline = null;
+        var qmv_q8_1_sk4: ?Pipeline = null;
+        var ergo_relu2_sparse_index: ?Pipeline = null;
+        var sparse_q8_nm_gemv: ?Pipeline = null;
+        var q8_nm_nax_32: ?Pipeline = null;
+        var q8_nm_nax_i8_32: ?Pipeline = null;
+        var bf16_nax_32: ?Pipeline = null;
+
+        if (has_tensor_ops) {
+            if (ctx.compileSourceM4(shaders.qk8, .fast)) |l_qk8| {
+                const pq16 = ctx.makePipeline(l_qk8, "q8_nax_16") catch null;
+                const pq16s = if (pq16 != null) ctx.makePipeline(l_qk8, "q8_nax_16_sk8") catch null else null;
+                const pq16a = if (pq16s != null) ctx.makePipeline(l_qk8, "q8_nax_16_argmax") catch null else null;
+                const pq16as = if (pq16a != null) ctx.makePipeline(l_qk8, "q8_nax_16_argmax_sk8") catch null else null;
+                const pq32 = if (pq16as != null) ctx.makePipeline(l_qk8, "q8_nax_32") catch null else null;
+                const pq64 = if (pq32 != null) ctx.makePipeline(l_qk8, "q8_nax_64") catch null else null;
+                const pq6_16 = if (pq64 != null) ctx.makePipeline(l_qk8, "q6_nax_16") catch null else null;
+                const pq6_16s = if (pq6_16 != null) ctx.makePipeline(l_qk8, "q6_nax_16_sk8") catch null else null;
+                const pq6_32 = if (pq6_16s != null) ctx.makePipeline(l_qk8, "q6_nax_32") catch null else null;
+                const pq6_64 = if (pq6_32 != null) ctx.makePipeline(l_qk8, "q6_nax_64") catch null else null;
+                const pmv1 = if (pq6_64 != null) ctx.makePipeline(l_qk8, "qmv_q8_1") catch null else null;
+                const pmv4 = if (pmv1 != null) ctx.makePipeline(l_qk8, "qmv_q8_1_sk4") catch null else null;
+                const psi = if (pmv4 != null) ctx.makePipeline(l_qk8, "ergo_relu2_sparse_index") catch null else null;
+                const psg = if (psi != null) ctx.makePipeline(l_qk8, "sparse_q8_nm_gemv") catch null else null;
+                const pnm = if (psg != null) ctx.makePipeline(l_qk8, "q8_nm_nax_32") catch null else null;
+                const pbf = if (pnm != null) ctx.makePipeline(l_qk8, "bf16_nax_32") catch null else null;
+                if (pbf != null) {
+                    qk8_lib = l_qk8;
+                    q8_nax_16 = pq16;
+                    q8_nax_16_sk8 = pq16s;
+                    q8_nax_16_argmax = pq16a;
+                    q8_nax_16_argmax_sk8 = pq16as;
+                    q8_nax_32 = pq32;
+                    q8_nax_64 = pq64;
+                    q6_nax_16 = pq6_16;
+                    q6_nax_16_sk8 = pq6_16s;
+                    q6_nax_32 = pq6_32;
+                    q6_nax_64 = pq6_64;
+                    q6_nax_a8_32 = ctx.makePipeline(l_qk8, "q6_nax_a8_32") catch null;
+                    q6_nax_a8_64 = ctx.makePipeline(l_qk8, "q6_nax_a8_64") catch null;
+                    qmv_q8_1 = pmv1;
+                    qmv_q8_1_sk4 = pmv4;
+                    ergo_relu2_sparse_index = psi;
+                    sparse_q8_nm_gemv = psg;
+                    q8_nm_nax_32 = pnm;
+                    q8_nm_nax_i8_32 = ctx.makePipeline(l_qk8, "q8_nm_nax_i8_32") catch null;
+                    bf16_nax_32 = pbf;
+                } else {
+                    if (pnm) |x| x.deinit();
+                    if (psg) |x| x.deinit();
+                    if (psi) |x| x.deinit();
+                    if (pmv4) |x| x.deinit();
+                    if (pmv1) |x| x.deinit();
+                    if (pq6_64) |x| x.deinit();
+                    if (pq6_32) |x| x.deinit();
+                    if (pq6_16s) |x| x.deinit();
+                    if (pq6_16) |x| x.deinit();
+                    if (pq64) |x| x.deinit();
+                    if (pq32) |x| x.deinit();
+                    if (pq16as) |x| x.deinit();
+                    if (pq16a) |x| x.deinit();
+                    if (pq16s) |x| x.deinit();
+                    if (pq16) |x| x.deinit();
+                    l_qk8.deinit();
+                }
+            } else |_| {}
+        }
+
         var p = Pipelines{
             .libs = .{ l_qku, l_norm, l_attn, l_mlp, l_sample, l_aff },
             .qk_m5_lib = qk_m5_lib,
+            .qk8_lib = qk8_lib,
             .qk_prefill_lib = qk_prefill_lib,
             .has_tensor_ops = has_tensor_ops,
             .qk_16 = qk_16,
@@ -180,6 +283,25 @@ pub const Pipelines = struct {
             .qk_64 = qk_64,
             .qk_64_nosplit = qk_64_nosplit,
             .moe_expert_qk16_batched = moe_qk16,
+            .q8_nax_16 = q8_nax_16,
+            .q8_nax_16_sk8 = q8_nax_16_sk8,
+            .q8_nax_16_argmax = q8_nax_16_argmax,
+            .q8_nax_16_argmax_sk8 = q8_nax_16_argmax_sk8,
+            .q8_nax_32 = q8_nax_32,
+            .q8_nax_64 = q8_nax_64,
+            .q6_nax_16 = q6_nax_16,
+            .q6_nax_16_sk8 = q6_nax_16_sk8,
+            .q6_nax_32 = q6_nax_32,
+            .q6_nax_64 = q6_nax_64,
+            .q6_nax_a8_32 = q6_nax_a8_32,
+            .q6_nax_a8_64 = q6_nax_a8_64,
+            .qmv_q8_1 = qmv_q8_1,
+            .qmv_q8_1_sk4 = qmv_q8_1_sk4,
+            .ergo_relu2_sparse_index = ergo_relu2_sparse_index,
+            .sparse_q8_nm_gemv = sparse_q8_nm_gemv,
+            .q8_nm_nax_32 = q8_nm_nax_32,
+            .q8_nm_nax_i8_32 = q8_nm_nax_i8_32,
+            .bf16_nax_32 = bf16_nax_32,
             .moe_expert_qk64_batched = moe_qk64,
             .moe_swiglu_qk64_batched = moe_swiglu_qk64,
             .qmm_simd_8 = try ctx.makePipeline(l_qku, "qmm_simd_8"),
@@ -195,7 +317,6 @@ pub const Pipelines = struct {
             .qmm_affine_any = try ctx.makePipeline(l_aff, "qmm_affine_any"),
             .bf16_linear_mv1 = try ctx.makePipeline(l_aff, "bf16_linear_mv1"),
             .bf16_linear_mm = try ctx.makePipeline(l_aff, "bf16_linear_mm"),
-            .bf16_linear_mm_fma = try ctx.makePipeline(l_aff, "bf16_linear_mm_fma"),
             .embed_lookup_any = try ctx.makePipeline(l_aff, "embed_lookup_any"),
             .embed_lookup = try ctx.makePipeline(l_norm, "embed_lookup"),
             .rms_norm_sums = try ctx.makePipeline(l_norm, "rms_norm_sums"),
@@ -288,6 +409,9 @@ pub const Pipelines = struct {
         if (has_tfq5) {
             p.tfq5 = try Tfq5Pipes.compile(ctx);
         }
+        if (has_sioq7) {
+            p.sioq7 = try Sioq7Pipes.compile(ctx);
+        }
         if (arch == .ergo) {
             p.ergo = try ErgoPipes.compile(ctx);
         }
@@ -297,6 +421,7 @@ pub const Pipelines = struct {
 
     pub fn deinit(self: *Pipelines) void {
         if (self.ergo) |*ep| ep.deinit();
+        if (self.sioq7) |*s7| s7.deinit();
         if (self.tfq5) |*t5| t5.deinit();
         if (self.tfq3) |*tp| tp.deinit();
         if (self.qk_16) |p| p.deinit();
@@ -305,6 +430,25 @@ pub const Pipelines = struct {
         if (self.qk_64) |p| p.deinit();
         if (self.qk_64_nosplit) |p| p.deinit();
         if (self.moe_expert_qk16_batched) |p| p.deinit();
+        if (self.q8_nax_16) |p| p.deinit();
+        if (self.q8_nax_16_sk8) |p| p.deinit();
+        if (self.q8_nax_16_argmax) |p| p.deinit();
+        if (self.q8_nax_16_argmax_sk8) |p| p.deinit();
+        if (self.q8_nax_32) |p| p.deinit();
+        if (self.q8_nax_64) |p| p.deinit();
+        if (self.q6_nax_16) |p| p.deinit();
+        if (self.q6_nax_16_sk8) |p| p.deinit();
+        if (self.q6_nax_32) |p| p.deinit();
+        if (self.q6_nax_64) |p| p.deinit();
+        if (self.q6_nax_a8_32) |p| p.deinit();
+        if (self.q6_nax_a8_64) |p| p.deinit();
+        if (self.qmv_q8_1) |p| p.deinit();
+        if (self.qmv_q8_1_sk4) |p| p.deinit();
+        if (self.ergo_relu2_sparse_index) |p| p.deinit();
+        if (self.sparse_q8_nm_gemv) |p| p.deinit();
+        if (self.q8_nm_nax_32) |p| p.deinit();
+        if (self.q8_nm_nax_i8_32) |p| p.deinit();
+        if (self.bf16_nax_32) |p| p.deinit();
         if (self.moe_expert_qk64_batched) |p| p.deinit();
         if (self.moe_swiglu_qk64_batched) |p| p.deinit();
         self.qmm_simd_8.deinit();
@@ -320,7 +464,6 @@ pub const Pipelines = struct {
         self.qmm_affine_any.deinit();
         self.bf16_linear_mv1.deinit();
         self.bf16_linear_mm.deinit();
-        self.bf16_linear_mm_fma.deinit();
         self.embed_lookup_any.deinit();
         self.embed_lookup.deinit();
         self.rms_norm_sums.deinit();
@@ -391,6 +534,7 @@ pub const Pipelines = struct {
         if (self.moe_shared_gate_scalar) |p| p.deinit();
         if (self.moe_combine_swiglu) |p| p.deinit();
         if (self.qk_m5_lib) |l| l.deinit();
+        if (self.qk8_lib) |l| l.deinit();
         if (self.qk_prefill_lib) |l| l.deinit();
         if (self.gdn_lib) |l| l.deinit();
         if (self.mamba_lib) |l| l.deinit();

@@ -99,5 +99,7 @@ fn hostMod(b: *std.Build, path: []const u8, metal: *std.Build.Module, lanes: *st
     });
     mod.addImport("engine_api", if (owns_api) mod else core.engine_api);
     mod.addImport("core", mod);
+    const dflash = b.createModule(.{ .root_source_file = b.path("zig/src/families/dflash/root.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = mod }, .{ .name = "metal", .module = metal } } });
+    mod.addImport("dflash", dflash);
     return mod;
 }

@@ -146,6 +146,7 @@ pub const all_metal = @import("gemma_exlr8_records.zig").metal ++ @import("exlr8
     @import("core_blocks_records.zig").records ++
     @import("glm_dflash_records.zig").records ++
     @import("glm_mtp_records.zig").records ++
+    @import("glm_kvb_q8_records.zig").records ++
     @import("row_wide_records.zig").records ++
     @import("weight_only_records.zig").metal ++
     @import("weight_only_fast_records.zig").metal ++
@@ -199,6 +200,7 @@ pub const all_metal = @import("gemma_exlr8_records.zig").metal ++ @import("exlr8
     @import("inkling2_dspark_units_metal_records.zig").records ++
     @import("inkling2_vision_metal_records.zig").records ++
     @import("inkling2_dflash2_metal_records.zig").records ++
+    @import("inkling2_dflash2_metal_records.zig").fast_records ++
     @import("inkling2_sample_metal_records.zig").records ++
     @import("inkling2_small_metal_records.zig").records ++
     @import("inkling2_small_dspark_metal_records.zig").records ++

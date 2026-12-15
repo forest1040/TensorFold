@@ -47,3 +47,17 @@ TF_NVFP4_FACT(tf_nvfp4_fact_down_f32, 1, 0, 8)
   }
 TF_NVFP4_FACT128(tf_nvfp4_fact128_swiglu, 2, 2, 4)
 TF_NVFP4_FACT128(tf_nvfp4_fact128_down_f32, 1, 0, 4)
+
+// SiOQ v0.9.2 Option B (+2b nested E2M1->E2M3) single-pass prompt FACT entries (0-ULP identical to decode!).
+#define TF_NVFP4_PLUS2B_FACT(NAME, M, EPI, WN)                                                                         \
+  extern "C" __global__ void __launch_bounds__(WN * 32) NAME(                                                          \
+      const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,                       \
+      const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, const int* __restrict__ counts,  \
+      const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip,                           \
+      const uint2* __restrict__ ref_pool, const int* __restrict__ slot_map) {                                          \
+    tf_nvfp4_experts::prompt_body<M, EPI, 4, 1, WN, true, false, true>(                                                \
+        X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N, limit, skip, nullptr, nullptr, 0,        \
+        ref_pool, slot_map);                                                                                           \
+  }
+TF_NVFP4_PLUS2B_FACT(tf_nvfp4_plus2b_fact_swiglu, 2, 2, 4)
+TF_NVFP4_PLUS2B_FACT(tf_nvfp4_plus2b_fact_down_f32, 1, 0, 8)

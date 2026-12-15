@@ -42,10 +42,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             return true;
         }
 
-        /// TF_FLASHNEXT_ATTN_LANES=1: attention in one launch a kernel for every lane.
+        /// TF_FLASHNEXT_ATTN_LANES=1: attention in one launch a kernel for every lane (default on for sm_70).
         pub fn attnLanesOn() bool {
             // the startup check refused every malformed value already, so a plain default stands here
-            return @import("sys").environment.read(bool, "TF_FLASHNEXT_ATTN_LANES", false) catch false;
+            const def = cuda.kernels.built_sm == 70;
+            return @import("sys").environment.read(bool, "TF_FLASHNEXT_ATTN_LANES", def) catch def;
         }
 
         fn cdiv(a: usize, b: usize) usize {

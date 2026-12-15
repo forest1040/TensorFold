@@ -6,6 +6,32 @@ const Bf16Matrix = owner_mod.Bf16Matrix;
 const BufferRef = owner_mod.BufferRef;
 const LinearWeight = owner_mod.LinearWeight;
 const Model = owner_mod.Model;
+const Q8Params = owner_mod.Q8Params;
+const Qk8Matrix = owner_mod.Qk8Matrix;
+const Qk6Matrix = owner_mod.Qk6Matrix;
+const SparseIndexParams = owner_mod.SparseIndexParams;
+const SparseNmParams = owner_mod.SparseNmParams;
+const std = owner_mod.std;
+
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
+fn q8UseSk8() bool {
+    const raw = getenv("MLX_TF_Q8_SK") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(raw), "4");
+}
+
+fn q6UseA8() bool {
+    const raw = getenv("MLX_TF_ERGO_Q6_A8") orelse return false;
+    const s = std.mem.span(raw);
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
+fn shdnUseI8() bool {
+    const raw = getenv("MLX_TF_ERGO_SHDN_I8") orelse return false;
+    const s = std.mem.span(raw);
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+const SparseQ8NmMatrix = owner_mod.SparseQ8NmMatrix;
 const Tfq3Dims = owner_mod.Tfq3Dims;
 const Tfq3Matrix = owner_mod.Tfq3Matrix;
 const Tfq5Matrix = owner_mod.Tfq5Matrix;
@@ -53,6 +79,26 @@ pub const Methods = struct {
     }
 
     pub fn dispatchBf16(self: *const Model, enc: *mtl.Encoder, x: BufferRef, m: Bf16Matrix, y: BufferRef, ldx: u32, ldo: u32, rows: u32, add_residual: bool) void {
+        if (rows >= 16 and ldx == m.k and ldo == m.n and (m.k % 64 == 0) and (m.n % 32 == 0)) {
+            if (self.p.bf16_nax_32) |pso| {
+                const q8p = Q8Params{
+                    .M = @intCast(rows),
+                    .K = @intCast(m.k),
+                    .N = @intCast(m.n),
+                    .G = @intCast(m.k / 64),
+                    .first_row = 0,
+                    .add_res = if (add_residual) 1 else 0,
+                    .tile_first = 0,
+                };
+                enc.setPipeline(pso);
+                enc.setRef(x, 0);
+                enc.setRef(m.ref, 1);
+                enc.setRef(y, 2);
+                enc.setValue(q8p, 3);
+                enc.dispatchGroups(.{ .width = (rows + 31) / 32, .height = (m.n + 31) / 32, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                return;
+            }
+        }
         const params = AffineParams{
             .rows = rows,
             .N = m.n,
@@ -72,13 +118,145 @@ pub const Methods = struct {
             enc.setValue(params, 3);
             enc.dispatchGroups(.{ .width = (m.n + 3) / 4, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
         } else {
-            // Ergo sums each row in the one-row kernel's order (verify equals step); other families keep main's kernel.
-            enc.setPipeline(if (self.c.arch == .ergo) self.p.bf16_linear_mm_fma else self.p.bf16_linear_mm);
+            enc.setPipeline(self.p.bf16_linear_mm);
             enc.setRef(x, 0);
             enc.setRef(m.ref, 1);
             enc.setRef(y, 2);
             enc.setValue(params, 3);
             enc.dispatchGroups(.{ .width = (m.n + 3) / 4, .height = (rows + 3) / 4, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        }
+    }
+
+    pub fn dispatchQk8(self: *const Model, enc: *mtl.Encoder, x: BufferRef, m: Qk8Matrix, y: BufferRef, rows: u32, add_residual: bool) void {
+        const q8p = Q8Params{
+            .M = @intCast(rows),
+            .K = @intCast(m.k),
+            .N = @intCast(m.n),
+            .G = @intCast(m.groups()),
+            .first_row = 0,
+            .add_res = if (add_residual) 1 else 0,
+            .tile_first = 0,
+        };
+        if (rows <= 16) {
+            if (q8UseSk8() and self.p.q8_nax_16_sk8 != null) {
+                enc.setPipeline(self.p.q8_nax_16_sk8.?);
+                enc.setRef(x, 0);
+                enc.setRef(m.ref, 1);
+                enc.setRef(y, 2);
+                enc.setValue(q8p, 3);
+                enc.dispatchGroups(.{ .width = 1, .height = m.tiles(), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            } else {
+                enc.setPipeline(self.p.q8_nax_16.?);
+                enc.setRef(x, 0);
+                enc.setRef(m.ref, 1);
+                enc.setRef(y, 2);
+                enc.setValue(q8p, 3);
+                enc.dispatchGroups(.{ .width = 1, .height = m.tiles(), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            }
+        } else if (rows >= 48 and self.p.q8_nax_64 != null) {
+            enc.setPipeline(self.p.q8_nax_64.?);
+            enc.setRef(x, 0);
+            enc.setRef(m.ref, 1);
+            enc.setRef(y, 2);
+            enc.setValue(q8p, 3);
+            enc.dispatchGroups(.{ .width = (rows + 63) / 64, .height = m.tiles(), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else {
+            enc.setPipeline(self.p.q8_nax_32.?);
+            enc.setRef(x, 0);
+            enc.setRef(m.ref, 1);
+            enc.setRef(y, 2);
+            enc.setValue(q8p, 3);
+            enc.dispatchGroups(.{ .width = (rows + 31) / 32, .height = m.tiles(), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        }
+    }
+
+    pub fn dispatchQk6(self: *const Model, enc: *mtl.Encoder, x: BufferRef, m: Qk6Matrix, y: BufferRef, rows: u32, add_residual: bool) void {
+        const q8p = Q8Params{
+            .M = @intCast(rows),
+            .K = @intCast(m.k),
+            .N = @intCast(m.n),
+            .G = @intCast(m.groups()),
+            .first_row = 0,
+            .add_res = if (add_residual) 1 else 0,
+            .tile_first = 0,
+        };
+        if (rows <= 16) {
+            if (q8UseSk8() and self.p.q6_nax_16_sk8 != null) {
+                enc.setPipeline(self.p.q6_nax_16_sk8.?);
+                enc.setRef(x, 0);
+                enc.setRef(m.ref, 1);
+                enc.setRef(y, 2);
+                enc.setValue(q8p, 3);
+                enc.dispatchGroups(.{ .width = 1, .height = m.tiles(), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            } else {
+                enc.setPipeline(self.p.q6_nax_16.?);
+                enc.setRef(x, 0);
+                enc.setRef(m.ref, 1);
+                enc.setRef(y, 2);
+                enc.setValue(q8p, 3);
+                enc.dispatchGroups(.{ .width = 1, .height = m.tiles(), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            }
+        } else if (rows >= 48 and (self.p.q6_nax_a8_64 != null or self.p.q6_nax_64 != null)) {
+            const use_a8 = q6UseA8() and self.p.q6_nax_a8_64 != null;
+            enc.setPipeline(if (use_a8) self.p.q6_nax_a8_64.? else self.p.q6_nax_64.?);
+            enc.setRef(x, 0);
+            enc.setRef(m.ref, 1);
+            enc.setRef(y, 2);
+            enc.setValue(q8p, 3);
+            enc.dispatchGroups(.{ .width = (rows + 63) / 64, .height = m.tiles(), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else {
+            const use_a8 = q6UseA8() and self.p.q6_nax_a8_32 != null;
+            enc.setPipeline(if (use_a8) self.p.q6_nax_a8_32.? else self.p.q6_nax_32.?);
+            enc.setRef(x, 0);
+            enc.setRef(m.ref, 1);
+            enc.setRef(y, 2);
+            enc.setValue(q8p, 3);
+            enc.dispatchGroups(.{ .width = (rows + 31) / 32, .height = m.tiles(), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        }
+    }
+
+    pub fn dispatchSparseQ8Nm(self: *const Model, enc: *mtl.Encoder, x: BufferRef, m: SparseQ8NmMatrix, y: BufferRef, rows: u32, add_residual: bool) void {
+        const nm_p = SparseNmParams{
+            .rows = rows,
+            .K = m.k,
+            .N = m.n,
+            .add_res = if (add_residual) 1 else 0,
+        };
+        if (rows <= 16) {
+            enc.setPipeline(self.p.ergo_relu2_sparse_index.?);
+            enc.setRef(x, 0);
+            enc.setBuffer(self.ergo_sparse_idx_buf, 0, 1);
+            enc.setBuffer(self.ergo_sparse_val_buf, 0, 2);
+            enc.setBuffer(self.ergo_sparse_cnt_buf, 0, 3);
+            enc.setValue(SparseIndexParams{ .rows = rows, .width = m.k }, 4);
+            enc.dispatchGroups(.{ .width = 1, .height = rows, .depth = 1 }, .{ .width = 1024, .height = 1, .depth = 1 });
+            enc.barrier();
+
+            enc.setPipeline(self.p.sparse_q8_nm_gemv.?);
+            enc.setBuffer(self.ergo_sparse_idx_buf, 0, 0);
+            enc.setBuffer(self.ergo_sparse_val_buf, 0, 1);
+            enc.setBuffer(self.ergo_sparse_cnt_buf, 0, 2);
+            enc.setRef(m.weights, 3);
+            enc.setRef(m.scales, 4);
+            enc.setRef(y, 5);
+            enc.setValue(nm_p, 6);
+            enc.dispatchGroups(.{ .width = m.n / 64, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        } else if (shdnUseI8() and self.p.q8_nm_nax_i8_32 != null) {
+            enc.setPipeline(self.p.q8_nm_nax_i8_32.?);
+            enc.setRef(x, 0);
+            enc.setRef(m.weights, 1);
+            enc.setRef(m.scales, 2);
+            enc.setRef(y, 3);
+            enc.setValue(nm_p, 4);
+            enc.dispatchGroups(.{ .width = (rows + 31) / 32, .height = m.n / 64, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        } else {
+            enc.setPipeline(self.p.q8_nm_nax_32.?);
+            enc.setRef(x, 0);
+            enc.setRef(m.weights, 1);
+            enc.setRef(m.scales, 2);
+            enc.setRef(y, 3);
+            enc.setValue(nm_p, 4);
+            enc.dispatchGroups(.{ .width = (rows + 31) / 32, .height = m.n / 64, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
         }
     }
 
@@ -212,8 +390,7 @@ pub const Methods = struct {
             .row_off = 0,
             .k_off = 0,
         };
-        // Ergo's verify rows (up to 9) take the one-row GEMV so they equal its step; other families keep main's split.
-        const use_gemv = rows == 1 or (self.c.arch == .ergo and rows <= 9);
+        const use_gemv = (rows <= 9);
         if (use_gemv) {
             enc.setPipeline(tp.gemv_bf16);
         } else {

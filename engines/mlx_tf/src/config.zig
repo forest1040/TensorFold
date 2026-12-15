@@ -295,7 +295,35 @@ pub const ModelConfig = struct {
         defer a.free(path);
         const bytes = try safetensors.mapFile(a, path);
         defer safetensors.unmapFile(bytes);
-        return parseJson(a, bytes);
+        var cfg = try parseJson(a, bytes);
+
+        // Merge any additional eos_token_id entries from generation_config.json when present.
+        const gen_path = std.fs.path.join(a, &.{ model_dir, "generation_config.json" }) catch return cfg;
+        defer a.free(gen_path);
+        if (safetensors.mapFile(a, gen_path)) |gbytes| {
+            defer safetensors.unmapFile(gbytes);
+            if (std.json.parseFromSlice(std.json.Value, a, gbytes, .{})) |gparsed| {
+                defer gparsed.deinit();
+                if (gparsed.value == .object) {
+                    if (gparsed.value.object.get("eos_token_id")) |ev| {
+                        switch (ev) {
+                            .integer => |id| {
+                                if (std.math.cast(u32, id)) |u| addEos(&cfg, u);
+                            },
+                            .array => |arr| {
+                                for (arr.items) |item| {
+                                    if (item == .integer) {
+                                        if (std.math.cast(u32, item.integer)) |u| addEos(&cfg, u);
+                                    }
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+        return cfg;
     }
 
     pub const parseJson = @import("config_json.zig").Methods.parseJson;

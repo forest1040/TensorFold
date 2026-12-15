@@ -37,6 +37,27 @@ pub fn tf_qk_rope(l: *const Launcher, src: C, kind: c_int, s_row: c_longlong, s_
     try l.go(l.op.qk_rope, dim(cdiv(@as(i64, rows) * heads, 8), 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
+pub fn tf_qk_rope_q8(l: *const Launcher, src: C, kind: c_int, s_row: c_longlong, s_head: c_int, weight: CF, eps: f32, rows: c_int, heads: c_int, width: c_int, rotary: c_int, theta: f32, pos: CI, cache_q8: P, cache_s: P, total: c_int, s: S) Error!void {
+    if (width > 512 or @rem(width, 32) != 0) return invalid("qk_rope_q8");
+    var a: Args = .{};
+    try a.add(ad(src));
+    try a.add(kind);
+    try a.add(s_row);
+    try a.add(s_head);
+    try a.add(ad(weight));
+    try a.add(eps);
+    try a.add(rows);
+    try a.add(heads);
+    try a.add(width);
+    try a.add(rotary);
+    try a.add(theta);
+    try a.add(ad(pos));
+    try a.add(ad(cache_q8));
+    try a.add(ad(cache_s));
+    try a.add(total);
+    try l.go(l.op.qk_rope_q8, dim(cdiv(@as(i64, rows) * heads, 8), 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
 pub fn tf_rope_decode(l: *const Launcher, x: CF, y: F, rows: c_int, width: c_int, rotary: c_int, pos: c_int, theta: f32, s: S, pos_dev: CI, per: c_int) Error!void {
     var a: Args = .{};
     try a.add(ad(x));

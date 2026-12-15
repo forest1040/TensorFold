@@ -79,10 +79,77 @@ pub fn plan(a: Allocator, io: std.Io, asked: api.Open, problem: *[]const u8) !?a
         problem.* = why;
         return null;
     }
-    const at = @import("cuda_alias.zig").which(asked.model_type) orelse
+    const effective_type = if (cuda.kernels.flashnext_qwen4_moe and
+        (std.mem.eql(u8, asked.model_type, "qwen4_moe") or std.mem.eql(u8, asked.model_type, "qwen4_moe_text")) and
+        !@import("cuda_open.zig").isQwen4(a, io, asked))
+        "qwen4_exp"
+    else
+        asked.model_type;
+    const at = @import("cuda_alias.zig").which(effective_type) orelse {
+        if (@import("cuda_open.zig").isQwen4(a, io, asked) and hasSioqShards(io, asked.dir)) {
+            return planSioqSpecial(a, io, asked, problem);
+        }
         return unsupported(a, asked, moss_image, problem);
+    };
     inline for (registry, 0..) |F, k| if (at == k) return planWith(F, a, io, asked, problem);
     return unsupported(a, asked, moss_image, problem);
+}
+
+fn hasSioqShards(io: std.Io, dir_path: []const u8) bool {
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".sioq")) return true;
+    }
+    return false;
+}
+
+fn dirWeightBytes(io: std.Io, dir_path: []const u8) u64 {
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var total: u64 = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".sioq") and !std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        if (dir.statFile(io, entry.name, .{})) |st| total +|= st.size else |_| {}
+    }
+    return total;
+}
+
+/// Non-loading SiOQ plan for CUDA special families (e.g. Qwen4 FP6_E2M3 / dense / EXL3 SiOQ checkpoints).
+fn planSioqSpecial(a: Allocator, io: std.Io, asked: api.Open, problem: *[]const u8) !?api.Plan {
+    var open = asked;
+    open.vision = try plan_shape.resolvedVision(a, io, open, problem);
+    const device = try device_cli.setting(a, open.device, "TF_CUDA_DEVICE", 0, problem) orelse return null;
+    var driver = cuda.Driver.open() catch |e| {
+        problem.* = try std.fmt.allocPrint(a, "no CUDA driver ({s})", .{@errorName(e)});
+        return null;
+    };
+    defer driver.close();
+    const count = try driver.deviceCount();
+    if (device >= count) {
+        problem.* = try std.fmt.allocPrint(a, "device {d}: this machine has {d} CUDA devices", .{ device, count });
+        return null;
+    }
+    var view = cuda.Context.view(&driver, @intCast(device)) catch |e| {
+        problem.* = try std.fmt.allocPrint(a, "the CUDA context could not be read for a plan ({s})", .{@errorName(e)});
+        return null;
+    };
+    defer view.deinit();
+    const pool = (try family_memory.pool(a, io, &view.ctx, problem)) orelse return null;
+    const raw_bytes = dirWeightBytes(io, asked.dir);
+    const drafter_bytes: u64 = if (asked.drafter) |ddir| (if (asked.drafts) dirWeightBytes(io, ddir) else 0) else 0;
+    // Qwen4 MoE hosts PLE table on CPU RAM (~12.6 GiB), so GPU weight need is bounded by shard bytes + drafter
+    const weights = raw_bytes +| drafter_bytes;
+    const window: i64 = if (asked.context) |c| (if (c > 0) c else 8192) else 8192;
+    return shape(.{ .open = open, .window = window }, .{
+        .weights = weights,
+        .pool = pool,
+        .held = cuda.usage(false).device,
+        .host = budget.hostMemory(a, io),
+    });
 }
 
 /// The families `cuda.open` serves outside the registration table: their own opens price them, so a switch cannot.
@@ -134,7 +201,7 @@ fn planWith(comptime F: type, a: Allocator, io: std.Io, asked: api.Open, problem
 /// The bytes this process's CUDA ledger says are live now, per domain: the release evidence a close is checked against.
 pub fn owned() api.Owned {
     const u = cuda.usage(false);
-    return .{ .device = u.device, .host = u.host };
+    return .{ .device = u.device, .host = u.host, .pools_device = u.pools_device, .pools_host = u.pools_host };
 }
 
 test "plan: a family outside the registration table is refused by name before any driver" {

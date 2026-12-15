@@ -42,23 +42,39 @@ fn addr(b: ?mtl.Buffer, off: usize) u64 {
 
 /// Every buffer of the launch's slots declared on `e` in one call: run once an encoder before its first `table`.
 pub fn declare(x: *const Ctx, e: mtl.ComputeEncoder) void {
-    if (!many(x)) return;
+    declareRange(x, e, 0, x.c.layers);
+}
+
+/// Scoped residency declaration for layers `[lo, hi)` (plus their shared KV source layers).
+pub fn declareRange(x: *const Ctx, e: mtl.ComputeEncoder, lo: usize, hi: usize) void {
+    if (!many(x) or x.resident) return;
     var ids: [512]mtl.objc.Id = undefined;
     var n: usize = 0;
     const use = mtl.ResourceUsage.read | mtl.ResourceUsage.write;
-    for (x.segs) |sg| for (sg.slot.regions) |*region| {
-        if (n + 5 > ids.len) {
-            e.useResources(ids[0..n], use);
-            n = 0;
-        }
-        ids[n] = region.window.id;
-        n += 1;
-        inline for (.{ "pool", "keys", "carry", "inputs" }) |f| if (@field(region, f)) |b| {
-            ids[n] = b.id;
+    for (x.segs) |sg| {
+        const end = @min(hi, sg.slot.regions.len);
+        var src_seen: u64 = 0;
+        for (lo..end) |l| {
+            const region = &sg.slot.regions[l];
+            if (n + 6 > ids.len) {
+                e.useResources(ids[0..n], use);
+                n = 0;
+            }
+            ids[n] = region.window.id;
             n += 1;
-        };
-    };
-    e.useResources(ids[0..n], use);
+            const sl: usize = if (x.c.kvSource(@intCast(l))) |s| s else l;
+            const bit = @as(u64, 1) << @intCast(sl);
+            if ((src_seen & bit) == 0) {
+                src_seen |= bit;
+                const sr = &sg.slot.regions[sl];
+                inline for (.{ "pool", "keys", "carry", "inputs" }) |f| if (@field(sr, f)) |b| {
+                    ids[n] = b.id;
+                    n += 1;
+                };
+            }
+        }
+    }
+    if (n > 0) e.useResources(ids[0..n], use);
 }
 
 /// Layer `l`'s table of the launch's slots written (each slot once); `declare` made its buffers resident.
@@ -73,13 +89,13 @@ pub fn table(x: *const Ctx, l: u32) !Ref {
         const region = &sg.slot.regions[l];
         const src = sg.slot.source(c, l);
         out[j] = .{
-            .window = region.window.gpuAddress(),
-            .pool = addr(region.pool, region.pool_off),
-            .keys = addr(region.keys, region.keys_off),
-            .carry = addr(region.carry, 0),
-            .inputs = addr(region.inputs, 0),
-            .comp = if (src) |r| r.pool.?.gpuAddress() + r.pool_off else region.window.gpuAddress(),
-            .ikeys = if (src) |r| addr(r.keys, r.keys_off) else 0,
+            .window = region.window_addr,
+            .pool = if (region.pool_base != 0) region.pool_base + region.pool_off else 0,
+            .keys = if (region.keys_base != 0) region.keys_base + region.keys_off else 0,
+            .carry = region.carry_addr,
+            .inputs = region.inputs_addr,
+            .comp = if (src) |r| r.pool_base + r.pool_off else region.window_addr,
+            .ikeys = if (src) |r| (if (r.keys_base != 0) r.keys_base + r.keys_off else 0) else 0,
             .base = sg.r0,
             .rows = sg.n,
             .nkeys = if (ratio > 0) keyCount(sg.p0, sg.n, ratio) else 0,

@@ -4,6 +4,9 @@ inline float tf_rp_p2(int e) { return as_type<float>(uint(127 - e) << 23); }
 // An input in its code's place, exact: at 4 bits divided by 16^(i % 4), at 2 bits by 4^i.
 template <int BITS>
 inline float tf_rp_x(float v, int i) {
+#if defined(TF_GLM_UNPACK)
+  if (BITS == 4) return v;
+#endif
   if (BITS == 4) return i % 4 == 0 ? v : i % 4 == 1 ? v / 16.0f : i % 4 == 2 ? v / 256.0f : v / 4096.0f;
   if (BITS == 2) return v * tf_rp_p2(2 * i);
   return v;
@@ -58,11 +61,31 @@ inline void tf_rp_qdot16(const device uint8_t* w, const thread X (*xt)[16], floa
     const uint v = *(const device uint*)w;
     for (int i = 0; i < 16; i++) q[i] = float(v & (3u << (2 * i)));
   } else if (BITS == 4) {
+#if defined(TF_GLM_UNPACK)
+    const uint2 packed = *(const device uint2*)w;
+    for (int j = 0; j < 2; ++j) {
+      const uchar4 bytes = as_type<uchar4>(packed[j]);
+      const uchar4 lo = bytes & uchar(15);
+      const uchar4 hi = bytes >> 4;
+#if TF_GLM_UNPACK == 1
+      const float4 even = float4(lo);
+      const float4 odd = float4(hi);
+#else
+      const float4 even = float4(as_type<half4>(ushort4(lo) | ushort(0x6400)) - half(1024));
+      const float4 odd = float4(as_type<half4>(ushort4(hi) | ushort(0x6400)) - half(1024));
+#endif
+      for (int k = 0; k < 4; ++k) {
+        q[8 * j + 2 * k] = even[k];
+        q[8 * j + 2 * k + 1] = odd[k];
+      }
+    }
+#else
     const device uint16_t* ws = (const device uint16_t*)w;
     for (int i = 0; i < 4; i++) {
       const int v = ws[i];
       q[4 * i] = float(v & 0x000f); q[4 * i + 1] = float(v & 0x00f0); q[4 * i + 2] = float(v & 0x0f00); q[4 * i + 3] = float(v & 0xf000);
     }
+#endif
   } else if (BITS == 6) {
     for (int i = 0; i < 4; i++) {
       const device uint8_t* p = w + 3 * i;

@@ -272,6 +272,51 @@ pub const Tokenizer = struct {
         return self.id_to_bytes[id];
     }
 
+    /// True if a decoded token piece is an EOS / turn-end control marker that must never
+    /// leak into HTTP completion `content` (e.g. Ergo `<ctrl100>`, Gemma `<end_of_turn>`).
+    pub fn isEosPiece(piece: []const u8) bool {
+        return std.mem.eql(u8, piece, "<ctrl100>") or
+            std.mem.eql(u8, piece, "<end_of_turn>") or
+            std.mem.eql(u8, piece, "<eos>") or
+            std.mem.eql(u8, piece, "<|eot_id|>") or
+            std.mem.eql(u8, piece, "<|im_end|>") or
+            std.mem.eql(u8, piece, "<turn|>") or
+            std.mem.eql(u8, piece, "</s>") or
+            std.mem.eql(u8, piece, "<|endoftext|>");
+    }
+
+    /// Decode a generated token slice into HTTP response text, stopping before any
+    /// EOS token ID or EOS/EOT control piece so EOS markers never leak into `content`.
+    /// When Ergo emits its reasoning-end delimiter `<ctrl2>` followed by final text,
+    /// emit only the post-`<ctrl2>` final content (per Ergo's response_template).
+    pub fn decodeResponseText(self: *const Tokenizer, a: std.mem.Allocator, ids: []const u32, eos_ids: []const u32) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        for (ids) |tid| {
+            var is_eos = false;
+            for (eos_ids) |eid| {
+                if (eid == tid) {
+                    is_eos = true;
+                    break;
+                }
+            }
+            if (is_eos) break;
+            const piece = self.decodeToken(tid);
+            if (isEosPiece(piece)) break;
+            try out.appendSlice(a, piece);
+        }
+        const raw = try out.toOwnedSlice(a);
+        if (std.mem.lastIndexOf(u8, raw, "<ctrl2>")) |idx| {
+            const after = raw[idx + "<ctrl2>".len ..];
+            if (after.len > 0) {
+                const trimmed = try a.dupe(u8, after);
+                a.free(raw);
+                return trimmed;
+            }
+        }
+        return raw;
+    }
+
     /// Return the turn-boundary token string for prefix-cache checkpointing.
     pub fn turnEndToken(self: *const Tokenizer) []const u8 {
         return switch (self.chat_style) {

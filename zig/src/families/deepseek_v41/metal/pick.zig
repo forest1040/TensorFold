@@ -11,7 +11,16 @@ pub fn choose(t: *const Target, row: []const f32, draw: u64, smp: ?lanes.Samplin
     if (s.temperature <= 0) return argmax(row);
     const vals = t.pick_vals[0..row.len];
     for (vals, row) |*v, x| v.* = x;
-    return @intCast(try lanes.sampling.choose(t.a, vals, t.pick_ids[0..row.len], draw, s));
+    var stack_buf: [128 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const id = lanes.sampling.choose(fba.allocator(), vals, t.pick_ids[0..row.len], draw, s) catch |err| blk: {
+        if (err != error.OutOfMemory) return err;
+        for (vals, row) |*v, x| v.* = x;
+        var arena = std.heap.ArenaAllocator.init(t.a);
+        defer arena.deinit();
+        break :blk try lanes.sampling.choose(arena.allocator(), vals, t.pick_ids[0..row.len], draw, s);
+    };
+    return @intCast(id);
 }
 
 /// The first maximum, ties to the lower id, in 16-wide steps; a row holding a NaN takes the scalar scan.

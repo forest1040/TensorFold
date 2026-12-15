@@ -129,10 +129,14 @@ pub const Server = struct {
     switch_state: ?*@import("model_switch.zig").Switch = null,
     /// --allow-switch: `switch_state` is this process's own allocation, freed with the server (#4816).
     switch_owned: bool = false,
+    /// Native Zig SiOQ-Switch multi-model scheduler (zero proxy hop, SiOQ-only containers).
+    switch_sched: ?*@import("sioq_switch_sched.zig").Scheduler = null,
     preparing: std.atomic.Value(i64) = .init(0),
     prompt_memo: @import("prompt_memo.zig").Memo = .{ .gpa = undefined, .enabled = false }, // init turns it on
     speech_inflight: std.atomic.Value(u32) = .init(0),
     arena: std.heap.ArenaAllocator,
+    /// Per-generation tokenizer/template metadata arena (reset cleanly on every cross-family switch; fixes B7).
+    text_arena: ?std.heap.ArenaAllocator = null,
     /// Structured output's compiler, opened by the first structured request (Python's grammar.compiler).
     grammars: ?*api.grammar.Compiler = null,
     grammar_problem: ?[]const u8 = null,
@@ -185,7 +189,7 @@ pub const Server = struct {
         var slide = try slide_graph.Graph.open(gpa, io, config.slide_graph);
         errdefer slide.deinit();
         const srv = try gpa.create(Server);
-        srv.* = .{ .tool_ids = tool_ids, .gpa = gpa, .io = io, .engine = engine, .info = engine.info(), .text = text, .config = config, .keys = keys, .metrics = .{ .gpa = gpa, .phases = config.phase_metrics }, .load = .init(io), .store = .{ .gpa = gpa }, .arena = .init(gpa), .slide = slide, .teacher = .init(gpa), .prompt_memo = .{ .gpa = gpa } };
+        srv.* = .{ .tool_ids = tool_ids, .gpa = gpa, .io = io, .engine = engine, .info = engine.info(), .text = text, .config = config, .keys = keys, .metrics = .{ .gpa = gpa, .phases = config.phase_metrics }, .load = .init(io), .store = .{ .gpa = gpa }, .arena = .init(gpa), .text_arena = .init(gpa), .slide = slide, .teacher = .init(gpa), .prompt_memo = .{ .gpa = gpa } };
         slide = .{ .gpa = gpa, .io = io, .path = null, .arena = .init(gpa), .model_arena = .init(gpa) }; // moved to srv
         errdefer srv.deinit(); // a later step's failure stops the keepalive before the caller closes the engine
         srv.config.tool_id_key = null; // its key is zeroed: `tool_ids` is the one copy
@@ -262,9 +266,67 @@ pub const Server = struct {
         if (srv.info.folded_memory) srv.inflight.start(gpa, io, srv);
         return srv;
     }
+
+    /// Rebinds tokenizer, EOS, chat-template markers, think_close, chunks, and prompt memo after a cross-family switch (fixes B7).
+    pub fn rebindText(srv: *Server, text: model_text.Text) !void {
+        srv.text = text;
+        srv.prompt_memo.deinit();
+        srv.prompt_memo = .{ .gpa = srv.gpa };
+        srv.prompt_memo.describe(text.ctx, text.templateParts());
+        if (srv.text_arena == null) srv.text_arena = .init(srv.gpa) else _ = srv.text_arena.?.reset(.free_all);
+        const a = srv.text_arena.?.allocator();
+        srv.eos = try a.dupe(u32, text.eosIds());
+        srv.markers = reply_text.think_markers;
+        if (text.tokenId(reply_text.channel_markers.close) != null) srv.markers = reply_text.channel_markers;
+        const minimax = text.tokenId(reply_text.mm_markers.close) != null;
+        if (minimax) srv.markers = reply_text.mm_markers else if (srv.info.reasoning_optional and std.mem.eql(u8, srv.markers.close, reply_text.think_markers.close)) srv.markers.optional = true;
+        srv.close_id = text.tokenId(srv.markers.close);
+        srv.recipients = recipient_reply.detect(text);
+        const source = text.templateSource();
+        srv.effort_levels = try fields.effortLevels(a, source);
+        srv.off_effort = null;
+        if (srv.recipients and srv.effort_levels.len > 0) srv.off_effort = fields.coerceEffort("minimal", srv.effort_levels);
+        if (@import("chat_inkling2.zig").enabled(srv)) srv.off_effort = "none";
+        srv.thinking_switch = minimax or std.mem.indexOf(u8, source, "enable_thinking") != null or
+            std.mem.indexOf(u8, source, "thinking_mode") != null;
+        srv.late_system = try lateSystem(a, text);
+        srv.needs_user_after_tool = needsUserAfterTool(source);
+        srv.think_close = &.{};
+        srv.think_close_end = null;
+        if (@import("chat_inkling2.zig").enabled(srv)) {
+            const end = text.tokenId("<|end_message|>");
+            const message = text.tokenId("<|message_model|>");
+            const content = text.tokenId("<|content_text|>");
+            if (end != null and message != null and content != null) {
+                srv.think_close = try a.dupe(u32, &.{ end.?, message.?, content.? });
+                srv.think_close_end = end;
+            } else srv.info.thinking_budget = false;
+        } else if (text.tokenId(if (minimax) reply_text.mm_markers.close else "</think>")) |end| {
+            const lead = try text.encode(a, "\n", false);
+            const trail = try text.encode(a, "\n\n", false);
+            srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
+            srv.think_close_end = end;
+        }
+        srv.empty_system_prefix = if (srv.info.folded_memory) (text.encode(a, "<|im_start|>system\n<|im_end|>\n", false) catch &.{}) else &.{};
+        srv.info.thinking_applicable = srv.close_id != null;
+        srv.info.thinking_switch = try @import("prompt.zig").thinkingSwitch(srv);
+        srv.chunks = .{};
+        if (srv.info.prefill_step > 0) {
+            srv.chunks = try chunk_plan.markers(srv, a, srv.info.prefill_step);
+            srv.chunks.min_chunk = srv.info.prefill_min_chunk;
+        }
+    }
     pub fn stopKeepalive(srv: *Server) void {
         if (srv.keepalive) |k| k.stop();
         srv.keepalive = null;
+    }
+
+    /// R3 W2 (Unwired Warm UBC Standby): restarts keepalive when a parked Metal slot becomes active again.
+    pub fn startKeepalive(srv: *Server) void {
+        if (srv.keepalive != null) return;
+        if (srv.config.keep_warm_s > 0) if (srv.engine.keepaliveTarget()) |target| {
+            srv.keepalive = api.keepalive.Keepalive.start(srv.gpa, srv.io, target, @as(i64, srv.config.keep_warm_s) * std.time.ns_per_s) catch null;
+        };
     }
     pub fn deinit(srv: *Server) void {
         srv.inflight.shutdown(); // drain any pending in-flight chat learning before engine/slide tear down
@@ -279,6 +341,7 @@ pub const Server = struct {
         if (srv.tool_grammars) |g| if (g != srv.grammars) g.close();
         srv.metrics.deinit();
         srv.voices.deinit();
+        if (srv.text_arena) |*ta| ta.deinit();
         srv.arena.deinit();
         srv.store.deinit();
         srv.slide.deinit();

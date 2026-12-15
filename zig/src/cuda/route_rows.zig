@@ -4,6 +4,7 @@ const kernels = @import("kernels.zig");
 const module = @import("module.zig");
 const launch_ = @import("launch.zig");
 const stream_ = @import("stream.zig");
+const abi = @import("abi.zig");
 
 const Driver = @import("driver.zig").Driver;
 const Module = module.Module;
@@ -67,6 +68,9 @@ pub const RouteRows = struct {
     mod: Module,
     sm: u32 = 0,
     pdl: bool = false,
+    has_mid32: bool = true,
+    slice_limit: u32 = slice_most,
+    fused_limit: u32 = fused_most,
     logits_fn: Function,
     few_fn: Function,
     w1_fn: Function,
@@ -86,11 +90,22 @@ pub const RouteRows = struct {
 
     pub fn load(d: *const Driver) !RouteRows {
         if (!kernels.available) return error.BuiltWithoutKernels;
+        var dev: abi.Device = 0;
+        var optin_raw: c_int = @intCast(slice_most);
+        try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
+        _ = d.api.cuDeviceGetAttribute(&optin_raw, .max_shared_memory_per_block_optin, dev);
+        const optin: u32 = if (optin_raw > 0) @intCast(optin_raw) else slice_most;
+        const slice_lim: u32 = @min(slice_most, optin);
+        const fused_lim: u32 = @min(fused_most, optin -| 16);
+        const has_mid32 = optin >= mid32_shared;
         var mod = try Module.load(d, kernels.route_rows);
         errdefer mod.unload();
         const r: RouteRows = .{
             .mod = mod,
             .sm = try d.currentCapability(),
+            .has_mid32 = has_mid32,
+            .slice_limit = slice_lim,
+            .fused_limit = fused_lim,
             .logits_fn = try mod.function("tf_route_logits"),
             .few_fn = try mod.function("tf_route_logits_few"),
             .w1_fn = try mod.function("tf_route_logits_w1"),
@@ -110,11 +125,11 @@ pub const RouteRows = struct {
         };
         try r.few_fn.allowDynamicShared(few_shared);
         try r.wide_fn.allowDynamicShared(wide_shared);
-        try r.mid32_fn.allowDynamicShared(mid32_shared);
+        if (has_mid32) try r.mid32_fn.allowDynamicShared(mid32_shared);
         try r.mid64_fn.allowDynamicShared(mid64_shared);
-        try r.slice_fn.allowDynamicShared(slice_most);
-        try r.fused_fn.allowDynamicShared(fused_most);
-        try r.fused_v2_fn.allowDynamicShared(fused_most);
+        try r.slice_fn.allowDynamicShared(slice_lim);
+        try r.fused_fn.allowDynamicShared(fused_lim);
+        try r.fused_v2_fn.allowDynamicShared(fused_lim);
         try r.logits_topk_bm128_fn.allowDynamicShared(fused_bm128_shared);
         return r;
     }
@@ -134,7 +149,7 @@ pub const RouteRows = struct {
             a.add(w);
             a.add(out);
             for ([_]usize{ rows, d, e }) |v| a.add(@as(i32, @intCast(v)));
-            if (rows <= 64) {
+            if (rows <= 64 and g.has_mid32) {
                 return launch_.launch(g.mid32_fn, .{ .grid = .{ .x = @intCast((rows + 31) / 32), .y = @intCast((e + 15) / 16), .z = 1 }, .block = .{ .x = 256 }, .shared = mid32_shared }, s, &a);
             }
             return launch_.launch(g.mid64_fn, .{ .grid = .{ .x = @intCast((rows + 63) / 64), .y = @intCast((e + 15) / 16), .z = 1 }, .block = .{ .x = 256 }, .shared = mid64_shared }, s, &a);
@@ -164,7 +179,7 @@ pub const RouteRows = struct {
             }
         }
         // up to 16 rows: 8 experts and 8 input rows a CTA, the whole K slice in flight (the same sums)
-        if (rows <= 16 and sliceShared(rows, d) <= slice_most) {
+        if (rows <= 16 and sliceShared(rows, d) <= g.slice_limit) {
             try launch_.launch(g.slice_fn, .{ .grid = .{ .x = @intCast((rows + 7) / 8), .y = @intCast((e + 7) / 8), .z = 1 }, .block = .{ .x = 128 }, .shared = @intCast(sliceShared(rows, d)) }, s, &a);
             return;
         }
@@ -225,7 +240,7 @@ pub const RouteRows = struct {
     /// Decode router logits + softmax top-k + optional strided EP remap in one launch (`arrive` zero at rest).
     pub fn fusedDecode(g: *const RouteRows, s: Stream, x: u64, x_ld: usize, w: u64, out: u64, rows: usize, d: usize, e: usize, experts: usize, top_k: usize, picks: u64, wts: u64, slots: usize, shared: bool, picks_ep: u64, ep_first: usize, ep_stride: usize, ep_local: usize, arrive: u64) !void {
         const need = experts + @intFromBool(shared);
-        if (!canFuse(rows, d, experts, top_k) or x_ld % 8 != 0 or x % 16 != 0 or w % 16 != 0 or e < need or slots < top_k + @intFromBool(shared) or arrive == 0) return error.RowShape;
+        if (!canFuse(rows, d, experts, top_k) or fusedShared(rows, d) > g.fused_limit or x_ld % 8 != 0 or x % 16 != 0 or w % 16 != 0 or e < need or slots < top_k + @intFromBool(shared) or arrive == 0) return error.RowShape;
         if (picks_ep != 0 and ep_stride == 0) return error.RowShape;
         var a: launch_.Args = .{};
         a.add(x);

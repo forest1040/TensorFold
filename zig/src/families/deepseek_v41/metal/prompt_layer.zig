@@ -8,6 +8,8 @@ const pipelines = @import("pipelines.zig");
 const kv = @import("kv.zig");
 const rope = @import("rope.zig");
 const ps = @import("prompt_scratch.zig");
+const lora_ = @import("lora.zig");
+const sioq_dynamoe = @import("sioq_dynamoe.zig");
 
 const Ref = ctx_.Ref;
 const g = pipelines.glue;
@@ -38,6 +40,11 @@ pub const Px = struct {
     expert_loop: bool = false,
     /// a timing harness's cut: encode stops with `error.Stopped` once this stage is encoded
     stop: Stage = .none,
+    /// optional runtime PEFT LoRA adapter (applied iff lora != null and lora_on)
+    lora: ?*const lora_.Adapter = null,
+    lora_on: bool = false,
+    /// optional SiOQ v0.9.2 POP25 + SIOQHI01 DynaMoE runtime
+    dynamoe: ?*sioq_dynamoe.DynaMoE = null,
 
     /// Position `pos`'s row of a buffer of `bytes` a row.
     pub fn at(x: *const Px, r: Ref, pos: u32, bytes: usize) Ref {
@@ -66,8 +73,12 @@ pub const Px = struct {
 
     /// A layer's dense linear `f` of `rows` rows: its EXL3 group on an EXL3 pack, else its FP8 projection.
     fn lin(x: *const Px, e: mtl.ComputeEncoder, in: Ref, w: *const weights.Layer, comptime f: ctx_.Lin, out: Ref, rows: u32) !void {
-        if (w.x3) |*m| return x.x3Proj(e, ctx_.exl3Of(m, f) orelse return error.MissingProjection, in, out, rows, false);
-        return x.proj(e, in, ctx_.fp8Of(w, f) orelse return error.MissingProjection, out, rows);
+        if (w.x3) |*m| {
+            try x.x3Proj(e, ctx_.exl3Of(m, f) orelse return error.MissingProjection, in, out, rows, false);
+        } else {
+            try x.proj(e, in, ctx_.fp8Of(w, f) orelse return error.MissingProjection, out, rows);
+        }
+        if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, w.layer, lora_.Slot.fromLin(f), in, out, rows, false, 0xFFFFFFFF, false);
     }
 
     /// An EXL3 pack's linear of `rows` rows, 16 a launch (each row's bits those of the decode launch).
@@ -321,22 +332,28 @@ fn moe(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !vo
     try x.mv(e, hn2, w.gate_w, x.at(s.logits, o, 4 * c.experts), R, H, c.experts, true);
     g.route(x.p.route, e, .{ .logits = x.at(s.logits, o, 4 * c.experts), .bias = w.gate_b, .bias_vl = w.gate_bvl orelse w.gate_b, .image = x.at(s.image, o, 1), .picks = x.at(s.picks, o, 4 * K), .weights = x.at(s.wts, o, 4 * K) }, R, K, c.routed_scale);
     try cut(x, .route);
-    ex.use(e, w.backing());
-    if (w.x3) |*m| return moeExl3(x, e, m, o);
+    const run_hot_moe = !w.has_pop25_moe or (if (x.dynamoe) |dm| (dm.has_hi and dm.mode != .off) else true);
+    if (run_hot_moe) ex.use(e, w.backing());
+    if (w.x3) |*m| return moeExl3(x, e, w.layer, m, o);
     const table: ex.Ref = .{ .buf = w.table };
-    if (x.expert_loop) try expertsLoop(x, e, o, table) else try expertsMma(x, e, o, table);
+    if (w.has_pop25_moe and x.dynamoe != null) {
+        try expertsPop25Mma(x, e, w, o, table, x.dynamoe.?);
+    } else if (x.expert_loop) try expertsLoop(x, e, o, table) else try expertsMma(x, e, o, table);
     try cut(x, .experts);
     try cl.actqRows(x.p, e, hn2, x.at(s.hq2, o, 2 * H), R, H);
     try x.proj(e, x.at(s.hq2, o, 2 * H), w.shared[0], x.at(s.sg, o, 2 * W), R);
+    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, w.layer, .shared_w1, x.at(s.hq2, o, 2 * H), x.at(s.sg, o, 2 * W), R, false, 0xFFFFFFFF, false);
     try x.proj(e, x.at(s.hq2, o, 2 * H), w.shared[2], x.at(s.su, o, 2 * W), R);
+    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, w.layer, .shared_w3, x.at(s.hq2, o, 2 * H), x.at(s.su, o, 2 * W), R, false, 0xFFFFFFFF, false);
     cl.swiglu(x.p, e, x.at(s.sg, o, 2 * W), x.at(s.su, o, 2 * W), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R * W, c.swiglu_limit);
     try x.proj(e, x.at(s.sactq, o, 2 * W), w.shared[1], x.at(s.sout, o, 2 * H), R);
+    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, w.layer, .shared_w2, x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false, 0xFFFFFFFF, false);
     cl.join(x.p, e, x.at(s.yr, o, 4 * H), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), R * H);
     try cut(x, .shared);
 }
 
 /// The routed and shared experts of rows [o, b) on an EXL3 pack, 16 rows a launch: each reads act_quant(hn2).
-fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, m: *const weights.X3, o: u32) !void {
+fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, layer: u32, m: *const weights.X3, o: u32) !void {
     const c = x.c;
     const s = x.s;
     const R = x.b - o;
@@ -363,6 +380,7 @@ fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, m: *const weights.X3, o: u32) !v
         if (pipelines.exl3.canFastExperts(m.experts, H, W, K, @min(chunk_cap, R))) {
             try pipelines.exl3.gateUp(p, e, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
             try x.x3Proj(e, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
+            if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, layer, .shared_w2, x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false, 0xFFFFFFFF, false);
             var t = o;
             while (t < x.b) : (t += chunk_cap) {
                 const rows = @min(chunk_cap, x.b - t);
@@ -376,6 +394,7 @@ fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, m: *const weights.X3, o: u32) !v
     try cut(x, .experts);
     try pipelines.exl3.gateUp(p, e, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
     try x.x3Proj(e, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
+    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, layer, .shared_w2, x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false, 0xFFFFFFFF, false);
     cl.join(x.p, e, x.at(s.yr, o, 4 * H), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), R * H);
     try cut(x, .shared);
 }
@@ -467,6 +486,39 @@ fn expertsMma(x: *const Px, e: mtl.ComputeEncoder, o: u32, table: ex.Ref) !void 
     xm.up(xp, e, cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
     try cut(x, .xe_up);
     xm.down(xp, e, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
+    try cut(x, .xe_down);
+    ex.combine(&x.p.experts, e, cv(ex.Ref, s.eout), route, cv(ex.Ref, s.ones), cv(ex.Ref, x.at(s.yr, o, 4 * H)), true, dcall);
+}
+
+/// Dual-tier prefill MoE: hot experts via native MXFP4 MMA (`table[e].w1p != 0`), cold experts via batched POP25/MMA (`table[e].w1p == 0`).
+fn expertsPop25Mma(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32, table: ex.Ref, dm: *sioq_dynamoe.DynaMoE) !void {
+    const c = x.c;
+    const s = x.s;
+    const H = c.hidden;
+    const K = c.topk;
+    const R = x.b - o;
+    const run_hot = dm.has_hi and dm.mode != .off;
+    const call: xm.Call = .{ .rows = R, .k = H, .n = c.expert_width, .experts = c.experts };
+    if (run_hot) try xm.check(call);
+    try dm.ensureScratch(R);
+    const route: ex.Route = .{ .ids = cv(ex.Ref, x.at(s.picks, o, 4 * K)), .weights = cv(ex.Ref, x.at(s.wts, o, 4 * K)), .slots = cv(ex.Ref, s.plan[0]), .nslots = cv(ex.Ref, s.plan[1]), .pairs = cv(ex.Ref, s.plan[2]), .where = cv(ex.Ref, s.plan[3]) };
+    const dcall: ex.Call = .{ .rows = R, .k = H, .n = c.expert_width, .experts = c.experts };
+    const hn2 = cv(ex.Ref, x.at(s.hn2, o, 2 * H));
+    ex.plan(&x.p.experts, e, route, dcall);
+    dm.encodeTally(e, w.layer, route.slots, route.nslots);
+    dm.useColdResources(e, w.layer);
+    const xp = &x.p.xmma;
+    if (run_hot) {
+        xm.tiles(xp, e, route, cv(xm.Ref, s.xtiles));
+        xm.quant(xp, e, cv(xm.Ref, x.at(s.hn2, o, 2 * H)), cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), call);
+    }
+    if (dm.needsFwhtX(w.layer)) dm.encodeFwhtX(e, w.layer, hn2, R);
+    try cut(x, .xe_plan);
+    if (run_hot) xm.up(xp, e, cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
+    dm.encodeUp(e, w.layer, w.table, route, hn2, R, true);
+    try cut(x, .xe_up);
+    if (run_hot) xm.down(xp, e, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
+    dm.encodeDown(e, w.layer, w.table, route, cv(ex.Ref, s.eout), R, true);
     try cut(x, .xe_down);
     ex.combine(&x.p.experts, e, cv(ex.Ref, s.eout), route, cv(ex.Ref, s.ones), cv(ex.Ref, x.at(s.yr, o, 4 * H)), true, dcall);
 }

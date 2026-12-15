@@ -7,12 +7,16 @@ pub const DType = enum {
     bf16,
     f32,
     u8,
+    i8,
+    f16,
 
     pub fn size(d: DType) usize {
         return switch (d) {
             .bf16 => 2,
             .f32 => 4,
             .u8 => 1,
+            .i8 => 1,
+            .f16 => 2,
         };
     }
 
@@ -20,6 +24,8 @@ pub const DType = enum {
         if (std.mem.eql(u8, text, "BF16")) return .bf16;
         if (std.mem.eql(u8, text, "F32")) return .f32;
         if (std.mem.eql(u8, text, "U8")) return .u8;
+        if (std.mem.eql(u8, text, "I8")) return .i8;
+        if (std.mem.eql(u8, text, "F16")) return .f16;
         return error.UnsupportedDType;
     }
 };
@@ -29,6 +35,8 @@ pub const Tensor = struct {
     dtype: DType,
     shape: [3]u32 = .{ 1, 1, 1 },
     rank: u8 = 1,
+    scale_ref: ?Ref = null,
+    pre_interleaved: bool = false,
 
     pub fn count(t: Tensor) usize {
         var n: usize = 1;

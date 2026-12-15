@@ -28,7 +28,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// TF_FLASHNEXT_WINDOW_GRAPH_PARITY=1: retain both whole-accept state/spare pointer directions.
         pub fn retainSettleGraphs() bool {
-            return @import("sys").environment.read(bool, "TF_FLASHNEXT_WINDOW_GRAPH_PARITY", false) catch false;
+            const default_on = cuda.kernels.built_sm == 70;
+            return @import("sys").environment.read(bool, "TF_FLASHNEXT_WINDOW_GRAPH_PARITY", default_on) catch default_on;
         }
 
         /// attnRows' host values for rows ending at `ends` in a `cap`-token cache.
@@ -64,9 +65,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
             }
 
-            /// The length's host values: the score grid on or off launches kernels.
+            /// The length's host values: gridDim changes (chunks/score_grid) must bucket into `fixed` so exec.update doesn't thrash!
             fn geometry(h: *Hash, g: Geometry) void {
-                h.values(&[_]u64{ g.chunks, g.score_grid });
+                if (cuda.kernels.built_sm == 70) {
+                    h.fixed(g.chunks);
+                    h.fixed(g.score_grid);
+                } else {
+                    h.values(&[_]u64{ g.chunks, g.score_grid });
+                }
             }
 
             fn keep(h: *Hash, k: ?*const parts.Keep) void {

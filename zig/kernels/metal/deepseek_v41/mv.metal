@@ -76,13 +76,17 @@ template <typename W, typename T, uint RT, uint NB, uint U>
   template [[host_name("tf_dsv41_mv_" WN "_" TN "_r" #RT "c" #NB)]] [[kernel]] decltype(tf_dsv41_mv<W, T, RT, NB, U>) \
       tf_dsv41_mv<W, T, RT, NB, U>;
 // The launch geometries (rows by columns a simdgroup); each output's lane chains and butterfly are the same in all.
+// ds4 #1394 Metal 3.2 SIMD multi-column (NB=4) tiers share X across 4 columns per simdgroup (0-ULP bit-exact).
 #define TF_MV_TIERS(W, WN, T, TN) \
   TF_MV(W, WN, T, TN, 1, 1, 32)   \
   TF_MV(W, WN, T, TN, 2, 1, 16)   \
   TF_MV(W, WN, T, TN, 4, 1, 16)   \
   TF_MV(W, WN, T, TN, 4, 2, 16)   \
   TF_MV(W, WN, T, TN, 8, 2, 16)   \
-  TF_MV(W, WN, T, TN, 16, 2, 16)
+  TF_MV(W, WN, T, TN, 16, 2, 16)  \
+  TF_MV(W, WN, T, TN, 1, 4, 16)   \
+  TF_MV(W, WN, T, TN, 2, 4, 16)   \
+  TF_MV(W, WN, T, TN, 4, 4, 8)
 TF_MV_TIERS(bfloat, "bf16w", float, "f32o")
 TF_MV_TIERS(bfloat, "bf16w", bfloat, "bf16o")
 TF_MV_TIERS(float, "f32w", float, "f32o")

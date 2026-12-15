@@ -8,6 +8,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const wire = @import("cuda_rank_wire.zig");
         const wt = @import("cuda_prompt_wt.zig").NS(S);
         const mtp = @import("cuda_mtp.zig").NS(S);
+        const dflash_verify = @import("cuda_dflash2_verify.zig").NS(S);
         const Session = @import("cuda_rank_engine.zig").NS(S).Session;
 
         /// Windows a shared pass takes at most (a round's streams).
@@ -101,6 +102,22 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             errdefer s.poison();
             const ops: mtp.Ops(Tri) = .{ .e = s.engine, .tri = tri, .h = undefined };
             try ops.verifyMany(seqs, ds, idss, out);
+            try s.ack(h);
+        }
+
+        /// Rank 0: shared verify pass with local DFlash2 taps while rank 1 runs standard verifyMany.
+        pub fn sendWithTaps(s: *Session, comptime Tri: type, tri: Tri, seqs: []const *prompt.Seq, ds: []const *mtp.Draft, taps_ptrs: []const u64, tap_spec: prompt.batch.Taps, idss: []const []const u32, out: u64) !void {
+            if (!s.drafting or seqs.len == 0 or seqs.len > max_windows or seqs.len != ds.len or seqs.len != idss.len or seqs.len != taps_ptrs.len) return error.UnsupportedRankOperation;
+            var ids: [max_windows]u64 = undefined;
+            for (seqs, idss, 0..) |q, w, i| {
+                if (q.rank_id == 0 or q.fed + w.len > q.cap) return error.UnsupportedRankOperation;
+                ids[i] = q.rank_id;
+            }
+            var raw: [max_bytes]u8 = undefined;
+            const bytes = try encode(ids[0..seqs.len], idss, limitOf(s), &raw);
+            const h = try s.command(.{ .kind = .verify_many, .arg = seqs.len, .bytes = @intCast(bytes.len) }, bytes);
+            errdefer s.poison();
+            try dflash_verify.verifyMany(Tri, tri, s.engine, s.engine.stream.*, seqs, ds, taps_ptrs, tap_spec, idss, out);
             try s.ack(h);
         }
 

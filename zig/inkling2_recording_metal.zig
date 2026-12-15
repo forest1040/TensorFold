@@ -182,6 +182,9 @@ pub const Device = struct {
         try d.record.allocations.append(d.record.gpa, p);
         return .{ .id = p };
     }
+    pub fn bufferNoCopy(d: Device, _: *anyopaque, bytes: usize, opts: usize) !Buffer {
+        return d.buffer(bytes, opts);
+    }
     pub fn queue(d: Device) !Queue {
         return d.record.queue();
     }

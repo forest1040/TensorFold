@@ -18,9 +18,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             return @import("sys").environment.read(bool, "TF_FLASHNEXT_LOOP_LATE", true) catch true;
         }
 
-        /// Whether pending DeltaNet rows serve: one GPU, and at >=2 loop passes only with TF_FLASHNEXT_LOOP_LATE.
+        /// Whether pending DeltaNet rows serve: one or two GPUs, and at >=2 loop passes only with TF_FLASHNEXT_LOOP_LATE.
         pub fn lateFits(tp: usize, loop_adapter: bool, passes: usize, loop_late: bool) bool {
-            return tp == 1 and (!loop_adapter or passes <= 1 or loop_late);
+            return (tp == 1 or tp == 2) and (!loop_adapter or passes <= 1 or loop_late);
         }
 
         /// Values hashed in one stream (a key's extra moving part).

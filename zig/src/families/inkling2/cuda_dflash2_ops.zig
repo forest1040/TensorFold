@@ -7,14 +7,10 @@ pub const EmbedArgs = extern struct { rows: u32, width: u32, use_norm: u32, eps:
 pub const NormArgs = extern struct { rows: u32, width: u32, eps: f32, add: u32 };
 pub const ConvArgs = extern struct { rows: u32, width: u32, block: u32, groups: u32, side: u32 };
 pub const CtxArgs = extern struct { rows: u32, pos0: u32, ring: u32, eps: f32, theta: f32 };
-pub const BlockQkvArgs = extern struct { rows: u32, block: u32, pos0: u32, eps: f32, theta: f32 };
+pub const DraftMeta = extern struct { anchor: u32, from: u32, lo: u32, retained: u32, keys: u32 };
+pub const BlockQkvArgs = extern struct { rows: u32, block: u32, eps: f32, theta: f32 };
 pub const AttendArgs = extern struct {
     rows: u32,
-    anchor: u32,
-    from: u32,
-    lo: u32,
-    retained: u32,
-    keys: u32,
     window: u32,
     ring: u32,
     chunks: u32,
@@ -128,31 +124,31 @@ pub fn ctxKv(k: *const Kernels, s: cuda.Stream, kr: u64, vr: u64, kw: u64, ring_
     try go(k.ctx_kv_fn, s, .{ .x = cfg.kv_heads, .y = @intCast(rows) }, 32, &a);
 }
 
-pub fn blockQkv(k: *const Kernels, s: cuda.Stream, qr: u64, kr: u64, vr: u64, qw: u64, kw: u64, q: u64, kb: u64, vb: u64, anchor: u64, c: *const cfg.Config) !void {
-    if (c.block < 2 or c.block > cfg.max_block_size or anchor > std.math.maxInt(u32) - c.block) return error.DFlash2Shape;
+pub fn blockQkv(k: *const Kernels, s: cuda.Stream, qr: u64, kr: u64, vr: u64, qw: u64, kw: u64, meta: u64, q: u64, kb: u64, vb: u64, c: *const cfg.Config) !void {
+    if (c.block < 2 or c.block > cfg.max_block_size) return error.DFlash2Shape;
     var a: cuda.Args = .{};
     a.add(qr);
     a.add(kr);
     a.add(vr);
     a.add(qw);
     a.add(kw);
-    a.add(BlockQkvArgs{ .rows = c.block, .block = c.block, .pos0 = @intCast(anchor), .eps = c.eps, .theta = c.theta });
+    a.add(meta);
+    a.add(BlockQkvArgs{ .rows = c.block, .block = c.block, .eps = c.eps, .theta = c.theta });
     a.add(q);
     a.add(kb);
     a.add(vb);
     try go(k.block_qkv_fn, s, .{ .x = cfg.q_heads + cfg.kv_heads, .y = c.block }, 32, &a);
 }
 
-pub fn attend(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, ring_k: u64, ring_v: u64, part: u64, out: u64, a: AttendArgs, block: u32) !void {
-    if (block < 2 or block > cfg.max_block_size or a.rows != block or a.window != cfg.window_size or a.ring != cfg.ring_size or
-        a.keys != a.retained + block or a.chunks != try chunks(a.keys) or a.chunks == 0 or a.retained > a.anchor or a.lo > a.anchor or a.from > a.anchor + 1)
-        return error.DFlash2Shape;
+pub fn attend(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, ring_k: u64, ring_v: u64, meta: u64, part: u64, out: u64, a: AttendArgs, block: u32) !void {
+    if (block < 2 or block > cfg.max_block_size or a.rows != block or a.window != cfg.window_size or a.ring != cfg.ring_size or a.chunks == 0 or a.chunks > 17) return error.DFlash2Shape;
     var args: cuda.Args = .{};
     args.add(q);
     args.add(kb);
     args.add(vb);
     args.add(ring_k);
     args.add(ring_v);
+    args.add(meta);
     args.add(a);
     args.add(part);
     try go(k.attend_fn, s, .{ .x = cfg.kv_heads, .y = block, .z = a.chunks }, 32, &args);
@@ -201,13 +197,14 @@ test "DFlash2 CUDA launch argument layouts match the by-value kernel ABI" {
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(NormArgs));
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(ConvArgs));
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(CtxArgs));
-    try std.testing.expectEqual(@as(usize, 20), @sizeOf(BlockQkvArgs));
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(AttendArgs));
+    try std.testing.expectEqual(@as(usize, 20), @sizeOf(DraftMeta));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(BlockQkvArgs));
+    try std.testing.expectEqual(@as(usize, 20), @sizeOf(AttendArgs));
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(ActArgs));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(TopkArgs));
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(WalkArgs));
     try std.testing.expectEqual(@as(usize, 12), @offsetOf(NormArgs, "add"));
-    try std.testing.expectEqual(@as(usize, 36), @offsetOf(AttendArgs, "scale"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(AttendArgs, "scale"));
     try std.testing.expectEqual(@as(u32, 17), try chunks(cfg.window_size + cfg.block_size));
     try std.testing.expectEqual(@as(u32, 17), try chunks(cfg.window_size + cfg.max_block_size));
     try std.testing.expectError(error.DFlash2Shape, chunks(0));

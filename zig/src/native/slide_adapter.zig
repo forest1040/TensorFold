@@ -17,10 +17,16 @@ pub fn refusal(comptime Checks: type, a: Allocator, io: std.Io, dir: []const u8,
 
 /// The first shard the index places in a folder (shard_edit writes only the shards beside it), or null.
 fn folderShard(a: Allocator, io: std.Io, dir: []const u8) !?[]const u8 {
-    const path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26)) catch |e| switch (e) {
-        error.FileNotFound => return null,
-        else => return e,
+    const text = blk: {
+        for ([_][]const u8{ "model.sioq.index.json", "model.safetensors.index.json" }) |name| {
+            const path = try std.fs.path.join(a, &.{ dir, name });
+            const buf = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26)) catch |e| switch (e) {
+                error.FileNotFound => continue,
+                else => return e,
+            };
+            break :blk buf;
+        }
+        return null;
     };
     const index = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
     const map = if (index == .object) index.object.get("weight_map") orelse return null else return null;

@@ -62,7 +62,7 @@ pub fn executeForward(
         }
     }
     if (self.c.arch == .ergo) {
-        return self.executeErgo(rows, want_logits, all_row_logits, t_start);
+        return self.executeErgo(rows, want_logits, all_row_logits, need_full_logits, t_start);
     }
     if (self.c.arch == .nemotron_h) {
         return self.executeNemotronH(rows, want_logits, commit_immediately, all_row_logits, need_full_logits, is_tree, t_start);

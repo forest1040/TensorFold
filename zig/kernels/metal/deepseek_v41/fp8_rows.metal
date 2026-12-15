@@ -5,6 +5,9 @@ using namespace metal;
 #ifndef TF_CTL
 #define TF_CTL 0
 #endif
+#ifndef TF_DSV41_M3_OPT
+#define TF_DSV41_M3_OPT 0
+#endif
 
 // Literal K x N shapes of names.blockGroups at hidden 5120, world 1.
 #define TF_DSV41_WQ_A_K 5120
@@ -197,7 +200,12 @@ template <uint RT, uint NB, uint CL, typename T>
     uint lane [[thread_index_in_simdgroup]], uint tile [[simdgroup_index_in_threadgroup]],
     uint nsg [[simdgroups_per_threadgroup]]) {
   constexpr uint BW = CL * NB;
+#if TF_DSV41_M3_OPT
+  constexpr uint MAX_T = (CL == 1u) ? 16u : 32u;
+  threadgroup float roots[MAX_T * BW * RT];
+#else
   threadgroup float roots[32 * BW * RT];
+#endif
   const device uint4* X = (const device uint4*)(X0 + long(tg.y) * a.xs);
   const device uint4* W = (const device uint4*)(W0 + long(tg.y) * a.ws);
   const device uchar* S = S0 + long(tg.y) * a.ss;
@@ -257,6 +265,11 @@ inline void tf_dsv41_w4(uint word, float x256, thread float (&w)[4]) {
   w[0] = float(a.x) * x256, w[1] = float(b.x) * x256, w[2] = float(a.y) * x256, w[3] = float(b.y) * x256;
 }
 
+inline void tf_dsv41_w4_unscaled(uint word, thread float (&w)[4]) {
+  const half2 a = tf_dsv41_h2(word), b = tf_dsv41_h2(word >> 8);
+  w[0] = float(a.x), w[1] = float(b.x), w[2] = float(a.y), w[3] = float(b.y);
+}
+
 // tf_dsv41_fp8_whole decoding each word at its use, X 8 bytes a time: same chains and tree; rows past R repeat R - 1.
 template <uint RT, uint NB, uint CL, typename T>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void tf_dsv41_fp8_lean(
@@ -266,7 +279,12 @@ template <uint RT, uint NB, uint CL, typename T>
     uint lane [[thread_index_in_simdgroup]], uint tile [[simdgroup_index_in_threadgroup]],
     uint nsg [[simdgroups_per_threadgroup]]) {
   constexpr uint BW = CL * NB;
+#if TF_DSV41_M3_OPT
+  constexpr uint MAX_T = (CL == 1u) ? 16u : 32u;
+  threadgroup float roots[MAX_T * BW * RT];
+#else
   threadgroup float roots[32 * BW * RT];
+#endif
   const device uint4* X = (const device uint4*)(X0 + long(tg.y) * a.xs);
   const device uint4* W = (const device uint4*)(W0 + long(tg.y) * a.ws);
   const device uchar* S = S0 + long(tg.y) * a.ss;

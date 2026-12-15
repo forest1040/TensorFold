@@ -6,6 +6,7 @@ const sources = @import("kernel_sources");
 const st = @import("core").safetensors;
 const exl3 = @import("core").exl3_format;
 const exl3_proj = @import("core").exl3_projection;
+const shards = @import("core").checkpoint_host;
 const ck = @import("../../../core/checkpoint_metal.zig");
 const mv = @import("../../../core/bf16_matvec.zig");
 const cfg = @import("../config.zig");
@@ -14,9 +15,11 @@ const exl3_pack = @import("../exl3_pack.zig");
 const layer_plan = @import("../plan.zig");
 const attention = @import("attention.zig");
 const glue = @import("glue.zig");
+const experts = @import("experts.zig");
 const dense_file = @import("dense.zig");
 const small_ops = @import("small_ops.zig");
 const small_state = @import("small_state.zig");
+const sioq_trunk_file = @import("small_sioq_trunk.zig");
 
 pub const Tensor = ck.Tensor;
 pub const DynamicConv = struct { static_w: Tensor, projection: Tensor };
@@ -47,6 +50,18 @@ pub const ExpertTables = struct {
     count: usize,
 };
 
+pub const ExpertMatrix = struct {
+    weight: Tensor,
+    scale: Tensor,
+    amax: ?Tensor = null,
+    denominator: ?Tensor = null,
+};
+
+pub const ModelOptExperts = struct {
+    gu: ExpertMatrix,
+    down: ExpertMatrix,
+};
+
 pub const LayerWeights = struct {
     attn: AttentionWeights,
     attn_conv: Tensor,
@@ -55,6 +70,7 @@ pub const LayerWeights = struct {
     router_weight: Tensor,
     router_bias: Tensor,
     experts: ExpertTables,
+    modelopt: ?ModelOptExperts = null,
 };
 
 pub const Weights = struct {
@@ -81,16 +97,24 @@ pub const Pipelines = struct {
     glue: glue.Pipelines,
     small: small_ops.Pipelines,
     exl3: exl3_proj.Pipelines,
+    experts: ?experts.Pipelines = null,
     dense: [6]mtl.Pipeline,
     matvec_outputs: mv.Count,
     dense_multi: [3]mtl.Pipeline,
     norm: mtl.Pipeline,
     dense_mma: ?dense_file.Mma,
+    dense_tiled: ?dense_file.Tiled = null,
     runtime: [runtime_names.len]mtl.Pipeline,
 
     pub fn load(gpa: std.mem.Allocator, device: mtl.Device) !Pipelines {
+        return loadFor(gpa, device, false);
+    }
+
+    pub fn loadFor(gpa: std.mem.Allocator, device: mtl.Device, load_modelopt_experts: bool) !Pipelines {
         var p: Pipelines = undefined;
         p.matvec_outputs = try mv.readCount();
+        p.experts = null;
+        p.dense_tiled = null;
         p.attention = try attention.Kernels.init(gpa, device);
         errdefer p.attention.deinit();
         p.glue = try glue.Pipelines.load(device);
@@ -99,6 +123,8 @@ pub const Pipelines = struct {
         errdefer p.small.deinit();
         p.exl3 = try exl3_proj.Pipelines.load(device);
         errdefer p.exl3.deinit();
+        if (load_modelopt_experts) p.experts = try experts.Pipelines.loadFor(device, small_state.expert_count);
+        errdefer if (p.experts) |*ex| ex.deinit();
         {
             const lib = try mtl.Library.fromSource(device, sources.spark25_glue, .{
                 .language = mtl.CompileOptions.mlx().language,
@@ -133,6 +159,8 @@ pub const Pipelines = struct {
         }
         p.dense_mma = try dense_file.Mma.load(device);
         errdefer if (p.dense_mma) |mma| mma.deinit();
+        p.dense_tiled = try dense_file.Tiled.load(device);
+        errdefer if (p.dense_tiled) |tiled| tiled.deinit();
         {
             const lib = try mtl.Library.fromSource(device, sources.inkling2_runtime, mtl.CompileOptions.mlx());
             defer lib.deinit();
@@ -149,10 +177,12 @@ pub const Pipelines = struct {
 
     pub fn deinit(p: *Pipelines) void {
         for (p.runtime) |pipe| pipe.deinit();
+        if (p.dense_tiled) |tiled| tiled.deinit();
         if (p.dense_mma) |mma| mma.deinit();
         p.norm.deinit();
         for (p.dense) |pipe| pipe.deinit();
         for (p.dense_multi) |pipe| pipe.deinit();
+        if (p.experts) |*ex| ex.deinit();
         p.exl3.deinit();
         p.small.deinit();
         p.glue.deinit();
@@ -298,7 +328,29 @@ fn loadExpertShardCached(
     return buf;
 }
 
-fn loadDenseWeights(gpa: std.mem.Allocator, c: *const ck.Checkpoint, config: *const cfg.Config, wp: *const layer_plan.Plan) !Weights {
+fn neverLater(_: []const u8, _: usize) bool {
+    return false;
+}
+
+fn loadExpertMatrix(c: *const ck.Checkpoint, layer: u32, comptime suffix: []const u8, precision: layer_plan.Precision, rows: usize, k: usize) !ExpertMatrix {
+    const base = "model.llm.layers.{d}.mlp.experts." ++ suffix;
+    const e = small_state.expert_count;
+    return switch (precision) {
+        .nvfp4 => .{
+            .weight = try get(c, base ++ "_weight", .{layer}, .u8, &.{ e, rows, k / 2 }),
+            .scale = try get(c, base ++ "_weight_scale", .{layer}, .f8_e4m3, &.{ e, rows, k / 16 }),
+            .amax = try get(c, base ++ "_weight_amax", .{layer}, .f32, &.{e}),
+            .denominator = try get(c, base ++ "_weight_outer_scale_denominator", .{layer}, .f32, &.{1}),
+        },
+        .mxfp8 => .{
+            .weight = try get(c, base ++ "_weight", .{layer}, .f8_e4m3, &.{ e, rows, k }),
+            .scale = try get(c, base ++ "_weight_scale", .{layer}, .u8, &.{ e, rows, k / 32 }),
+        },
+        .exl3, .tfq3, .tfq5 => error.UnsupportedInkling2ExpertFormat,
+    };
+}
+
+fn loadDenseWeights(gpa: std.mem.Allocator, c: *const ck.Checkpoint, config: *const cfg.Config, wp: *const layer_plan.Plan, has_sioq: bool) !Weights {
     const n_layers: usize = config.text.layers;
     const h: usize = config.text.hidden;
     const vocab: usize = config.text.vocab;
@@ -323,12 +375,12 @@ fn loadDenseWeights(gpa: std.mem.Allocator, c: *const ck.Checkpoint, config: *co
         const q_width: usize = @as(usize, p.heads.q) * p.heads.dim;
         const local_norm = if (!global) try get(c, "model.llm.layers.{d}.attn_norm.weight", .{layer}, .bf16, &.{h}) else undefined;
         l.attn = .{
-            .wq = try get(c, "model.llm.layers.{d}.attn.wq_du.weight", .{layer}, .bf16, &.{ q_width, h }),
-            .wk = try get(c, "model.llm.layers.{d}.attn.wk_dv.weight", .{layer}, .bf16, &.{ small_state.kv_width, h }),
-            .wv = try get(c, "model.llm.layers.{d}.attn.wv_dv.weight", .{layer}, .bf16, &.{ small_state.kv_width, h }),
-            .wr = try get(c, "model.llm.layers.{d}.attn.wr_du.weight", .{layer}, .bf16, &.{ small_state.rel_width, h }),
-            .wo = try get(c, "model.llm.layers.{d}.attn.wo_ud.weight", .{layer}, .bf16, &.{ h, q_width }),
-            .gate = try get(c, "model.llm.layers.{d}.attn.gate_attn.weight", .{layer}, .bf16, &.{ q_width, h }),
+            .wq = if (has_sioq) undefined else try get(c, "model.llm.layers.{d}.attn.wq_du.weight", .{layer}, .bf16, &.{ q_width, h }),
+            .wk = if (has_sioq) undefined else try get(c, "model.llm.layers.{d}.attn.wk_dv.weight", .{layer}, .bf16, &.{ small_state.kv_width, h }),
+            .wv = if (has_sioq) undefined else try get(c, "model.llm.layers.{d}.attn.wv_dv.weight", .{layer}, .bf16, &.{ small_state.kv_width, h }),
+            .wr = if (has_sioq) undefined else try get(c, "model.llm.layers.{d}.attn.wr_du.weight", .{layer}, .bf16, &.{ small_state.rel_width, h }),
+            .wo = if (has_sioq) undefined else try get(c, "model.llm.layers.{d}.attn.wo_ud.weight", .{layer}, .bf16, &.{ h, q_width }),
+            .gate = if (has_sioq) undefined else try get(c, "model.llm.layers.{d}.attn.gate_attn.weight", .{layer}, .bf16, &.{ q_width, h }),
             .sink = try get(c, "model.llm.layers.{d}.attn.attn_sink_proj.weight", .{layer}, .bf16, &.{ p.heads.q, h }),
             .q_scale = try get(c, "model.llm.layers.{d}.attn.q_l2_clip.scale", .{layer}, .bf16, &.{ p.heads.q, p.heads.dim }),
             .rel_scale = try get(c, "model.llm.layers.{d}.attn.rel_l2_clip.scale", .{layer}, .bf16, &.{ p.heads.q, config.text.d_rel }),
@@ -345,13 +397,14 @@ fn loadDenseWeights(gpa: std.mem.Allocator, c: *const ck.Checkpoint, config: *co
         l.router_weight = try get(c, "model.llm.layers.{d}.mlp.gate.weight", .{layer}, .bf16, &.{ config.text.experts, h });
         l.router_bias = try get(c, "model.llm.layers.{d}.mlp.gate.bias", .{layer}, .f32, &.{config.text.experts});
         l.experts = undefined;
+        l.modelopt = null;
     }
 
     return .{
         .embed = try get(c, "model.llm.embed.weight", .{}, .bf16, &.{ vocab, h }),
         .embed_norm = try get(c, "model.llm.embed_norm.weight", .{}, .bf16, &.{h}),
         .norm = try get(c, "model.llm.norm.weight", .{}, .bf16, &.{h}),
-        .unembed = try get(c, "model.llm.unembed.weight", .{}, .bf16, &.{ vocab, h }),
+        .unembed = if (has_sioq) undefined else try get(c, "model.llm.unembed.weight", .{}, .bf16, &.{ vocab, h }),
         .output_query = try get(c, "model.llm.attn_res.output_query", .{}, .f32, &.{h}),
         .attn_queries = attn_queries,
         .mlp_queries = mlp_queries,
@@ -372,6 +425,15 @@ fn logWhy(why: *const cfg.Why) void {
     if (!@import("builtin").is_test) std.log.err("inkling2_small: {s}", .{why.text()});
 }
 
+pub fn isExl3Dir(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+    const single = std.fs.path.join(gpa, &.{ dir, "experts", "checkpoint.json" }) catch return false;
+    defer gpa.free(single);
+    if (fileExists(io, single) catch false) return true;
+    const split = std.fs.path.join(gpa, &.{ dir, "checkpoint.json" }) catch return false;
+    defer gpa.free(split);
+    return fileExists(io, split) catch false;
+}
+
 pub const Model = struct {
     gpa: std.mem.Allocator,
     device: mtl.Device,
@@ -381,6 +443,8 @@ pub const Model = struct {
     weights: Weights,
     weight_plan: layer_plan.Plan,
     expert_buffers: std.ArrayList(mtl.Buffer) = .empty,
+    sioq_trunk: ?sioq_trunk_file.Trunk = null,
+    is_modelopt: bool = false,
     pipes: Pipelines,
 
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !*Model {
@@ -403,6 +467,75 @@ pub const Model = struct {
         return loadExpertShard(gpa, device, path, batch, k_by_expert, w13_out, w2_out);
     }
 
+    fn loadModelOpt(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, m: *Model) !*Model {
+        const cfg_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+        defer gpa.free(cfg_path);
+        const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 24));
+        defer gpa.free(cfg_text);
+        var why: cfg.Why = .{};
+        m.config = cfg.parse(gpa, cfg_text, &why) catch |err| {
+            logWhy(&why);
+            return err;
+        };
+        if (m.config.quant != .modelopt_nvfp4) return error.UnsupportedQuant;
+        if (m.config.text.loop != null) return error.NotInkling2Small;
+        const ct = m.config.text;
+        if (ct.hidden != small_state.hidden or ct.experts != small_state.expert_count or
+            ct.expert_inter != small_state.intermediate or ct.layers != small_state.layer_slots or
+            ct.local.q != small_state.heads or ct.local.kv != small_state.kv_heads or
+            ct.global.q != small_state.heads or ct.global.kv != small_state.kv_heads or
+            ct.topk != small_state.experts_per_token or ct.unpadded_vocab != small_state.vocabulary)
+            return error.UnsupportedInkling2Geometry;
+
+        // Official Inkling-2-Small ModelOpt layout: NVFP4 L0-39, MXFP8 L40-47.
+        var precs: [small_state.layer_slots]layer_plan.Precision = undefined;
+        for (&precs, 0..) |*p, i| p.* = if (i < 40) .nvfp4 else .mxfp8;
+        m.weight_plan = try layer_plan.build(&m.config.text, &precs);
+        m.is_modelopt = true;
+
+        m.device = try mtl.Device.init();
+        errdefer m.device.deinit();
+        m.queue = try m.device.queue();
+        errdefer m.queue.deinit();
+        m.checkpoint = ck.Checkpoint.init(gpa);
+        errdefer m.checkpoint.deinit();
+        m.sioq_trunk = null;
+        errdefer if (m.sioq_trunk) |*t| t.deinit();
+
+        if (platform.getenv("TF_INKLING2_SIOQ_TRUNK")) |env_path| {
+            if (env_path.len > 0) m.sioq_trunk = try sioq_trunk_file.Trunk.load(gpa, m.device, env_path);
+        } else {
+            const sioq_path = try std.fs.path.join(gpa, &.{ dir, "model-00000.sioq" });
+            defer gpa.free(sioq_path);
+            if (try fileExists(io, sioq_path)) {
+                m.sioq_trunk = try sioq_trunk_file.Trunk.load(gpa, m.device, sioq_path);
+            }
+        }
+
+        const files = try shards.shardFiles(gpa, io, dir);
+        defer shards.freeShardFiles(gpa, files);
+        const filter: ck.Later = if (m.sioq_trunk != null) sioq_trunk_file.isTrunkTensorName else neverLater;
+        for (files) |path| try m.checkpoint.addFileSplit(m.device, path, "", "model.llm.", filter);
+        m.checkpoint.closeFiles();
+
+        m.weights = try loadDenseWeights(gpa, &m.checkpoint, &m.config, &m.weight_plan, m.sioq_trunk != null);
+        errdefer {
+            gpa.free(m.weights.attn_queries);
+            gpa.free(m.weights.mlp_queries);
+            gpa.free(m.weights.layers);
+        }
+        for (m.weights.layers, 0..) |*lw, i| {
+            const layer: u32 = @intCast(i);
+            const prec = m.weight_plan.at(layer).precision;
+            lw.modelopt = .{
+                .gu = try loadExpertMatrix(&m.checkpoint, layer, "w13", prec, 2 * small_state.intermediate, small_state.hidden),
+                .down = try loadExpertMatrix(&m.checkpoint, layer, "w2", prec, small_state.hidden, small_state.intermediate),
+            };
+        }
+        m.pipes = try Pipelines.loadFor(gpa, m.device, true);
+        return m;
+    }
+
     fn loadDir(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, strict_small: bool) !*Model {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
@@ -410,6 +543,8 @@ pub const Model = struct {
         errdefer gpa.destroy(m);
         m.gpa = gpa;
         m.expert_buffers = .empty;
+        m.sioq_trunk = null;
+        m.is_modelopt = false;
 
         const single_manifest = try std.fs.path.join(gpa, &.{ dir, "experts", "checkpoint.json" });
         defer gpa.free(single_manifest);
@@ -418,7 +553,7 @@ pub const Model = struct {
         const has_single = try fileExists(io, single_manifest);
         const has_split = try fileExists(io, split_manifest);
         if (has_single and has_split) return error.AmbiguousLayout;
-        if (!has_single and !has_split) return error.MissingManifest;
+        if (!has_single and !has_split) return loadModelOpt(gpa, io, dir, m);
         const layout: exl3_pack.Layout = if (has_single) .single_dense else .split_dense;
 
         const cfg_path = if (layout == .single_dense)
@@ -490,7 +625,7 @@ pub const Model = struct {
             }
         }
 
-        m.weights = try loadDenseWeights(gpa, &m.checkpoint, &m.config, &m.weight_plan);
+        m.weights = try loadDenseWeights(gpa, &m.checkpoint, &m.config, &m.weight_plan, false);
         errdefer {
             gpa.free(m.weights.attn_queries);
             gpa.free(m.weights.mlp_queries);
@@ -563,10 +698,13 @@ pub const Model = struct {
 
     pub fn residentBytes(m: *const Model) u64 {
         var total: u64 = m.checkpoint.residentBytes();
+        if (m.sioq_trunk) |*t| total += t.residentBytes();
         for (m.expert_buffers.items) |b| total += b.length();
         for (m.weights.layers) |lw| {
-            total += lw.experts.w13_descs.length();
-            total += lw.experts.w2_descs.length();
+            if (lw.modelopt == null) {
+                total += lw.experts.w13_descs.length();
+                total += lw.experts.w2_descs.length();
+            }
         }
         return total;
     }
@@ -574,15 +712,18 @@ pub const Model = struct {
     pub fn deinit(m: *Model) void {
         m.pipes.deinit();
         for (m.weights.layers) |*lw| {
-            lw.experts.w13_descs.deinit();
-            lw.experts.w2_descs.deinit();
-            m.gpa.free(lw.experts.shard_ids);
+            if (lw.modelopt == null) {
+                lw.experts.w13_descs.deinit();
+                lw.experts.w2_descs.deinit();
+                m.gpa.free(lw.experts.shard_ids);
+            }
         }
         for (m.expert_buffers.items) |b| b.deinit();
         m.expert_buffers.deinit(m.gpa);
         m.gpa.free(m.weights.attn_queries);
         m.gpa.free(m.weights.mlp_queries);
         m.gpa.free(m.weights.layers);
+        if (m.sioq_trunk) |*t| t.deinit();
         m.checkpoint.deinit();
         m.queue.deinit();
         m.device.deinit();

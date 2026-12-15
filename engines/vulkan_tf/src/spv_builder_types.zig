@@ -33,6 +33,15 @@ pub fn typeU8(self: *Builder) u32 {
     return self.t_u8;
 }
 
+pub fn typeI8(self: *Builder) u32 {
+    if (self.t_i8 == 0) {
+        self.addCap(Cap.int8);
+        self.t_i8 = self.allocId();
+        self.emitInst(&self.types_globals, Op.type_int, &.{ self.t_i8, 8, 1 });
+    }
+    return self.t_i8;
+}
+
 pub fn typeU16(self: *Builder) u32 {
     if (self.t_u16 == 0) {
         self.addCap(Cap.int16);

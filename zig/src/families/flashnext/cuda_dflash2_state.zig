@@ -11,27 +11,30 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const cfg = @import("cuda_dflash2_config.zig");
         const weights_mod = @import("cuda_dflash2_weights.zig");
 
+        pub const max_batch_lanes: usize = 8;
         pub const absorb_rows: usize = 256;
         pub const max_chunks: usize = (cfg.window_size + cfg.block_size + 127) / 128; // 17
         pub const tap_row_bytes: usize = cfg.taps_n * cfg.hidden * 2; // 20,480 B
         pub const layer_ring_bytes: usize = cfg.ring_size * cfg.kv_width * 2;
 
         const scratch_fields = [_][]const u8{
-            "ids",  "meta", "resid", "x",    "xc", "dyn", "q_raw",  "k_raw", "v_raw", "q",   "kb",  "vb",  "part",
-            "attn", "y",    "yc",    "gate", "up", "act", "logits", "hid",   "tval",  "tid", "seq", "fcx", "hctx",
+            "ids",  "meta", "smeta", "resid", "x",    "x_draft", "xc", "dyn", "q_raw",  "k_raw", "v_raw", "q",   "kb",  "vb",  "part",
+            "attn", "y",    "yc",    "gate", "up", "act", "logits", "hid",   "tval",  "tid", "seq", "probs", "k_rings", "v_rings", "fcx", "hctx",
             "ck",   "cv",
         };
 
         pub fn scratchSizes() [scratch_fields.len]usize {
-            const n = cfg.block_size;
-            const d = cfg.draft_rows;
+            const n = cfg.block_size * max_batch_lanes;
+            const d = cfg.draft_rows * max_batch_lanes;
             const a = absorb_rows;
             const bf = 2;
             return .{
                 n * 4,
-                32,
+                max_batch_lanes * 32,
+                max_batch_lanes * 32,
                 n * cfg.hidden * 4,
                 n * cfg.hidden * bf,
+                d * cfg.hidden * bf,
                 n * cfg.hidden * bf,
                 n * cfg.dyn_width * bf,
                 n * cfg.query_width * bf,
@@ -49,9 +52,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 n * cfg.intermediate * bf,
                 d * cfg.vocab * bf,
                 d * cfg.rank * bf,
-                d * cfg.top_k * 4,
-                d * cfg.top_k * 4,
+                d * 24 * 4,
+                d * 24 * 4,
                 n * 4,
+                d * 4,
+                cfg.layers_n * max_batch_lanes * 8,
+                cfg.layers_n * max_batch_lanes * 8,
                 a * cfg.hidden * bf,
                 a * cfg.hidden * bf,
                 a * cfg.kv_width * bf,
@@ -93,8 +99,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         pub const Scratch = struct {
             ids: cuda.DeviceBuffer,
             meta: cuda.DeviceBuffer,
+            smeta: cuda.DeviceBuffer,
             resid: cuda.DeviceBuffer,
             x: cuda.DeviceBuffer,
+            x_draft: cuda.DeviceBuffer,
             xc: cuda.DeviceBuffer,
             dyn: cuda.DeviceBuffer,
             q_raw: cuda.DeviceBuffer,
@@ -115,6 +123,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             tval: cuda.DeviceBuffer,
             tid: cuda.DeviceBuffer,
             seq: cuda.DeviceBuffer,
+            probs: cuda.DeviceBuffer,
+            k_rings: cuda.DeviceBuffer,
+            v_rings: cuda.DeviceBuffer,
             fcx: cuda.DeviceBuffer,
             hctx: cuda.DeviceBuffer,
             ck: cuda.DeviceBuffer,
@@ -151,6 +162,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             end: u64 = 0,
             graph_exec: ?cuda.graph.Exec = null,
             graph_chunks: u32 = 0,
+            recent_non_ascii: u64 = 0,
+
+            pub fn observeToken(l: *Lane, non_ascii: bool) void {
+                l.recent_non_ascii = (l.recent_non_ascii << 1) | @as(u64, @intFromBool(non_ascii));
+            }
+
+            pub fn hasNonAscii(l: *const Lane) bool {
+                return l.recent_non_ascii != 0;
+            }
 
             pub fn init(d: *const cuda.Driver, chunk: usize) !Lane {
                 var l: Lane = undefined;
@@ -158,6 +178,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 l.end = 0;
                 l.graph_exec = null;
                 l.graph_chunks = 0;
+                l.recent_non_ascii = 0;
                 l.taps_cap = tapRows(chunk);
                 var made: usize = 0;
                 errdefer for (0..made) |i| {
@@ -194,6 +215,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             pub fn resetAt(l: *Lane, pos: u64) void {
                 l.from = pos;
                 l.end = pos;
+                l.recent_non_ascii = 0;
             }
 
             /// Copy all 5 DFlash2 K/V rings into `dst` (ringBytes()) on `stream`.

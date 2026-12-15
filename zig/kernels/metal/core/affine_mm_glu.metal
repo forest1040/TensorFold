@@ -1,5 +1,12 @@
 
-#ifdef TF_GLU_PLAIN
+#if defined(TF_GLU_GLM_AX)
+// Match s5_swiglu: round each projection first, then multiply SiLU and up in FP32.
+inline bfloat am_swiglu(float gate, float up, float limit) {
+  const float g = float(bfloat(gate)), u = float(bfloat(up));
+  const float silu = precise::divide(g, 1.0f + precise::exp(-g));
+  return bfloat(min(silu, limit) * clamp(u, -limit, limit));
+}
+#elif defined(TF_GLU_PLAIN)
 // mlx-lm's compiled SwiGLU on bf16 rows (LFM2): silu(g) * u, rounded to bf16 at each step; `limit` unused.
 inline bfloat am_swiglu(float g, float u, float limit) {
   const float gt = float(bfloat(g));

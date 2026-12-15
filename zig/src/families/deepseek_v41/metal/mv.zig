@@ -12,8 +12,8 @@ pub const Call = struct { k: u32, n: u32, rows: u32, w: Weight = .bf16, out: Out
 
 const Args = extern struct { k: u32, n: u32, rows: u32 };
 /// Rows and columns a simdgroup computes in each launch geometry; the source instantiates the same pairs.
-const tiers = [_]u32{ 1, 2, 4, 4, 8, 16 };
-const cols = [_]u32{ 1, 1, 1, 2, 2, 2 };
+const tiers = [_]u32{ 1, 2, 4, 4, 8, 16, 1, 2, 4 };
+const cols = [_]u32{ 1, 1, 1, 2, 2, 2, 4, 4, 4 };
 
 fn name(comptime w: Weight, comptime o: Out, comptime t: usize) [:0]const u8 {
     const ws = if (w == .bf16) "bf16" else "f32";
@@ -56,9 +56,10 @@ pub const Pipelines = struct {
 const wide_n = 8192;
 
 /// The launch geometry of a call: any choice gives the same bits, so it follows only speed.
+/// Wide projections (lm_head / q_b) at 1..4 rows use 4-column Metal 3.2 SIMD sharing X in registers (ds4 #1394).
 fn tierOf(rows: u32, n: u32) usize {
     if (rows > 16) return 5;
-    if (n >= wide_n) return if (rows == 1) 0 else if (rows == 2) 1 else if (rows <= 4) 3 else 4;
+    if (n >= wide_n) return if (rows == 1) 6 else if (rows == 2) 7 else if (rows <= 4) 8 else 4;
     return if (rows <= 4) 0 else if (rows <= 8) 1 else 2;
 }
 

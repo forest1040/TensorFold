@@ -103,6 +103,7 @@ download models, and start and stop local servers through Model Context Protocol
 - [Run guide](docs/run-guide.md): platform setup, requests, parallel requests, exact decoding, context compaction,
   Cortheon mode, every serve flag, the Mac app and TensorFold Starlight.
 - [Supported models](docs/supported-models.md): which checkpoints run on which machines, models on disk and model discovery.
+- [SiOQ-Switch](docs/sioq-switch.md): zero-proxy multi-model `.sioq` hot-swapping, deferred-`munmap` UBC standby, `/dev/shm` KV-park survival, and live GPU LoRA mounting across Metal, CUDA, and HIP.
 - [Living Weights (experimental)](docs/living-weights.md): teach a running model new facts in its own weights.
 - [Control vectors](docs/control-vectors.md): steer Qwen3.8-27B on Metal with `--glp FILE` and `--glp-alpha ALPHA`, the vector file's format and how one is brought.
 - [Installation runbook](RUNBOOK.md): macOS, CUDA and AMD ROCm/HIP installation, paired Metal serving and troubleshooting.

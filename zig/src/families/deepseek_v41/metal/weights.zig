@@ -93,6 +93,8 @@ pub const Layer = struct {
     engram: ?Engram = null,
     /// an EXL3 pack's trellises, read in place of the FP8 fields above (left empty); null for the release's format
     x3: ?x3w.Layer = null,
+    /// true when routed experts live in a SiOQ v0.9.2 POP25 + SIOQHI01 DynaMoE container (`table` starts zeroed)
+    has_pop25_moe: bool = false,
 
     /// the arena, then each mapped shard buffer a tensor of this layer lives in
     back: [max_backing]mtl.Buffer = undefined,
@@ -300,22 +302,35 @@ fn loadFp8(w: *Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, device: mtl.
     };
     var eng_wkv: ?Fp8Place = null;
     if (c.isEngram(layer)) eng_wkv = try l.fp8(block, "engram.wkv", c.hashCols() * c.engram_head_dim, (c.hc_mult + 1) * c.hidden);
+    const has_mxfp4 = blk: {
+        var check_buf: [128]u8 = undefined;
+        const probe = std.fmt.bufPrint(&check_buf, "{s}.ffn.experts.0.w1.weight", .{block}) catch break :blk true;
+        break :blk l.pack.has(probe);
+    };
+    const use_pop25 = !has_mxfp4 and layer < c.layers;
     const ptrs = try a.alloc([6]Place, ex.count);
     defer a.free(ptrs);
-    for (ptrs, 0..) |*p, e| {
-        const w1 = try l.mxfp4(block, @intCast(e), .w1, c);
-        const w3 = try l.mxfp4(block, @intCast(e), .w3, c);
-        const w2 = try l.mxfp4(block, @intCast(e), .w2, c);
-        p.* = .{ w1[0], w1[1], w3[0], w3[1], w2[0], w2[1] };
+    if (!use_pop25) {
+        for (ptrs, 0..) |*p, e| {
+            const w1 = try l.mxfp4(block, @intCast(e), .w1, c);
+            const w3 = try l.mxfp4(block, @intCast(e), .w3, c);
+            const w2 = try l.mxfp4(block, @intCast(e), .w2, c);
+            p.* = .{ w1[0], w1[1], w3[0], w3[1], w2[0], w2[1] };
+        }
     }
     const arena = try device.buffer(@max(l.size, 256), mtl.ResourceOptions.shared);
     errdefer arena.deinit();
     try l.fill(io, arena.contents()[0..l.size]);
     const table = try device.buffer(ex.count * @sizeOf(experts.ExpertPtrs), mtl.ResourceOptions.shared);
     errdefer table.deinit();
-    for (table.slice(experts.ExpertPtrs, ex.count), ptrs) |*t, p| {
-        t.* = .{ .w1p = p[0].addr(arena), .w1s = p[1].addr(arena), .w3p = p[2].addr(arena), .w3s = p[3].addr(arena), .w2p = p[4].addr(arena), .w2s = p[5].addr(arena) };
+    if (use_pop25) {
+        @memset(table.contents()[0 .. ex.count * @sizeOf(experts.ExpertPtrs)], 0);
+    } else {
+        for (table.slice(experts.ExpertPtrs, ex.count), ptrs) |*t, p| {
+            t.* = .{ .w1p = p[0].addr(arena), .w1s = p[1].addr(arena), .w3p = p[2].addr(arena), .w3s = p[3].addr(arena), .w2p = p[4].addr(arena), .w2s = p[5].addr(arena) };
+        }
     }
+    w.has_pop25_moe = use_pop25;
     w.arena = arena;
     w.table = table;
     w.setBacking(arena, l);
@@ -348,6 +363,7 @@ pub fn loadFrom(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *con
     w.layer = layer;
     w.gate_bvl = null;
     w.x3 = null;
+    w.has_pop25_moe = false;
     // the checkpoint's format picks the projections: the release's FP8 and MXFP4, or an EXL3 pack's trellises
     switch (c.format) {
         .release_fp8 => try loadFp8(&w, &l, a, io, device, block, c, layer),

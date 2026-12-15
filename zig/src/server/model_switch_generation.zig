@@ -28,6 +28,8 @@ pub const Generation = struct {
     known: []const []const u8 = &.{},
     /// The next generation this process published: a link, not an allocation, so publishing can never fail on memory.
     next: ?*Generation = null,
+    /// Owned tokenizer/template for v2 cross-family/cross-tokenizer switching (freed at shutdown).
+    hf_text: ?*@import("hf_text.zig").HfText = null,
     ids: [1][]const u8 = undefined,
 
     pub fn create(gpa: Allocator) !*Generation {
@@ -67,6 +69,7 @@ pub const Generation = struct {
 
     /// Releases the folder hold only when the generation is retired for good, at shutdown.
     pub fn destroy(g: *Generation) void {
+        if (g.hf_text) |t| t.deinit();
         if (g.hold) |h| h.release();
         const gpa = g.gpa;
         g.arena.deinit();

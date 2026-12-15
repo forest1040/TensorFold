@@ -14,8 +14,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// A shared projection's stored form: the affine pair, a whole BF16 tensor, or MXFP8 codes with their scales.
         pub const Format = enum { affine, bf16, mxfp8 };
-        /// The head's routed experts as stored: NVFP4, block FP8, or fused BF16.
-        pub const Routed = enum { nvfp4, fp8, bf16 };
+        /// The head's routed experts as stored: NVFP4, FP6 E2M3, block FP8, or fused BF16.
+        pub const Routed = enum { nvfp4, e2m3, fp8, bf16 };
 
         /// The head's shared expert on the device: width and each projection's form.
         pub const Shared = struct {
@@ -40,6 +40,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const weights = 3 * wt.moe_w * dims;
             const routed = switch (format) {
                 .nvfp4 => weights / 2 * 5 / 4,
+                .e2m3 => weights * 25 / 32,
                 .fp8 => weights + 3 * (wt.moe_w / 128) * (dims / 128) * 4,
                 .bf16 => weights * 2,
             };

@@ -6,6 +6,7 @@
 #include "quant/bf16_decoder.hpp"
 #include "tiles/epilogue.hpp"
 #include "tiles/gemm.hpp"
+#include "tiles/matrix_gemm.hpp"
 #include "tiles/wmma12_gemm.hpp"
 
 namespace tf {

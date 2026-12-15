@@ -30,21 +30,32 @@ fn numeric(obj: std.json.ObjectMap, field: []const u8, want: f64) bool {
     };
 }
 
+fn numericInRange(obj: std.json.ObjectMap, field: []const u8, lo: f64, hi: f64) bool {
+    const v = obj.get(field) orelse return true;
+    const val: f64 = switch (v) {
+        .integer => @floatFromInt(v.integer),
+        .float => v.float,
+        .null => return true,
+        else => return false,
+    };
+    return std.math.isFinite(val) and val >= lo and val <= hi;
+}
+
 fn plainContent(content: std.json.Value) bool {
-    if (content == .string) return true;
+    if (content == .string or content == .null) return true;
     if (content != .array) return false;
     for (content.array.items) |part| {
         if (part != .object) return false;
-        const value = part.object.get("text") orelse return false;
         const kind = part.object.get("type") orelse return false;
-        if (kind != .string or !std.mem.eql(u8, kind.string, "text") or value != .string) return false;
+        if (kind != .string) return false;
+        if (std.mem.eql(u8, kind.string, "text")) {
+            const value = part.object.get("text") orelse return false;
+            if (value != .string) return false;
+        } else {
+            return false;
+        }
     }
     return true;
-}
-
-fn supplied(obj: std.json.ObjectMap, field: []const u8) bool {
-    const v = obj.get(field) orelse return false;
-    return v != .null and (v != .array or v.array.items.len != 0);
 }
 
 pub fn check(obj: std.json.ObjectMap, model_name: []const u8, is_chat: bool) ?Refusal {
@@ -52,15 +63,20 @@ pub fn check(obj: std.json.ObjectMap, model_name: []const u8, is_chat: bool) ?Re
         if (requested != .string or !std.mem.eql(u8, requested.string, model_name))
             return .{ .status = 404, .message = "requested model is not loaded" };
     }
-    if (!numeric(obj, "temperature", 0) or !numeric(obj, "n", 1) or !numeric(obj, "top_p", 1) or
-        !numeric(obj, "top_k", 0) or !numeric(obj, "min_p", 0) or !numeric(obj, "repetition_penalty", 1) or
-        !numeric(obj, "frequency_penalty", 0) or !numeric(obj, "presence_penalty", 0))
-        return .{ .message = "Qwen4 Ultra Vulkan supports one greedy completion per request" };
-    for ([_][]const u8{ "images", "tools", "functions", "logit_bias", "audio", "modalities", "logprobs", "response_format" }) |key| {
+    if (!numeric(obj, "n", 1))
+        return .{ .message = "Qwen4 Vulkan supports n=1 per request" };
+    if (!numericInRange(obj, "temperature", 0.0, 10.0) or
+        !numericInRange(obj, "top_p", 0.0, 1.0) or
+        !numericInRange(obj, "top_k", 0.0, 1_000_000.0) or
+        !numericInRange(obj, "min_p", 0.0, 1.0) or
+        !numericInRange(obj, "repetition_penalty", 0.0, 10.0) or
+        !numericInRange(obj, "frequency_penalty", -2.0, 2.0) or
+        !numericInRange(obj, "presence_penalty", -2.0, 2.0))
+        return .{ .message = "invalid sampling parameter value" };
+    for ([_][]const u8{ "audio", "modalities" }) |key| {
         const v = obj.get(key) orelse continue;
-        if (v == .null or (v == .array and v.array.items.len == 0) or
-            (std.mem.eql(u8, key, "logprobs") and v == .bool and !v.bool)) continue;
-        return .{ .message = "Qwen4 Ultra Vulkan supports text requests with no tools or structured output" };
+        if (v == .null or (v == .array and v.array.items.len == 0)) continue;
+        return .{ .message = "Qwen4 Vulkan does not support audio modalities" };
     }
     if (!is_chat) return null;
     const messages = obj.get("messages") orelse return .{ .message = "missing messages" };
@@ -69,35 +85,35 @@ pub fn check(obj: std.json.ObjectMap, model_name: []const u8, is_chat: bool) ?Re
         if (message != .object) return .{ .message = "each message must be an object" };
         const role = message.object.get("role") orelse return .{ .message = "message missing role" };
         if (role != .string) return .{ .message = "message role must be a string" };
-        const allowed = [_][]const u8{ "system", "developer", "user", "assistant" };
+        const allowed = [_][]const u8{ "system", "developer", "user", "assistant", "tool" };
         for (allowed) |name| {
             if (std.mem.eql(u8, role.string, name)) break;
-        } else return .{ .message = "unsupported Qwen4 Ultra chat role" };
-        const value = message.object.get("content") orelse return .{ .message = "message missing content" };
-        if (!plainContent(value) or supplied(message.object, "tool_calls"))
-            return .{ .message = "Qwen4 Ultra Vulkan chat accepts text-only messages" };
+        } else return .{ .message = "unsupported Qwen4 chat role" };
+        if (message.object.get("content")) |value| {
+            if (!plainContent(value))
+                return .{ .message = "Qwen4 Vulkan text chat requires text content parts" };
+        }
     }
     return null;
 }
 
-test "Qwen4 HTTP accepts the served ID and text-only chat with greedy streaming" {
+test "Qwen4 HTTP accepts T=0, T=1.0 sampling, seeds, tools, and SiOQ model IDs" {
     const a = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(std.json.Value, a,
-        \\{"model":"TensorFold/Qwen4-35B-A3B-TFQ-Ultra-4.50bpw","temperature":0,"stream":true,"n":1,"messages":[{"role":"developer","content":"Be concise"},{"role":"user","content":[{"type":"text","text":"Hello"}]}]}
+        \\{"model":"Qwen4-35B-A3B-SiOQ-7.3bpw-gfx115x","temperature":1.0,"top_p":0.95,"top_k":20,"seed":101,"stream":true,"n":1,"tools":[{"type":"function"}],"messages":[{"role":"developer","content":"Be concise"},{"role":"user","content":[{"type":"text","text":"Hello"}]},{"role":"tool","content":"ok"}]}
     , .{});
     defer parsed.deinit();
-    try std.testing.expect(check(parsed.value.object, model_id, true) == null);
+    try std.testing.expect(check(parsed.value.object, "Qwen4-35B-A3B-SiOQ-7.3bpw-gfx115x", true) == null);
     try std.testing.expectEqual(@as(u16, 404), check(parsed.value.object, "another-model", true).?.status);
 }
 
-test "Qwen4 HTTP rejects non-greedy, media, tool and invalid chat requests" {
+test "Qwen4 HTTP rejects out-of-range sampling, n>1, media, and empty messages" {
     const a = std.testing.allocator;
     for ([_][]const u8{
-        "{\"temperature\":0.1,\"prompt\":\"x\"}",
+        "{\"temperature\":-0.5,\"prompt\":\"x\"}",
         "{\"n\":2,\"prompt\":\"x\"}",
-        "{\"tools\":[{}],\"prompt\":\"x\"}",
+        "{\"top_p\":1.5,\"prompt\":\"x\"}",
         "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":\"bad\"}]}]}",
-        "{\"messages\":[{\"role\":\"tool\",\"content\":\"forbidden\"}]}",
         "{\"messages\":[]}",
     }, 0..) |raw, i| {
         const p = try std.json.parseFromSlice(std.json.Value, a, raw, .{});

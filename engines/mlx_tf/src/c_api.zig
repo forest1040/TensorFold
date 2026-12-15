@@ -356,7 +356,7 @@ pub export fn mlxtf_serve_host(eng: ?*MlxTfEngine, host_c: ?[*:0]const u8, port:
     const cd_ptr: ?*cross_mod.CrossModelDecoder = if (e.cross_dec) |*cd| cd else null;
     const ve_ptr: ?*vision_mod.VisionEncoder = if (e.vision) |*v| v else null;
 
-    var srv = srv_mod.ServerEngine.init(e.a, &e.ctx, &e.model, &e.tok, mname, dd_ptr, cd_ptr, ve_ptr, e.max_streams) catch return -2;
+    var srv = srv_mod.ServerEngine.init(e.a, &e.ctx, &e.model, &e.tok, mname, dd_ptr, null, cd_ptr, ve_ptr, e.max_streams) catch return -2;
     defer srv.deinit();
     srv.serveHost(host, port) catch return -3;
     return 0;

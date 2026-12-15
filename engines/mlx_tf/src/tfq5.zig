@@ -50,6 +50,7 @@ pub const O_RDONLY: c_int = 0;
 pub const SEEK_END: c_int = 2;
 pub const PROT_READ: c_int = 1;
 pub const PROT_WRITE: c_int = 2;
+pub const MAP_SHARED: c_int = 1;
 pub const MAP_PRIVATE: c_int = 2;
 
 pub const page_size: usize = 16384;
@@ -276,11 +277,6 @@ pub inline fn alignUp8(x: u64) u64 {
 
 pub inline fn align16K(n: usize) usize {
     return (n + page_size - 1) & ~(page_size - 1);
-}
-
-pub fn align16KChecked(n: usize) !usize {
-    if (n > std.math.maxInt(usize) - (page_size - 1)) return error.Tfq5BadBounds;
-    return align16K(n);
 }
 
 pub inline fn validRateX2(r: u32) bool {

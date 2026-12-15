@@ -30,8 +30,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         }
 
         /// As cuda_snap.zig's move lays them: keys, values, indexer keys, pooled rows.
+        /// Uses runtime `Heads.full.kvRow()` so `TF_FLASHNEXT_KV_FP4=1` (288 B/row) matches `snap.bytes` cleanly.
         fn attention(at: u32, layers: usize, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
-            for (0..2 * layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.kv_row, .row = sh.kv_row });
+            const kv_row: u32 = @intCast(@import("cuda_heads.zig").NS(S).Heads.full.kvRow());
+            for (0..2 * layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * kv_row, .row = kv_row });
             for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.index_row, .row = sh.index_row });
             for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at / sh.ratio) * sh.index_row, .row = sh.index_row, .per = sh.ratio });
         }
@@ -127,6 +129,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
             grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
             if (e.head_q.affine8 != null) grids.update("affine8-g32");
+            if (@import("cuda_heads.zig").NS(S).Heads.kvFp4()) grids.update("kv-fp4-e4m3-blk16");
+            const head_is_e2m3 = if (e.head_q.native) |nw| nw.mode == .e2m3 else false;
+            if (@import("cuda_projection.zig").denseE2m3Enabled() or head_is_e2m3) grids.update("dense-e2m3-6p25");
             return .{
                 // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
                 e.chunk,

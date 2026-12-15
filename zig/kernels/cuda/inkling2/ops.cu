@@ -298,10 +298,222 @@ using Stream = tf_common::RowStream<kStreamWarps, kStreamOuts, kStreamRows, 3>;
 
 }  // namespace ink2o
 
-// tf_ink2_rowdot's bits for large weights (ops.rowdot): 8 rows x 8 outputs a block, rows streamed by row_stream.cuh.
-extern "C" __global__ void __launch_bounds__(kStreamWarps * 32) tf_ink2_rowdot_stream(
+// tf_ink2_rowdot's bits for large weights (ops.rowdot): 8 rows x 8 outputs a block (or 8x32 WPT_K=16 HMMA on sm_70).
+extern "C" __global__ void
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+__launch_bounds__(256, 4)
+#else
+__launch_bounds__(512)
+#endif
+tf_ink2_rowdot_stream(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, void* __restrict__ out, int rows, int J, int C,
     int out_bf16, int act) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // Volta sm_70 fast path: single 8 KiB shared reduction buffer (fixes 45 KiB Ampere Stream::Smem leak -> 8-12 CTAs/SM!).
+    __shared__ float cs_buf[8 * 256];
+    if ((C & 7) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(W)) & 15) == 0) {
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        const int r0 = static_cast<int>(blockIdx.x) * kStreamRows;
+        const int nr = min(kStreamRows, rows - r0);
+        if (nr <= 0) return;
+        if (rows == 1) {
+            const int j0 = (static_cast<int>(blockIdx.y) * kStreamWarps + warp) * kStreamOuts;
+            if (j0 >= J) return;
+            const bool v0 = j0 < J, v1 = (j0 + 1) < J;
+            const uint16_t* w0 = v0 ? W + static_cast<size_t>(j0) * C : W;
+            const uint16_t* w1 = v1 ? W + static_cast<size_t>(j0 + 1) * C : W;
+            const uint16_t* xr = x + static_cast<size_t>(r0) * C;
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int c = lane * 8; c < C; c += 256) {
+                const uint4 ux = __ldg(reinterpret_cast<const uint4*>(xr + c));
+                const uint4 u0 = v0 ? __ldcs(reinterpret_cast<const uint4*>(w0 + c)) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 u1 = v1 ? __ldcs(reinterpret_cast<const uint4*>(w1 + c)) : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t xv[4] = {ux.x, ux.y, ux.z, ux.w};
+                const uint32_t a0[4] = {u0.x, u0.y, u0.z, u0.w};
+                const uint32_t a1[4] = {u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float fx0 = __uint_as_float((xv[p] & 0xFFFFu) << 16);
+                    const float fx1 = __uint_as_float(xv[p] & 0xFFFF0000u);
+                    s0 = fmaf(fx0, __uint_as_float((a0[p] & 0xFFFFu) << 16), s0);
+                    s0 = fmaf(fx1, __uint_as_float(a0[p] & 0xFFFF0000u), s0);
+                    s1 = fmaf(fx0, __uint_as_float((a1[p] & 0xFFFFu) << 16), s1);
+                    s1 = fmaf(fx1, __uint_as_float(a1[p] & 0xFFFF0000u), s1);
+                }
+            }
+            s0 = warpSum(s0);
+            s1 = warpSum(s1);
+            if (lane == 0) {
+                const size_t row = static_cast<size_t>(r0);
+                if (act == 1) {
+                    s0 = 1.0f / (1.0f + expf(-s0));
+                    s1 = 1.0f / (1.0f + expf(-s1));
+                }
+                if (out_bf16) {
+                    if (v0) static_cast<uint16_t*>(out)[row * J + j0] = tobf(s0);
+                    if (v1) static_cast<uint16_t*>(out)[row * J + j0 + 1] = tobf(s1);
+                } else {
+                    if (v0) static_cast<float*>(out)[row * J + j0] = s0;
+                    if (v1) static_cast<float*>(out)[row * J + j0 + 1] = s1;
+                }
+            }
+            return;
+        }
+        // Volta sm_70 HMMA.884 8x32 CTA tile for nr >= 2 (C % 16 == 0):
+        // WPT_K=16 (blk=512, 16 warps/SM -> 4x occupancy!) + __ldg (fixes half-sector __ldcs eviction!).
+        if ((C & 15) == 0) {
+            const int j_blk = static_cast<int>(blockIdx.y) * 32;
+            if (j_blk >= J) return;
+            const int wpt = static_cast<int>(blockDim.x) >> 5;
+            const int qp = (lane >> 2) & 3;
+            const int r8 = (lane & 3) + ((lane & 16) ? 4 : 0);
+            const int row_id = r0 + r8;
+            const int j_id = j_blk + qp * 8 + r8;
+            const bool rvalid = (r8 < nr);
+            const bool jvalid = (j_id < J);
+            const uint16_t* xrow = rvalid ? (x + static_cast<size_t>(row_id) * C) : x;
+            const uint16_t* wrow = jvalid ? (W + static_cast<size_t>(j_id) * C) : W;
+            auto bf2h2 = [](uint32_t u) -> uint32_t {
+                const __half2 h = __floats2half2_rn(__uint_as_float((u & 0xFFFFu) << 16), __uint_as_float(u & 0xFFFF0000u));
+                return *reinterpret_cast<const uint32_t*>(&h);
+            };
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const int k_stride = wpt * 16;
+            for (int c = warp * 16; c < C; c += k_stride) {
+                const uint4 uw0 = jvalid ? __ldcs(reinterpret_cast<const uint4*>(wrow + c))     : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 uw1 = jvalid ? __ldcs(reinterpret_cast<const uint4*>(wrow + c + 8)) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 ux0 = rvalid ? __ldg(reinterpret_cast<const uint4*>(xrow + c))      : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 ux1 = rvalid ? __ldg(reinterpret_cast<const uint4*>(xrow + c + 8))  : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t a0 = bf2h2(ux0.x), a1 = bf2h2(ux0.y), a2 = bf2h2(ux0.z), a3 = bf2h2(ux0.w);
+                const uint32_t b0 = bf2h2(uw0.x), b1 = bf2h2(uw0.y), b2 = bf2h2(uw0.z), b3 = bf2h2(uw0.w);
+                asm volatile(
+                    "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                    : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]),
+                      "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7])
+                    : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+                asm volatile(
+                    "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                    : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]),
+                      "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7])
+                    : "r"(a2), "r"(a3), "r"(b2), "r"(b3));
+                const uint32_t a4 = bf2h2(ux1.x), a5 = bf2h2(ux1.y), a6 = bf2h2(ux1.z), a7 = bf2h2(ux1.w);
+                const uint32_t b4 = bf2h2(uw1.x), b5 = bf2h2(uw1.y), b6 = bf2h2(uw1.z), b7 = bf2h2(uw1.w);
+                asm volatile(
+                    "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                    : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]),
+                      "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7])
+                    : "r"(a4), "r"(a5), "r"(b4), "r"(b5));
+                asm volatile(
+                    "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                    : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]),
+                      "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7])
+                    : "r"(a6), "r"(a7), "r"(b6), "r"(b7));
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int rloc = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+                const int jloc = qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+                cs_buf[warp * 256 + rloc * 32 + jloc] = acc[i];
+            }
+            __syncthreads();
+            const int tot = nr * 32;
+            for (int idx = threadIdx.x; idx < tot; idx += blockDim.x) {
+                const int rloc = idx >> 5, jloc = idx & 31;
+                if (j_blk + jloc < J) {
+                    float sum = 0.0f;
+                    for (int wi = 0; wi < wpt; ++wi) sum += cs_buf[wi * 256 + idx];
+                    const float outv = (act == 1) ? (1.0f / (1.0f + expf(-sum))) : sum;
+                    const size_t pos = static_cast<size_t>(r0 + rloc) * J + static_cast<size_t>(j_blk + jloc);
+                    if (out_bf16) static_cast<uint16_t*>(out)[pos] = tobf(outv);
+                    else static_cast<float*>(out)[pos] = outv;
+                }
+            }
+            return;
+        }
+        // Fallback 8x8 HMMA when C % 16 != 0
+        {
+            const int j_blk = static_cast<int>(blockIdx.y) * 8;
+            if (j_blk >= J) return;
+            const int qp = (lane >> 2) & 3;
+            const int r8 = (lane & 3) + ((lane & 16) ? 4 : 0);
+            const int slice = warp * 4 + qp; // 0..15
+            const int row_id = r0 + r8;
+            const int j_id = j_blk + r8;
+            const bool rvalid = (r8 < nr);
+            const bool jvalid = (j_id < J);
+            const uint16_t* xrow = rvalid ? (x + static_cast<size_t>(row_id) * C) : x;
+            const uint16_t* wrow = jvalid ? (W + static_cast<size_t>(j_id) * C) : W;
+            auto bf2h2 = [](uint32_t u) -> uint32_t {
+                const __half2 h = __floats2half2_rn(__uint_as_float((u & 0xFFFFu) << 16), __uint_as_float(u & 0xFFFF0000u));
+                return *reinterpret_cast<const uint32_t*>(&h);
+            };
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            for (int c = slice * 8; c < C; c += 128) {
+                const uint4 ux = rvalid ? __ldg(reinterpret_cast<const uint4*>(xrow + c)) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 uw = jvalid ? __ldg(reinterpret_cast<const uint4*>(wrow + c)) : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t a0 = bf2h2(ux.x), a1 = bf2h2(ux.y), a2 = bf2h2(ux.z), a3 = bf2h2(ux.w);
+                const uint32_t b0 = bf2h2(uw.x), b1 = bf2h2(uw.y), b2 = bf2h2(uw.z), b3 = bf2h2(uw.w);
+                asm volatile(
+                    "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                    : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]),
+                      "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7])
+                    : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+                asm volatile(
+                    "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                    : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]),
+                      "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7])
+                    : "r"(a2), "r"(a3), "r"(b2), "r"(b3));
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int rloc = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+                const int jloc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+                cs_buf[slice * 64 + rloc * 8 + jloc] = acc[i];
+            }
+            __syncthreads();
+            if (threadIdx.x < 64) {
+                const int rloc = threadIdx.x >> 3;
+                const int jloc = threadIdx.x & 7;
+                if (rloc < nr && (j_blk + jloc) < J) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int s = 0; s < 16; ++s) sum += cs_buf[s * 64 + threadIdx.x];
+                    if (act == 1) sum = 1.0f / (1.0f + expf(-sum));
+                    const size_t idx = static_cast<size_t>(r0 + rloc) * J + static_cast<size_t>(j_blk + jloc);
+                    if (out_bf16) static_cast<uint16_t*>(out)[idx] = tobf(sum);
+                    else static_cast<float*>(out)[idx] = sum;
+                }
+            }
+            return;
+        }
+    }
+    // Zero-SMEM scalar fallback for unaligned/odd-C on sm_70
+    {
+        const int lane = threadIdx.x & 31, j0 = (static_cast<int>(blockIdx.y) * kStreamWarps + (threadIdx.x >> 5)) * kStreamOuts;
+        for (int r = 0; r < kStreamRows; ++r) {
+            const size_t row = static_cast<size_t>(blockIdx.x) * kStreamRows + r;
+            if (row >= static_cast<size_t>(rows)) continue;
+            for (int o = 0; o < kStreamOuts; ++o) {
+                const int j = j0 + o;
+                if (j >= J) continue;
+                float s = 0.0f;
+                for (int c = lane; c < C; c += 32) s = fmaf(bf(x[row * C + c]), bf(W[static_cast<size_t>(j) * C + c]), s);
+                s = warpSum(s);
+                if (lane == 0) {
+                    if (act == 1) s = 1.0f / (1.0f + expf(-s));
+                    if (out_bf16) static_cast<uint16_t*>(out)[row * J + j] = tobf(s);
+                    else static_cast<float*>(out)[row * J + j] = s;
+                }
+            }
+        }
+    }
+#else
     __shared__ Stream::Smem sm;
     StreamDot<kStreamOuts, kStreamRows> p;
 #pragma unroll
@@ -325,6 +537,7 @@ extern "C" __global__ void __launch_bounds__(kStreamWarps * 32) tf_ink2_rowdot_s
             else
                 static_cast<float*>(out)[row * J + j] = s;
         }
+#endif
 }
 
 // Router top-K of score + bias per row (ties to the lower id, NaN as -inf), weights score / sum(scores) x scale (fp32).

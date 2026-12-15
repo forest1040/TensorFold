@@ -178,6 +178,101 @@ pub const Linear = struct {
         return self;
     }
 
+    /// Top-8 heuristic autotune for Volta sm_70 prefill plans: times valid candidates on live x/w into scratch y.
+    pub fn initTypedTuned(
+        lt: *const Library,
+        m: u64,
+        n: u64,
+        k: u64,
+        in: DataType,
+        out: DataType,
+        workspace_limit: usize,
+        epilogue: Epilogue,
+        cu_api: *const abi.Api,
+        x_ptr: abi.DevicePtr,
+        w_ptr: abi.DevicePtr,
+        y_ptr: abi.DevicePtr,
+        ws_ptr: abi.DevicePtr,
+        stream: abi.Stream,
+    ) Error!Linear {
+        if (m == 0 or n == 0 or k == 0) return error.Invalid;
+        var self: Linear = undefined;
+        self.lt = lt;
+        try lt.check(lt.api.cublasLtCreate(&self.handle), "cublasLtCreate");
+        errdefer _ = lt.api.cublasLtDestroy(self.handle);
+        try lt.check(lt.api.cublasLtMatmulDescCreate(&self.desc, compute_32f, .f32), "cublasLtMatmulDescCreate");
+        errdefer _ = lt.api.cublasLtMatmulDescDestroy(self.desc);
+        const ta: c_int = @backingInt(Op.t);
+        const tb: c_int = @backingInt(Op.n);
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transa, &ta, @sizeOf(c_int)), "set transa");
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transb, &tb, @sizeOf(c_int)), "set transb");
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.a, in, k, n, @intCast(k)), "layout W");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.a);
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.b, in, k, m, @intCast(k)), "layout X");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.b);
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.c, out, n, m, @intCast(n)), "layout D");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.c);
+        try lt.check(lt.api.cublasLtMatmulPreferenceCreate(&self.pref), "cublasLtMatmulPreferenceCreate");
+        errdefer _ = lt.api.cublasLtMatmulPreferenceDestroy(self.pref);
+        const limit: u64 = workspace_limit;
+        try lt.check(lt.api.cublasLtMatmulPreferenceSetAttribute(self.pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
+        var found: [8]Heuristic = undefined;
+        var count: c_int = 0;
+        try lt.check(lt.api.cublasLtMatmulAlgoGetHeuristic(self.handle, self.desc, self.a, self.b, self.c, self.c, self.pref, 8, &found, &count), "cublasLtMatmulAlgoGetHeuristic");
+        if (count < 1) return error.NoAlgorithm;
+        const n_cand: usize = @min(@as(usize, @intCast(count)), 8);
+        var best_idx: ?usize = null;
+        var valid_count: usize = 0;
+        for (0..n_cand) |i| {
+            if (found[i].state == 0 and found[i].workspace_size <= workspace_limit) {
+                if (best_idx == null) best_idx = i;
+                valid_count += 1;
+            }
+        }
+        const first_valid = best_idx orelse return error.NoAlgorithm;
+        if (valid_count > 1 and y_ptr != 0 and x_ptr != 0 and w_ptr != 0) {
+            var ev0: abi.Event = null;
+            var ev1: abi.Event = null;
+            if (cu_api.cuEventCreate(&ev0, 0) == abi.success) {
+                defer _ = cu_api.cuEventDestroy_v2(ev0);
+                if (cu_api.cuEventCreate(&ev1, 0) == abi.success) {
+                    defer _ = cu_api.cuEventDestroy_v2(ev1);
+                    const one: f32 = 1.0;
+                    const zero: f32 = 0.0;
+                    var best_ms: f32 = std.math.inf(f32);
+                    for (0..n_cand) |i| {
+                        if (found[i].state != 0 or found[i].workspace_size > workspace_limit) continue;
+                        const ws_arg: abi.DevicePtr = if (found[i].workspace_size > 0) ws_ptr else 0;
+                        const ws_len: usize = if (found[i].workspace_size > 0) workspace_limit else 0;
+                        if (lt.api.cublasLtMatmul(self.handle, self.desc, &one, w_ptr, self.a, x_ptr, self.b, &zero, y_ptr, self.c, y_ptr, self.c, &found[i].algo, ws_arg, ws_len, stream) != 0) continue;
+                        if (cu_api.cuEventRecord(ev0, stream) != abi.success) break;
+                        var ok = true;
+                        for (0..2) |_| {
+                            if (lt.api.cublasLtMatmul(self.handle, self.desc, &one, w_ptr, self.a, x_ptr, self.b, &zero, y_ptr, self.c, y_ptr, self.c, &found[i].algo, ws_arg, ws_len, stream) != 0) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) continue;
+                        if (cu_api.cuEventRecord(ev1, stream) != abi.success) break;
+                        if (cu_api.cuEventSynchronize(ev1) != abi.success) break;
+                        var ms: f32 = 0;
+                        if (cu_api.cuEventElapsedTime(&ms, ev0, ev1) == abi.success and ms > 0 and ms < best_ms) {
+                            best_ms = ms;
+                            best_idx = i;
+                        }
+                    }
+                }
+            }
+        }
+        const chosen = best_idx orelse first_valid;
+        self.algo = found[chosen].algo;
+        self.workspace_need = found[chosen].workspace_size;
+        self.epilogue = .none;
+        if (epilogue != .none) try self.fuse(epilogue, workspace_limit);
+        return self;
+    }
+
     pub fn deinit(self: *Linear) void {
         const api = self.lt.api;
         _ = api.cublasLtMatmulPreferenceDestroy(self.pref);
@@ -191,10 +286,15 @@ pub const Linear = struct {
 
     /// D = X . W^T on `stream`; the workspace must hold `workspace_need` bytes.
     pub fn run(self: *const Linear, x: abi.DevicePtr, w: abi.DevicePtr, d: abi.DevicePtr, workspace: abi.DevicePtr, workspace_len: usize, stream: abi.Stream) Error!void {
+        return self.runScaled(1.0, x, w, d, workspace, workspace_len, stream);
+    }
+
+    /// D = alpha * (X . W^T) on `stream`; the workspace must hold `workspace_need` bytes.
+    pub fn runScaled(self: *const Linear, alpha: f32, x: abi.DevicePtr, w: abi.DevicePtr, d: abi.DevicePtr, workspace: abi.DevicePtr, workspace_len: usize, stream: abi.Stream) Error!void {
         if (workspace_len < self.workspace_need) return error.Invalid;
-        const one: f32 = 1;
+        const a: f32 = alpha;
         const zero: f32 = 0;
-        try self.lt.check(self.lt.api.cublasLtMatmul(self.handle, self.desc, &one, w, self.a, x, self.b, &zero, d, self.c, d, self.c, &self.algo, workspace, workspace_len, stream), "cublasLtMatmul");
+        try self.lt.check(self.lt.api.cublasLtMatmul(self.handle, self.desc, &a, w, self.a, x, self.b, &zero, d, self.c, d, self.c, &self.algo, workspace, workspace_len, stream), "cublasLtMatmul");
     }
 
     /// D = X . W^T + bias (bias [n], D's type) on a plan that fused `.bias`, one rounding to D.

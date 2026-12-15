@@ -305,8 +305,19 @@ pub fn affine(o: Ops, x: Tensor, w: Affine, m: usize, f32_out: bool) Error!Tenso
             .fp16 = @intFromBool(fp16),
             .out16 = if (half) out else 0,
         };
-        const c: affine_launch.Call = .{ .r = z.r, .s = o.stream, .arg = arg };
-        if (o.prefill) try z.affine.prefillGo(tile, c) else try tile.launch(&z.affine, c);
+        var iu8_buf: u64 = 0;
+        if (o.prefill and z.affine.iu8_on and !fp16 and !half and w.group == 64 and m >= 128 and (w.bits == 4 or w.bits == 6)) {
+            const ng: usize = @as(usize, w.k) >> 6;
+            const iu8_bytes = std.mem.alignForward(usize, m * @as(usize, w.k), 16) +
+                std.mem.alignForward(usize, m * ng * 4, 16) +
+                m * ng * 4;
+            iu8_buf = try o.arena.take(iu8_bytes);
+        }
+        const c: affine_launch.Call = .{ .r = z.r, .s = o.stream, .arg = arg, .iu8_buf = iu8_buf };
+        if (o.prefill and iu8_buf != 0) {
+            if (!try z.affine.blockGoHoisted(z.r, arg, o.stream, 1, iu8_buf))
+                try z.affine.prefillGo(tile, c);
+        } else if (o.prefill) try z.affine.prefillGo(tile, c) else try tile.launch(&z.affine, c);
     }
     if (half) return .{ .ptr = out, .kind = x.kind };
     if (f32_out) return .{ .ptr = out, .kind = .f32 };
@@ -380,19 +391,24 @@ pub fn affineRoutedAct(o: Ops, x: Tensor, w: Affine, items: u64, count: usize, m
     return .{ .ptr = out, .kind = x.kind };
 }
 
-/// matmul_routed: every item (expert, first, count) in one launch over stacked weights; out (pairs, N) fp32.
-pub fn affineRouted(o: Ops, x: Tensor, w: Affine, items: u64, count: usize, members: u64, pairs: usize, x_div: usize, rows: usize, expert_rows: usize, live: usize) Error!u64 {
+/// matmul_routed: every item (expert, first, count) in one launch over stacked weights; writes into caller `out` (pairs, N) fp32.
+pub fn affineRoutedInto(o: Ops, x: Tensor, w: Affine, items: u64, count: usize, members: u64, pairs: usize, x_div: usize, rows: usize, expert_rows: usize, live: usize, out: u64) Error!void {
     try w.check();
-    const out = try o.arena.of(f32, pairs * w.n);
     if (o.prefill) {
-        // a routed prompt without its plan's average rows an expert can't choose its tile: refuse it by name
         if (expert_rows == 0) return error.BadShape;
         const z = o.l;
         const kind = w.tables.table();
         try z.affine.prefillLaunch(z.r, .{ .x = x.ptr, .words = w.words, .scale = .{ .p = w.scale, .kind = kind }, .bias = .{ .p = w.bias, .kind = kind }, .out = out, .m = int(rows), .n = int(w.n), .k = int(w.k), .bits = int(w.bits), .group = int(w.group), .fp16 = @intFromBool(x.kind == .f16), .route = .{ .items = items, .members = members, .x_div = int(x_div) } }, o.stream, int(count), int(pairs), int(expert_rows), int(live));
-        return out;
+        return;
     }
     try o.l.tf_affine_routed(p(x.ptr), p(w.words), p(w.scale), p(w.bias), w.tables.table(), p(out), i(items), int(count), i(members), int(x_div), int(rows), int(w.n), int(w.k), w.bits, w.group, @intFromBool(x.kind == .f16), o.stream);
+}
+
+/// matmul_routed: every item (expert, first, count) in one launch over stacked weights; out (pairs, N) fp32.
+pub fn affineRouted(o: Ops, x: Tensor, w: Affine, items: u64, count: usize, members: u64, pairs: usize, x_div: usize, rows: usize, expert_rows: usize, live: usize) Error!u64 {
+    try w.check();
+    const out = try o.arena.of(f32, pairs * w.n);
+    try affineRoutedInto(o, x, w, items, count, members, pairs, x_div, rows, expert_rows, live, out);
     return out;
 }
 

@@ -179,6 +179,16 @@ pub fn gatePlan256Split(rows: u32) struct { per: u32, row_groups: u32 } {
 
 /// The 256-thread gate matvec, route and experts' plan in one launch (`1 <= rows <= 64`, `experts <= 512`).
 pub fn gatePlan256(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32) void {
+    gatePlan256Impl(pipe, e, r, plan, x, gate, sync, rows, k, experts, topk, scale, 0, 0);
+}
+
+/// Same as `gatePlan256`, additionally partitioning `slots` into `[0..total_1)` (`n==1`) and `[total_1..total_s)` (`n>=2`)
+/// and writing 4 `MTLDispatchThreadgroupsIndirectArguments` structs at `plan[1]` byte offsets 16, 32, 48, 64.
+pub fn gatePlan256Indirect(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32, up_gx: u32, down_gx: u32) void {
+    gatePlan256Impl(pipe, e, r, plan, x, gate, sync, rows, k, experts, topk, scale, up_gx, down_gx);
+}
+
+fn gatePlan256Impl(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32, up_gx: u32, down_gx: u32) void {
     std.debug.assert(rows > 0 and rows <= 64 and experts <= 512);
     e.setPipeline(pipe);
     bind(e, &.{ r.logits, r.bias, r.bias_vl, r.image });
@@ -186,7 +196,7 @@ pub fn gatePlan256(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4
     for ([_]Ref{ r.picks, r.weights, plan[0], plan[1], plan[2], plan[3], x, gate }, 5..) |b, i| e.setBuffer(b.buf, b.off, i);
     const split = gatePlan256Split(rows);
     std.debug.assert(split.row_groups * split.per >= rows and (split.row_groups - 1) * split.per < rows);
-    e.setValue([2]u32{ k, split.per }, 13);
+    e.setValue([4]u32{ k, split.per, up_gx, down_gx }, 13);
     e.setBuffer(sync.buf, sync.off, 14);
     e.dispatchGroups(mtl.Size.of((experts + 7) / 8 * split.row_groups, 1, 1), mtl.Size.of(256, 1, 1));
 }

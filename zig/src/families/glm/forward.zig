@@ -184,6 +184,7 @@ pub fn embed(x: *Ctx, e: mtl.ComputeEncoder, ids: Ref, rows: u32, pos: u32) void
 
 pub fn embedRows(x: *const Ctx, e: mtl.ComputeEncoder, ids: Ref, out: Ref, rows: u32) void {
     const q = x.w.embed;
+    if (wide.sioq_hint.isInt8Unrot(q)) return wide.sioq_hint.embed(&x.k.wide.?.sioq_hint.?, e, ids, q, out, rows, x.c.hidden);
     const per: u32 = switch (q.bits) { // values a thread: two codes a byte at 4 bits, four in three bytes at 6, one at 8
         4 => 2,
         6 => 4,
@@ -249,6 +250,7 @@ pub fn kdaStep(x: *const Ctx, e: mtl.ComputeEncoder, ki: usize, w: *const wts.Kd
     const gate = wide.kdaGate(if (x.k.wide) |*p| p else null, w.f_b, w.g_b);
     var fb = [3]Ref{ w.f_b.w, w.f_b.s, w.f_b.b };
     var gb = [3]Ref{ w.g_b.w, w.g_b.s, w.g_b.b };
+    if (gate == .fused and wide.sioq_hint.isHint8(w.f_b)) fb[2] = .{ .buf = x.k.wide.?.sioq_hint.?.signs_buf, .off = 0 };
     if (gate == .pre) { // f_b and g_b at their widths on f_a and g_a first, [rows, width] each (in gu: no MLP runs yet)
         const W = c.kdaWidth();
         const f = x.sc.gu;
@@ -373,22 +375,17 @@ pub fn mlaNorms(k: *const Kernels, c: *const cfg.Config, e: mtl.ComputeEncoder, 
 /// Every row's 64 heads of q_nope (`qp`, rows qrProj apart) into the latent: qvm on kv_b's key half, or embed_q's qmv.
 pub fn absorb(x: *const Ctx, e: mtl.ComputeEncoder, w: *const wts.Mla, qp: Ref, ql: Ref, rows: u32) void {
     const c = x.c;
+    if (wide.sioq_hint.isInt8Unrot(w.kv_b)) return wide.sioq_hint.absorbDecode(&x.k.wide.?.sioq_hint.?, e, w.kv_b, qp, ql, c.qrProj(), c.mla_heads, rows, c.nope, c.kv_lora, c.nope + c.v_dim);
     if (w.absorbed) |pair| return wide.perHead(&x.k.wide.?, e, pair[0], c.mla_heads, .{ .in = qp, .ldx = c.qrProj(), .out = ql, .ldo = c.mla_heads * c.kv_lora, .rows = rows }, c.nope, c.kv_lora);
-    e.setPipeline(x.k.absorb);
-    bind(e, 0, .{ w.kv_b.w, w.kv_b.s, w.kv_b.b, qp, ql });
-    e.setValue(c.qrProj(), 5);
-    e.setValue(c.mla_heads, 6);
-    e.dispatchGroups(size(1, c.kv_lora / 64, rows * c.mla_heads), size(64, 1, 1));
+    @import("kernels.zig").absorbKv(x.k, e, w.kv_b, qp, ql, c.qrProj(), c.mla_heads, rows, c.nope, c.kv_lora, c.nope + c.v_dim);
 }
 
 /// Every row's 64 heads' latent outputs to values [rows, heads * v]: qmv_fast on kv_b's value half, or unembed_out's.
 pub fn unabsorb(x: *const Ctx, e: mtl.ComputeEncoder, w: *const wts.Mla, att: Ref, vals: Ref, rows: u32) void {
     const c = x.c;
+    if (wide.sioq_hint.isInt8Unrot(w.kv_b)) return wide.sioq_hint.unabsorbDecode(&x.k.wide.?.sioq_hint.?, e, w.kv_b, att, vals, c.mla_heads, rows, c.kv_lora, c.v_dim, c.nope + c.v_dim, c.nope);
     if (w.absorbed) |pair| return wide.perHead(&x.k.wide.?, e, pair[1], c.mla_heads, .{ .in = att, .ldx = c.mla_heads * c.kv_lora, .out = vals, .ldo = c.mla_heads * c.v_dim, .rows = rows }, c.kv_lora, c.v_dim);
-    e.setPipeline(x.k.unabsorb);
-    bind(e, 0, .{ w.kv_b.w, w.kv_b.s, w.kv_b.b, att, vals });
-    e.setValue(c.mla_heads, 5);
-    e.dispatchGroups(size(1, c.v_dim / 4, rows * c.mla_heads), size(32, 1, 1));
+    @import("kernels.zig").unabsorbKv(x.k, e, w.kv_b, att, vals, c.mla_heads, rows, c.kv_lora, c.v_dim, c.nope + c.v_dim, c.nope);
 }
 
 /// Dense latent attention (dense_attn.zig): one row's launches, and a window's rows in three launches.
@@ -484,6 +481,10 @@ fn denseMlp(x: *const Ctx, pass: *Pass, w: *const wts.Dense, x_in: Ref, rows: u3
     if (!on(x, "dense")) return;
     const c = x.c;
     const sc = x.sc;
+    if (c.tp == 1 and wide.sioq_hint.isHint8(w.gate_up)) {
+        wide.sioq_hint.denseGluDecode(&x.k.wide.?.sioq_hint.?, e, w.gate_up, x_in, sc.actd, c.dense_inter, rows, c.swiglu_limit);
+        return qmv(x, e, x.k.qmv_dense_down, sc.actd, w.down, sc.branch, rows);
+    }
     if (c.tp == 1 and wide.tfq3.dispatch.tryDenseGlu(if (x.k.wide) |*w_p| if (w_p.tfq3) |*t| t else null else null, e, w.gate_up, x_in, sc.actd, c.dense_inter, rows, c.swiglu_limit)) return qmv(x, e, x.k.qmv_dense_down, sc.actd, w.down, sc.branch, rows);
     qmv(x, e, if (c.tp > 1) x.k.qmv_dense_gu_tp else x.k.qmv_dense_gu, x_in, w.gate_up, sc.gu, rows);
     e.setPipeline(x.k.swiglu);

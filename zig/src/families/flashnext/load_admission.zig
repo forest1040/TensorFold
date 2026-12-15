@@ -65,9 +65,19 @@ pub fn inspect(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, refusa
     defer w.deinit();
     // refused before the index
     if (w.uniform() and !widths.launched(w.q.global)) return error.UnsupportedFlashAffineKernel;
-    const path = try std.fs.path.join(gpa, &.{ directory, "model.safetensors.index.json" });
-    defer gpa.free(path);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 26));
+    const bytes = blk: {
+        for ([_][]const u8{ "model.sioq.index.json", "model.safetensors.index.json" }) |idx_name| {
+            const path = try std.fs.path.join(gpa, &.{ directory, idx_name });
+            defer gpa.free(path);
+            if (std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 26))) |buf| {
+                break :blk buf;
+            } else |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            }
+        }
+        return error.FileNotFound;
+    };
     defer gpa.free(bytes);
     const tfq3 = try tfq3_files.scan(io, directory, c.layers);
     const inv = try index.admitRuntimeTfq3(gpa, bytes, &c, &w, refusal, &tfq3);

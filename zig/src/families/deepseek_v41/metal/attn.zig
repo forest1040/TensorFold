@@ -23,6 +23,11 @@ const whole = ctx_.whole;
 
 /// hn and hq [rows][hidden] to aout [rows][hidden]: q, window key, compressor and indexer in barrier-separated waves.
 pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !void {
+    return encodeWith(x, e, w, null);
+}
+
+/// Same as `encode`, optionally finishing an overlapping `hc_attn` mixSums after Wave 1's barrier.
+pub fn encodeWith(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, fin: ?f.Mix) !void {
     const c = x.c;
     const s = x.s;
     const gp = &x.p.glue;
@@ -38,13 +43,22 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
     const segs = x.parts(&buf);
     // rows of several slots: each slot-bound stage is one dispatch over the layer's slot table
     const tab: ?Ref = if (segs_.many(x)) try segs_.table(x, l) else null;
-    // every reader of hq and hn: wq_a, wkv, the compressor's linears, the index weights
-    try x.lin(e, s.hq, w, .wq_a, s.qa);
-    try x.lin(e, s.hq, w, .wkv, s.kv);
+    // every reader of hq and hn: wq_a, wkv, the compressor's linears, the index weights (+ concurrent LoRA A!)
+    try x.linBase(e, s.hq, w, .wq_a, s.qa);
+    try x.linBase(e, s.hq, w, .wkv, s.kv);
     if (kv_src) try compressIn(x, e, w, ratio);
     if (ix_src) try g.mv(gp, e, s.hn, w.ix_wp.?, s.ixw, R, c.hidden, c.index_heads, false);
+    const la_qa = if (x.lora) |la| la.applyA(&x.p.lora, e, l, .wq_a, s.hq, R, x.lora_mask, 0) else false;
+    const la_kv = if (x.lora) |la| la.applyA(&x.p.lora, e, l, .wkv, s.hq, R, x.lora_mask, 1) else false;
     e.barrier();
-    // q_norm; the window key (kv_norm, RoPE, act_quant) into both mirror slots of the ring; the ratio-2 pool
+    if (la_qa or la_kv) {
+        const la = x.lora.?;
+        if (la_qa) la.applyB(&x.p.lora, e, l, .wq_a, s.qa, R, false, x.lora_mask, 0);
+        if (la_kv) la.applyB(&x.p.lora, e, l, .wkv, s.kv, R, false, x.lora_mask, 1);
+        e.barrier();
+    }
+    // q_norm; the window key (kv_norm, RoPE, act_quant) into both mirror slots of the ring; the ratio-2 pool (+ overlapping hc_attn mixFinish!)
+    if (fin) |m| f.mixFinish(&x.p.fused, e, m, R);
     try f.normq(&x.p.fused, e, cv(f.Ref, s.qa), cv(f.Ref, w.q_norm), cv(f.Ref, s.qr), cv(f.Ref, s.qrq), R, c.q_lora, c.eps);
     if (tab) |t| try each.kv(x, e, w, t) else for (segs) |*px| {
         const region = &px.slot.regions[l];
@@ -66,11 +80,19 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
         if (tab) |t| each.pool(x, e, t) else pool(x, e, w, segs);
     }
     e.barrier();
-    // wq_b and the index queries' wq_b on the q latent; the compressed latent's norm
-    try x.lin(e, s.qrq, w, .wq_b, s.q);
-    if (ix_src) try x.lin(e, s.qrq, w, .ix_wq_b, s.ixq);
+    // wq_b and the index queries' wq_b on the q latent; the compressed latent's norm (+ concurrent LoRA A!)
+    try x.linBase(e, s.qrq, w, .wq_b, s.q);
+    if (ix_src) try x.linBase(e, s.qrq, w, .ix_wq_b, s.ixq);
     if (kv_src) g.rmsnorm(gp, e, s.lat, w.comp_norm.?, s.latn, R, D, c.eps);
+    const la_qb = if (x.lora) |la| la.applyA(&x.p.lora, e, l, .wq_b, s.qrq, R, x.lora_mask, 0) else false;
+    const la_ix = if (ix_src) (if (x.lora) |la| la.applyA(&x.p.lora, e, l, .ix_wq_b, s.qrq, R, x.lora_mask, 1) else false) else false;
     e.barrier();
+    if (la_qb or la_ix) {
+        const la = x.lora.?;
+        if (la_qb) la.applyB(&x.p.lora, e, l, .wq_b, s.q, R, false, x.lora_mask, 0);
+        if (la_ix) la.applyB(&x.p.lora, e, l, .ix_wq_b, s.ixq, R, false, x.lora_mask, 1);
+        e.barrier();
+    }
     // RoPE on each head's last 64 dims, the index queries' RoPE; the latent's index key and its RoPE
     try g.rope(gp, e, s.q, s.qrope, pos, table, R, c.heads, D, @intCast(x.tables.positions));
     if (ix_src) try g.rope(gp, e, s.ixq, s.ixqr, pos, table, R, c.index_heads, c.index_dim, @intCast(x.tables.positions));

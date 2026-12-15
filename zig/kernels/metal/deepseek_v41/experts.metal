@@ -4,6 +4,9 @@
 #ifndef TF_CTL
 #define TF_CTL 0
 #endif
+#ifndef TF_DSV41_M3_OPT
+#define TF_DSV41_M3_OPT 0
+#endif
 
 struct DsArgs {
   uint K, N, topk, rows_max;
@@ -148,6 +151,7 @@ template <int RP>
   if (tg.y >= nslots[0]) return;
   const uint e = slots[3 * tg.y], first = slots[3 * tg.y + 1], count = slots[3 * tg.y + 2];
   const ExpertPtrs w = table[e];
+  if (w.w1p == nullptr) return;
   const uint nl = sg * 4 + (lane >> 3), n = tg.x * 32 + nl, c = lane & 7, rowb = a.K / 2, groups = a.K / 32;
   device const uchar* const wp[2] = {w.w1p + n * rowb, w.w3p + n * rowb};
   device const uchar* const ws[2] = {w.w1s + n * groups, w.w3s + n * groups};
@@ -201,11 +205,18 @@ constant constexpr uint DS_GS = 40;
   if (tg.y >= nslots[0] || slots[3 * tg.y + 2] != 1) return;
   const uint e = slots[3 * tg.y], first = slots[3 * tg.y + 1];
   const ExpertPtrs w = table[e];
+  if (w.w1p == nullptr) return;
   const uint nl = sg * 4 + (lane >> 3), n = tg.x * 32 + nl, c = lane & 7, rowb = a.K / 2, groups = a.K / 32;
   device const uchar* const wp[2] = {w.w1p + n * rowb, w.w3p + n * rowb};
   device const uchar* const ws[2] = {w.w1s + n * groups, w.w3s + n * groups};
   const uint row = pairs[first] / a.topk;
-  for (uint i = t; i < a.K / 4; i += 256) xh[(i / 8) * (DS_GS / 4) + i % 8] = ((device const half4*)(XH + row * a.K))[i];
+  const device uint4* xsrc4 = (const device uint4*)(XH + row * a.K);
+  for (uint i = t; i < a.K / 8; i += 256) {
+    const uint4 u = xsrc4[i];
+    const uint dst = (i >> 2) * (DS_GS / 4) + ((i & 3u) << 1);
+    xh[dst] = as_type<half4>(u.xy);
+    xh[dst + 1] = as_type<half4>(u.zw);
+  }
   for (uint i = t; i < groups; i += 256) xs[i] = XS[row * groups + i];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float acc[2][1] = {{0.0f}, {0.0f}};
@@ -231,7 +242,8 @@ constant constexpr uint DS_GS = 40;
           }
       }
     }
-    for (int v = 0; v < 2; ++v) acc[v][0] = k3_scaled_fma(p[v] * xs[g], ws[v][g], acc[v][0]);
+    const float xsg = xs[g];
+    for (int v = 0; v < 2; ++v) acc[v][0] = k3_scaled_fma(p[v] * xsg, ws[v][g], acc[v][0]);
   }
   ds_up_out<1>(acc, vals, act, wts, pairs, a, first, 0, 1, nl, n, c);
 }
@@ -244,7 +256,53 @@ inline void ds_rows_chains(thread float (&acc)[NW][RP], device const T* X, devic
   const uint G = K / 32;
   for (uint v = 0; v < NW; ++v)
     for (uint r = 0; r < RP; ++r) acc[v][r] = 0.0f;
-  for (uint g = c; g < (DOWN && TF_CTL == 2 ? G - 1 : G); g += 8) {
+  const uint Ge = (DOWN && TF_CTL == 2 ? G - 1 : G);
+#if TF_DSV41_M3_OPT
+  for (uint g = c; g < Ge; g += 8) {
+    uint4 q4_cur[NW];
+    for (uint v = 0; v < NW; ++v) q4_cur[v] = *(device const uint4*)(wp[v] + 16 * g);
+    float p[NW][RP];
+    for (uint v = 0; v < NW; ++v)
+      for (uint r = 0; r < RP; ++r) p[v][r] = 0.0f;
+    for (int h = 0; h < 2; ++h) {
+      float w[NW][16];
+      for (uint v = 0; v < NW; ++v) {
+        float lo[8], hi[8];
+        ds_fp4_word(h == 0 ? q4_cur[v].x : q4_cur[v].z, lo);
+        ds_fp4_word(h == 0 ? q4_cur[v].y : q4_cur[v].w, hi);
+        for (int j = 0; j < 8; ++j) w[v][j] = lo[j], w[v][8 + j] = hi[j];
+      }
+      for (uint r = 0; r < RP; ++r) {
+        const uint sr = TF_CTL == 6 ? src[0] : src[r];
+        device const uint4* xq = (device const uint4*)(X + sr * K + 32 * g + 16 * h);
+        const uint4 u0 = xq[0], u1 = xq[1];
+        const vec<T, 4> xv[4] = {
+          as_type<vec<T, 4>>(u0.xy), as_type<vec<T, 4>>(u0.zw),
+          as_type<vec<T, 4>>(u1.xy), as_type<vec<T, 4>>(u1.zw)
+        };
+        for (int i = 0; i < 4; ++i) {
+          float4 x4 = float4(xv[i]);
+          if (DOWN && TF_CTL == 1) x4 = select(x4, float4(0.0f), !isfinite(x4));
+          for (int j = 0; j < 4; ++j)
+            for (uint v = 0; v < NW; ++v) {
+              const float s = fma(x4[j], w[v][4 * i + j], p[v][r]);
+              p[v][r] = TF_CTL == 3 ? float(half(s)) : s;
+            }
+        }
+      }
+    }
+    float xsr[RP];
+    if (!DOWN) {
+      for (uint r = 0; r < RP; ++r) xsr[r] = XS[src[r] * G + g];
+    }
+    for (uint v = 0; v < NW; ++v) {
+      const uchar sw = ws[v][g];
+      for (uint r = 0; r < RP; ++r)
+        acc[v][r] = k3_scaled_fma(DOWN ? p[v][r] : p[v][r] * xsr[r], sw, acc[v][r]);
+    }
+  }
+#else
+  for (uint g = c; g < Ge; g += 8) {
     float p[NW][RP];
     for (uint v = 0; v < NW; ++v)
       for (uint r = 0; r < RP; ++r) p[v][r] = 0.0f;
@@ -271,13 +329,16 @@ inline void ds_rows_chains(thread float (&acc)[NW][RP], device const T* X, devic
         }
       }
     }
-    for (uint v = 0; v < NW; ++v)
+    for (uint v = 0; v < NW; ++v) {
+      const uchar sw = ws[v][g];
       for (uint r = 0; r < RP; ++r)
-        acc[v][r] = k3_scaled_fma(DOWN ? p[v][r] : p[v][r] * XS[src[r] * G + g], ws[v][g], acc[v][r]);
+        acc[v][r] = k3_scaled_fma(DOWN ? p[v][r] : p[v][r] * XS[src[r] * G + g], sw, acc[v][r]);
+    }
   }
+#endif
 }
 
-// Rows a pass takes for m rows left: 2, 4, 6 or 8 (gate/up) or 2, 4 (down); extra rows repeat the last, unwritten.
+// Rows a pass takes for m rows left: 2, 4, 6 or 8 (gate/up) and 2 or 4 (down, avoiding register spills).
 inline uint ds_tier(uint m, bool down) { return m <= 2 ? 2u : m <= 4 || down ? 4u : m <= 6 ? 6u : 8u; }
 
 // Gate/up of rows r0..r0+rn of a slot over tf_dsv41_xp_quant's values, one weight decode for all, then the epilogue.
@@ -294,7 +355,8 @@ inline void ds_upc_pass(threadgroup float* vals, device const half* XH, device c
 }
 
 // tf_dsv41_xp_upc_one for the slots of 2 to 16 rows: each row's bits as alone, whatever rows share its pass.
-[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xp_upc_rows(
+template <bool COMPACT>
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xp_upc_rows_t(
     device const half* XH [[buffer(0)]], device const ExpertPtrs* table [[buffer(1)]],
     device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
     device const uint* pairs [[buffer(4)]], device bfloat* act [[buffer(5)]], constant DsArgs& a [[buffer(6)]],
@@ -302,9 +364,11 @@ inline void ds_upc_pass(threadgroup float* vals, device const half* XH, device c
     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float vals[8 * 32];
-  if (tg.y >= nslots[0] || slots[3 * tg.y + 2] < 2) return;
-  const uint e = slots[3 * tg.y], first = slots[3 * tg.y + 1], count = slots[3 * tg.y + 2];
+  const uint sy = COMPACT ? (tg.y + nslots[1]) : tg.y;
+  if (sy >= nslots[0] || slots[3 * sy + 2] < 2) return;
+  const uint e = slots[3 * sy], first = slots[3 * sy + 1], count = slots[3 * sy + 2];
   const ExpertPtrs w = table[e];
+  if (w.w1p == nullptr) return;
   const uint nl = sg * 4 + (lane >> 3), n = tg.x * 32 + nl, c = lane & 7, rowb = a.K / 2, groups = a.K / 32;
   device const uchar* const wp[2] = {w.w1p + n * rowb, w.w3p + n * rowb};
   device const uchar* const ws[2] = {w.w1s + n * groups, w.w3s + n * groups};
@@ -318,6 +382,8 @@ inline void ds_upc_pass(threadgroup float* vals, device const half* XH, device c
     else ds_upc_pass<8>(vals, XH, XS, pairs, act, a, wts, wp, ws, first, r0, rn, nl, n, c);
   }
 }
+template [[host_name("tf_dsv41_xp_upc_rows")]] [[kernel]] decltype(tf_dsv41_xp_upc_rows_t<false>) tf_dsv41_xp_upc_rows_t<false>;
+template [[host_name("tf_dsv41_xp_upc_rows_c")]] [[kernel]] decltype(tf_dsv41_xp_upc_rows_t<true>) tf_dsv41_xp_upc_rows_t<true>;
 
 // DeepSeek's copy of Kimi K3's down (k3_stage, k3_xp_chains) for one row (ONE) or more, RP rows a pass.
 template <int RP, bool ONE>
@@ -331,6 +397,7 @@ template <int RP, bool ONE>
   if (tg.y >= nslots[0] || (slots[3 * tg.y + 2] == 1) != ONE) return;
   const uint e = slots[3 * tg.y], first = slots[3 * tg.y + 1], count = slots[3 * tg.y + 2];
   const ExpertPtrs w = table[e];
+  if (w.w2p == nullptr) return;
   const uint n = tg.x * 32 + sg * 4 + (lane >> 3), c = lane & 7, rowb = a.K / 2, groups = a.K / 32;
   device const uchar* const wp[1] = {w.w2p + n * rowb};
   device const uchar* const ws[1] = {w.w2s + n * groups};
@@ -365,15 +432,18 @@ inline void ds_down_pass(device const bfloat* act, device bfloat* out, constant 
 }
 
 // tf_dsv41_xp_down_one for the slots of 2 to 16 rows: each row's bits as alone, whatever rows share its pass.
-[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xp_down_rows(
+template <bool COMPACT>
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xp_down_rows_t(
     device const bfloat* act [[buffer(0)]], device const ExpertPtrs* table [[buffer(1)]],
     device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
     device const uint* pairs [[buffer(4)]], device bfloat* out [[buffer(5)]], constant XpArgs& a [[buffer(6)]],
     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  if (tg.y >= nslots[0] || slots[3 * tg.y + 2] < 2) return;
-  const uint e = slots[3 * tg.y], first = slots[3 * tg.y + 1], count = slots[3 * tg.y + 2];
+  const uint sy = COMPACT ? (tg.y + nslots[1]) : tg.y;
+  if (sy >= nslots[0] || slots[3 * sy + 2] < 2) return;
+  const uint e = slots[3 * sy], first = slots[3 * sy + 1], count = slots[3 * sy + 2];
   const ExpertPtrs w = table[e];
+  if (w.w2p == nullptr) return;
   const uint n = tg.x * 32 + sg * 4 + (lane >> 3), c = lane & 7, rowb = a.K / 2, groups = a.K / 32;
   device const uchar* const wp[1] = {w.w2p + n * rowb};
   device const uchar* const ws[1] = {w.w2s + n * groups};
@@ -384,6 +454,8 @@ inline void ds_down_pass(device const bfloat* act, device bfloat* out, constant 
     else ds_down_pass<4>(act, out, a, wp, ws, first, r0, rn, n, c);
   }
 }
+template [[host_name("tf_dsv41_xp_down_rows")]] [[kernel]] decltype(tf_dsv41_xp_down_rows_t<false>) tf_dsv41_xp_down_rows_t<false>;
+template [[host_name("tf_dsv41_xp_down_rows_c")]] [[kernel]] decltype(tf_dsv41_xp_down_rows_t<true>) tf_dsv41_xp_down_rows_t<true>;
 
 #define DS_UP(RP) \
   template [[host_name("tf_dsv41_xp_up_r" #RP)]] [[kernel]] decltype(tf_dsv41_xp_up<RP>) tf_dsv41_xp_up<RP>;
@@ -411,6 +483,26 @@ inline float ds_dgroup(float acc, device const uchar* q, threadgroup const ushor
   return k3_scaled_fma(p, s, acc);
 }
 
+// One group of a down chain over device bf16 x (direct L1 read, 0 TGEM!): exact same FP32 chain as ds_dgroup.
+inline float ds_dgroup_dev(float acc, device const uchar* q, device const ushort4* x, uchar s) {
+  const uint4 qv = *(device const uint4*)q;
+  float p = 0.0f;
+  for (int h = 0; h < 2; ++h) {
+    float lo[8], hi[8];
+    ds_fp4_word(h == 0 ? qv.x : qv.z, lo);
+    ds_fp4_word(h == 0 ? qv.y : qv.w, hi);
+    for (int i = 0; i < 4; ++i) {
+      float4 x4 = float4(as_type<bfloat4>(x[4 * h + i]));
+      if (TF_CTL == 1) x4 = select(x4, float4(0.0f), !isfinite(x4));
+      for (int j = 0; j < 4; ++j) {
+        const float s2 = fma(x4[j], 4 * i + j < 8 ? lo[4 * i + j] : hi[4 * i + j - 8], p);
+        p = TF_CTL == 3 ? float(half(s2)) : s2;
+      }
+    }
+  }
+  return k3_scaled_fma(p, s, acc);
+}
+
 // Kimi's down for the slots of one row (lane 8o + c runs chain c of output o), its codes decoded a word at a time.
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xp_down_one(
     device const bfloat* act [[buffer(0)]], device const ExpertPtrs* table [[buffer(1)]],
@@ -422,8 +514,19 @@ inline float ds_dgroup(float acc, device const uchar* q, threadgroup const ushor
   if (tg.y >= nslots[0] || slots[3 * tg.y + 2] != 1) return;
   const uint e = slots[3 * tg.y], first = slots[3 * tg.y + 1];
   const ExpertPtrs w = table[e];
+  if (w.w2p == nullptr) return;
   const uint n = tg.x * 32 + sg * 4 + (lane >> 3), c = lane & 7, rowb = a.K / 2, groups = a.K / 32;
+#if TF_DSV41_M3_OPT
+  const device uint4* asrc4 = (const device uint4*)(act + first * a.K);
+  for (uint i = t; i < a.K / 8; i += 256) {
+    const uint4 u = asrc4[i];
+    const uint dst = (i >> 2) * (DS_GS / 4) + ((i & 3u) << 1);
+    xb[dst] = as_type<ushort4>(u.xy);
+    xb[dst + 1] = as_type<ushort4>(u.zw);
+  }
+#else
   for (uint i = t; i < a.K / 4; i += 256) xb[(i / 8) * (DS_GS / 4) + i % 8] = ((device const ushort4*)(act + first * a.K))[i];
+#endif
   threadgroup_barrier(mem_flags::mem_threadgroup);
   device const uchar* wp = w.w2p + n * rowb;
   device const uchar* ws = w.w2s + n * groups;

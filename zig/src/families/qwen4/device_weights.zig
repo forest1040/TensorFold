@@ -49,6 +49,7 @@ pub fn Placed(comptime B: type) type {
             params: wo.Params,
             exl3_halves: u16 = 0,
             exl3_codebook: exl3.Codebook = .mul1,
+            sioq_hi_id: u32 = 0,
         };
         a: std.mem.Allocator,
         storage: std.heap.ArenaAllocator,
@@ -195,7 +196,7 @@ pub fn Placed(comptime B: type) type {
             return self.place(name, want);
         }
         fn place(self: *Self, name: []const u8, want: schema.Want) !void {
-            if (want.role == .integer_vector or want.role == .fp8_table or want.role == .bf16_table or want.role == .table_scale) return;
+            if (want.role == .integer_vector or want.role == .fp8_table or want.role == .bf16_table or want.role == .nf4_table or want.role == .table_scale) return;
             if (want.role == .expert_stack) return self.stack(name, want);
             if (want.role == .embedding and !(self.c.tie_embeddings and std.mem.endsWith(u8, name, "embed_tokens"))) return;
             const mem = self.storage.allocator();
@@ -319,6 +320,23 @@ pub fn Placed(comptime B: type) type {
             if (self.reader.lazy) return null;
             if (self.packedTable(name)) {
                 if (self.reader.stats.packed_ple == .exl3) return null;
+                if (self.reader.stats.packed_ple == .sioq_nf4) {
+                    const cached = self.ple_cache.get(name) orelse {
+                        const first = try self.tensor(name, "shard_0.weight");
+                        const parsed = try batch_lookup.validateSioqPleBlob(first.bytes, len);
+                        const shard_id = id / parsed.rows;
+                        if (shard_id >= self.c.ngram_parts) return error.Qwen4LookupShape;
+                        var buf: [96]u8 = undefined;
+                        const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{shard_id}));
+                        const p2 = try batch_lookup.validateSioqPleBlob(part.bytes, len);
+                        if (p2.rows != parsed.rows or p2.stride != parsed.stride) return error.Qwen4MoeTableShardShape;
+                        return p2.data[(id % p2.rows) * p2.stride ..][0..p2.stride];
+                    };
+                    if (cached.cols != len) return error.Qwen4MoeTableShardShape;
+                    const shard_id = id / cached.rows_per_shard;
+                    if (shard_id >= cached.shards.len) return error.Qwen4LookupShape;
+                    return cached.shards[shard_id][(id % cached.rows_per_shard) * cached.row_stride ..][0..cached.row_stride];
+                }
                 return (try self.packedRow(name, id, len, &.{})).row;
             }
             const w = try self.tensor(name, "weight");
@@ -371,6 +389,24 @@ pub fn Placed(comptime B: type) type {
             if (self.packedTable(name)) {
                 if (self.reader.stats.packed_ple == .exl3) return self.lookupExl3Ngram(name, id, out, problem);
                 if (self.reader.lazy) {
+                    if (self.reader.stats.packed_ple == .sioq_nf4) {
+                        const first = try self.outline(name, "shard_0.weight");
+                        if (first.rank != 1 or first.dtype != .u8 or first.shape[0] <= batch_lookup.sioq_ple_header_bytes or (out.len & 1) != 0)
+                            return error.Qwen4MoeTableShardShape;
+                        const stride = 2 + out.len / 2;
+                        const rows_per_shard = (first.shape[0] - batch_lookup.sioq_ple_header_bytes) / stride;
+                        if (rows_per_shard == 0 or batch_lookup.sioq_ple_header_bytes + rows_per_shard * stride != first.shape[0])
+                            return error.Qwen4MoeTableShardShape;
+                        const shard_id = id / rows_per_shard;
+                        if (shard_id >= self.c.ngram_parts) return error.Qwen4LookupShape;
+                        var buf: [96]u8 = undefined;
+                        const tail = try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{shard_id});
+                        const part = try self.outline(name, tail);
+                        if (part.rank != 1 or part.dtype != .u8 or part.shape[0] != first.shape[0]) return error.Qwen4MoeTableShardShape;
+                        const row = try self.span(name, tail, part, batch_lookup.sioq_ple_header_bytes + (id % rows_per_shard) * stride, stride, scratch);
+                        batch_lookup.decodeNf4Row(row, out);
+                        return;
+                    }
                     // A lazy checkpoint keeps no shard mapped for the table cache to name: the one row is read.
                     const at = try self.packedRow(name, id, out.len, scratch);
                     if (self.reader.stats.packed_ple == .bf16) {
@@ -386,14 +422,30 @@ pub fn Placed(comptime B: type) type {
                     return;
                 }
                 const cached = self.ple_cache.get(name) orelse blk: {
+                    const mem = self.storage.allocator();
+                    const shards = try mem.alloc([]const u8, self.c.ngram_parts);
+                    var buf: [96]u8 = undefined;
+                    if (self.reader.stats.packed_ple == .sioq_nf4) {
+                        const first = try self.tensor(name, "shard_0.weight");
+                        if (first.rank != 1 or first.dtype != .u8) return error.Qwen4MoeTableShardShape;
+                        const p0 = try batch_lookup.validateSioqPleBlob(first.bytes, out.len);
+                        shards[0] = p0.data;
+                        for (1..self.c.ngram_parts) |s| {
+                            const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{s}));
+                            if (part.rank != 1 or part.dtype != .u8) return error.Qwen4MoeTableShardShape;
+                            const ps = try batch_lookup.validateSioqPleBlob(part.bytes, out.len);
+                            if (ps.rows != p0.rows or ps.stride != p0.stride) return error.Qwen4MoeTableShardShape;
+                            shards[s] = ps.data;
+                        }
+                        const entry: batch_lookup.CachedPle = .{ .shards = shards, .rows_per_shard = p0.rows, .cols = out.len, .kind = .nf4_row, .row_stride = p0.stride, .fp8_lut = @splat(0) };
+                        try self.ple_cache.put(mem, try mem.dupe(u8, name), entry);
+                        break :blk entry;
+                    }
                     const first = try self.tensor(name, "shard_0.weight");
                     if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
                     const is_bf16 = self.reader.stats.packed_ple == .bf16;
                     const scale: f32 = if (is_bf16) 1 else scalar(try self.tensor(name, "weight_scale"), 0);
                     if (!is_bf16 and (!std.math.isFinite(scale) or scale <= 0)) return error.Qwen4ScaleStorage;
-                    const mem = self.storage.allocator();
-                    const shards = try mem.alloc([]const u8, self.c.ngram_parts);
-                    var buf: [96]u8 = undefined;
                     for (0..self.c.ngram_parts) |s| {
                         const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{s}));
                         if (part.rank != 2 or part.shape[0] != first.shape[0] or part.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
@@ -405,22 +457,30 @@ pub fn Placed(comptime B: type) type {
                     if (!is_bf16) for (&lut, 0..) |*dst, code| {
                         dst.* = quant.convert.bf16(@as(f32, @floatCast(quant.fp8.e4m3(@intCast(code)))) * scale);
                     };
-                    const entry: batch_lookup.CachedPle = .{ .shards = shards, .rows_per_shard = first.shape[0], .cols = out.len, .is_bf16 = is_bf16, .fp8_lut = lut };
+                    const entry: batch_lookup.CachedPle = .{
+                        .shards = shards,
+                        .rows_per_shard = first.shape[0],
+                        .cols = out.len,
+                        .kind = if (is_bf16) .bf16 else .fp8,
+                        .row_stride = out.len * (if (is_bf16) @as(usize, 2) else 1),
+                        .fp8_lut = lut,
+                    };
                     try self.ple_cache.put(mem, try mem.dupe(u8, name), entry);
                     break :blk entry;
                 };
                 if (cached.cols != out.len) return error.Qwen4MoeTableShardShape;
                 const shard_id = id / cached.rows_per_shard;
                 if (shard_id >= cached.shards.len) return error.Qwen4LookupShape;
-                const esz: usize = if (cached.is_bf16) 2 else 1;
-                const row_b = out.len * esz;
+                const row_b = cached.row_stride;
                 const start = (id % cached.rows_per_shard) * row_b;
                 const row = cached.shards[shard_id][start..][0..row_b];
-                if (cached.is_bf16) {
-                    @memcpy(std.mem.sliceAsBytes(out), row);
-                    return;
+                switch (cached.kind) {
+                    .bf16 => @memcpy(std.mem.sliceAsBytes(out), row),
+                    .nf4_row => batch_lookup.decodeNf4Row(row, out),
+                    .fp8 => for (out, row) |*v, code| {
+                        v.* = cached.fp8_lut[code];
+                    },
                 }
-                for (out, row) |*v, code| v.* = cached.fp8_lut[code];
                 return;
             }
             if (self.embed_cache.get(name)) |cached| {

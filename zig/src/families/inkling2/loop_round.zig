@@ -82,6 +82,7 @@ pub const Frame = struct { parts: [max_slots]Part, groups: [max_slots]Group, str
 /// Validate and stage live host metadata before stream capture starts.
 pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Chain, head0: usize, heads: usize, record: bool) !void {
     const f = try prepare(m, s, chains, head0, heads, record);
+    for (f.parts[0..f.streams]) |p| m.recorded[p.slot] = record;
     try launches(m, k, s, &f, head0, heads, record);
 }
 
@@ -93,10 +94,38 @@ pub fn captured(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Ch
 
 pub fn runPrepared(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, head0: usize, heads: usize, record: bool) !void {
     const graphs = @import("loop_graphs.zig");
-    var body = Body{ .m = m, .k = k, .f = f, .head0 = head0, .heads = heads, .record = record };
-    const key = graphs.keyOf(f.parts[0..f.streams], head0, heads, record, m.s.taps != 0, m.taps != 0);
-    const fp = cuda.graph_cache.fingerprintOf(&.{ m.caches.ptr, m.s.ids, m.s.partial_a, m.s.taps, m.taps, @intFromPtr(k), @intFromPtr(m.w) });
+    // Host-side state MUST update BEFORE graph replay (body does not execute on pure .engine() cache hits!).
+    for (f.parts[0..f.streams]) |p| m.recorded[p.slot] = record;
+    var key = graphs.keyOf(f.parts[0..f.streams], head0, heads, record, m.s.taps != 0, m.taps != 0);
+    if (key) |*kv| {
+        // Hash every baked kernel-grid / branching parameter (n_tiles, chunks, slides, split, spans) into Key so replay is 100% bit-exact!
+        var h = std.hash.Wyhash.init(0);
+        kv.n_groups = @intCast(f.n_groups);
+        kv.n_spans = @intCast(f.n_spans);
+        const geo_s = attention.Layer.sliding(@intCast(m.w.c.text.window), @intCast(prompt_rows));
+        const geo_g = attention.Layer.global(@intCast(m.context));
+        const stride_g = attention.slotsFor(geo_g, m.context);
+        for (f.groups[0..f.n_groups]) |g| {
+            const c_s = attention.chunks(g.last_pos, geo_s.chunk);
+            const c_g = attention.chunks(g.last_pos, geo_g.chunk);
+            const vals = [_]u64{ g.rows, g.n, g.first, g.row0, g.n_tiles[0], g.n_tiles[1], c_s, c_g };
+            h.update(std.mem.sliceAsBytes(&vals));
+            const r_s: attention.Rows = .{ .rows = @intCast(g.rows), .heads = 1, .kv_heads = 1, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = @intCast(g.n_tiles[0]), .last_pos = @intCast(g.last_pos), .streams = @intCast(g.n) };
+            const r_g: attention.Rows = .{ .rows = @intCast(g.rows), .heads = 1, .kv_heads = 1, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = @intCast(g.n_tiles[1]), .last_pos = @intCast(g.last_pos), .streams = @intCast(g.n) };
+            const fl: u8 = (@as(u8, @intFromBool(attention.slides(r_s, geo_s))) << 2) |
+                (@as(u8, @intFromBool(attention.slides(r_g, geo_g))) << 1) |
+                @as(u8, @intFromBool(attention.split(r_g, stride_g, prompt_rows * stride_g)));
+            h.update(&.{fl});
+        }
+        for (f.spans[0..f.n_spans]) |sp| {
+            const sv = [_]u64{ sp.slot, sp.row0, sp.n };
+            h.update(std.mem.sliceAsBytes(&sv));
+        }
+        kv.layout_sig = h.final();
+    }
+    const fp = cuda.graph_cache.fingerprintOf(&.{ m.caches.ptr, m.s.ids, m.s.partial_a, m.s.taps, m.taps, m.n_slots, @intFromPtr(k), @intFromPtr(m.w) });
     const supported = k.tfq3 == null and k.tfq5 == null;
+    var body = Body{ .m = m, .k = k, .f = f, .head0 = head0, .heads = heads, .record = record };
     try m.graphs.run(m.gpa, m.d, s, if (supported) key else null, fp, .{ .ctx = &body, .run = Body.run });
 }
 
@@ -188,7 +217,6 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
     const keep = m.slot;
     defer m.slot = keep;
     for (ps) |p| {
-        m.recorded[p.slot] = record;
         m.slot = p.slot;
         if (record) try m.copy(s, m.slots[p.slot].backup.ptr, m.slotBase() + m.layout.at(0).conv_offset, m.layout.bytes - m.layout.at(0).conv_offset);
     }

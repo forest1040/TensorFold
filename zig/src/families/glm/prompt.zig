@@ -292,6 +292,8 @@ fn moe(p: *const Prompt, x: *const fwd.Ctx, pass: *Pass, w: *const wts.Moe, x_in
     const path = wide.routed(w.gate, w.up, w.down);
     if (w.tfq3) |*tl| {
         if (s & Class.routed == 0) wide.tfq3.dispatch.moeSorted(&p.mm.wide.?.tfq3.?, e, tl, x_in, p.pick, p.offsets, p.order, p.act, p.yp, M, c.topk, E, c.swiglu_limit);
+    } else if (wide.sioq_hint.isHint4(w.gate)) {
+        if (s & Class.routed == 0) wide.sioq_hint.moePrefill(&p.mm.wide.?.sioq_hint.?, e, w, x_in, p.offsets, p.order, p.act, p.yp, M, c.topk, E, c.swiglu_limit);
     } else if (s & Class.routed == 0 and path == .rows) { // each expert's sorted pairs at its width
         wide.bySorted(&p.mm.wide.?, e, .{ .w = w.gate, .up = w.up, .experts = E, .repeat = c.topk, .lim = c.swiglu_limit }, x_in, p.offsets, p.order, p.act, c.moe_inter, n);
         wide.bySorted(&p.mm.wide.?, e, .{ .w = w.down, .experts = E, .repeat = 1 }, p.act, p.offsets, p.order, p.yp, D, n);
@@ -399,7 +401,7 @@ fn kdaChunk(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, ki: usiz
 }
 
 /// Each row's 64 heads' latent outputs to values on tensor units: kv_b's value half per head, a batched dense product.
-fn unabsorb(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *const wts.Mla, M: u32) void {
+pub fn unabsorb(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *const wts.Mla, M: u32) void {
     const c = x.c;
     const H = c.mla_heads;
     const K = c.kv_lora;
@@ -413,13 +415,16 @@ fn unabsorb(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *cons
         K,
         p.sums,
     );
+    if (wide.sioq_hint.isInt8Unrot(w.kv_b)) return wide.sioq_hint.unabsorbPrefill(&p.mm.wide.?.sioq_hint.?, e, w.kv_b, p.att, p.vals, H, M, K, c.v_dim, per, c.nope);
     var q = w.kv_b;
-    q.w = q.w.at(@as(usize, c.nope) * K / 2);
+    q.w = q.w.at(@as(usize, c.nope) * K * q.bits / 8);
     q.s = q.s.at(@as(usize, c.nope) * (K / 64) * 2);
     q.b = q.b.at(@as(usize, c.nope) * (K / 64) * 2);
     q.n = c.v_dim;
-    affine_mm.rowSums(e, p.mm.mm_bf16, 64, p.att, p.sums, M * H, K);
-    affine_mm.denseBatchBm(e, p.mm.mm_bf16, p.att, p.sums, q, p.vals, M, H, .{ .x_row = @intCast(H * K), .y_row = @intCast(H * c.v_dim), .sums_row = @intCast(H), .x_batch = @intCast(K), .y_batch = @intCast(c.v_dim), .sums_batch = 1, .w_batch = @intCast(per) }, if (p.mm.m3_fast) 32 else 64);
+    const mm = if (q.bits == 8) p.mm.wide.?.mm8 else p.mm.mm_bf16;
+    const bm: u32 = if (q.bits == 8) p.mm.wide.?.mm_bm else if (p.mm.m3_fast) 32 else 64;
+    affine_mm.rowSums(e, mm, 64, p.att, p.sums, M * H, K);
+    affine_mm.denseBatchBm(e, mm, p.att, p.sums, q, p.vals, M, H, .{ .x_row = @intCast(H * K), .y_row = @intCast(H * c.v_dim), .sums_row = @intCast(H), .x_batch = @intCast(K), .y_batch = @intCast(c.v_dim), .sums_batch = 1, .w_batch = @intCast(per) }, bm);
 }
 
 /// The index scores' tile rows: 128 (a row's queries read once for 64 blocks), 64 where that leaves the GPU half idle.
@@ -465,8 +470,10 @@ fn mla(p: *const Prompt, x: *const fwd.Ctx, pass: *Pass, mi: usize, w: *const wt
             c.nope,
             p.sums,
         ); // mlx-lm's embed_q
+    } else if (fwd.on(x, "mla_absorb") and wide.sioq_hint.isInt8Unrot(w.kv_b)) {
+        wide.sioq_hint.absorbPrefill(&p.mm.wide.?.sioq_hint.?, e, w.kv_b, p.qp, p.ql, c.qrProj(), c.mla_heads, M, c.nope, c.kv_lora, c.nope + c.v_dim);
     } else if (fwd.on(x, "mla_absorb")) {
-        e.setPipeline(if (c.tp > 1) x.k.absorb_nax_tp else x.k.absorb_nax); // the row kernel's qvm, weights in three bf16 parts
+        e.setPipeline(if (w.kv_b.bits == 8) (if (c.tp > 1) x.k.absorb_nax_8b_tp else x.k.absorb_nax_8b) else if (c.tp > 1) x.k.absorb_nax_tp else x.k.absorb_nax);
         bind(e, 0, .{ w.kv_b.w, w.kv_b.s, w.kv_b.b, p.qp, p.ql });
         e.setValue([2]i32{ @intCast(M), @intCast(c.qrProj()) }, 5);
         e.dispatchGroups(size(c.kv_lora / 64, (M + 63) / 64, c.mla_heads), size(128, 1, 1));

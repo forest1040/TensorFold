@@ -58,6 +58,18 @@ pub const Registry = struct {
         return true;
     }
 
+    /// Ask every in-flight request to stop cleanly at its next chunk/token boundary (for preemptive model switching).
+    pub fn cancelAll(r: *Registry, io: std.Io) u32 {
+        r.mutex.lockUncancelable(io);
+        defer r.mutex.unlock(io);
+        var count: u32 = 0;
+        var it = r.map.valueIterator();
+        while (it.next()) |ep| {
+            if (!ep.*.asked.swap(true, .acq_rel)) count += 1;
+        }
+        return count;
+    }
+
     /// The names held now (for tests), copied into `a`.
     pub fn held(r: *Registry, io: std.Io, a: Allocator) ![][]const u8 {
         r.mutex.lockUncancelable(io);

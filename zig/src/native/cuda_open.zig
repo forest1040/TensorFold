@@ -9,9 +9,14 @@ pub const Answer = union(enum) { not_mine, opened: ?api.Opened };
 
 /// Whether `dir` is a Flash Next routed-EXL3 checkpoint (EXL3 routed experts on a non-EXL3 dense backbone).
 fn isFlashNextRoutedExl3(a: Allocator, io: std.Io, dir: []const u8) bool {
-    const path = std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" }) catch return false;
-    defer a.free(path);
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26)) catch return false;
+    const text = blk: {
+        for ([_][]const u8{ "model.sioq.index.json", "model.safetensors.index.json" }) |name| {
+            const path = std.fs.path.join(a, &.{ dir, name }) catch return false;
+            defer a.free(path);
+            if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26))) |buf| break :blk buf else |_| {}
+        }
+        return false;
+    };
     defer a.free(text);
     const has = struct {
         fn any(haystack: []const u8, k0: []const u8, k1: []const u8) bool {

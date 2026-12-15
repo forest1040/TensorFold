@@ -40,7 +40,19 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         const tri = self.tri();
                         const shared = n > 1 and cap > 1;
                         if (!shared) {
-                            for (seqs[0..n], ds[0..n], dls[0..n], idss[0..n]) |q, d, dl, ids| try df.verify(@TypeOf(tri), tri, self.engine, self.stream, q, d, dl, ids);
+                            for (drafted[at..][0..n], ds[0..n]) |wi, d| d.best_ahead = @import("cuda_mtp_draw.zig").NS(S).bestFirst(wins[wi].stream.sampling, wins[wi].masks) and !wins[wi].stream.penalties.active();
+                            for (seqs[0..n], ds[0..n], dls[0..n], idss[0..n]) |q, d, dl, ids| {
+                                if (self.ranks) |r| {
+                                    d.best_ahead = false;
+                                    try r.verifyWithTaps(@TypeOf(tri), tri, q, d, df.config.tapSpec(dl.taps.ptr), ids);
+                                } else {
+                                    try df.verify(@TypeOf(tri), tri, self.engine, self.stream, q, d, dl, ids);
+                                }
+                            }
+                        } else if (self.ranks) |r| {
+                            var taps_ptrs: [round_streams]u64 = undefined;
+                            for (dls[0..n], 0..) |dl, i| taps_ptrs[i] = dl.taps.ptr;
+                            try r.verifyManyWithTaps(@TypeOf(tri), tri, seqs[0..n], ds[0..n], taps_ptrs[0..n], df.config.tapSpec(0), idss[0..n], self.logits.ptr);
                         } else try df.verifyMany(@TypeOf(tri), tri, self.engine, self.stream, seqs[0..n], ds[0..n], dls[0..n], idss[0..n], self.logits.ptr);
                         if (pens.anyActive(wins, drafted[at..][0..n])) try self.penalize(wins, drafted[at..][0..n], ds[0..n], shared);
                         if (shared) {

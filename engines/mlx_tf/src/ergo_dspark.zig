@@ -9,18 +9,149 @@ pub const model_mod = @import("model.zig");
 pub const spec_mod = @import("speculate.zig");
 pub const samp_mod = @import("sampler.zig");
 pub const cfg_mod = @import("config.zig");
+pub const sam_mod = @import("sam_lookup.zig");
 
 pub const Model = model_mod.Model;
 pub const QkMatrix = w_mod.QkMatrix;
+pub const Qk6Matrix = w_mod.Qk6Matrix;
+pub const Qk8Matrix = w_mod.Qk8Matrix;
 pub const Bf16Matrix = w_mod.Bf16Matrix;
 pub const Buffer = mtl.Buffer;
 pub const BufferRef = mtl.BufferRef;
 pub const Pipeline = mtl.Pipeline;
 pub const nowMs = model_mod.nowMs;
 
+pub const DsparkPrec = enum {
+    qk4,
+    q6,
+    q8,
+    bf16,
+};
+
 pub const DsLinear = union(enum) {
     qk4: QkMatrix,
+    q6: Qk6Matrix,
+    q8: Qk8Matrix,
     bf16: Bf16Matrix,
+};
+
+/// Shared-cost verify depth controller (`omlx #6059` pattern): shares per-depth cycle time EMAs
+/// and per-position confidence-calibration EMAs across requests to maximize E[accepted] / T_cycle.
+pub const SharedDepthController = struct {
+    propose_ms: f64 = 6.5,
+    verify_ms: [17]f64 = .{
+        31.0, 41.0, 50.8, 60.6, 70.4, 80.2, 90.0, 99.8, 109.6,
+        119.4, 129.2, 139.0, 148.8, 158.6, 168.4, 178.2, 188.0,
+    },
+    verify_seen: [17]u32 = @splat(0),
+    // Empirical acceptance calibration per draft position (0..14): beta(acc_sum, conf_sum)
+    pos_acc: [16]f64 = @splat(10.0),
+    pos_conf: [16]f64 = @splat(10.0),
+    // Last proposed raw confidence scores for feedback on verify completion
+    last_confs: [16]f32 = @splat(0.0),
+    last_k: usize = 0,
+
+    pub fn calibratedProb(self: *const SharedDepthController, pos: usize, raw_conf: f32) f64 {
+        const c = std.math.clamp(@as(f64, raw_conf), 0.0, 1.0);
+        if (pos >= 16) return c;
+        const ratio = self.pos_acc[pos] / @max(self.pos_conf[pos], 1.0);
+        return std.math.clamp(c * std.math.clamp(ratio, 0.55, 1.35), 0.0, 0.995);
+    }
+
+    pub fn estVerifyMs(self: *const SharedDepthController, m_rows: usize) f64 {
+        const idx = @min(m_rows, 16);
+        return self.verify_ms[idx];
+    }
+
+    pub fn observe(
+        self: *SharedDepthController,
+        propose_ms: f64,
+        verify_ms: f64,
+        verify_len: usize,
+        accepted_drafts: usize,
+        used_ext: bool,
+    ) void {
+        if (propose_ms > 0.2 and propose_ms < 200.0) {
+            const p_single = if (used_ext) propose_ms * 0.5 else propose_ms;
+            self.propose_ms = 0.85 * self.propose_ms + 0.15 * p_single;
+        }
+        if (verify_len >= 1 and verify_len <= 16 and verify_ms > 5.0 and verify_ms < 2000.0) {
+            const alpha: f64 = if (self.verify_seen[verify_len] < 4) 0.35 else 0.15;
+            self.verify_ms[verify_len] = (1.0 - alpha) * self.verify_ms[verify_len] + alpha * verify_ms;
+            self.verify_seen[verify_len] +|= 1;
+            // Enforce smooth monotonic slope around observed verify_len so unvisited depths stay accurate
+            const slope_est: f64 = @max(4.0, @min(20.0, (self.verify_ms[verify_len] - self.verify_ms[1]) / @max(1.0, @as(f64, @floatFromInt(verify_len - 1)))));
+            if (verify_len >= 3) {
+                for (2..17) |m| {
+                    if (self.verify_seen[m] == 0) {
+                        self.verify_ms[m] = self.verify_ms[1] + slope_est * @as(f64, @floatFromInt(m - 1));
+                    }
+                }
+            }
+        }
+        // Update per-position acceptance calibration for every position whose outcome was observed
+        // (positions 0..accepted_drafts-1 were accepted; position accepted_drafts if < k was rejected).
+        const k = @min(self.last_k, verify_len -| 1);
+        const obs_end = @min(k, accepted_drafts + 1);
+        const decay: f64 = 0.985;
+        for (0..obs_end) |pos| {
+            const acc_val: f64 = if (pos < accepted_drafts) 1.0 else 0.0;
+            const c_val: f64 = std.math.clamp(@as(f64, self.last_confs[pos]), 0.05, 1.0);
+            self.pos_acc[pos] = self.pos_acc[pos] * decay + acc_val;
+            self.pos_conf[pos] = self.pos_conf[pos] * decay + c_val;
+        }
+    }
+};
+
+/// Cross-request + in-request short-match token recall backed by SiOQ v0.8 O(1) `SamLookup`.
+pub const RecallCorpus = struct {
+    tokens: std.ArrayList(u32) = .empty,
+    sam: ?sam_mod.SamLookup = null,
+    max_tokens: usize = 32768,
+
+    pub fn deinit(self: *RecallCorpus, a: std.mem.Allocator) void {
+        if (self.sam) |*s| s.deinit();
+        self.sam = null;
+        self.tokens.deinit(a);
+    }
+
+    pub fn appendTokens(self: *RecallCorpus, a: std.mem.Allocator, src: []const u32) void {
+        if (src.len == 0) return;
+        const add_slice = if (src.len > self.max_tokens) src[src.len - self.max_tokens ..] else src;
+        if (self.tokens.items.len + add_slice.len > self.max_tokens) {
+            const drop = (self.tokens.items.len + add_slice.len) - self.max_tokens;
+            const keep = self.tokens.items.len - drop;
+            std.mem.copyForwards(u32, self.tokens.items[0..keep], self.tokens.items[drop..]);
+            self.tokens.items.len = keep;
+            if (self.sam) |*s| {
+                s.reset();
+                s.appendTokens(self.tokens.items);
+            }
+        }
+        self.tokens.appendSlice(a, add_slice) catch {};
+        if (self.sam == null) {
+            self.sam = sam_mod.SamLookup.init(a, @intCast(self.max_tokens)) catch null;
+            if (self.sam) |*s| s.appendTokens(self.tokens.items);
+        } else if (self.sam) |*s| {
+            s.appendTokens(add_slice);
+        }
+    }
+
+    pub fn matchContinuation(self: *const RecallCorpus, query: []const u32, min_match: usize, max_drafts: usize, out: *DraftProposal) bool {
+        if (self.sam) |*s| {
+            var buf: [15]u32 = undefined;
+            const kmax = @min(max_drafts, buf.len);
+            if (kmax < 4 or query.len < min_match) return false;
+            const res = s.matchContinuation(query, @intCast(min_match), buf[0..kmax]);
+            if (res.draft_len >= 4) {
+                out.len = res.draft_len + 1;
+                out.tokens[0] = query[query.len - 1];
+                for (0..res.draft_len) |j| out.tokens[1 + j] = buf[j];
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 pub const DsRowSumsParams = extern struct {
@@ -195,6 +326,7 @@ pub const ErgoDsparkConfig = struct {
 
 pub const ErgoDsparkOptions = struct {
     bf16_weights: bool = false,
+    prec: ?DsparkPrec = null,
     confidence_threshold: ?f32 = null,
     max_window: ?u32 = null,
 };
@@ -222,7 +354,9 @@ pub const ErgoDspark = struct {
     target: *Model,
     c: ErgoDsparkConfig,
     opts: ErgoDsparkOptions,
+    prec: DsparkPrec = .qk4,
     ring_size: u32,
+    ring_cap: u32,
     tap_width: u32,
     q_width: u32,
     kv_width: u32,
@@ -232,6 +366,7 @@ pub const ErgoDspark = struct {
     p_rmsnorm_sums: Pipeline,
     p_qk_rope_store: Pipeline,
     p_sw_attn: Pipeline,
+    p_sw_attn_gqa8: Pipeline,
     p_swiglu_sums: Pipeline,
     p_add_bf16: Pipeline,
     p_markov_stage1: Pipeline,
@@ -247,6 +382,7 @@ pub const ErgoDspark = struct {
     conf_bias: f32 = 0.0,
     markov_w1: ?BufferRef = null,
     markov_w2: ?BufferRef = null,
+    markov_w2_norm: ?BufferRef = null,
 
     owned_bufs: std.ArrayList(Buffer) = .empty,
     ring_buf: Buffer,
@@ -270,11 +406,23 @@ pub const ErgoDspark = struct {
     argmax_idx_buf: Buffer,
     out_tok_buf: Buffer,
     out_val_buf: Buffer,
+    base_top_buf: Buffer,
     conf_out_buf: Buffer,
 
     ctx_begin: u64 = 0,
     ctx_end: u64 = 0,
-    staged_count: u32 = 0,
+    committed_end: u64 = 0,
+    depth_ctrl: SharedDepthController = .{},
+    recall_corpus: RecallCorpus = .{},
+    last_used_ext: bool = false,
+    // Dual-Die 32-core ANE DSpark Context Projector (`ergo_ane_dspark.m`)
+    ane_handle: ?*anyopaque = null,
+    ane_ev: ?mtl.SharedEvent = null,
+    ane_kv_out_buf: ?Buffer = null,
+    ane_kv_layer_stride_elems: usize = 0,
+    ane_pending_rows: u32 = 0,
+    ane_pending_first_pos: u64 = 0,
+
     pub const max_ctx_batch: u32 = 64;
     pub const sums_stride: u32 = 64;
 
@@ -285,6 +433,35 @@ pub const ErgoDspark = struct {
     pub const proposeBlock = @import("ergo_dspark_propose.zig").Methods.proposeBlock;
     pub const dispatchLinear = @import("ergo_dspark_propose.zig").Methods.dispatchLinear;
 
+    /// Per-stream KV/tap ring state for multi-stream drafted decode (`c=2..4`) sharing one weight set.
+    pub const DsparkSlot = struct {
+        ring_buf: Buffer,
+        ctx_kv_buf: Buffer,
+        ctx_begin: u64 = 0,
+        ctx_end: u64 = 0,
+        committed_end: u64 = 0,
+    };
+
+    pub fn createSlot(self: *ErgoDspark) !DsparkSlot {
+        const rb = try self.ctx.allocBuffer(self.ring_buf.len);
+        errdefer self.ctx.freeBuffer(rb);
+        const kv = try self.ctx.allocBuffer(self.ctx_kv_buf.len);
+        return .{ .ring_buf = rb, .ctx_kv_buf = kv };
+    }
+
+    pub fn destroySlot(self: *ErgoDspark, slot: *DsparkSlot) void {
+        self.ctx.freeBuffer(slot.ctx_kv_buf);
+        self.ctx.freeBuffer(slot.ring_buf);
+    }
+
+    pub fn swapSlot(self: *ErgoDspark, slot: *DsparkSlot) void {
+        std.mem.swap(Buffer, &self.ring_buf, &slot.ring_buf);
+        std.mem.swap(Buffer, &self.ctx_kv_buf, &slot.ctx_kv_buf);
+        std.mem.swap(u64, &self.ctx_begin, &slot.ctx_begin);
+        std.mem.swap(u64, &self.ctx_end, &slot.ctx_end);
+        std.mem.swap(u64, &self.committed_end, &slot.committed_end);
+    }
+
     pub fn allocBuf(self: *ErgoDspark, len: usize) !Buffer {
         const b = try self.ctx.allocBuffer(@max(len, 64));
         errdefer self.ctx.freeBuffer(b);
@@ -293,12 +470,40 @@ pub const ErgoDspark = struct {
     }
 
     pub fn reset(self: *ErgoDspark) void {
+        if (self.ane_handle) |ah| {
+            const C = struct {
+                extern "c" fn tf_ane_dspark_wait(handle: ?*anyopaque) void;
+            };
+            C.tf_ane_dspark_wait(ah);
+        }
+        self.target.ane_dspark_pending = false;
+        self.target.ane_dspark_last_rows = 0;
+        self.ane_pending_rows = 0;
+        self.ane_pending_first_pos = 0;
         self.ctx_begin = 0;
         self.ctx_end = 0;
-        self.staged_count = 0;
+        self.committed_end = 0;
     }
 
     pub fn deinit(self: *ErgoDspark) void {
+        if (self.ane_handle) |ah| {
+            const C = struct {
+                extern "c" fn tf_ane_dspark_deinit(handle: ?*anyopaque) void;
+            };
+            if (self.target.ane_dspark_ctx == ah) {
+                self.target.ane_dspark_ctx = null;
+                self.target.ane_dspark_ev = null;
+                self.target.ane_dspark_kv_ptr = null;
+                self.target.ane_dspark_pending = false;
+            }
+            C.tf_ane_dspark_deinit(ah);
+            self.ane_handle = null;
+        }
+        if (self.ane_ev) |ev| {
+            ev.deinit();
+            self.ane_ev = null;
+        }
+        self.recall_corpus.deinit(self.a);
         for (self.owned_bufs.items) |b| self.ctx.freeBuffer(b);
         self.owned_bufs.deinit(self.a);
         self.a.free(self.layers);
@@ -307,6 +512,7 @@ pub const ErgoDspark = struct {
         self.p_markov_stage1.deinit();
         self.p_add_bf16.deinit();
         self.p_swiglu_sums.deinit();
+        self.p_sw_attn_gqa8.deinit();
         self.p_sw_attn.deinit();
         self.p_qk_rope_store.deinit();
         self.p_rmsnorm_sums.deinit();

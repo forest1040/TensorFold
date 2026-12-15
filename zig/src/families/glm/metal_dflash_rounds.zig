@@ -13,7 +13,17 @@ const host = @import("backend.zig");
 const source_mod = @import("metal_dflash_source.zig");
 const head_mod = @import("metal_dflash_head_depth.zig");
 const passes_mod = @import("metal_dflash_passes.zig");
+const dflash_draw = @import("dflash_draw.zig");
 pub const Job = passes_mod.Job;
+
+/// Keyed Gumbel noise context for correlated sampled drafting (0-byte greedy parity at T=0).
+pub const NoiseCtx = struct {
+    keyed: dflash_draw.Keyed,
+    pub fn draw(ptr: *anyopaque, pos: u64, id: u32) anyerror!f64 {
+        const self: *const NoiseCtx = @ptrCast(@alignCast(ptr));
+        return self.keyed.gumbel(@intCast(pos), id);
+    }
+};
 pub const sharePass = passes_mod.sharePass;
 pub const Plan = passes_mod.Plan;
 pub const plan = passes_mod.plan;
@@ -100,6 +110,7 @@ pub const StreamRounds = struct {
     alone: bool = false, // its last round was its own, not a shared window's
     plain_next: bool = false, // lone stream's next round was asked zero drafts (skip inline pass)
     taps_paused: bool = false,
+    non_latin_ttl: u8 = 0, // omlx #6260: >0 while a non-Latin token appeared in the last 64 tokens
     head: head_mod.Stream = .{}, // its MTP head rounds, priced by main's rule
 };
 
@@ -123,6 +134,7 @@ pub const Rounds = struct {
     taps: *taps_mod.Taps,
     streams: []?*StreamRounds,
     cut: f64, // TF_GLM_DRAFT_CONFIDENCE, read once at load
+    knobs: dflash_draw.Knobs = .{}, // TF_GLM_DRAFT_NOISE / _EDGE / _BETA / _CUTS
     policy: Policy = .{},
     rule: source_mod.Rule = .{},
     head: ?*head_mod.Head = null, // main's depth rule for the MTP head's rounds (null: the head drafts mtp_drafts)
@@ -134,11 +146,15 @@ pub const Rounds = struct {
     pub fn init(gpa: std.mem.Allocator, sl: *slots_mod.Slots, model: *model_mod.Model, taps: *taps_mod.Taps) !*Rounds {
         const cut = try confidence();
         const max_ctx = try maxCtx();
+        const knobs = try dflash_draw.Knobs.read();
         const r = try gpa.create(Rounds);
         errdefer gpa.destroy(r);
         const streams = try gpa.alloc(?*StreamRounds, sl.slots.len);
         @memset(streams, null);
-        r.* = .{ .gpa = gpa, .sl = sl, .model = model, .taps = taps, .streams = streams, .cut = cut, .policy = .{ .max_ctx = max_ctx } };
+        r.* = .{ .gpa = gpa, .sl = sl, .model = model, .taps = taps, .streams = streams, .cut = cut, .knobs = knobs, .policy = .{ .max_ctx = max_ctx } };
+        if (!@import("builtin").is_test and (knobs.noise > 0 or knobs.beta != null or knobs.n_cuts > 0)) {
+            std.log.info("glm metal dflash2: TF_GLM_DRAFT_NOISE={d:.3} TF_GLM_DRAFT_EDGE={d:.3} TF_GLM_DRAFT_BETA={?d} cuts={d}", .{ knobs.noise, knobs.edge, knobs.beta, knobs.n_cuts });
+        }
         return r;
     }
 
@@ -214,6 +230,7 @@ pub const Rounds = struct {
         };
         x.held_n = 0;
         x.taps_paused = false;
+        x.non_latin_ttl = 0;
         x.dflash = r.policy.ok(r.sl.slots[slot].prompt_len);
         x.sampled = sampled;
         x.used = null;
@@ -260,7 +277,9 @@ pub const Rounds = struct {
     }
 
     fn ruleFor(r: *const Rounds, sr: *const StreamRounds) source_mod.Rule {
-        return if (sr.sampled) sampled_rule else r.rule;
+        if (!sr.sampled) return r.rule;
+        // When correlated keyed Gumbel drafting is active, give DFlash2 full warmup before probing MTP.
+        return if (r.knobs.noise > 0) r.rule else sampled_rule;
     }
 
     /// Whether the next round for `wins` is predicted to use DFlash2, so inline encoding only runs when needed.
@@ -280,15 +299,30 @@ pub const Rounds = struct {
         return r.shared.expect(source_mod.shared_rule, wins.len, sampled) == .dflash;
     }
 
+    /// Build selector.Options for `nodes` drafts: greedy (noise=null) at T=0; correlated keyed Gumbel at T>0.
+    pub fn selectorOptions(r: *const Rounds, nodes: u32, sampling: ?lanes.Sampling, nctx: *NoiseCtx) selector.Options {
+        var opts: selector.Options = .{ .nodes = nodes, .children = 1, .edge = r.knobs.edge };
+        if (dflash_draw.Keyed.of(sampling, r.knobs.noise)) |k| {
+            const beta = r.knobs.beta orelse 1.0;
+            nctx.* = .{ .keyed = k };
+            opts.temperature = @max(k.temp * beta, dflash_draw.temperature_floor);
+            opts.noise_weight = k.weight;
+            opts.noise = .{ .ptr = nctx, .draw = NoiseCtx.draw };
+        }
+        return opts;
+    }
+
     /// The stream's round: its committed taps end at `position - 1`, then a fixed block sliced to `depth` drafts.
-    pub fn round(r: *Rounds, sr: *StreamRounds, position: u64, anchor: u32, depth: u32, out: *Round) !void {
+    pub fn round(r: *Rounds, sr: *StreamRounds, position: u64, anchor: u32, depth: u32, sampling: ?lanes.Sampling, out: *Round) !void {
         sr.ctx.committed_end = position - 1;
         sr.held_n = 0;
         const nodes = @min(depth, max_held);
         if (nodes == 0) return;
         const m = r.model;
         try m.swap(sr.ctx);
-        var tree = m.proposeBlock(anchor, m.blockFor(max_held), .{ .nodes = nodes, .children = 1 }) catch |err| {
+        var nctx: NoiseCtx = undefined;
+        const opts = r.selectorOptions(nodes, sampling, &nctx);
+        var tree = m.proposeBlock(anchor, m.blockFor(max_held), opts) catch |err| {
             m.swap(sr.ctx) catch {
                 m.backend.failed = true; // the model holds this stream's context: recovery resets both
             };
@@ -300,13 +334,14 @@ pub const Rounds = struct {
             return error.DraftContextSwap;
         };
         defer tree.deinit();
-        r.holdChain(sr, &tree, nodes, out);
+        r.holdChain(sr, &tree, nodes, 1, out);
     }
 
     /// `sr`'s held chain from `tree`: its best chain, cut by the confidence, at most `depth` drafts.
-    pub fn holdChain(r: *Rounds, sr: *StreamRounds, tree: *const selector.Tree, depth: u32, out: *Round) void {
+    pub fn holdChain(r: *Rounds, sr: *StreamRounds, tree: *const selector.Tree, depth: u32, streams: usize, out: *Round) void {
         out.held_n = flatten(tree, &sr.tokens, &sr.chances);
-        cutChances(sr.chances[0..out.held_n], r.cut);
+        const eff_cut = r.knobs.cutFor(streams, r.cut);
+        cutChances(sr.chances[0..out.held_n], eff_cut);
         out.held_n = @min(pricedPrefix(sr.chances[0..out.held_n]), depth); // a shared pass's block may be longer
         sr.held_n = out.held_n;
         @memcpy(out.tokens[0..out.held_n], sr.tokens[0..out.held_n]);
@@ -342,16 +377,18 @@ pub const Rounds = struct {
     pub fn roundBatch(r: *Rounds, jobs: []const Job, members: []const usize, out: []Round) !void {
         const block = r.model.blockFor(max_held);
         var entries: [8]model_mod.Model.Proposal = undefined;
-        for (members, entries[0..members.len]) |i, *en| {
+        var nctxs: [8]NoiseCtx = undefined;
+        for (members, entries[0..members.len], 0..) |i, *en, k| {
             const j = jobs[i];
             j.sr.ctx.committed_end = j.position - 1;
             j.sr.held_n = 0;
-            en.* = .{ .context = j.sr.ctx, .pending = j.anchor, .options = .{ .nodes = @max(1, @min(j.depth, max_held)), .children = 1 }, .block = block };
+            const opts = r.selectorOptions(@max(1, @min(j.depth, max_held)), j.sampling, &nctxs[k]);
+            en.* = .{ .context = j.sr.ctx, .pending = j.anchor, .options = opts, .block = block };
         }
         var trees: [8]selector.Tree = undefined;
         try r.model.proposeBatch(entries[0..members.len], trees[0..members.len]);
         defer for (trees[0..members.len]) |*t| t.deinit();
-        for (members, trees[0..members.len]) |i, *tree| r.holdChain(jobs[i].sr, tree, jobs[i].depth, &out[i]);
+        for (members, trees[0..members.len]) |i, *tree| r.holdChain(jobs[i].sr, tree, jobs[i].depth, members.len, &out[i]);
     }
 };
 
@@ -432,7 +469,16 @@ pub fn draft(b: *host.Backend, r_: *Rounds, requests: []const be.DraftRequest) a
         const drafted = if (sr) |x| try r_.choose(x, req, t_enter, window) == .dflash else false;
         if (drafted and req.depth > 0) {
             const follow = try followAnchor(sl, req, &ones[k]);
-            jobs[job_n] = .{ .sr = sr.?, .position = req.position, .anchor = follow[follow.len - 1], .depth = req.depth };
+            // omlx #6260: track whether any non-Latin token [98304..154752) appeared in last 64 tokens
+            const sr_cur = sr.?;
+            for (follow) |tid| {
+                if (tid >= 98304 and tid < 154752) {
+                    sr_cur.non_latin_ttl = 64;
+                } else if (sr_cur.non_latin_ttl > 0) {
+                    sr_cur.non_latin_ttl -= 1;
+                }
+            }
+            jobs[job_n] = .{ .sr = sr_cur, .position = req.position, .anchor = follow[follow.len - 1], .depth = req.depth, .sampling = req.stream.sampling };
             job_of[k] = job_n;
             job_n += 1;
         } else if (sr) |x| {
@@ -447,6 +493,12 @@ pub fn draft(b: *host.Backend, r_: *Rounds, requests: []const be.DraftRequest) a
         }
     }
     if (window != null) r_.shared_plain = all_plain;
+    // omlx #6260: activate script-range draft vocab whenever all active drafting streams are pure Latin/code/special
+    var all_latin = job_n > 0;
+    for (jobs[0..job_n]) |j| if (j.sr.non_latin_ttl > 0) {
+        all_latin = false;
+    };
+    r_.model.backend.script_latin_only = all_latin;
     // the drafting streams' rounds: those of one block size in one pass; a stream drafting nothing costs nothing
     var rounds: [st.max_rows]Round = @splat(.{});
     sharePass(jobs[0..job_n]); // streams of different depths in one pass, not one pass a block size
@@ -467,7 +519,7 @@ pub fn draft(b: *host.Backend, r_: *Rounds, requests: []const be.DraftRequest) a
         };
         if (n == 1) {
             const j = jobs[members[0]];
-            try r_.round(j.sr, j.position, j.anchor, j.depth, &rounds[members[0]]);
+            try r_.round(j.sr, j.position, j.anchor, j.depth, j.sampling, &rounds[members[0]]);
         } else try r_.roundBatch(jobs[0..job_n], members[0..n], rounds[0..job_n]);
     }
     if (p.count > 0) t_passes = now();
@@ -549,8 +601,10 @@ fn sharedSource(b: *host.Backend, r_: *Rounds, requests: []const be.DraftRequest
 /// The lane core's facts with the drafter loaded: chains of up to `max_held` drafts priced by their chances.
 pub fn facts(b: *const host.Backend) lanes.Model {
     const single = b.sl.e.ep == null;
+    const copy_share = if (std.c.getenv("TF_GLM_COPY_SHARE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
     return .{
         // shared_price fits per-row slope across DFlash2 and MTP without charging a fixed block penalty to MTP
+        .shared_copy_ramp = copy_share,
         .fixed_draft_block = false,
         .allocate_shared_drafts = true,
         .limit_shared_drafts = false,

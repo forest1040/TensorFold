@@ -127,9 +127,13 @@ pub fn Engine(comptime G: type) type {
             defer if (hc_plan) |*hp| hp.deinit(a);
 
             const use_exl3 = e.c.quant.mode == .exl3;
-            const use_tfp6 = if (@hasDecl(G, "usesTfp6")) !use_exl3 and e.c.experts > 0 and G.usesTfp6(a, io, dir) else false;
+            const use_sioq_pop25 = if (@hasDecl(G, "usesSioqPop25")) !use_exl3 and e.c.experts > 0 and G.usesSioqPop25(a, io, dir) else false;
+            const use_tfp6 = if (@hasDecl(G, "usesTfp6")) !use_exl3 and !use_sioq_pop25 and e.c.experts > 0 and G.usesTfp6(a, io, dir) else false;
             // A named packed shard must fail before opening the dense checkpoint.
-            const packed_expert_bytes: ?usize = if (use_tfp6) blk: {
+            const packed_expert_bytes: ?usize = if (use_sioq_pop25) blk: {
+                if (!@hasDecl(G, "sioqPop25Bytes")) return error.Qwen4RoutedLayer;
+                break :blk try G.sioqPop25Bytes(a, io, dir, &e.c, try admission.maxBatchRows(o), p);
+            } else if (use_tfp6) blk: {
                 if (!@hasDecl(G, "tfp6Bytes")) return error.Qwen4RoutedLayer;
                 break :blk try G.tfp6Bytes(b, a, io, dir, &e.c, try admission.maxBatchRows(o), p);
             } else null;
@@ -194,6 +198,13 @@ pub fn Engine(comptime G: type) type {
                 return err;
             };
             e.stage = .weights;
+            const use_sioq_hi = if (@hasDecl(G, "usesSioqHi")) !use_exl3 and G.usesSioqHi(a, io, dir) else false;
+            if (use_sioq_hi) {
+                if (@hasDecl(G, "tagSioqHi")) {
+                    const tagged = try G.tagSioqHi(a, io, dir, &e.weights.matrices, p);
+                    if (tagged > 0) std.log.info("qwen4: tagged {d} dense matrices for zero-copy SiOQ Family H (HI8/HI6/HI4 + ROT_HWIDE)", .{tagged});
+                }
+            }
             e.model = try Model.init(a, &e.weights, p);
             e.stage = .model;
             if (G.kind == .cuda and !use_exl3 and !use_safetensors_moe) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
@@ -201,12 +212,18 @@ pub fn Engine(comptime G: type) type {
             if (e.reader.lazy) e.reader.checkpoint.unmapLazy(0);
             e.gpu = try loader.load(a, b, &e.c, p);
             e.stage = .gpu;
+            if (use_sioq_hi) {
+                if (@hasDecl(G, "loadSioqHi")) try e.gpu.loadSioqHi(a, dir, e.plan.rows, p);
+            }
             if (use_exl3) {
                 if (!@hasDecl(G, "loadExl3")) return error.Qwen4RoutedLayer;
                 try e.gpu.loadExl3(a, &e.reader, &e.weights.matrices, e.plan.rows, p);
                 @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
             } else if (e.c.experts > 0) {
-                if (use_tfp6) {
+                if (use_sioq_pop25) {
+                    if (!@hasDecl(G, "loadSioqPop25")) return error.Qwen4RoutedLayer;
+                    try e.gpu.loadSioqPop25(a, dir, e.plan.rows, p);
+                } else if (use_tfp6) {
                     if (!@hasDecl(G, "loadTfp6")) return error.Qwen4RoutedLayer;
                     try e.gpu.loadTfp6(a, io, dir, e.plan.rows, @intCast(e.plan.weights - bytes), p);
                 } else if (units) |*s| {

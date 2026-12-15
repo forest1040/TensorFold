@@ -50,6 +50,14 @@ struct Bf16Decoder {
         return __builtin_bit_cast(typename T::pair, w[t >> 1]);
     }
 
+    // Direct 16-BF16 half-chunk copy (8 u32 = 2 x u32x4) into WMMA LDS tile.
+    template <typename T, int S>
+    __device__ __forceinline__ static void decode_half_bf16(const uint32_t (&w)[kWords], u32x4* dst) {
+        static_assert(S == 0 || S == 1);
+        dst[0] = u32x4{w[S * 8 + 0], w[S * 8 + 1], w[S * 8 + 2], w[S * 8 + 3]};
+        dst[1] = u32x4{w[S * 8 + 4], w[S * 8 + 5], w[S * 8 + 6], w[S * 8 + 7]};
+    }
+
     struct Term {};
 
     __device__ static Term term(const Args&, long long) { return {}; }

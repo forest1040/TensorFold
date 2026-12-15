@@ -61,6 +61,119 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator, is_chat: bool) void {
     run(srv, a, client.out(), .{ .conn = conn, .delta = is_chat and srv.config.sse_keepalive_delta }, is_chat, body);
 }
 
+pub const SwitchOutcome = enum { done, preempted, failed };
+
+/// Native Zig SiOQ-Switch execution path: supports cooperative preemption with exact token-ID continuation,
+/// separate admin-cancel vs scheduler-preempt flags (B8), single-parse thinking/UTF-8 stitching, and B1 SSE safety.
+pub fn runForSwitch(
+    srv: *Server,
+    conn: *Conn,
+    a: Allocator,
+    is_chat: bool,
+    raw: Value,
+    preempt_flag: *const std.atomic.Value(bool),
+    preemptible_flag: *std.atomic.Value(bool),
+    cap: *chat.PreemptCapture,
+    resume_ids: ?[]const u32,
+    accum_gen_ids: []const u32,
+    preempt_count: u32,
+    stable_id: ?[]const u8,
+    adapter_id: u8,
+    adapter_digest: [32]u8,
+) SwitchOutcome {
+    const startup_at = @import("core").startup_receipt.offset();
+    var client: ClientOut = .{ .conn = conn, .a = a, .startup_at = startup_at };
+    const out = client.out();
+    const field: []const u8 = if (is_chat) "messages" else "prompt";
+    const id = stable_id orelse (ids.make(a, if (is_chat) "chatcmpl-" else "cmpl-", 32) catch return .failed);
+    conn.id = id;
+    conn.nameRequest(cancel_ids.alias orelse id);
+    var cx: Cx = .{ .a = a, .request_id = id };
+
+    var p = plan(srv, &cx, is_chat, raw, null, true) catch |e| {
+        if (e == error.OutOfMemory) cx.message = "out of memory";
+        logRefused(id, cx.message);
+        const body = errorBody(a, &cx, field) catch return .failed;
+        out.vt.reply(out.ctx, cx.status(), wrapError(a, body) catch return .failed);
+        return .failed;
+    };
+    p.input.id = id;
+    p.input.adapter_id = adapter_id;
+    p.input.adapter_digest = adapter_digest;
+    p.input.preempt_capture = cap;
+    p.input.preempt = preempt_flag;
+    p.input.stream_nonpreempt_flag = preemptible_flag;
+    // Structured JSON grammars & active tool-call streams are non-preemptible after admission (B1 / B8)
+    if (p.input.format != null or (raw == .object and raw.get("response_format") != null)) {
+        preemptible_flag.store(false, .release);
+    }
+
+    // Exact token-ID continuation when resuming after cooperative preemption (zero re-tokenization drift!)
+    if (resume_ids) |rids| {
+        p.input.prompt = .{ .ids = rids };
+        p.input.resume_prefix_ids = accum_gen_ids;
+        p.input.resume_is_chat = is_chat;
+        const used: i64 = @intCast(accum_gen_ids.len);
+        if (p.input.max_tokens) |orig_max| {
+            if (orig_max <= used) {
+                p.input.max_tokens = 1;
+            } else {
+                p.input.max_tokens = orig_max - used;
+            }
+        }
+    }
+
+    var asked: cancel_ids.Entry = .{ .owner = conn.key_digest };
+    const names = [_][]const u8{ id, cancel_ids.alias orelse "" };
+    cancel_ids.registry.add(srv.io, &names, &asked);
+    defer cancel_ids.registry.remove(srv.io, &names, &asked);
+    p.input.cancel = &asked.asked;
+
+    const gone: Gone = .{ .conn = conn, .delta = is_chat and srv.config.sse_keepalive_delta };
+    var r: Run = .{
+        .srv = srv,
+        .a = a,
+        .out = out,
+        .is_chat = is_chat,
+        .plan = p,
+        .id = id,
+        .created = std.Io.Clock.real.now(srv.io).toSeconds(),
+        .call_ids = .{ .key = &srv.tool_ids, .body = raw },
+    };
+
+    // Always stay on SSE framing for streaming requests — never fall through to JSON wholeBody (fixes B1!)
+    if (p.stream) {
+        r.stream(gone, field);
+        if (cap.preempted) return .preempted;
+        return .done;
+    }
+
+    var reply = chat.run(srv, &cx, r.plan.input, null, gone) catch |e| {
+        if (e == error.Cancelled and cap.preempted) return .preempted;
+        r.unsent(&cx, e, field);
+        return .failed;
+    };
+
+    const calls = r.attachCalls(&reply) catch return .failed;
+    @import("completion_echo.zig").project(srv, &cx, &reply, r.plan.input, calls) catch |e| {
+        r.unsent(&cx, e, field);
+        return .failed;
+    };
+    const o = json.newObject(a) catch return .failed;
+    r.wholeBody(o, &reply, calls) catch return .failed;
+    const sm = json.newObject(a) catch return .failed;
+    sm.put(a, "preempts", json.intValue(a, preempt_count) catch return .failed) catch return .failed;
+    sm.put(a, "resumed_tokens", json.intValue(a, accum_gen_ids.len) catch return .failed) catch return .failed;
+    sm.put(a, "token_id_resume", .{ .bool = accum_gen_ids.len > 0 }) catch return .failed;
+    if (accum_gen_ids.len > 0) {
+        sm.put(a, "resume", .{ .string = "approximate" }) catch return .failed;
+        o.put(a, "resume", .{ .string = "approximate" }) catch return .failed;
+    }
+    o.put(a, "sioq_switch", .{ .object = sm }) catch return .failed;
+    out.vt.reply(out.ctx, 200, .{ .object = o });
+    return .done;
+}
+
 /// Whether the client has gone, read between rounds (Python's socket_cancellation).
 pub const Gone = @import("stream_live.zig").Gone;
 

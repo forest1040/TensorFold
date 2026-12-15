@@ -50,6 +50,7 @@ pub const Config = struct {
     theta: f32 = 10_000_000.0,
     eps: f32 = 1e-6,
     softcap: f32 = 0.0,
+    causal: bool = false,
 
     pub fn parse(gpa: std.mem.Allocator, text: []const u8) !Config {
         var doc = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
@@ -92,6 +93,10 @@ pub const Config = struct {
         if (root.get("use_gemma_norm")) |v| {
             if (v != .bool or v.bool) return error.UnsupportedDFlash2Config;
         }
+        const causal: bool = if (root.get("is_causal")) |v| blk: {
+            if (v != .bool) return error.BadDFlash2Config;
+            break :blk v.bool;
+        } else false;
         const theta: f32 = if (root.get("rope_parameters")) |rp| blk: {
             if (rp != .object) return error.BadDFlash2Config;
             break :blk try read.float(rp.object, "rope_theta");
@@ -111,6 +116,7 @@ pub const Config = struct {
             .theta = theta,
             .eps = try read.float(root, "rms_norm_eps"),
             .softcap = try read.optFloat(dc, "final_logit_softcapping"),
+            .causal = causal,
         };
         const taps_v = dc.get("target_layer_ids") orelse return error.BadDFlash2Config;
         if (taps_v != .array or taps_v.array.items.len != taps_n) return error.UnsupportedDFlash2Config;

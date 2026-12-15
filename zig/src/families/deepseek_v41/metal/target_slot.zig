@@ -40,6 +40,8 @@ pub const Slot = struct {
     began: u64 = 0,
     /// the target's launches when the begun prompt's last piece ran (Stats.most_between: other slots' rounds between)
     mark: u64 = 0,
+    /// whether the runtime PEFT LoRA overlay is active for this slot's request
+    lora_on: bool = false,
 
     pub fn deinit(s: *Slot, a: std.mem.Allocator) void {
         s.kv.deinit();

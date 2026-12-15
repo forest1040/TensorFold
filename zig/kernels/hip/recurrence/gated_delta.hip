@@ -122,6 +122,50 @@ gated_delta_tile_body(const float* __restrict__ q, const float* __restrict__ k, 
         if (idx < DK) s[i] = state[state_row + idx];
     }
 
+    // Fast 1-step decode path: zero LDS staging and zero __syncthreads() barriers, exact FP32 order.
+    if (length == 1 && states == nullptr) {
+        const size_t step = static_cast<size_t>(batch) * value_heads + head;
+        const float decay = gate[step];
+        const float step_beta = beta[step];
+        const float value = v[step * dv + row];
+        const size_t key = (static_cast<size_t>(batch) * key_heads + key_head) * DK;
+        float remembered = 0.f;
+        float held[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int i = 0; i < SPAN; ++i) {
+            const int idx = lane + i * 32;
+            if (idx < DK) {
+                held[i] = k[key + idx];
+                s[i] = s[i] * decay;
+                remembered = remembered + s[i] * held[i];
+            }
+        }
+        const float delta = (value - lane0_sum(remembered)) * step_beta;
+#pragma unroll
+        for (int i = 0; i < SPAN; ++i) {
+            const int idx = lane + i * 32;
+            if (idx < DK) s[i] = s[i] + held[i] * delta;
+        }
+        if (q != nullptr) {
+            float readout = 0.f;
+#pragma unroll
+            for (int i = 0; i < SPAN; ++i) {
+                const int idx = lane + i * 32;
+                if (idx < DK) readout = readout + s[i] * q[key + idx];
+            }
+            readout = lane0_sum(readout);
+            if (lane == 0) y[step * dv + row] = readout;
+        }
+        if (write_back) {
+#pragma unroll
+            for (int i = 0; i < SPAN; ++i) {
+                const int idx = lane + i * 32;
+                if (idx < DK) state[state_row + idx] = s[i];
+            }
+        }
+        return;
+    }
+
     for (int t0 = 0; t0 < length; t0 += STEPS) {
         const int n = min(STEPS, length - t0);
         const int nvec = n * (DK / 4);
@@ -301,12 +345,21 @@ gated_delta_prompt_body(const float* __restrict__ q, const float* __restrict__ k
 
     for (int t0 = 0; t0 < length; t0 += T) {
         const int n = min(T, length - t0);
-        for (int i = tid; i < n * DK; i += THREADS) {
-            const int step = i / DK, e = i - step * DK;
-            const size_t at = ((static_cast<size_t>(batch) * length + (t0 + step)) * key_heads + key_head) * DK + e;
-            const int to = (e & 3) * 32 + (e >> 2);
-            ks[step][to] = k[at];
-            qs[step][to] = q[at];
+        // Coalesced float4 global loads into transposed LDS [step][(0..3)*32 + col4] (4x fewer load ops, zero int div).
+        const int nvec = n << 5;  // n * (DK / 4), DK == 128
+        for (int i = tid; i < nvec; i += THREADS) {
+            const int step = i >> 5, col4 = i & 31;
+            const size_t at = ((static_cast<size_t>(batch) * length + (t0 + step)) * key_heads + key_head) * DK + (col4 << 2);
+            const float4 kv4 = *reinterpret_cast<const float4*>(k + at);
+            const float4 qv4 = *reinterpret_cast<const float4*>(q + at);
+            ks[step][0 * 32 + col4] = kv4.x;
+            ks[step][1 * 32 + col4] = kv4.y;
+            ks[step][2 * 32 + col4] = kv4.z;
+            ks[step][3 * 32 + col4] = kv4.w;
+            qs[step][0 * 32 + col4] = qv4.x;
+            qs[step][1 * 32 + col4] = qv4.y;
+            qs[step][2 * 32 + col4] = qv4.z;
+            qs[step][3 * 32 + col4] = qv4.w;
         }
         for (int i = tid; i < n * ROWS; i += THREADS) {
             const int step = i / ROWS, e = i - step * ROWS;
@@ -318,50 +371,76 @@ gated_delta_prompt_body(const float* __restrict__ q, const float* __restrict__ k
             bs[i] = beta[at];
         }
         __syncthreads();
-        for (int tt = 0; tt < n; ++tt) {
-            const float decay = gs[tt], step_beta = bs[tt];
-            float kv[32], qv[32];
-            const float4* k4 = reinterpret_cast<const float4*>(&ks[tt][p * 32]);
-            const float4* q4 = reinterpret_cast<const float4*>(&qs[tt][p * 32]);
+        // Software-pipelined step scan with interleaved r=0,1 FMA chains (hides LDS + FMA + shuffle latency; exact FP32 order).
+        float kv[32], qv[32];
+        {
+            const float4* k4 = reinterpret_cast<const float4*>(&ks[0][p * 32]);
+            const float4* q4 = reinterpret_cast<const float4*>(&qs[0][p * 32]);
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
                 const float4 a = k4[c], b = q4[c];
                 kv[4 * c] = a.x, kv[4 * c + 1] = a.y, kv[4 * c + 2] = a.z, kv[4 * c + 3] = a.w;
                 qv[4 * c] = b.x, qv[4 * c + 1] = b.y, qv[4 * c + 2] = b.z, qv[4 * c + 3] = b.w;
             }
-            float out[2];
+        }
+        for (int tt = 0; tt < n; ++tt) {
+            const float decay = gs[tt], step_beta = bs[tt];
+            const float v0 = vs[tt][row0 - first];
+            const float v1 = vs[tt][row0 - first + 1];
+            float p0[8], p1[8];
 #pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                float part[8];
+            for (int j = 0; j < 8; ++j) { p0[j] = 0.f; p1[j] = 0.f; }
 #pragma unroll
-                for (int j = 0; j < 8; ++j) part[j] = 0.f;
+            for (int i = 0; i < 4; ++i) {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const int m = j + 8 * i;
-                        s[r][m] = s[r][m] * decay;
-                        part[j] = part[j] + s[r][m] * kv[m];
-                    }
+                for (int j = 0; j < 8; ++j) {
+                    const int m = j + 8 * i;
+                    const float km = kv[m];
+                    s[0][m] = s[0][m] * decay;
+                    s[1][m] = s[1][m] * decay;
+                    p0[j] = p0[j] + s[0][m] * km;
+                    p1[j] = p1[j] + s[1][m] * km;
                 }
-                const float delta = (vs[tt][row0 - first + r] - quad_sum(part)) * step_beta;
-#pragma unroll
-                for (int j = 0; j < 8; ++j) part[j] = 0.f;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const int m = j + 8 * i;
-                        s[r][m] = s[r][m] + kv[m] * delta;
-                        part[j] = part[j] + s[r][m] * qv[m];
-                    }
-                }
-                out[r] = quad_sum(part);
             }
+            const float d0 = (v0 - quad_sum(p0)) * step_beta;
+            const float d1 = (v1 - quad_sum(p1)) * step_beta;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { p0[j] = 0.f; p1[j] = 0.f; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int m = j + 8 * i;
+                    const float km = kv[m];
+                    const float qm = qv[m];
+                    s[0][m] = s[0][m] + km * d0;
+                    s[1][m] = s[1][m] + km * d1;
+                    p0[j] = p0[j] + s[0][m] * qm;
+                    p1[j] = p1[j] + s[1][m] * qm;
+                }
+            }
+            // Prefetch next step's k/q from LDS before the final shuffles & global store
+            float kv_next[32], qv_next[32];
+            if (tt + 1 < n) {
+                const float4* k4 = reinterpret_cast<const float4*>(&ks[tt + 1][p * 32]);
+                const float4* q4 = reinterpret_cast<const float4*>(&qs[tt + 1][p * 32]);
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const float4 a = k4[c], b = q4[c];
+                    kv_next[4 * c] = a.x, kv_next[4 * c + 1] = a.y, kv_next[4 * c + 2] = a.z, kv_next[4 * c + 3] = a.w;
+                    qv_next[4 * c] = b.x, qv_next[4 * c + 1] = b.y, qv_next[4 * c + 2] = b.z, qv_next[4 * c + 3] = b.w;
+                }
+            }
+            const float out0 = quad_sum(p0);
+            const float out1 = quad_sum(p1);
             if (p == 0) {
                 float* yo = y + ((static_cast<size_t>(batch) * length + (t0 + tt)) * value_heads + head) * DV + row0;
-                yo[0] = out[0];
-                yo[1] = out[1];
+                yo[0] = out0;
+                yo[1] = out1;
+            }
+            if (tt + 1 < n) {
+#pragma unroll
+                for (int m = 0; m < 32; ++m) { kv[m] = kv_next[m]; qv[m] = qv_next[m]; }
             }
         }
         __syncthreads();

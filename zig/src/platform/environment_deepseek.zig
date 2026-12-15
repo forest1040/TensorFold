@@ -136,6 +136,10 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_PREFILL_CHUNK", .scope = .dsv41, .kind = .u32, .min = 32, .max = 4096, .step = 16, .trim = " ", .forms = "a whole count 32..4096, a multiple of 16 (default automatic)" },
             .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .scope = .dsv41, .kind = .u32, .trim = " \t\r\n", .max = 600000, .forms = "whole milliseconds from 0 to 600000 (0: no limit)" },
             .{ .name = "TF_DSV41_RELEASE_PREVIEW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_DYNAMOE_MODE", .scope = .dsv41, .kind = .word, .words = &.{ "off", "0", "cold", "static", "hot", "adaptive" }, .fold = true, .trim = " \t\r\n", .forms = "off, cold, static, hot, or adaptive (default adaptive)" },
+            .{ .name = "TF_DSV41_DYNAMOE_HOT_GIB", .scope = .dsv41, .kind = .u64, .max = 512, .trim = " \t\r\n", .forms = "whole GiB 0..512 for fixed wired MXFP4 DynaMoE hot pool" },
+            .{ .name = "TF_DSV41_DYNAMOE_PROFILE", .scope = .dsv41, .kind = .path, .forms = "a path without control characters to a SIQPROF1 warm-bank file" },
+            .{ .name = "TF_DSV41_DYNAMOE_STATS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
         };
     };
 }

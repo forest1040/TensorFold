@@ -93,6 +93,11 @@ pub fn messageRow(s: *state.Scratch, core: usize, role: usize, i: usize) Ref {
 /// One controller over every row: m's rows are a token's message entries apart; the bits equal per-row `loop.gates`.
 pub fn gates(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, h: Ref, msg: Ref, c: model_file.Controller, out: Ref, rows: usize) !void {
     const stride: u32 = state.message_entries * state.hidden;
+    if (m.loop.nax_norm != null) {
+        const g = [_]loop.Gate{.{ .h = l(h), .m = l(msg), .down = l(r(c.down)), .forget = l(r(c.forget)), .gain = l(r(c.gain)), .out = l(out) }};
+        loop.gatesNax(&m.loop, e, &g, @intCast(rows), stride);
+        return;
+    }
     switch (explain.reportGate(rows, m.loop.gates_mma != null)) {
         .mma => return loop.gatesRows(&m.loop, e, l(h), l(msg), stride, l(r(c.down)), l(r(c.forget)), l(r(c.gain)), l(out), @intCast(rows)),
         .scalar => {
@@ -187,7 +192,9 @@ pub fn prepareAttentionInputs(m: *const Model, e: mtl.ComputeEncoder, s: *state.
             const source_role = if (lp.kind == .local) 0 else role;
             g.* = .{ .h = l(arRow(s, source_role, rows, 0, false)), .m = l(messageRow(s, core, role, 0)), .down = l(r(c.down)), .forget = l(r(c.forget)), .gain = l(r(c.gain)), .out = l(arRow(s, role, rows, 0, true)) };
         }
-        if (rows == 1 and m.fewer_launches) {
+        if (m.loop.nax_norm != null) {
+            loop.gatesNax(&m.loop, e, &roles, @intCast(rows), state.message_entries * state.hidden);
+        } else if (rows == 1 and m.fewer_launches) {
             loop.gatesDecode(&m.loop, e, &roles, true);
         } else if (rows == 1 or (m.loop.gates_mma != null and rows >= loop.mma_rows)) {
             for (controllers[0..3], 0..) |c, role| try gates(m, e, s, arRow(s, if (lp.kind == .local) 0 else role, rows, 0, false), messageRow(s, core, role, 0), c, arRow(s, role, rows, 0, true), rows);
@@ -341,7 +348,9 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     if (options.taps) |to| captureTap(m, e, at(s.mlp_normed, 0), to, final.capture_rows, 3);
     const logits = if (options.all) at(s.logits_all, 0) else at(segments[0].cache.logits, 0);
     if (options.logits) {
-        switch (m.weights.unembed) {
+        if (m.sioq_trunk) |*st| {
+            st.encodeLogits(e, at(s.mlp_normed, final.logits_row * state.hidden * 2), logits, @intCast(final.logits_rows), m.config.text.unpadded_vocab);
+        } else switch (m.weights.unembed) {
             .bf16 => |w| if (m.experts.units != null) {
                 try experts.logitsUnits(&m.experts, e, x(at(s.mlp_normed, final.logits_row * state.hidden * 2)), x(r(w)), x(logits), @intCast(final.logits_rows), m.config.text.unpadded_vocab);
             } else {

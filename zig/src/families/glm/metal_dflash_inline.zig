@@ -81,16 +81,19 @@ pub const Inline = struct {
         if (!r.expectInlineDflash(wins)) return;
         var aheads: [8]ahead.Ahead = undefined;
         const table = x.table.slice(u32, 16);
+        var all_latin = true;
         for (wins, 0..) |w, k| {
             const slot = &sl.slots[w.slot];
             const sr = r.get(w.slot) orelse return;
             if (!sr.dflash or !ahead.ready(c, sr.ctx, slot.s.pos, slot.rows)) return;
+            if (sr.non_latin_ttl > 0) all_latin = false;
             x.entries[k] = .{ .sr = sr, .slot = w.slot, .first = slot.s.pos, .rows = slot.rows };
             aheads[k] = .{ .context = sr.ctx, .first = slot.s.pos, .rows = slot.rows };
             table[k] = slot.row0;
             table[8 + k] = slot.rows;
         }
         const m = r.model;
+        m.backend.script_latin_only = all_latin;
         const epoch = try same.beginOn(m, cb, e);
         errdefer same.release(m);
         const ids = sl.e.sc.ids;
@@ -143,9 +146,11 @@ pub const Inline = struct {
         for (jobs, at[0..jobs.len], out[0..jobs.len]) |j, s, *o| {
             const kept = x.kept[2 * s];
             j.sr.held_n = 0;
-            var t = try same.tree(x.r.model, &x.pass, s, x.lattices[s], kept, x.kept[2 * s + 1], .{ .nodes = @min(j.depth, max_held), .children = 1 });
+            var nctx: rounds_mod.NoiseCtx = undefined;
+            const opts = x.r.selectorOptions(@min(j.depth, max_held), j.sampling, &nctx);
+            var t = try same.tree(x.r.model, &x.pass, s, x.lattices[s], kept, x.kept[2 * s + 1], opts);
             defer t.deinit();
-            x.r.holdChain(j.sr, &t, j.depth, o);
+            x.r.holdChain(j.sr, &t, j.depth, jobs.len, o);
         }
         x.served += 1;
         return true;

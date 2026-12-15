@@ -5,6 +5,7 @@ const host = @import("dsv41");
 const weights = @import("weights.zig");
 const mapped = @import("mapped.zig");
 const forward = @import("forward.zig");
+const sioq_dynamoe = @import("sioq_dynamoe.zig");
 
 pub const Map = mapped.Map;
 
@@ -31,6 +32,8 @@ pub const Model = struct {
     top: weights.Top,
     layers: []weights.Layer,
     first_layer: u32 = 0,
+    /// optional SiOQ v0.9.2 POP25 cold + SIOQHI01 DynaMoE hot-expert runtime
+    dynamoe: ?*sioq_dynamoe.DynaMoE = null,
     /// null when the weights exceed the load limit: they are then not kept wired between requests
     resident: ?mtl.resident.Resident,
 
@@ -56,19 +59,26 @@ pub const Model = struct {
         }
         var top = try weights.loadTopFrom(a, io, device, pack, c, &map);
         errdefer top.deinit();
+        const dynamoe: ?*sioq_dynamoe.DynaMoE = if (first_layer == 0 and sioq_dynamoe.hasPop25Pack(a, io, pack.dir))
+            try sioq_dynamoe.DynaMoE.open(a, io, device, pack.dir, c, layers)
+        else
+            null;
+        errdefer if (dynamoe) |dm| dm.deinit();
         var bufs: std.ArrayList(mtl.Buffer) = .empty;
         defer bufs.deinit(a);
         try map.buffers(a, &bufs);
         for (layers) |l| try bufs.appendSlice(a, &.{ l.arena, l.table });
         try bufs.append(a, top.arena);
+        if (dynamoe) |dm| try dm.collectBuffers(a, &bufs);
         const resident = try mtl.resident.Resident.holdUnder(a, io, device, queue, bufs.items, "dsv41 weights", limit);
-        m.* = .{ .a = a, .map = map, .top = top, .layers = layers, .first_layer = first_layer, .resident = resident };
+        m.* = .{ .a = a, .map = map, .top = top, .layers = layers, .first_layer = first_layer, .dynamoe = dynamoe, .resident = resident };
         return m;
     }
 
     /// Releases the residency set, the layers' and top's buffers, then the mapping.
     pub fn deinit(m: *Model) void {
         if (m.resident) |*r| r.deinit();
+        if (m.dynamoe) |dm| dm.deinit();
         for (m.layers) |*l| l.deinit();
         m.top.deinit();
         m.map.deinit();
@@ -78,7 +88,7 @@ pub const Model = struct {
 
     /// The forward's view of the weights.
     pub fn view(m: *const Model) forward.Model {
-        return .{ .top = &m.top, .layers = m.layers, .first_layer = m.first_layer };
+        return .{ .top = &m.top, .layers = m.layers, .first_layer = m.first_layer, .dynamoe = m.dynamoe };
     }
 
     pub fn report(m: *const Model) Report {

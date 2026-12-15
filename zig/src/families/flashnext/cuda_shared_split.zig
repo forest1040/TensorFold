@@ -17,6 +17,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try self.k.projectionMatmul(self.stream, s.mixed, dims, n, native.shared[1], s.shared_up, s.native_part, .bf16);
             try glue.sharedSwiGLU(self.stream, s.shared_gate, s.shared_up, s.shared_act, n, width);
             var input = s.shared_act;
+            const col_split_down = native.split_shared and native.shared[2].native != null and native.shared[2].native.?.n == dims and native.shared[2].native.?.k == width;
+            if (col_split_down) {
+                // Column-parallel down_proj [dims, width]: zero AllGather, partial [n, dims] FP32 summed by single MoE AllReduce.
+                try self.k.projectionMatmul(self.stream, input, width, n, native.shared[2], s.shared_out, s.native_part, .f32);
+                try ops.copyCols(self.k, self.stream, s.shared_out, dims * 2, s.y + (s.slots - 1) * dims * 4, s.slots * dims * 2, dims * 2, n);
+                return;
+            }
             if (native.split_shared) {
                 const c = self.m.collective orelse return error.TensorParallelUnavailable;
                 try c.gather(self.stream, input, s.rank_gather, n * width);

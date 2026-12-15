@@ -4,7 +4,7 @@ const q = @import("qmmf.zig");
 const Module = @import("module.zig").Module;
 const Function = @import("module.zig").Function;
 
-pub const PromptSet = [2][2][2]Function; // FP4 then MXFP8, Out, plain / fused
+pub const PromptSet = [3][2][2]Function; // FP4, MXFP8, then E2M3; Out; plain / fused
 pub const FuseFp4 = [2][2]Function; // Out, row tile 16 then 32
 
 pub fn promptSymbol(comptime mode: q.Mode, comptime out: q.Out, comptime fused: bool) [:0]const u8 {
@@ -14,13 +14,14 @@ pub fn promptSymbol(comptime mode: q.Mode, comptime out: q.Out, comptime fused: 
 pub fn promptShared(mode: q.Mode) u32 {
     const w: u32 = switch (mode) {
         .fp4 => 128 * q.group / 2,
+        .e2m3 => 128 * q.group * 3 / 4,
         .mxfp8 => 128 * q.group,
         .bf16 => 128 * q.group * 2,
         else => unreachable,
     };
     const s: u32 = switch (mode) {
         .fp4 => 128 * 4,
-        .mxfp8 => 128 * 2,
+        .mxfp8, .e2m3 => 128 * 2,
         else => 0,
     };
     const stage = (128 * q.group * 2 + w + s + 127) / 128 * 128;
@@ -30,7 +31,7 @@ pub fn promptShared(mode: q.Mode) u32 {
 
 pub fn loadPrompt(mod: Module) !PromptSet {
     var set: PromptSet = undefined;
-    inline for (.{ q.Mode.fp4, q.Mode.mxfp8 }, 0..) |mode, mi| {
+    inline for (.{ q.Mode.fp4, q.Mode.mxfp8, q.Mode.e2m3 }, 0..) |mode, mi| {
         inline for (.{ q.Out.bf16, q.Out.f32 }, 0..) |out, oi| {
             inline for (.{ false, true }, 0..) |fused, fi| {
                 const f = try mod.function(promptSymbol(mode, out, fused));
@@ -101,7 +102,7 @@ test "FP4 and MXFP8 128x128 prompt tiles dispatch with expected symbols, shared 
     d.api.cuLaunchKernel = Trace.launch;
     const base: Function = .{ .d = &d, .handle = @ptrFromInt(10) };
     var pq: PromptSet = undefined;
-    for (0..2) |mi| for (0..2) |oi| for (0..2) |fi| {
+    for (0..3) |mi| for (0..2) |oi| for (0..2) |fi| {
         pq[mi][oi][fi] = .{ .d = &d, .handle = @ptrFromInt(100 + mi * 4 + oi * 2 + fi) };
     };
     const lane: q.Lane = .{

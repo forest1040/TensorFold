@@ -161,14 +161,22 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         pub fn sumGroups(row: []const u16, out: []f32) void {
             const groups = row.len / 32;
             for (0..groups) |g| {
-                var buf: [32]f32 = undefined;
-                for (0..32) |i| buf[i] = @bitCast(@as(u32, row[g * 32 + i]) << 16);
-                var n: usize = 32;
-                while (n > 1) {
-                    n /= 2;
-                    for (0..n) |i| buf[i] = buf[2 * i] + buf[2 * i + 1];
-                }
-                out[g] = buf[0];
+                const src: @Vector(32, u16) = row[g * 32 ..][0..32].*;
+                const wide: @Vector(32, u32) = @as(@Vector(32, u32), src) << @splat(16);
+                const v32: @Vector(32, f32) = @bitCast(wide);
+                // Exact pairwise tree reduction matching scalar sumGroups bit-for-bit (0-ULP).
+                const even16 = @shuffle(f32, v32, undefined, [16]i32{ 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30 });
+                const odd16 = @shuffle(f32, v32, undefined, [16]i32{ 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31 });
+                const s16 = even16 + odd16;
+                const even8 = @shuffle(f32, s16, undefined, [8]i32{ 0, 2, 4, 6, 8, 10, 12, 14 });
+                const odd8 = @shuffle(f32, s16, undefined, [8]i32{ 1, 3, 5, 7, 9, 11, 13, 15 });
+                const s8 = even8 + odd8;
+                const even4 = @shuffle(f32, s8, undefined, [4]i32{ 0, 2, 4, 6 });
+                const odd4 = @shuffle(f32, s8, undefined, [4]i32{ 1, 3, 5, 7 });
+                const s4 = even4 + odd4;
+                const s2_0 = s4[0] + s4[1];
+                const s2_1 = s4[2] + s4[3];
+                out[g] = s2_0 + s2_1;
             }
         }
 
@@ -338,6 +346,65 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// A table's row format: MLX affine, NVFP4 codes with scales, or FP8 rows.
         pub const Format = enum { mlx, nvfp4, fp8 };
 
+        /// Lock-free (trylock) direct-mapped decoded-BF16 PLE row cache (33 MiB for 128K x 128 BF16 rows).
+        pub const RowCache = struct {
+            pub const num_slots: usize = 1 << 17; // 131,072 slots
+            const mask: usize = num_slots - 1;
+            const locked_tag: i64 = -2;
+            const empty_tag: i64 = -1;
+
+            dh: usize,
+            tags: []std.atomic.Value(i64),
+            data: []u16,
+
+            fn slotOf(id: i64) usize {
+                var x: u64 = @bitCast(id);
+                x ^= x >> 30;
+                x *%= 0xBF58476D1CE4E5B9;
+                x ^= x >> 27;
+                x *%= 0x94D049BB133111EB;
+                return @intCast((x ^ (x >> 31)) & mask);
+            }
+
+            pub fn create(gpa: std.mem.Allocator, dh: usize) !*RowCache {
+                const self = try gpa.create(RowCache);
+                errdefer gpa.destroy(self);
+                const tags = try gpa.alloc(std.atomic.Value(i64), num_slots);
+                errdefer gpa.free(tags);
+                const data = try gpa.alloc(u16, num_slots * dh);
+                errdefer gpa.free(data);
+                for (tags) |*t| t.* = std.atomic.Value(i64).init(empty_tag);
+                self.* = .{ .dh = dh, .tags = tags, .data = data };
+                return self;
+            }
+
+            pub fn destroy(self: *RowCache, gpa: std.mem.Allocator) void {
+                gpa.free(self.data);
+                gpa.free(self.tags);
+                gpa.destroy(self);
+            }
+
+            pub fn get(self: *RowCache, id: i64, dst: []u16) bool {
+                if (id < 0) return false;
+                const idx = slotOf(id);
+                if (self.tags[idx].load(.monotonic) != id) return false;
+                if (self.tags[idx].cmpxchgStrong(id, locked_tag, .acquire, .monotonic) != null) return false;
+                @memcpy(dst, self.data[idx * self.dh ..][0..self.dh]);
+                self.tags[idx].store(id, .release);
+                return true;
+            }
+
+            pub fn put(self: *RowCache, id: i64, src: []const u16) void {
+                if (id < 0) return;
+                const idx = slotOf(id);
+                const cur = self.tags[idx].load(.monotonic);
+                if (cur == locked_tag or cur == id) return;
+                if (self.tags[idx].cmpxchgStrong(cur, locked_tag, .acquire, .monotonic) != null) return;
+                @memcpy(self.data[idx * self.dh ..][0..self.dh], src);
+                self.tags[idx].store(id, .release);
+            }
+        };
+
         /// The n-gram table held open for an engine's life: hash, scale, shards.
         pub const Ngram = struct {
             gpa: std.mem.Allocator,
@@ -352,9 +419,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             tables: [max_shards]core.nvfp4_rows.Table = undefined,
             tables8: [max_shards]ple_fp8.Table = undefined,
             readers: [max_shards]ple_reader.Reader = undefined,
+            readers_opened: usize = 0,
             read_mode: ple_reader.Mode = .mmap,
             warm_ahead: bool = false,
             warm_async: bool = false,
+            row_cache: ?*RowCache = null,
             pool: ?*ple_pool.Pool = null, // the gather's parked workers (null: every row on the caller's thread)
             warmer: ?std.Thread = null, // warm's read-ahead thread until joined (waitWarm, deinit)
             ahead: ?std.Thread = null, // warmAsync's scoped read-ahead thread until joined (Ahead.join, deinit)
@@ -374,9 +443,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .ple_index = cfg.ple_index,
                 }), .scale = 1 };
                 errdefer g.deinit();
-                const index_path = try std.fs.path.join(gpa, &.{ model_dir, "model.safetensors.index.json" });
-                defer gpa.free(index_path);
-                const text = try std.Io.Dir.cwd().readFileAlloc(io, index_path, gpa, .limited(1 << 26));
+                const text = try core.safetensors.index.readIndexRequired(gpa, io, model_dir);
                 defer gpa.free(text);
                 const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
                 defer parsed.deinit();
@@ -385,12 +452,21 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const modelopt = wm.contains(first);
                 g.format = if (modelopt) try ple_fp8.format(gpa, io, model_dir, wm, first) else .mlx;
                 if (modelopt) {
-                    const k = try @import("sys").environment.read(?u32, "TF_FLASHNEXT_PLE_IO", null);
-                    g.read_mode = if (k) |i| switch (i) {
-                        0 => .mmap,
-                        1 => .pread,
-                        else => unreachable,
-                    } else if (@import("builtin").os.tag == .linux) .pread else .mmap;
+                    const direct_on = blk: {
+                        const raw = std.c.getenv("TF_FLASHNEXT_PLE_DIRECT") orelse break :blk false;
+                        const s = std.mem.span(raw);
+                        break :blk std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+                    };
+                    if (direct_on) {
+                        g.read_mode = .direct;
+                    } else {
+                        const k = try @import("sys").environment.read(?u32, "TF_FLASHNEXT_PLE_IO", null);
+                        g.read_mode = if (k) |i| switch (i) {
+                            0 => .mmap,
+                            1 => .pread,
+                            else => unreachable,
+                        } else if (@import("builtin").os.tag == .linux) .pread else .mmap;
+                    }
                 }
                 g.warm_ahead = try @import("sys").environment.read(bool, "TF_FLASHNEXT_WARM_AHEAD", false);
                 g.warm_async = try @import("sys").environment.read(bool, "TF_FLASHNEXT_WARM_ASYNC", false);
@@ -428,6 +504,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     if (w.rank != 2 or w.dim(0) != expected_rows) return error.UnexpectedTensor;
                     if (modelopt) {
                         try ple_fp8.openShard(&g, file, shard, nested, w);
+                        g.readers_opened = shard + 1;
                     } else {
                         const sc = try file.tensor(try partNameFor(&key, shard, nested, "scales", false), .bf16);
                         const bias = try file.tensor(try partNameFor(&key, shard, nested, "biases", false), .bf16);
@@ -439,6 +516,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         g.bits[shard] = b;
                     }
                 }
+                if (g.format == .nvfp4) {
+                    const cache_on = blk: {
+                        const raw = std.c.getenv("TF_FLASHNEXT_PLE_CACHE") orelse break :blk true;
+                        const s = std.mem.span(raw);
+                        if (s.len == 0) break :blk true;
+                        break :blk !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false"));
+                    };
+                    if (cache_on) g.row_cache = try RowCache.create(gpa, dh);
+                }
                 g.pool = try ple_pool.Pool.create(gpa, io);
                 return g;
             }
@@ -447,6 +533,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 g.waitWarm();
                 @import("cuda_ple_ahead.zig").NS(S).wait(g);
                 if (g.pool) |p| p.destroy();
+                if (g.row_cache) |c| c.destroy(g.gpa);
+                for (0..g.readers_opened) |shard| g.readers[shard].closeDirect();
                 for (g.files.items) |*o| o.close(g.gpa);
                 g.files.deinit(g.gpa);
             }
@@ -496,17 +584,23 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             pub fn fill(g: *const Ngram, ids: []const i64, out: []u16, lo: usize, hi: usize) !void {
                 const dh = g.hash.dh;
                 for (lo..hi) |i| {
-                    const loc = try g.hash.locate(ids[i]);
+                    const id = ids[i];
                     const row = out[i * dh ..][0..dh];
+                    const loc = try g.hash.locate(id);
+                    const cache_key: i64 = id ^ @as(i64, @bitCast(g.readers[loc.shard].codes_at));
+                    if (g.row_cache) |c| {
+                        if (c.get(cache_key, row)) continue;
+                    }
                     switch (g.format) {
                         .mlx => try @import("cuda_tfq3.zig").NS(S).dequantPleRow(g.bits[loc.shard], g.w[loc.shard], g.s[loc.shard], g.b[loc.shard], dh, loc.local, row),
-                        .nvfp4, .fp8 => if (g.read_mode == .pread)
+                        .nvfp4, .fp8 => if (g.read_mode == .pread or g.read_mode == .direct)
                             try g.readers[loc.shard].read(g.gpa, loc.local, row)
                         else if (g.format == .fp8)
                             try g.tables8[loc.shard].gather(&.{loc.local}, row)
                         else
                             try g.tables[loc.shard].gather(&.{loc.local}, row),
                     }
+                    if (g.row_cache) |c| c.put(cache_key, row);
                 }
             }
 

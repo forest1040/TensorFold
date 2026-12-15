@@ -42,7 +42,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             return .{ .exact_width = @intCast(l.e.o.window), .hidden_rows = true, .batch_rows = @intCast(l.e.plan.rows), .max_streams = @intCast(l.lanes.len), .streams_exact = true, .copy_drafts = true };
         }
         pub fn backend(l: *Self) be.Backend {
-            return .{ .ptr = l, .penalties = @hasDecl(D, "penalize"), .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features } };
+            return .{ .ptr = l, .penalties = @hasDecl(D, "penalize"), .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .first_row = firstRow, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features } };
         }
         /// The one tap a drafter may read: the final hyper-connection streams, past the last layer.
         pub fn finalTap(l: *const Self) u32 {
@@ -81,7 +81,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             if (!l.e.healthy()) return error.Qwen4EngineFailed;
             if (s.prompt_len == 0 or s.prompt_len > l.e.o.capacity or s.max_new > l.e.o.capacity - s.prompt_len) return error.Qwen4Context;
             if ((s.images.len > 0 and l.vision == null) or s.embedding != null) return error.Qwen4TextOnly;
-            if (s.logprobs != null or s.prompt_logprobs != null) return error.Qwen4LogprobsUnsupported;
+            if (s.prompt_logprobs != null) return error.Qwen4LogprobsUnsupported;
             for (s.prompt()) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
             for (l.lanes) |*lane| if (lane.stream == null) {
                 const slot = try l.e.lease();
@@ -214,6 +214,21 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             try l.e.gpu.submit();
             return handle;
         }
+        fn firstRow(p: *anyopaque, s: *L.Stream) !L.logprob.Row {
+            const l = self(p);
+            const lane = try l.find(s);
+            const slot = lane.slot.?;
+            if (!l.e.healthy()) return error.Qwen4EngineFailed;
+            if (!slot.has_logits or lane.handle == 0) return error.Qwen4FirstPosition;
+            const pick = try read(p, lane.handle);
+            const buf = try l.a.alloc(u16, l.e.c.vocab);
+            defer l.a.free(buf);
+            l.e.backend.read(slot.last, 0, std.mem.sliceAsBytes(buf)) catch |err| {
+                l.e.fail();
+                return err;
+            };
+            return L.logprob.bf16Row(buf, pick, s.logprobs orelse 0);
+        }
         fn isGreedy(sampling: ?L.Sampling) bool {
             return if (sampling) |s| s.temperature == 0 else true;
         }
@@ -285,7 +300,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 if (w.pending >= l.e.c.vocab) return error.TokenOutOfRange;
                 for (w.tokens) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
                 if (w.held != 0 or w.early) return error.Qwen4NoDraftHead;
-                if (n > l.e.o.window or n > tokens.len - count or w.positions.len != n or result.sampled.len != n or result.drafts.len != w.tokens.len or result.rows.len != 0) return error.Qwen4VerifyShape;
+                if (n > l.e.o.window or n > tokens.len - count or w.positions.len != n or result.sampled.len != n or result.drafts.len != w.tokens.len or (result.rows.len != 0 and result.rows.len != n)) return error.Qwen4VerifyShape;
                 if (w.parents) |parents| {
                     if (parents.len != n) return error.Qwen4VerifyShape;
                     for (parents, 0..) |parent, r| if (parent != @as(i32, @intCast(r)) - 1) return error.Qwen4TreeUnsupported;
@@ -305,10 +320,18 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                     pen_off += w.rows();
                 }
             }
+            var want_logprobs = false;
+            for (out) |result| if (result.rows.len > 0) {
+                want_logprobs = true;
+                break;
+            };
+            var logits_tensor: ?E.Tensor = null;
             const Draw = struct {
                 l: *Self,
                 windows: []const be.Window,
+                logits_out: *?E.Tensor,
                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+                    c.logits_out.* = x;
                     if (comptime @hasDecl(D, "penalize")) if (c.l.pens.len() > 0) try c.l.d.penalize(x, &c.l.pens);
                     var off: usize = 0;
                     for (c.windows) |w| {
@@ -322,7 +345,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             var problem: cfg.Problem = .{};
             var used_fused = false;
             if (comptime @hasField(D, "output")) {
-                var all_greedy = @import("hc_cascade_forward.zig").allowFusedArgmax(l.e, segments[0..windows.len]) and l.pens.len() == 0;
+                var all_greedy = !want_logprobs and @import("hc_cascade_forward.zig").allowFusedArgmax(l.e, segments[0..windows.len]) and l.pens.len() == 0;
                 if (all_greedy) {
                     for (windows) |w| {
                         if (!isGreedy(w.stream.sampling) or w.masks.len != 0) {
@@ -336,16 +359,32 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                     used_fused = true;
                 }
             }
-            if (!used_fused) try l.e.forwardMode(segments[0..windows.len], true, Draw{ .l = l, .windows = windows }, &problem);
+            if (!used_fused) try l.e.forwardMode(segments[0..windows.len], true, Draw{ .l = l, .windows = windows, .logits_out = &logits_tensor }, &problem);
             var sampled: [128]u32 = undefined;
             l.d.read(0, sampled[0..count]) catch |err| {
                 l.e.fail();
                 return err;
             };
+            var row_buf: ?[]u16 = null;
+            defer if (row_buf) |b| l.a.free(b);
+            if (want_logprobs) row_buf = try l.a.alloc(u16, l.e.c.vocab);
             var off: usize = 0;
             for (windows, out) |w, result| {
                 @memcpy(result.sampled, sampled[off..][0..w.rows()]);
                 @memcpy(result.drafts, w.tokens);
+                if (result.rows.len > 0) {
+                    const lt = logits_tensor orelse return error.Qwen4VerifyShape;
+                    const rb = row_buf.?;
+                    const row_bytes = l.e.c.vocab * 2;
+                    const top_k = w.stream.logprobs orelse 0;
+                    for (0..w.rows()) |r| {
+                        l.e.backend.read(lt.buffer, lt.offset + (off + r) * row_bytes, std.mem.sliceAsBytes(rb)) catch |err| {
+                            l.e.fail();
+                            return err;
+                        };
+                        result.rows[r] = L.logprob.bf16Row(rb, result.sampled[r], top_k);
+                    }
+                }
                 off += w.rows();
             }
         }

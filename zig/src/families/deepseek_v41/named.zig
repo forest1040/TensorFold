@@ -267,6 +267,7 @@ pub const Builder = struct {
         }
         if (pending != null) return error.EngramHalf;
         for (&l.experts, [_][]const u8{ "w1", "w2", "w3" }) |*x, w| {
+            if (x.form == .sioq_cpt) continue;
             const base = try std.fmt.bufPrint(&nb, "L{d}.moe.{s}", .{ l.index, w });
             if (x.form == .mxfp4) try b.releaseExperts(base, l.prefix, x) else try b.experts(base, x);
         }

@@ -15,6 +15,7 @@ const vrows = @import("vision_rows.zig");
 const prep = @import("vision_prep.zig");
 const pp = @import("prompt_prof.zig");
 const pc = @import("prompt_chunk.zig");
+const lora_ = @import("lora.zig");
 const Chunk = pc.Chunk;
 
 const Config = host.config.Config;
@@ -58,6 +59,8 @@ pub const Env = struct {
     model: forward.Model,
     lookup: ?forward.Lookup,
     queue: mtl.Queue,
+    lora: ?*const lora_.Adapter = null,
+    lora_on: bool = false,
 };
 
 /// The kept rows the cone runs with: enough that every decoder layer's keys cover its whole window ring.
@@ -190,6 +193,7 @@ pub const Prompt = struct {
             const ran = ch.wait();
             p.prof.stall_ns += now() - t0;
             try ran;
+            if (env.model.dynamoe) |dm| dm.stepAndCommit(env.model.layers, true);
             p.prof.gpu_s += ch.gpuSeconds();
             p.prof.enc_late_s += ch.lateSeconds();
             p.prof.chunks += 1;
@@ -200,10 +204,11 @@ pub const Prompt = struct {
         }
     }
 
-    /// A cold chunk's first run of rows: `seg` percent of them (0: the chunk runs whole).
+    /// A cold chunk's first run of rows: `seg` percent of them (0: the chunk runs whole; override via TF_DSV41_PROMPT_SEG).
     fn segRows(p: *const Prompt, rows: u32) u32 {
-        if (p.o.seg == 0 or rows < p.o.seg_min) return 0;
-        const m: u32 = @intCast(@as(u64, rows) * p.o.seg / 100);
+        const seg = @import("sys").environment.read(u32, "TF_DSV41_PROMPT_SEG", 0) catch p.o.seg;
+        if (seg == 0 or rows < p.o.seg_min) return 0;
+        const m: u32 = @intCast(@as(u64, rows) * seg / 100);
         return if (m == 0 or m >= rows) 0 else m;
     }
 
@@ -437,7 +442,7 @@ pub const Prompt = struct {
     }
 
     fn px(p: *const Prompt, env: Env, slot: *const kv.Slot, a: u32, b: u32) pl.Px {
-        return .{ .c = env.c, .p = env.p, .s = &p.s, .slot = slot, .tables = env.tables, .a = a, .b = b, .expert_loop = p.o.expert_loop };
+        return .{ .c = env.c, .p = env.p, .s = &p.s, .slot = slot, .tables = env.tables, .a = a, .b = b, .expert_loop = p.o.expert_loop, .lora = env.lora, .lora_on = env.lora_on, .dynamoe = env.model.dynamoe };
     }
 
     fn io(p: *const Prompt, at: usize) pl.Io {

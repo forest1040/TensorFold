@@ -37,9 +37,9 @@ pub fn bytes(ptr: *anyopaque, at: u32) u64 {
     const f: *Fx = @ptrCast(@alignCast(ptr));
     var buf: [64]bool = undefined;
     const kinds = f.e.kinds(&buf) catch return std.math.maxInt(u64);
-    const main = cache.Layout.of(f.e.weights.model.dims, kinds, 64, f.e.act).stateBytes(at);
+    const main = cache.Layout.ofWith(f.e.weights.model.dims, kinds, 64, f.e.act, f.e.kv_q8).stateBytes(at);
     const head = if (f.e.weights.model.taps.n == 0) if (f.e.weights.model.mtp) |h|
-        cache.Layout.of(h.dims, &.{false}, 64, f.e.act).stateBytes(at)
+        cache.Layout.ofWith(h.dims, &.{false}, 64, f.e.act, false).stateBytes(at)
     else
         0 else 0;
     return main + head;
@@ -97,4 +97,93 @@ pub fn drop(ptr: *anyopaque, saved: pc.Saved) void {
     const s: *snapshot.Saved = @ptrCast(@alignCast(saved));
     if (f.link != null) f.send(&.{ @backingInt(worker.Op.drop), s.slot }) catch {};
     snapshot.drop(f.gpa, s);
+}
+
+/// Disk KV-park row-image serialization (`TF_SIOQ_KV_DIR` / `--learn-conversations`) for Flash Next HIP.
+/// Flat image layout: `[16 B history: [2]i64][main: []u8][head: []u8]`.
+pub const image: pc.rows.Image = .{
+    .parts = imageParts,
+    .gather = imageGather,
+    .blank = imageBlank,
+    .scatter = imageScatter,
+};
+
+const hist_bytes: u64 = @sizeOf([2]i64);
+
+fn layouts(f: *const Fx) !struct { main: cache.Layout, head: ?cache.Layout } {
+    var buf: [64]bool = undefined;
+    const kinds = try f.e.kinds(&buf);
+    const main = cache.Layout.ofWith(f.e.weights.model.dims, kinds, 64, f.e.act, f.e.kv_q8);
+    const head: ?cache.Layout = if (f.e.weights.model.taps.n == 0) if (f.e.weights.model.mtp) |h|
+        cache.Layout.ofWith(h.dims, &.{false}, 64, f.e.act, false)
+    else
+        null else null;
+    return .{ .main = main, .head = head };
+}
+
+fn imageParts(ptr: *anyopaque, at: u32, out: *std.ArrayList(pc.rows.image.Part), a: std.mem.Allocator) anyerror!void {
+    const f: *Fx = @ptrCast(@alignCast(ptr));
+    const ly = try layouts(f);
+    try out.append(a, .{ .bytes = hist_bytes });
+    try snapshot.appendLayoutParts(ly.main, at, f.e.cfg.index_ratio, out, a);
+    if (ly.head) |hl| try snapshot.appendLayoutParts(hl, at, f.e.cfg.index_ratio, out, a);
+}
+
+fn imageBlank(ptr: *anyopaque, at: u32) anyerror!pc.Saved {
+    const f: *Fx = @ptrCast(@alignCast(ptr));
+    const ly = try layouts(f);
+    const main_len = ly.main.stateBytes(at);
+    const head_len = if (ly.head) |hl| hl.stateBytes(at) else 0;
+    const s = try snapshot.blank(f.gpa, main_len, head_len, at, f.e.cfg.index_ratio);
+    s.slot = f.next_slot;
+    f.next_slot += 1;
+    return s;
+}
+
+fn imageGather(_: *anyopaque, saved: pc.Saved, ranges: []const pc.rows.image.Range, out: []u8) anyerror!void {
+    const s: *const snapshot.Saved = @ptrCast(@alignCast(saved));
+    const segs = [3][]const u8{ std.mem.asBytes(&s.history), s.main, s.head };
+    var dst_at: usize = 0;
+    for (ranges) |g| {
+        var off: u64 = g.off;
+        var rem: usize = @intCast(g.len);
+        for (segs) |seg| {
+            if (rem == 0) break;
+            if (off >= seg.len) {
+                off -= seg.len;
+                continue;
+            }
+            const start: usize = @intCast(off);
+            const take = @min(rem, seg.len - start);
+            @memcpy(out[dst_at..][0..take], seg[start..][0..take]);
+            dst_at += take;
+            rem -= take;
+            off = 0;
+        }
+        if (rem != 0) return error.SnapshotMismatch;
+    }
+}
+
+fn imageScatter(_: *anyopaque, saved: pc.Saved, ranges: []const pc.rows.image.Range, in: []const u8) anyerror!void {
+    const s: *snapshot.Saved = @ptrCast(@alignCast(saved));
+    const segs = [3][]u8{ std.mem.asBytes(&s.history), s.main, s.head };
+    var src_at: usize = 0;
+    for (ranges) |g| {
+        var off: u64 = g.off;
+        var rem: usize = @intCast(g.len);
+        for (segs) |seg| {
+            if (rem == 0) break;
+            if (off >= seg.len) {
+                off -= seg.len;
+                continue;
+            }
+            const start: usize = @intCast(off);
+            const take = @min(rem, seg.len - start);
+            @memcpy(seg[start..][0..take], in[src_at..][0..take]);
+            src_at += take;
+            rem -= take;
+            off = 0;
+        }
+        if (rem != 0) return error.SnapshotMismatch;
+    }
 }

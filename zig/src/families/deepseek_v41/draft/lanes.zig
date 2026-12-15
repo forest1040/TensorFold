@@ -188,6 +188,7 @@ pub const Lanes = struct {
         x.policy.depth.reset(slot);
         const ids = s.prompt();
         x.target.admit(slot, s.max_new);
+        try x.target.setLora(slot, s.lora_active or s.adapter_id > 0);
         if (s.images.len > 0) try x.target.setImages(slot, s.images);
         try x.target.firstMask(slot, try first_mask.take(x, st, s));
         st.first = if (s.logprobs) |k| try x.target.scoredPrompt(slot, ids, s.sampling, ids.len, k, &st.first_row, false) else try x.target.prefill(slot, ids, s.sampling, ids.len);
@@ -225,6 +226,7 @@ pub const Lanes = struct {
         x.pass.reset(slot);
         x.policy.depth.reset(slot);
         x.target.admit(slot, s.max_new);
+        try x.target.setLora(slot, s.lora_active or s.adapter_id > 0);
         if (s.images.len > 0) try x.target.setImages(slot, s.images);
         const b = try x.target.begin(slot, s.prompt());
         try x.streams.put(x.gpa, s, st);

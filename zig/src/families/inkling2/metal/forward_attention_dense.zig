@@ -106,7 +106,12 @@ pub fn dispatch(
     return chosen;
 }
 
-/// Uses the existing matrix prompt route or one exact dense6 dispatch for all six projections.
-pub fn project(m: *const Model, e: mtl.ComputeEncoder, w: *const model_file.LayerWeights, s: *state.Scratch, knorm: Ref, vnorm: Ref, rows: usize, comptime projectOne: anytype) void {
+/// Uses SiOQ-nax Q6/Q8 trunk when present, otherwise the existing matrix prompt route or one exact dense6 dispatch.
+pub fn project(m: *const Model, e: mtl.ComputeEncoder, layer: usize, w: *const model_file.LayerWeights, s: *state.Scratch, knorm: Ref, vnorm: Ref, rows: usize, comptime projectOne: anytype) void {
+    if (m.sioq_trunk) |*st| {
+        st.encodeAttn(e, layer, at(s.q_norm, 0), knorm, vnorm, at(s.q_raw, 0), at(s.k_raw, 0), at(s.v_raw, 0), at(s.rel_raw, 0), at(s.gate, 0), @intCast(rows));
+        projectOne(m, e, w.attn.sink, at(s.q_norm, 0), at(s.sink, 0), rows);
+        return;
+    }
     _ = dispatch(m, e, w, s, knorm, vnorm, rows, projectOne, dense);
 }

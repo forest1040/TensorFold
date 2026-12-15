@@ -13,6 +13,10 @@ using namespace metal;
 #define TF_CTL 0
 #endif
 
+#ifndef TF_DSV41_M3_OPT
+#define TF_DSV41_M3_OPT 0
+#endif
+
 // Release blockGroups at hidden 5120: K x N, world 1.
 #define TF_DSV41_WQ_A_K 5120
 #define TF_DSV41_WQ_A_N 1280
@@ -289,6 +293,96 @@ inline void tf_dsv41_mma_fetch(thread TfDsv41MmaLoad& l, thread const TfDsv41Mma
   }
 }
 
+#if TF_DSV41_M3_OPT
+inline bool tf_dsv41_mma_bf16_half_exact(uint bits) {
+  const uint mag = bits & 0x7FFFu;
+  return mag == 0u || (mag >= 0x3880u && mag <= 0x477Fu);
+}
+
+inline void tf_dsv41_mma_stage1_h(threadgroup half* blk, uint2 w) {
+  const uint2 mag = w & 0x7F7F7F7Fu;
+  threadgroup half4* dst = (threadgroup half4*)blk;
+  if (any(((mag + 0x01010101u) & 0x80808080u) != 0u)) {
+    half tmp[8];
+    for (uint b = 0; b < TF_CPT; ++b) {
+      const uint c = ((b < 4 ? w.x : w.y) >> (8 * (b % 4))) & 0xFFu;
+      tmp[b] = (c & 0x7Fu) == 0x7Fu ? half(NAN) : as_type<half>(ushort(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8)));
+    }
+    for (uint i = 0; i < TF_CPT / 4; ++i) dst[i] = half4(tmp[4 * i], tmp[4 * i + 1], tmp[4 * i + 2], tmp[4 * i + 3]);
+    return;
+  }
+  for (uint j = 0; j < TF_CPT / 4; ++j) {
+    const uint word = j == 0 ? w.x : w.y;
+    const half2 p = tf_dsv41_mma_h2(word), q = tf_dsv41_mma_h2(word >> 8);
+    dst[j] = half4(p.x, q.x, p.y, q.y);
+  }
+}
+
+inline void tf_dsv41_mma_root_h(thread float4 (&cur)[2], const threadgroup half* wt, thread const uint (&x)[4], uint scode) {
+  bool x_ok = (scode >= 24u && scode <= 230u);
+  for (uint s = 0; s < 4; ++s) {
+    x_ok = x_ok && tf_dsv41_mma_bf16_half_exact(x[s] & 0xFFFFu) && tf_dsv41_mma_bf16_half_exact(x[s] >> 16);
+  }
+  simdgroup_matrix<float, 8, 8> acc[4];
+  for (uint j = 0; j < 4; ++j) acc[j] = simdgroup_matrix<float, 8, 8>(0.0f);
+  if (simd_all(x_ok)) {
+    for (uint s = 0; s < 4; ++s) {
+      simdgroup_matrix<half, 8, 8> xa;
+      xa.thread_elements()[0] = half(tf_dsv41_mma_x(x[s] << 16));
+      xa.thread_elements()[1] = half(tf_dsv41_mma_x(x[s] & 0xFFFF0000u));
+      for (uint j = 0; j < 4; ++j) {
+        simdgroup_matrix<half, 8, 8> wb;
+        simdgroup_load(wb, wt + 8 * j * TF_LD + 8 * s, TF_LD, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc[j], xa, wb, acc[j]);
+      }
+    }
+    const float x256 = tf_dsv41_mma_e8m0(scode) * 256.0f;
+    for (uint h = 0; h < 2; ++h) {
+      const float4 v = float4(acc[2 * h].thread_elements()[0], acc[2 * h].thread_elements()[1],
+                              acc[2 * h + 1].thread_elements()[0], acc[2 * h + 1].thread_elements()[1]) * x256;
+      cur[h] = TF_CTL == 3 ? float4(half4(v)) : v;
+    }
+  } else {
+    const float sc_e = tf_dsv41_mma_e8m0(scode);
+    const float x256 = scode <= 247u ? (sc_e * 256.0f) : 1.0f;
+    for (uint s = 0; s < 4; ++s) {
+      simdgroup_matrix<float, 8, 8> xa;
+      xa.thread_elements()[0] = tf_dsv41_mma_x(x[s] << 16);
+      xa.thread_elements()[1] = tf_dsv41_mma_x(x[s] & 0xFFFF0000u);
+      for (uint j = 0; j < 4; ++j) {
+        simdgroup_matrix<half, 8, 8> wbh;
+        simdgroup_load(wbh, wt + 8 * j * TF_LD + 8 * s, TF_LD, ulong2(0, 0), true);
+        simdgroup_matrix<float, 8, 8> wb;
+        const float w0 = float(wbh.thread_elements()[0]);
+        const float w1 = float(wbh.thread_elements()[1]);
+        wb.thread_elements()[0] = scode <= 247u ? (w0 * x256) : ((w0 * 256.0f) * sc_e);
+        wb.thread_elements()[1] = scode <= 247u ? (w1 * x256) : ((w1 * 256.0f) * sc_e);
+        simdgroup_multiply_accumulate(acc[j], xa, wb, acc[j]);
+      }
+    }
+    for (uint h = 0; h < 2; ++h) {
+      const float4 v = float4(acc[2 * h].thread_elements()[0], acc[2 * h].thread_elements()[1],
+                              acc[2 * h + 1].thread_elements()[0], acc[2 * h + 1].thread_elements()[1]);
+      cur[h] = TF_CTL == 3 ? float4(half4(v)) : v;
+    }
+  }
+}
+
+inline void tf_dsv41_mma_pair_h(thread float4 (&r0)[2], thread float4 (&r1)[2], thread const TfDsv41MmaLoad& ld,
+                                thread TfDsv41MmaLoad& nx, threadgroup half (&wt)[2][TF_BLK],
+                                thread const TfDsv41MmaAt& p, uint g0, uint b) {
+  const bool more = g0 + 2 < p.groups;
+  if (more) tf_dsv41_mma_fetch(nx, p, g0 + 2);
+  tf_dsv41_mma_root_h(r0, wt[b & 1], ld.x[0], ld.sc[0]);
+  if (g0 + 1 < p.groups) tf_dsv41_mma_root_h(r1, wt[b & 1] + 32 * TF_LD, ld.x[1], ld.sc[1]);
+  if (more) {
+    for (uint i = 0; i < 2; ++i)
+      if (g0 + 2 + i < p.groups) tf_dsv41_mma_stage1_h(wt[(b + 1) & 1] + i * 32 * TF_LD + p.slot, nx.w[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+#endif
+
 // One group's weight codes, decoded and scaled, into its block wt[column][k] at this thread's slot.
 inline void tf_dsv41_mma_stage1(threadgroup float* blk, uint2 w, uint scode) {
   float v[8];
@@ -394,7 +488,11 @@ template <typename T>
     constant TfDsv41Fp8MmaArgs& a [[buffer(4)]],
     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint tid [[thread_index_in_threadgroup]]) {
+#if TF_DSV41_M3_OPT
+  threadgroup half wt[2][TF_BLK];
+#else
   threadgroup float wt[2][TF_BLK];
+#endif
   const uint qid = lane / 4;
   const uint fm = (qid & 4) + ((lane / 2) % 4);
   const uint fn = (qid & 2) * 2 + (lane % 2) * 2;
@@ -406,14 +504,22 @@ template <typename T>
                           X + ulong(min(r, a.R - 1)) * a.K + fn, r < a.R, groups, (e0 / 32) * TF_LD + e0 % 32};
   TfDsv41MmaLoad ld, nx;
   tf_dsv41_mma_fetch(ld, p, 0);
+#if TF_DSV41_M3_OPT
+  for (uint i = 0; i < 2 && i < groups; ++i) tf_dsv41_mma_stage1_h(wt[0] + i * 32 * TF_LD + p.slot, ld.w[i]);
+#else
   for (uint i = 0; i < 2 && i < groups; ++i) tf_dsv41_mma_stage1(wt[0] + i * 32 * TF_LD + p.slot, ld.w[i], ld.sc[i]);
+#endif
   threadgroup_barrier(mem_flags::mem_threadgroup);
   TfDsv41MmaTree t;
   float4 up[TF_LV][2];
   float4 chain[2] = {float4(0.0f), float4(0.0f)};
   for (uint g0 = 0, q = 0; g0 < groups; g0 += 4, ++q) {
     float4 cur[2];
+#if TF_DSV41_M3_OPT
+    tf_dsv41_mma_pair_h(t.s0, cur, ld, nx, wt, p, g0, 2 * q);
+#else
     tf_dsv41_mma_pair(t.s0, cur, ld, nx, wt, p, g0, 2 * q);
+#endif
     if (TF_CTL == 2) {
       chain[0] += t.s0[0], chain[1] += t.s0[1];
       if (g0 + 1 < groups) chain[0] += cur[0], chain[1] += cur[1];
@@ -421,7 +527,11 @@ template <typename T>
       t.s1[0] = t.s0[0] + cur[0], t.s1[1] = t.s0[1] + cur[1];
     }
     if (g0 + 2 >= groups) break;
+#if TF_DSV41_M3_OPT
+    tf_dsv41_mma_pair_h(t.s0, cur, nx, ld, wt, p, g0 + 2, 2 * q + 1);
+#else
     tf_dsv41_mma_pair(t.s0, cur, nx, ld, wt, p, g0 + 2, 2 * q + 1);
+#endif
     if (TF_CTL == 2) {
       chain[0] += t.s0[0], chain[1] += t.s0[1];
       if (g0 + 3 < groups) chain[0] += cur[0], chain[1] += cur[1];

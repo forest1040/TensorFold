@@ -35,6 +35,12 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
             g.route(sh.route, e, rt, R, sh.topk, c.routed_scale);
             e.barrier();
             try x.x3Proj(e, m.m.shared[1], s.sactq, s.sout, false);
+            if (x.lora) |la| {
+                if (x.lora_mask != 0) {
+                    la.apply(&x.p.lora, e, w.layer, .shared_w2, s.sactq, s.sout, x.rows, false, x.lora_mask, true);
+                    e.barrier();
+                }
+            }
             ex.use(e, w.backing());
             try lane.expertsFast(fp, e, s.hq2, m.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true);
             g.hcpost(&x.p.glue, e, s.mout, j.res, j.post, j.comb, j.out, R, c.hidden);
@@ -55,5 +61,11 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
     e.barrier();
     try lane.experts(p, e, s.hq2, m.experts, route, s.act, s.eout, s.x3, call, c.swiglu_limit);
     try x.x3Proj(e, m.m.shared[1], s.sactq, s.sout, false);
+    if (x.lora) |la| {
+        if (x.lora_mask != 0) {
+            la.apply(&x.p.lora, e, w.layer, .shared_w2, s.sactq, s.sout, x.rows, false, x.lora_mask, true);
+            e.barrier();
+        }
+    }
     moe.join(x, e, sh, j, call);
 }

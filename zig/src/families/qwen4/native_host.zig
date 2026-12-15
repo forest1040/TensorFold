@@ -15,7 +15,8 @@ pub fn refusalFor(o: anytype, backend: @import("native_admission.zig").Backend) 
     if (o.mtp_confidence != null) return "Qwen4: --mtp-confidence is unsupported; the MTP head drafts at a fixed depth";
     if (o.mtp_drafts) |n| if (n > 15) return "Qwen4: --mtp-drafts must be 0 (off) through 15";
     if (o.slide) return "Qwen4: --slide is unsupported";
-    if (o.learn != null or o.learn_conversations) return "Qwen4: --learn and --learn-conversations are unsupported";
+    const auto_sioq_kv = o.learn != null and o.learn_min_free_gib == 0.25 and std.c.getenv("TF_SIOQ_KV_DIR") != null;
+    if ((o.learn != null or o.learn_conversations) and !auto_sioq_kv) return "Qwen4: --learn and --learn-conversations are unsupported";
     if (o.recall or o.record != null) return "Qwen4: --recall and --record are unsupported";
     if (o.speed_up != null or o.policy.len != 0) return "Qwen4: --speed-up and --policy are unsupported";
     if (o.segments) |n| if (n != 1) return "Qwen4: --segments must be 1; shared windows already pack independent streams";
@@ -249,7 +250,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             state.pos = 1;
             const draft_sources: Api.DraftSources = if (has_draft and h.dflash != null) .{ .drafter = .{ .kind = "DFlash2", .name = o.drafter_name orelse o.drafter.? } } else .{};
             const prefill_step: u32 = @intCast(@import("native_admission.zig").prefillWindow(e.o));
-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(e.o.capacity), .context_fitted = e.o.capacity != cap, .structures = true, .penalties = @hasDecl(D, "penalize"), .prefill_step = prefill_step, .vision = vision_offer, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .draft_sources = draft_sources, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = policyOf(&c, e) });
+            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(e.o.capacity), .context_fitted = e.o.capacity != cap, .structures = true, .logprobs = true, .penalties = @hasDecl(D, "penalize"), .prefill_step = prefill_step, .vision = vision_offer, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .draft_sources = draft_sources, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = policyOf(&c, e) });
             h.host.health = .{ .ctx = h, .read = healthy };
             h.host.explain = .{ .ctx = h, .text = explain };
             h.host.cache = if (cache > 0) &h.store else null;
@@ -265,6 +266,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
         }
         fn policyOf(c: *const cfg.Config, e: anytype) []const u8 {
             if (c.quant.mode == .exl3) return "Qwen4 MoE, EXL3 projections and experts with disk-mapped n-gram rows";
+            if (comptime @hasField(@TypeOf(e.gpu), "sioq_pop25")) if (e.gpu.sioq_pop25 != null) return "Qwen4 MoE, SiOQ POP25 trellis routed experts with bf16 activations";
             if (e.reader.stats.shared_expert == .tfp6) return "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8";
             if (comptime @hasField(E, "expert_identity")) if (e.expert_identity != null) return "Qwen4 MoE, EXLR8 routed units with bf16 activations";
             if (comptime @hasField(@TypeOf(e.reader.stats), "routed")) switch (e.reader.stats.routed) {
@@ -289,7 +291,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             return switch (err) {
                 error.Qwen4Context => "the prompt and reply exceed --context",
                 error.Qwen4TextOnly => "Qwen4 serves text only",
-                error.Qwen4LogprobsUnsupported => "Qwen4 logprobs are not available",
+                error.Qwen4LogprobsUnsupported => "Qwen4 prompt_logprobs are not available",
                 error.Qwen4EngineFailed => "Qwen4 stopped after a device failure; restart the engine",
                 else => null,
             };

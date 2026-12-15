@@ -3,6 +3,36 @@ const std = @import("std");
 
 pub const max_bytes = 64 << 20;
 
+pub const index_names = [_][]const u8{
+    "model.sioq.index.json",
+    "model.safetensors.index.json",
+};
+
+pub const IndexFile = struct {
+    name: []const u8,
+    text: []u8,
+};
+
+/// Reads `model.sioq.index.json` if present, else `model.safetensors.index.json`, else returns null.
+pub fn readIndex(a: std.mem.Allocator, io: std.Io, dir: []const u8) !?IndexFile {
+    for (index_names) |name| {
+        const path = try std.fs.path.join(a, &.{ dir, name });
+        defer a.free(path);
+        if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_bytes))) |text| {
+            return .{ .name = name, .text = text };
+        } else |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        }
+    }
+    return null;
+}
+
+/// Like `readIndex`, returning `error.FileNotFound` when neither index file exists.
+pub fn readIndexRequired(a: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
+    return if (try readIndex(a, io, dir)) |found| found.text else error.FileNotFound;
+}
+
 pub const plainName = @import("checkpoint_config").index.plainName;
 pub const shardName = @import("checkpoint_config").index.shardName;
 pub const weightMap = @import("checkpoint_config").index.weightMap;

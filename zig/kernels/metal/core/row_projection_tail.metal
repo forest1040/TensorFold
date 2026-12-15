@@ -1,5 +1,5 @@
 // K, N, GS, slots, experts, repeat; W, S, B pack experts; slot y: expert ids[y], x row y/repeat (past the count: zero).
-template <int RPS, int SG, bool RELU2, int BITS, bool BF16SUM>
+template <int RPS, int SG, bool RELU2, int BITS, bool BF16SUM, int STRIPE = 0>
 [[kernel]] void tf_row_projection_indexed(const device bfloat* X [[buffer(0)]],
                                           const device uint32_t* W [[buffer(1)]],
                                           const device bfloat* S [[buffer(2)]],
@@ -12,7 +12,8 @@ template <int RPS, int SG, bool RELU2, int BITS, bool BF16SUM>
                                           uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]) {
   const int K = dims[0], N = dims[1], GS = dims[2], experts = dims[4], repeat = dims[5];
   const uint lane = thread_index_in_simdgroup;
-  const int row0 = (int(threadgroup_position_in_grid.x) * SG + int(simdgroup_index_in_threadgroup)) * RPS;
+  const uint column_group = threadgroup_position_in_grid.x + STRIPE * threadgroup_position_in_grid.z;
+  const int row0 = (int(column_group) * SG + int(simdgroup_index_in_threadgroup)) * RPS;
   if (row0 >= N) return;
   const uint slot = threadgroup_position_in_grid.y;
   const uint expert = ids[slot];

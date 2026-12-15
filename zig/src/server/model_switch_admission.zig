@@ -152,6 +152,21 @@ test "release: the ledger must return to the baseline, and only documented persi
     // the 16 GiB model whose close keeps 8 GiB charged on the device is never released
     const before: api.Owned = .{ .device = 0, .host = 0 };
     try std.testing.expect(!releaseProven(before, .{ .device = 8 << 30, .host = 0 }, .{}));
+    // R3 N1: named process-lifetime pools (lora_bank, kv_park, drafter) are excluded from per-generation release proof,
+    // while even 1 leaked generation byte still fails closed!
+    const with_pools: api.Owned = .{
+        .device = 256 << 20,
+        .host = 8 << 30,
+        .pools_device = 256 << 20,
+        .pools_host = 8 << 30,
+    };
+    try std.testing.expect(releaseProven(before, with_pools, .{}));
+    var leaked_gen = with_pools;
+    leaked_gen.device += 1;
+    try std.testing.expect(!releaseProven(before, leaked_gen, .{}));
+    const res = api.Owned.residual(before, leaked_gen, .{});
+    try std.testing.expectEqual(@as(u64, 1), res.device);
+    try std.testing.expectEqual(@as(u64, 0), res.host);
 }
 
 test "admission: a switch credits only what its close returns above the pre-load baseline" {

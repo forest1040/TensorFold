@@ -93,6 +93,11 @@ pub fn block(x: *const Ctx, pass: *Pass, w: *const wts.Moe, x_in: Ref, rows: u32
             }, rows, c.topk, c.experts, c.swiglu_limit);
             if (full) return false;
         }
+    } else if (wide.sioq_hint.isHint4(w.gate)) {
+        if (s & Class.route == 0) route(x, pass.enc, w, x_in, rows);
+        if (s & (Class.shared | Class.routed) == 0) {
+            wide.sioq_hint.moeDecode(&x.k.wide.?.sioq_hint.?, pass.enc, w, x_in, sc.pick, sc.uids, sc.umem, sc.ucount, sc.act, sc.acts, sc.ye, sc.ys, rows, c.topk, c.experts, c.swiglu_limit);
+        }
     } else if (native(w, .both) and s & (Class.shared | Class.routed) == 0) {
         const one = rows == 1 and x.fused_route; // the gate/up groups replay the select: the logits alone
         if (s & Class.route == 0 and one and on(x, "r_router")) logits(x, pass.enc, w, x_in, rows);

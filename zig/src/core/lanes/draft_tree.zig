@@ -9,8 +9,16 @@ const shape = @import("shape.zig");
 pub const branch = 4;
 pub const edge_weight: f64 = 0.6;
 pub const scale: f64 = 1.5;
-/// A sampled stream's candidates carry the draw's own Gumbel noise at this weight (the 27B engine's draft_tree).
+/// A sampled stream's candidates carry the draw's own Gumbel noise at this weight (TF_DRAFT_NOISE_WEIGHT, default 0.7).
 pub const noise_weight: f64 = 0.7;
+
+fn effectiveNoiseWeight() f64 {
+    const raw = std.c.getenv("TF_DRAFT_NOISE_WEIGHT") orelse return noise_weight;
+    const s = std.mem.span(raw);
+    if (s.len == 0) return noise_weight;
+    const v = std.fmt.parseFloat(f64, s) catch return noise_weight;
+    return if (std.math.isFinite(v) and v >= 0) v else noise_weight;
+}
 const default_nodes = 15;
 /// Candidates a row at most (the arrays the walker sizes by it).
 pub const lp_top = 20;
@@ -112,7 +120,7 @@ fn wide(h: anytype) f32 {
 fn drawn(c: Candidates, r: usize, token: u32, logit: f64) f64 {
     const s = c.sampling orelse return logit;
     const u = @min(gpu_rule.uniform24(s.seed, @intCast(c.position + r), token), @as(f32, @bitCast(@as(u32, 0x3F7FFFFF))));
-    return logit / @max(s.temperature, 1e-6) + noise_weight * -@log(-@log(@as(f64, u)));
+    return logit / @max(s.temperature, 1e-6) + effectiveNoiseWeight() * -@log(-@log(@as(f64, u)));
 }
 
 /// A tree's nodes at most under `most_window` rows: 0 for chains and lane trees (`no_trees`, TF_DRAFT_NODES=0).

@@ -25,14 +25,21 @@ pub fn slotRole(e: *E, count: i64) !Arg {
     return e.buf("s.rel.slot_of{d}", .{count}, .i32, &.{count});
 }
 
+/// The rank's Expert-Parallel slot table for SiOQ v0.9.3 backbone routed experts (`[ep_lo..ep_lo+held)` -> `0..held-1`, else -1).
+pub fn epSlotRole(e: *E, count: i64) !Arg {
+    return e.buf("s.rel.ep_slot_of{d}", .{count}, .i32, &.{count});
+}
+
 /// Block L's MoE over `n` FFN-normed rows `x` into `out` [n, D] (bf16 / fp32), rank-local, before the exchange.
 pub fn body(e: *E, L: u32, n: i64, x: Arg, comptime bias: []const u8, out: Arg) !void {
     const D: i64 = e.cfg.hidden;
     const ex = e.cfg.expertsOf(L);
     const topk: i64 = ex.topk;
     const count: i64 = ex.count;
-    const held = count; // expert degree 1: the rank holds every expert (an expert group would plan fewer slots)
+    const use_sioq = e.o.sioq_moe and e.cfg.isBackbone(L);
+    const held: i64 = if (use_sioq) @divExact(count, e.o.world) else count;
     const I: i64 = (try partition.expertShare(e.cfg, e.o.rank, e.o.world)).len;
+    const I_routed: i64 = if (use_sioq) e.cfg.expert_width else I;
     const P = n * topk;
     // route: ids and FP32 weights [n, topk], no kit rounding and no shared slot (the shared expert runs dense)
     const pick = try e.buf("L.rel.pick", .{}, .i32, &.{ n, topk });
@@ -55,7 +62,7 @@ pub fn body(e: *E, L: u32, n: i64, x: Arg, comptime bias: []const u8, out: Arg) 
             .{ .f = route_eps },
         });
     }
-    // the FFN input's round trip, read by the routed and the shared experts
+    // the FFN input's round trip, read by the routed (MXFP4/hot) and the shared experts
     const xq = try rd.actq(e, "moe", 0, x, n, D);
     // grouping: pairs (row, k) bucketed by the rank's slot, ascending (slot, row, k)
     const offs = try e.buf("L.rel.offs", .{}, .i32, &.{held + 1});
@@ -63,27 +70,37 @@ pub fn body(e: *E, L: u32, n: i64, x: Arg, comptime bias: []const u8, out: Arg) 
     const pair_of = try e.buf("L.rel.pair_of", .{}, .i32, &.{ n, topk });
     const active = try e.buf("L.rel.active", .{}, .i32, &.{held + 1});
     const nactive = try e.buf("L.rel.nactive", .{}, .i32, &.{1});
-    try e.ext(rd.ext ++ ".group", &.{ pick, try slotRole(e, count), offs, pair_tok, pair_of, active, nactive });
-    // gate / up of every pair, the epilogue and the round trip of v: the pairs' w2 operands
-    const hq = try e.buf("L.rel.hq", .{}, .u8, &.{ P, I });
-    const hs = try e.buf("L.rel.hqs", .{}, .u8, &.{ P, @divExact(I, 32) });
-    try e.ext(rd.ext ++ ".gateup", &.{
-        xq.codes,                                                                 xq.scales,
-        try e.weight("L{d}.moe.w1.w", .{L}, .u8, &.{ held, I, @divExact(D, 2) }), try e.weight("L{d}.moe.w1.s", .{L}, .u8, &.{ held, I, @divExact(D, 32) }),
-        try e.weight("L{d}.moe.w3.w", .{L}, .u8, &.{ held, I, @divExact(D, 2) }), try e.weight("L{d}.moe.w3.s", .{L}, .u8, &.{ held, I, @divExact(D, 32) }),
-        wts,                                                                      pair_tok,
-        offs,                                                                     active,
-        nactive,                                                                  hq,
-        hs,
-    });
-    // down: each pair's bf16 partial over the rank's columns of the expert width
+    try e.ext(rd.ext ++ ".group", &.{ pick, if (use_sioq) try epSlotRole(e, count) else try slotRole(e, count), offs, pair_tok, pair_of, active, nactive });
     const part = try e.buf("L.rel.ypart", .{}, .bf16, &.{ P, D });
-    try e.ext(rd.ext ++ ".down", &.{
-        hq,                                                                       hs,
-        try e.weight("L{d}.moe.w2.w", .{L}, .u8, &.{ held, D, @divExact(I, 2) }), try e.weight("L{d}.moe.w2.s", .{L}, .u8, &.{ held, D, @divExact(I, 32) }),
-        offs,                                                                     active,
-        nactive,                                                                  part,
-    });
+    if (use_sioq) {
+        // SiOQ v0.9.3 EP routed experts (cold CPT-I8 CurveTQ + optional hot DynaMoE MXFP4) at full inter width
+        const hq = try e.buf("L.rel.hq", .{}, .u8, &.{ P, I_routed });
+        const hs = try e.buf("L.rel.hqs", .{}, .u8, &.{ P, @divExact(I_routed, 32) });
+        const act_cold = try e.buf("L.rel.sioq_act", .{}, .bf16, &.{ P, I_routed });
+        try e.glue("sioq_moe", &.{
+            .{ .i = L }, x, xq.codes, xq.scales, wts, pair_tok, offs, active, nactive, hq, hs, act_cold, part,
+        });
+    } else {
+        // gate / up of every pair, the epilogue and the round trip of v: the pairs' w2 operands
+        const hq = try e.buf("L.rel.hq", .{}, .u8, &.{ P, I });
+        const hs = try e.buf("L.rel.hqs", .{}, .u8, &.{ P, @divExact(I, 32) });
+        try e.ext(rd.ext ++ ".gateup", &.{
+            xq.codes,                                                                 xq.scales,
+            try e.weight("L{d}.moe.w1.w", .{L}, .u8, &.{ held, I, @divExact(D, 2) }), try e.weight("L{d}.moe.w1.s", .{L}, .u8, &.{ held, I, @divExact(D, 32) }),
+            try e.weight("L{d}.moe.w3.w", .{L}, .u8, &.{ held, I, @divExact(D, 2) }), try e.weight("L{d}.moe.w3.s", .{L}, .u8, &.{ held, I, @divExact(D, 32) }),
+            wts,                                                                      pair_tok,
+            offs,                                                                     active,
+            nactive,                                                                  hq,
+            hs,
+        });
+        // down: each pair's bf16 partial over the rank's columns of the expert width
+        try e.ext(rd.ext ++ ".down", &.{
+            hq,                                                                       hs,
+            try e.weight("L{d}.moe.w2.w", .{L}, .u8, &.{ held, D, @divExact(I, 2) }), try e.weight("L{d}.moe.w2.s", .{L}, .u8, &.{ held, D, @divExact(I, 32) }),
+            offs,                                                                     active,
+            nactive,                                                                  part,
+        });
+    }
     // the shared expert: w1 / w3 FP8 on the same round trip, SwiGLU and its round trip, w2 (bf16 partial)
     var shared: Arg = try e.empty(.bf16);
     if (e.cfg.shared_experts > 0) {
@@ -133,4 +150,29 @@ test "the release MoE: route without kit or shared slot, one round trip, routed 
     try testing.expectEqualStrings("L.moe.q0", e.out.items[3].args[0].arg.t.role.buf);
     try testing.expectEqualStrings("L.moe", e.out.items[9].args[3].arg.t.role.buf);
     try testing.expectEqualStrings("L.rel.sy", e.out.items[9].args[2].arg.t.role.buf);
+}
+
+test "SiOQ v0.9.3 TP2 EP MoE: backbone routes 192 EP slots to glue.sioq_moe at full width, MTP stays lossless MXFP4" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: @import("config.zig").Config = .{};
+    var w: block.Widths = .{};
+    inline for (.{ "w1", "w2", "w3" }) |p| {
+        try w.release.put(a, "L3.moe.shared.0." ++ p, .fp8);
+        try w.release.put(a, "L40.moe.shared.0." ++ p, .fp8);
+    }
+    // Backbone layer L=3 at TP2 with sioq_moe=true -> EP 192 slots + glue.sioq_moe + shared FP8 (width 1152)
+    var e: E = .{ .a = a, .cfg = &cfg, .w = &w, .o = .{ .format = .release_fp8, .sioq_moe = true, .world = 2, .rank = 1 }, .n = 4, .start = 0 };
+    try body(&e, 3, 4, try e.buf("w.out", .{}, .bf16, &.{ 4, cfg.hidden }), "bias", try e.buf("L.moe", .{}, .f32, &.{ 4, cfg.hidden }));
+    try testing.expectEqualStrings("s.rel.ep_slot_of384", e.out.items[2].args[1].arg.t.role.buf);
+    try testing.expectEqual(@as(i64, 193), e.out.items[2].args[2].arg.t.shape[0]);
+    try testing.expectEqualStrings("glue.sioq_moe", e.out.items[3].name);
+    try testing.expectEqual(@as(i64, cfg.expert_width), e.out.items[3].args[11].arg.t.shape[1]); // full inter=2304
+    // DSpark MTP layer L=40 -> still lossless MXFP4 (gateup + down) with s.rel.slot_of128
+    var e_mtp: E = .{ .a = a, .cfg = &cfg, .w = &w, .o = .{ .format = .release_fp8, .sioq_moe = true, .world = 2, .rank = 1 }, .n = 4, .start = 0 };
+    try body(&e_mtp, 40, 4, try e_mtp.buf("w.out", .{}, .bf16, &.{ 4, cfg.hidden }), "bias", try e_mtp.buf("L.moe", .{}, .f32, &.{ 4, cfg.hidden }));
+    try testing.expectEqualStrings("s.rel.slot_of128", e_mtp.out.items[2].args[1].arg.t.role.buf);
+    try testing.expectEqualStrings(rd.ext ++ ".gateup", e_mtp.out.items[3].name);
+    try testing.expectEqualStrings(rd.ext ++ ".down", e_mtp.out.items[4].name);
 }

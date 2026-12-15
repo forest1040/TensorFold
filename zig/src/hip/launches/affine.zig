@@ -64,6 +64,8 @@ pub const Call = struct {
     out_half: bool = false,
     partial: u64 = 0,
     parts: c_int = 1,
+    /// Optional hoisted int8 activation buffer (x_i8 | x_sc | x_sum) allocated from arena by caller.
+    iu8_buf: u64 = 0,
 };
 
 /// A kernel of the registry: its launch on this backend's kernels.
@@ -134,6 +136,10 @@ pub const Kernels = struct {
     gemm: [bit_widths.len]Function,
     wmma_gemm: [bit_widths.len]Function,
     wmma_skew: [bit_widths.len]Function,
+    wmma_iu8: [bit_widths.len]?Function,
+    wmma_iu8_hoisted: [bit_widths.len]?Function,
+    quant_bf16_i8: ?Function,
+    iu8_on: bool,
     item: @import("matrix_item.zig").Functions,
     /// gfx12 only: the matrix tile on blocks of 64 and 32 rows.
     rows12: @import("matrix_rows.zig").Functions,
@@ -155,6 +161,11 @@ pub const Kernels = struct {
         // gfx12's tiles sum a group in another order than dot2, so a prompt's bytes change: only when asked
         k.matrix = wmma and (caps.matrix == .wmma11 or (caps.matrix == .wmma12 and choices.gfx12));
         k.matrix_item = wmma and caps.matrix == .wmma11;
+        k.iu8_on = k.matrix_item and blk: {
+            const raw = std.c.getenv("TF_HIP_IU8_WMMA") orelse break :blk false;
+            const sv = std.mem.span(raw);
+            break :blk (std.mem.eql(u8, sv, "1") or std.mem.eql(u8, sv, "true") or std.mem.eql(u8, sv, "on"));
+        };
         k.mode = choices.matrix;
         k.tile = if (choices.gemm) .gemm else .block;
         k.stream_on = choices.stream;
@@ -393,9 +404,44 @@ pub const Kernels = struct {
         try go(r, k.fold, .{ .x = cdiv(a.n, fast_n), .y = @intCast(a.m) }, .{ .x = fast_n }, s, &fold);
     }
 
+    /// Launches hoisted BF16 -> per-64 int8 quantization + hoisted iu8 WMMA using caller-provided `iu8_buf`.
+    pub fn blockGoHoisted(k: *const Kernels, r: *const runtime.Runtime, a: Arg, s: abi.Stream, items: c_int, iu8_buf: u64) Error!bool {
+        const b = bitIndex(a.bits) orelse return false;
+        const qfn = k.quant_bf16_i8 orelse return false;
+        const ufn = k.wmma_iu8_hoisted[b] orelse return false;
+        if (iu8_buf == 0 or a.route.items != 0 or items != 1 or a.group != 64 or a.fp16 != 0 or a.m < 128) return false;
+        const m_u: usize = @intCast(a.m);
+        const k_u: usize = @intCast(a.k);
+        const ng: usize = k_u >> 6;
+        const x_i8 = iu8_buf;
+        const x_sc = std.mem.alignForward(usize, x_i8 + m_u * k_u, 16);
+        const x_sum = std.mem.alignForward(usize, x_sc + m_u * ng * 4, 16);
+        var qa: hl.Args = .{};
+        try qa.add(a.x);
+        try qa.add(x_i8);
+        try qa.add(x_sc);
+        try qa.add(x_sum);
+        try qa.add(a.m);
+        try qa.add(a.k);
+        try go(r, qfn, .{ .x = cdiv(@intCast(ng), 8), .y = @intCast(a.m), .z = 1 }, .{ .x = 256 }, s, &qa);
+        var ga: hl.Args = .{};
+        try ga.add(a);
+        try ga.add(x_i8);
+        try ga.add(x_sc);
+        try ga.add(x_sum);
+        try go(r, ufn, .{ .x = cdiv(a.n, 128), .y = cdiv(a.m, 128), .z = 1 }, .{ .x = 256 }, s, &ga);
+        return true;
+    }
+
     /// The 128 x 128 tile of a kind over every item of a plan (or the plain product).
     pub fn blockGo(k: *const Kernels, r: *const runtime.Runtime, a: Arg, s: abi.Stream, items: c_int, kind: BlockKind) Error!void {
         const b = bitIndex(a.bits) orelse return refuse("bits");
+        if ((kind == .skew or kind == .matrix) and k.iu8_on and a.group == 64 and a.fp16 == 0 and a.m >= 128) {
+            if (k.wmma_iu8[b]) |iu8_fn| {
+                try blockLaunch(r, iu8_fn, a, s, items);
+                return;
+            }
+        }
         const f = switch (kind) {
             .matrix => k.wmma_gemm[b],
             .skew => k.wmma_skew[b],

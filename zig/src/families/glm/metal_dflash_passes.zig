@@ -1,5 +1,6 @@
 //! How a round's drafting GLM streams group into DFlash2 passes: one pass at the deepest stream's block, eight at most.
 const std = @import("std");
+const lanes = @import("lanes");
 const st = @import("state.zig");
 const StreamRounds = @import("metal_dflash_rounds.zig").StreamRounds;
 
@@ -10,6 +11,7 @@ pub const Job = struct {
     anchor: u32,
     depth: u32,
     pass: u32 = 0, // the drafts its pass runs for (0: its own depth): a shared pass takes its deepest stream's
+    sampling: ?lanes.Sampling = null, // stream's sampling config for correlated keyed Gumbel drafting (null: greedy)
 
     pub fn passDepth(j: Job) u32 {
         return if (j.pass > 0) j.pass else j.depth;

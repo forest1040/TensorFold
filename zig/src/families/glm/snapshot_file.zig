@@ -1,10 +1,41 @@
-//! GLM learned halves use a versioned checksum envelope; legacy, corrupt and partial files never enter a cache.
+//! GLM learned halves & `.sioq-kv` ("SIOQKV01") NVMe prefix snapshots:
+//! 0600 permissions, parallel macOS GCD pread, CRC32C header + payload verification, full ABI binding, stale-ABI rejection.
 const std = @import("std");
 const platform = @import("sys");
 const checked = @import("../../core/snapshot_file.zig");
+const sioq_kv = @import("../../core/sioq_kv.zig");
+
 const magic: u32 = 0x474c4d54;
 pub const Head = extern struct { magic: u32 = magic, version: u32 = 1, at: u32, reserved: u32 = 0, bytes: u64 };
+
+fn useSioqKv() bool {
+    const v = std.c.getenv("TF_SIOQ_KV_DIR") orelse return false;
+    return std.mem.span(v).len > 0;
+}
+
+fn sioqKvKey(file: [:0]const u8, at: u32, payload_len: usize) sioq_kv.Key {
+    var wsha: [32]u8 = @splat(0);
+    std.crypto.hash.sha2.Sha256.hash(file, &wsha, .{});
+    var abih = std.hash.XxHash64.init(0x614D_5300_0008_0001);
+    abih.update("glm-metal-sioq-kv-v0.8");
+    abih.update(std.mem.asBytes(&at));
+    abih.update(std.mem.asBytes(&payload_len));
+    if (std.c.getenv("TF_SIOQ_KV_ABI_SALT")) |s| abih.update(std.mem.span(s));
+    const toks = [_]u32{ at, @truncate(payload_len), @truncate(payload_len >> 32) };
+    return .{
+        .weights_sha256 = wsha,
+        .kv_profile_crc32c = sioq_kv.crc32c(std.mem.asBytes(&at)),
+        .engine_kv_abi_hash = abih.final(),
+        .tokenizer_template_hash = 0x614D_706B_0008,
+        .prefix_xxh3_128 = sioq_kv.prefixHash128(&toks),
+    };
+}
+
 pub fn write(file: [:0]const u8, at: u32, payload: []const u8) !void {
+    if (useSioqKv()) {
+        sioq_kv.writeFile(file, sioqKvKey(file, at, payload.len), at, 0, payload) catch return error.SnapshotWrite;
+        return;
+    }
     var tmp_buf: [1200]u8 = undefined;
     const tmp = try std.fmt.bufPrintSentinel(&tmp_buf, "{s}.part", .{file}, 0);
     const fd = platform.c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(platform.c.mode_t, 0o600));
@@ -18,7 +49,20 @@ pub fn write(file: [:0]const u8, at: u32, payload: []const u8) !void {
     }
     if (platform.c.rename(tmp, file) != 0) return error.SnapshotWrite;
 }
+
 pub fn read(file: [:0]const u8, at: u32, payload: []u8) !void {
+    if (useSioqKv()) {
+        const nocache = if (std.c.getenv("TF_SIOQ_KV_NOCACHE")) |nc| std.mem.eql(u8, std.mem.span(nc), "1") else false;
+        const res = sioq_kv.readFile(std.heap.c_allocator, file, sioqKvKey(file, at, payload.len), at, nocache) catch return error.SnapshotRead;
+        defer std.heap.c_allocator.free(res.payload);
+        if (res.payload.len != payload.len) return error.SnapshotRead;
+        @memcpy(payload, res.payload);
+        if (!@import("builtin").is_test) std.log.info(
+            "glm sioq-kv: cold NVMe reload at={d} ({d:.2} MiB) in {d:.2} ms",
+            .{ at, @as(f64, @floatFromInt(payload.len)) / (1024.0 * 1024.0), @as(f64, @floatFromInt(res.elapsed_ns)) / 1e6 },
+        );
+        return;
+    }
     const fd = platform.c.open(file, .{ .ACCMODE = .RDONLY }, @as(platform.c.mode_t, 0));
     if (fd < 0) return error.SnapshotRead;
     defer _ = platform.c.close(fd);
@@ -27,6 +71,7 @@ pub fn read(file: [:0]const u8, at: u32, payload: []u8) !void {
     if (platform.c.pread(fd, std.mem.asBytes(&head).ptr, @sizeOf(Head), 0) != @sizeOf(Head) or !std.mem.eql(u8, std.mem.asBytes(&head), std.mem.asBytes(&expected))) return error.SnapshotRead;
     try checked.read(fd, std.mem.asBytes(&head), payload);
 }
+
 test "both GLM half files refuse a changed body, legacy header, truncation and another position" {
     var path: [160]u8 = undefined;
     const file = try std.fmt.bufPrintSentinel(&path, "/tmp/tf-glm-file-{d}", .{platform.c.getpid()}, 0);

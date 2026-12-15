@@ -26,6 +26,7 @@ const pool_ = @import("pool.zig");
 const pool_bufs = @import("pool_bufs.zig");
 const pooled = @import("target_pool.zig");
 const tail_target = @import("tail_target.zig");
+const lora_ = @import("lora.zig");
 const iface = host.iface;
 const lanes = host.lanes;
 const Config = host.config.Config;
@@ -45,6 +46,8 @@ pub const Env = struct {
     lookup: ?forward.Lookup,
     /// the vision tower's kernels and weights (null: text only; a prompt with images is refused)
     vision: ?VisionRefs = null,
+    /// optional runtime PEFT LoRA overlay (null: base weights only)
+    lora: ?*const lora_.Adapter = null,
 };
 pub const VisionRefs = struct { kit: *const vision.Kit, w: *const vw.Weights };
 pub const Options = struct {
@@ -54,6 +57,8 @@ pub const Options = struct {
     prompt: prompt.Opts = .{},
     /// bytes of kept prompt states (0: no prompt cache)
     cache_bytes: u64 = 0,
+    /// model/checkpoint identity for `.sioq-kv` ABI binding
+    identity: u64 = 0,
     /// the weights' residency owner, which the target's own buffers join inside its load limit (null: none join)
     resident: ?*mtl.resident.Resident = null,
     pool: ?pool_.Setting = null, // TF_DSV41_POOL_TOKENS: null keeps `limit` positions per slot
@@ -109,6 +114,7 @@ pub const Target = struct {
         const t = try a.create(Target);
         errdefer a.destroy(t);
         t.* = .{ .a = a, .env = env, .opt = opt, .b = undefined, .pr = null, .front = null, .slots = &.{}, .cache = .{ .a = a, .cap = opt.cache_bytes } };
+        t.cache.openDisk(c, opt.identity);
         t.b = try forward.Bufs.init(env.device, c);
         errdefer t.b.deinit();
         if (opt.front) |client| {
@@ -163,7 +169,10 @@ pub const Target = struct {
         for (bufs.items) |b| bytes += b.length();
         // the owner refuses (and logs) buffers that would take it past its load limit
         t.joined = r.tryAddNow(bufs.items);
-        if (t.joined) std.log.info("dsv41 target: {d:.1} GiB of buffers joined the weights' residency set", .{mtl.ResidencySet.gibs(bytes)});
+        if (t.joined) {
+            for (t.slots) |*s| s.kv.resident = true;
+            std.log.info("dsv41 target: {d:.1} GiB of buffers joined the weights' residency set", .{mtl.ResidencySet.gibs(bytes)});
+        }
     }
     fn ownBuffers(t: *const Target, out: *std.ArrayList(mtl.Buffer)) !void {
         try out.appendSlice(t.a, &.{ t.b.buf, t.env.s.buf, t.env.tables.window, t.env.tables.compressed });
@@ -192,9 +201,9 @@ pub const Target = struct {
         t.a.destroy(t);
     }
 
-    /// The taps ring's rows: the drafter's context window.
+    /// The taps ring's rows: matches `kv.windowSlots` (window + max_rows = 160) so Tier-1 LCP rewind (<= 32 tok) is bit-exact.
     fn ringRows(c: *const Config) u32 {
-        return c.window;
+        return kv.windowSlots(c);
     }
 
     /// Values in a taps row: every target layer's hidden.
@@ -202,8 +211,13 @@ pub const Target = struct {
         return c.dspark_targets.len * c.hidden;
     }
 
-    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit, .scored_prompt = scoredPrompt };
-    const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn };
+    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .lora = loraFn, .admit = pooled.admit, .warm = warmFn, .scored_prompt = scoredPrompt };
+    const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn, .lora = loraFn };
+
+    fn warmFn(ptr: *anyopaque, items: []const iface.Warm) void {
+        const t = self(ptr);
+        if (t.env.lookup) |l| launch_.prefetchWarm(t, l, items);
+    }
     pub fn target(t: *Target) iface.Target {
         return .{ .ptr = t, .vtable = if (t.front != null) &tail_vtable else &full_vtable };
     }
@@ -242,6 +256,18 @@ pub const Target = struct {
     fn imagesFn(ptr: *anyopaque, slot: u32, images: []const vrows.Image) anyerror!void {
         return self(ptr).setImages(slot, images);
     }
+
+    fn loraFn(ptr: *anyopaque, slot: u32, active: bool) void {
+        const t = self(ptr);
+        if (slot >= t.slots.len) return;
+        const la = t.env.lora orelse {
+            t.slots[slot].lora_on = false;
+            return;
+        };
+        // If no alias is configured, LoRA applies to every request; with an alias, only matching requests activate it.
+        t.slots[slot].lora_on = if (la.alias != null) active else true;
+    }
+
     fn resumedFn(ptr: *anyopaque, slot: u32) u64 {
         const t = self(ptr);
         return if (slot < t.slots.len) t.slots[slot].resumed else 0;
@@ -271,15 +297,15 @@ pub const Target = struct {
         errdefer pooled.giveBackAll(t, slot);
         const s = st.s;
         const prompt_ids = s.hist.items; // image positions carry their virtual ids
-        if (st.hit) |e| if (e.ids.len == prompt_ids.len) return t.endPrompt(s, e.logits.?, smp, draw);
+        if (st.hit) |h| if (h.exact and h.len == prompt_ids.len) return t.endPrompt(s, h.entry.logits.?, smp, draw);
         // states later prompts can resume from that share less than all of this one (kept as the prompt passes them)
         for (t.keepPoints(prompt_ids, s.resumed)) |end| if (end > 0) try t.keepAt(s, end);
-        t.pr.?.run(t.promptEnv(), &s.kv, &s.tail, prompt_ids) catch |e| return t.fail(e);
+        t.pr.?.run(t.promptEnvFor(s), &s.kv, &s.tail, prompt_ids) catch |e| return t.fail(e);
         return t.endPrompt(s, null, smp, draw);
     }
 
     /// A prompt's start on a free slot: a kept state that starts it (restored), else the slot cleared; ids recorded.
-    pub fn startPrompt(t: *Target, slot: u32, ids_in: []const u32) !struct { s: *Slot, hit: ?*snapshots.Entry } {
+    pub fn startPrompt(t: *Target, slot: u32, ids_in: []const u32) !struct { s: *Slot, hit: ?snapshots.Store.Hit } {
         if (slot >= t.slots.len) return error.NoSlot;
         try t.drainBehind();
         const s = &t.slots[slot];
@@ -308,13 +334,15 @@ pub const Target = struct {
         t.pr.?.forget(&s.tail);
         t.stats.prompts += 1;
         // a kept state that starts this prompt (not one that ends inside an image's span), else a cleared slot
-        var hit = if (t.cache.on()) t.cache.best(ids) else null;
-        if (hit) |e| for (images) |im| if (e.ids.len > im.at and e.ids.len < im.at + im.tokens) {
+        // When dual-model alias LoRA is active for this slot, bypass the token-keyed base snapshot store to prevent KV cross-talk.
+        const use_cache = t.cache.on() and !(s.lora_on and t.env.lora != null and t.env.lora.?.alias != null);
+        var hit = if (use_cache) t.cache.best(ids) else null;
+        if (hit) |h| for (images) |im| if (h.len > im.at and h.len < im.at + im.tokens) {
             hit = null;
         };
-        const at: u32 = if (hit) |e| @intCast(e.ids.len) else 0;
-        if (hit) |e| {
-            t.cache.restore(c, e, &s.kv, s.high, s.ring);
+        const at: u32 = if (hit) |h| @intCast(h.len) else 0;
+        if (hit) |h| {
+            t.cache.restoreHit(c, h, &s.kv, s.high, s.ring);
             t.stats.hits += 1;
             t.stats.cached_rows += at;
         } else snapshots.clear(c, &s.kv, s.high);
@@ -334,9 +362,10 @@ pub const Target = struct {
 
     /// The prompt's rows to `end`, short of its end, with the decoder's cone there: its taps and that state kept.
     pub fn keepAt(t: *Target, s: *Slot, end: u32) !void {
-        t.pr.?.run(t.promptEnv(), &s.kv, &s.tail, s.hist.items[0..end]) catch |e| return t.fail(e);
+        t.pr.?.run(t.promptEnvFor(s), &s.kv, &s.tail, s.hist.items[0..end]) catch |e| return t.fail(e);
         t.ringTaps(s, end);
-        t.cache.save(t.env.c, &s.kv, s.hist.items[0..end], s.ring, null) catch {};
+        const save_ok = !(s.lora_on and t.env.lora != null and t.env.lora.?.alias != null);
+        if (save_ok) t.cache.save(t.env.c, &s.kv, s.hist.items[0..end], s.ring, null) catch {};
     }
 
     /// The taps rows the last prompt run wrote, its rows before `end`, into the ring.
@@ -370,27 +399,72 @@ pub const Target = struct {
         s.live = true;
         s.whole = true;
         // a thinking prompt is kept short of its <think> instead (keepPoints)
-        if (t.cache.on() and s.resumed < n and t.keepPoints(s.hist.items, s.resumed)[1] == 0) t.cache.save(c, &s.kv, s.hist.items, s.ring, logits) catch {};
+        const save_ok = t.cache.on() and !(s.lora_on and t.env.lora != null and t.env.lora.?.alias != null);
+        if (save_ok and s.resumed < n and !endsWithThink(c, s.hist.items)) t.cache.save(c, &s.kv, s.hist.items, s.ring, logits) catch {};
         return choice;
     }
 
-    /// Extra kept states (0: none): before the first user turn, and before a thinking prompt's closing <think>.
-    pub fn keepPoints(t: *const Target, ids: []const u32, at: u32) [2]u32 {
+    fn endsWithThink(c: *const Config, ids: []const u32) bool {
+        return ids.len >= 2 and ids[ids.len - 1] == c.think_open and ids[ids.len - 2] == c.assistant;
+    }
+
+    /// Extra kept states (0: none): system+tools boundary, subsequent user turn boundaries, 4096-tok landmarks, and before closing <think>.
+    pub fn keepPoints(t: *const Target, ids: []const u32, at: u32) [16]u32 {
         const c = t.env.c;
         const n = ids.len;
-        var out: [2]u32 = .{ 0, 0 };
-        if (!t.cache.on()) return out;
-        // a fresh conversation shares the system text and tools, which end where the first user turn starts
-        if (std.mem.indexOfScalar(u32, ids, c.user)) |u| {
-            if (u >= min_shared and u > at) out[0] = @intCast(u);
+        var out: [16]u32 = @splat(0);
+        if (!t.cache.on() or n == 0) return out;
+        var count: usize = 0;
+        var last: usize = at;
+        const think_cut: usize = if (endsWithThink(c, ids)) n - 1 else 0;
+        const cap_limit: usize = if (think_cut > 0) think_cut else n;
+
+        // 1. Turn landmarks: first user turn (>= min_shared) + subsequent user turns spaced >= 512 tokens (for subagents, compaction, mid-chat edits!)
+        var pos: usize = 0;
+        var first_done = false;
+        while (pos < cap_limit and count < 12) {
+            const rel = std.mem.indexOfScalar(u32, ids[pos..cap_limit], c.user) orelse break;
+            const u = pos + rel;
+            pos = u + 1;
+            if (!first_done) {
+                first_done = true;
+                if (u >= min_shared and u > last) {
+                    out[count] = @intCast(u);
+                    count += 1;
+                    last = u;
+                }
+            } else if (u >= last + 512) {
+                out[count] = @intCast(u);
+                count += 1;
+                last = u;
+            }
         }
-        // the next turn renders this turn's <think> as </think>, so it shares the prompt but that tag
-        if (n >= 2 and ids[n - 1] == c.think_open and ids[n - 2] == c.assistant and n - 1 > @max(at, out[0])) out[1] = @intCast(n - 1);
+        // 2. Periodic 4096-token landmarks for long single-turn prompts (compacted summaries / long docs)
+        if (cap_limit >= 8192 and count < 15) {
+            var mark: usize = ((last + 4096) / 4096) * 4096;
+            while (mark + 1024 < cap_limit and count < 15) : (mark += 4096) {
+                if (mark > last) {
+                    out[count] = @intCast(mark);
+                    count += 1;
+                    last = mark;
+                }
+            }
+        }
+        // 3. Before closing <think>
+        if (think_cut > last and count < 16) {
+            out[count] = @intCast(think_cut);
+        }
         return out;
     }
     pub fn promptEnv(t: *const Target) prompt.Env {
         const e = t.env;
-        return .{ .c = e.c, .p = e.p, .tables = e.tables, .model = e.model, .lookup = e.lookup, .queue = e.queue };
+        const always_lora = if (e.lora) |la| la.alias == null else false;
+        return .{ .c = e.c, .p = e.p, .tables = e.tables, .model = e.model, .lookup = e.lookup, .queue = e.queue, .lora = e.lora, .lora_on = always_lora };
+    }
+
+    pub fn promptEnvFor(t: *const Target, s: *const Slot) prompt.Env {
+        const e = t.env;
+        return .{ .c = e.c, .p = e.p, .tables = e.tables, .model = e.model, .lookup = e.lookup, .queue = e.queue, .lora = e.lora, .lora_on = s.lora_on };
     }
     fn ringPut(t: *const Target, s: *Slot, pos: u64, row: []const u16) void {
         const w = tapWidth(t.env.c);
@@ -404,7 +478,7 @@ pub const Target = struct {
         const c = t.env.c;
         const w = tapWidth(c);
         s.after_prompt = true;
-        s.ptaps_rows = if (w == 0) 0 else @min(n, ringRows(c));
+        s.ptaps_rows = if (w == 0) 0 else @min(n, c.window);
         const out = s.ptaps.slice(u16, @as(usize, s.ptaps_rows) * w);
         for (0..s.ptaps_rows) |i| {
             const pos = n - s.ptaps_rows + i;
@@ -476,13 +550,20 @@ pub const Target = struct {
         }
         t.launch(group, if (rec) |*r| r else null) catch |e| return t.fail(e);
         const lg = t.b.logitsOf(c, total);
+        var tasks: [R]picks.RowTask = undefined;
+        var n_tasks: usize = 0;
         var r0: usize = 0;
         for (group, choices) |g, out| {
             const s = &t.slots[g.slot];
             const n = g.tokens.len;
-            const keyed = if (g.sampling) |smp| smp.temperature > 0 and n > 1 else false;
-            if (keyed) try picks.keyed(lg[r0 * V ..][0 .. n * V], g.draws, g.sampling.?, t.pick_vals, t.pick_ids, out[0..n]) else {
-                for (0..n) |r| out[r] = try pick.choose(t, lg[(r0 + r) * V ..][0..V], g.draws[r], g.sampling);
+            const sampled = if (g.sampling) |smp| smp.temperature > 0 else false;
+            if (sampled) {
+                for (0..n) |r| {
+                    tasks[n_tasks] = .{ .row = lg[(r0 + r) * V ..][0..V], .draw = g.draws[r], .s = g.sampling.?, .out = &out[r] };
+                    n_tasks += 1;
+                }
+            } else {
+                for (0..n) |r| out[r] = pick.argmax(lg[(r0 + r) * V ..][0..V]);
             }
             s.base = g.start;
             s.rows = @intCast(n);
@@ -496,13 +577,18 @@ pub const Target = struct {
             try logprob.windowRows(lg, r0, V, g, out[0..n]);
             r0 += n;
         }
+        if (n_tasks == 1) {
+            tasks[0].out.* = try pick.choose(t, tasks[0].row, tasks[0].draw, tasks[0].s);
+        } else if (n_tasks > 1) {
+            try picks.keyedBatch(tasks[0..n_tasks], t.pick_vals, t.pick_ids);
+        }
         t.stats.launches += 1;
         if (rec) |*r| {
             r.lap(.choose);
             r.end();
         }
-        // each slot's next window starts with the pick after the drafts its picks accept: its Engram reads start now
-        if (t.env.lookup) |l| for (group, choices) |g, out| launch_.prefetchNext(t, l, g, out);
+        // each slot's next window starts with the pick after the drafts its picks accept: batch all slots' Engram reads now
+        if (t.env.lookup) |l| launch_.prefetchNextBatch(t, l, group, choices);
     }
 
     /// One launch of the decode forward over the segments' rows, each slot's ids at its positions from `start`.
@@ -511,7 +597,7 @@ pub const Target = struct {
         var runs: [R]Run = undefined;
         for (group, runs[0..group.len]) |g, *r| {
             const s = &t.slots[g.slot];
-            r.* = .{ .kv = &s.kv, .ids = g.tokens, .start = @intCast(g.start), .lookback = s.hist.items[@as(usize, @intCast(g.start)) -| look..@intCast(g.start)] };
+            r.* = .{ .kv = &s.kv, .ids = g.tokens, .start = @intCast(g.start), .lookback = s.hist.items[@as(usize, @intCast(g.start)) -| look..@intCast(g.start)], .lora_on = s.lora_on };
         }
         return launch_.run(t, runs[0..group.len], group, rec);
     }
@@ -590,7 +676,8 @@ pub const Target = struct {
         s.live = false;
         if (s.open) t.commitTaps(s, s.rows);
         s.open = false;
-        if (s.whole and t.cache.on()) t.cache.save(t.env.c, &s.kv, s.hist.items, s.ring, null) catch {};
+        const save_ok = t.cache.on() and !(s.lora_on and t.env.lora != null and t.env.lora.?.alias != null);
+        if (s.whole and save_ok) t.cache.save(t.env.c, &s.kv, s.hist.items, s.ring, null) catch {};
     }
 
     /// The serial reference without lanes: the prompt, then one row a step, each drawn at its own position.

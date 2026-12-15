@@ -54,6 +54,8 @@ pub const Target = struct {
         warm: ?*const fn (ptr: *anyopaque, asks: []const Warm) void = null,
         /// Before `prefill`: the slot's prompt images (their rows replace placeholder ids); borrowed until it returns.
         images: ?*const fn (ptr: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void = null,
+        /// Before `prefill`/`begin`: whether the runtime PEFT LoRA overlay is active for this slot's request.
+        lora: ?*const fn (ptr: *anyopaque, slot: u32, active: bool) void = null,
         /// Before prompt completion: the first token's allowed bits; empty means no grammar.
         first_mask: ?*const fn (ptr: *anyopaque, slot: u32, bits: []const u32) void = null,
         /// After `prefill`: the prompt rows the slot took from kept state (its first row computed is this one).
@@ -76,6 +78,15 @@ pub const Target = struct {
     /// The slot's prompt images for its next `prefill`; error.NoImages when the target has no image path.
     pub fn setImages(t: Target, slot: u32, images: []const lanes.stream.Image) !void {
         return (t.vtable.images orelse return error.NoImages)(t.ptr, slot, images);
+    }
+
+    /// Activate or deactivate runtime LoRA for `slot`'s next request (fails closed if `active` on a target with no LoRA path).
+    pub fn setLora(t: Target, slot: u32, active: bool) !void {
+        if (t.vtable.lora) |f| {
+            f(t.ptr, slot, active);
+        } else if (active) {
+            return error.LoraNotSupported;
+        }
     }
 
     /// The prompt rows the slot's last `prefill` took from kept state (0: none, or a target that keeps none).

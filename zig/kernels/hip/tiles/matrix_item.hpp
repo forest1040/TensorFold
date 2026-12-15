@@ -96,15 +96,19 @@ __device__ __forceinline__ void wmma_item_tile(typename Dec::Args& a) {
     auto stash = [&]<int J>(std::integral_constant<int, J>, int st, int buf) {
         u32x4* dst = reinterpret_cast<u32x4*>(ws[buf] + line * kLdw + side * 8);
         auto decode = [&]<int S>(std::integral_constant<int, S>) {
+            if constexpr (requires { Dec::template decode_half_bf16<T, S>(wreg[J], dst); }) {
+                Dec::template decode_half_bf16<T, S>(wreg[J], dst);
+            } else {
 #pragma unroll
-            for (int v = 0; v < 2; ++v) {
-                uint32_t d[4];
+                for (int v = 0; v < 2; ++v) {
+                    uint32_t d[4];
 #pragma unroll
-                for (int h = 0; h < 4; ++h) {
-                    const int t = S * 16 + v * 8 + h * 2;
-                    d[h] = __builtin_bit_cast(uint32_t, Dec::template pair<T>(wreg[J], t));
+                    for (int h = 0; h < 4; ++h) {
+                        const int t = S * 16 + v * 8 + h * 2;
+                        d[h] = __builtin_bit_cast(uint32_t, Dec::template pair<T>(wreg[J], t));
+                    }
+                    dst[v] = u32x4{d[0], d[1], d[2], d[3]};
                 }
-                dst[v] = u32x4{d[0], d[1], d[2], d[3]};
             }
         };
         if (side == 0) decode(std::integral_constant<int, 0>{}); else decode(std::integral_constant<int, 1>{});

@@ -579,5 +579,54 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             defer a.free(n_round);
             try std.testing.expectEqual(@as(u16, 0x3F81), n_round[0]);
         }
+
+        test "pre-packed SiOQ row-major E2M3 read, cut, and dequantRowsBf16 match exact E2M3 values" {
+            const a = std.testing.allocator;
+            const E2m3Store = struct {
+                codes: []const u8,
+                scales: []const u8,
+                n: usize,
+                k: usize,
+                pub fn tensor(self: *@This(), name: []const u8) !Tensor {
+                    if (std.mem.endsWith(u8, name, ".weight"))
+                        return .{ .dtype = .u8, .rank = 2, .shape = .{ self.n, (self.k / 4) * 3, 1, 1, 1 }, .bytes = self.codes };
+                    if (std.mem.endsWith(u8, name, ".weight_scale"))
+                        return .{ .dtype = .u8, .rank = 2, .shape = .{ self.n, self.k / 32, 1, 1, 1 }, .bytes = self.scales };
+                    return error.MissingTensor;
+                }
+            };
+            // 2 rows x 64 cols => row_bytes = 48, 2 UE8M0 scales per row
+            var codes: [2 * 48]u8 = @splat(0);
+            // Row 0, first 4 weights: E2M3 codes 8 (1.0), 32|16 (-2.0), 31 (7.5), 32|4 (-0.5)
+            const bits24: u32 = 8 | (@as(u32, 32 | 16) << 6) | (@as(u32, 31) << 12) | (@as(u32, 32 | 4) << 18);
+            codes[0] = @truncate(bits24);
+            codes[1] = @truncate(bits24 >> 8);
+            codes[2] = @truncate(bits24 >> 16);
+            // Row 1, group 1 (col 32..35): code 8 (1.0) at col 32
+            codes[48 + 24] = 8;
+            const scales = [_]u8{ 127, 128, 127, 129 }; // 1.0, 2.0; 1.0, 4.0
+            var es: E2m3Store = .{ .codes = &codes, .scales = &scales, .n = 2, .k = 64 };
+            const w_t = try es.tensor("p.weight");
+            try std.testing.expect(try source.isE2m3(&es, "p", w_t));
+
+            var e2 = try source.readE2m3(a, &es, "p");
+            defer e2.deinit(a);
+            try std.testing.expectEqual(@as(usize, 2), e2.n);
+            try std.testing.expectEqual(@as(usize, 64), e2.k);
+
+            var cut_r = try source.cutE2m3(a, e2, .{ .from = 1, .to = 2 }, .rows);
+            defer cut_r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), cut_r.n);
+            try std.testing.expectEqualSlices(u8, codes[48..96], cut_r.codes);
+            try std.testing.expectEqualSlices(u8, scales[2..4], cut_r.scales);
+
+            const bf = try source.dequantRowsBf16(a, &es, "p", 2, 64, null);
+            defer a.free(bf);
+            try std.testing.expectEqual(@as(u16, 0x3F80), bf[0]); // 1.0 * 1.0
+            try std.testing.expectEqual(@as(u16, 0xC000), bf[1]); // -2.0 * 1.0
+            try std.testing.expectEqual(@as(u16, 0x40F0), bf[2]); // 7.5 * 1.0
+            try std.testing.expectEqual(@as(u16, 0xBF00), bf[3]); // -0.5 * 1.0
+            try std.testing.expectEqual(@as(u16, 0x4080), bf[64 + 32]); // 1.0 * 4.0
+        }
     };
 }

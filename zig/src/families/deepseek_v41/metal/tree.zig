@@ -273,7 +273,10 @@ pub const Tree = struct {
         const sh = &tr.shadows.items[tr.shadows.items.len - 1];
         // beside the target's own buffers in the weights' residency owner, which refuses past its load limit
         var buf: [5 * 64 + 1]mtl.Buffer = undefined;
-        if (t.joined) sh.joined = t.opt.resident.?.tryAddNow(buffers(&sh.kv, &buf));
+        if (t.joined) {
+            sh.joined = t.opt.resident.?.tryAddNow(buffers(&sh.kv, &buf));
+            sh.kv.resident = sh.joined;
+        }
         return @intCast(tr.shadows.items.len - 1);
     }
 

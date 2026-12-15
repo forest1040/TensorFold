@@ -127,7 +127,9 @@ pub fn visit(m: *const Model, e: *mtl.ComputeEncoder, s: *state.Scratch, v: *con
     const knorm = if (gated or lp.kind == .global) at(s.k_norm, 0) else at(s.q_norm, 0);
     const vnorm = if (gated or lp.kind == .global) at(s.v_norm, 0) else at(s.q_norm, 0);
     const q_input = at(s.q_norm, 0);
-    if (prompt and m.experts.units != null) {
+    if (m.sioq_trunk != null) {
+        attention_dense.project(m, e.*, v.layer, w, s, knorm, vnorm, rows, project);
+    } else if (prompt and m.experts.units != null) {
         try projectPrompt(m, e.*, true, w.attn.wq, q_input, at(s.q_raw, 0), rows);
         try projectPrompt(m, e.*, true, w.attn.wk, knorm, at(s.k_raw, 0), rows);
         try projectPrompt(m, e.*, true, w.attn.wv, vnorm, at(s.v_raw, 0), rows);
@@ -138,10 +140,14 @@ pub fn visit(m: *const Model, e: *mtl.ComputeEncoder, s: *state.Scratch, v: *con
         .{ .weight = w.attn.wq.bf16, .input = q_input, .out = at(s.q_raw, 0) },  .{ .weight = w.attn.wk.bf16, .input = knorm, .out = at(s.k_raw, 0) },
         .{ .weight = w.attn.wv.bf16, .input = vnorm, .out = at(s.v_raw, 0) },    .{ .weight = w.attn.wr.bf16, .input = q_input, .out = at(s.rel_raw, 0) },
         .{ .weight = w.attn.sink.bf16, .input = q_input, .out = at(s.sink, 0) }, .{ .weight = w.attn.gate.bf16, .input = q_input, .out = at(s.gate, 0) },
-    }, rows)) attention_dense.project(m, e.*, w, s, knorm, vnorm, rows, project);
+    }, rows)) attention_dense.project(m, e.*, v.layer, w, s, knorm, vnorm, rows, project);
     e.barrier();
     try attendSegments(m, e, s, v, segments, seg_meta, meta_override, decode, prompt, trace, scope, visit_index);
-    try projectPrompt(m, e.*, prompt, w.attn.wo, at(s.att, 0), at(s.attn_dense, 0), rows);
+    if (m.sioq_trunk) |*st| {
+        st.encodeWo(e.*, v.layer, at(s.att, 0), at(s.attn_dense, 0), @intCast(rows));
+    } else {
+        try projectPrompt(m, e.*, prompt, w.attn.wo, at(s.att, 0), at(s.attn_dense, 0), rows);
+    }
     e.barrier();
     try transition(m, s, segments, fused, trace, scope, e, .conv, visit_index);
     postConv(m, e.*, s, segments, seg_meta, v.cache_slot, 2, at(s.attn_dense, 0), w.attn_conv, at(s.attn_conv, 0));
@@ -158,7 +164,9 @@ pub fn visit(m: *const Model, e: *mtl.ComputeEncoder, s: *state.Scratch, v: *con
     } else glue.attnPartialArNorm(&m.glue, e.*, at(s.p, 0), at(s.attn_conv, 0), at(s.blocks, 0), at(s.block_inv_rms, 0), at(s.partial, 0), r(m.weights.mlp_queries[v.layer]), r(w.mlp_norm), at(s.mlp_normed, 0), @intCast(rows), lp.mlp_sources, boundary);
     e.barrier();
     try transition(m, s, segments, fused, trace, scope, e, .router, visit_index);
-    if (loop.plan.splitRows(rows))
+    if (m.glue.router_nax_scores != null)
+        glue.routerNax(&m.glue, e.*, at(s.mlp_normed, 0), r(w.router_weight), r(w.router_bias), at(s.route_scores, 0), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows))
+    else if (loop.plan.splitRows(rows))
         glue.routerSplit(&m.glue, e.*, at(s.mlp_normed, 0), r(w.router_weight), r(w.router_bias), at(s.route_scores, 0), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows))
     else
         glue.encodeRouter(mtl.ComputeEncoder, &m.glue, e.*, at(s.mlp_normed, 0), r(w.router_weight), r(w.router_bias), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows), m.serial_chains);

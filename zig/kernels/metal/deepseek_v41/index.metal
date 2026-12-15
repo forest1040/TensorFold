@@ -192,22 +192,31 @@ static inline float tf_ix_q(const device uchar* Q, const device uchar* QS, const
   return tf_ix_e2m1((Q[at + h * (ID / 2u) + (d >> 1)] >> (4u * (d & 1u))) & 0xFu) * tf_ix_e8m0(QS[at / QROW * QSROW + h * 4u + (d >> 5)]);
 }
 
-// A decode row's query, decoded once for the whole chunk (16 KiB), and its head weights.
+// A decode row's query, stored as exact E2M1 half mantissas + 4 E8M0 power-of-2 scales per head (8.96 KiB -> 3 TGs/core on M3 Ultra!).
+// 0-ULP proof: each 32-elem sum of E2M1*E2M1 is an exact multiple of 0.25 in [-1152, +1152] (<=13 bits), so factoring exact power-of-2 qsc is bit-identical!
+#define TF_IX_QHPAD 130u
 struct TfIxDecShared {
-  float qf[IH * TF_IX_QPAD];
-  float wf[IH];
-};
+  half qh[IH * TF_IX_QHPAD]; // 8,320 B (padded by 2 halves = 4 B to avoid bank conflicts)
+  float qsc[IH * 4u];        //   512 B (4 exact power-of-2 E8M0 scales per head)
+  float wf[IH];              //   128 B
+}; // TOTAL = 8,960 B = 8.75 KiB (was 16.25 KiB -> +200% M3 Ultra occupancy: 1 -> 3 TGs/core!)
 
-// Decode's few rows: eight simdgroups share a row's decoded query and score a key each in turn, the same bits as above.
+// Decode's few rows: eight simdgroups share a row's decoded query and score a key each in turn, bit-identical to float qf.
 inline void tf_ix_dec_row(const device uchar* Q, const device uchar* QS, const device bfloat* W, const device uchar* IK,
                           device float* S, const device uchar* CM, TfDsv41IxArgs a, uint2 tg, uint t, uint lane,
                           uint sg, uint sgs, threadgroup TfIxDecShared& sh) {
   const uint row = tg.y;
   if (row >= a.rows) return;
-  threadgroup auto& qf = sh.qf;
+  threadgroup auto& qh_all = sh.qh;
+  threadgroup auto& qsc_all = sh.qsc;
   threadgroup auto& wf = sh.wf;
   const size_t at = size_t(row) * QROW;
-  for (uint i = t; i < IH * ID; i += sgs * 32u) qf[(i / ID) * TF_IX_QPAD + i % ID] = tf_ix_q(Q, QS, at, i / ID, i % ID);
+  const size_t qs_at = (at / QROW) * QSROW;
+  for (uint i = t; i < IH * ID; i += sgs * 32u) {
+    const uint h = i / ID, d = i % ID;
+    qh_all[h * TF_IX_QHPAD + d] = tf_ix_lut[(Q[at + h * (ID / 2u) + (d >> 1)] >> (4u * (d & 1u))) & 0xFu];
+  }
+  if (t < IH * 4u) qsc_all[t] = tf_ix_e8m0(QS[qs_at + t]);
   // the row's weights times the softmax scale once, in fp32 (model.py:556), before any head meets a score
   if (t < IH) wf[t] = float(W[size_t(row) * a.w_stride + t]) * a.w_scale;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -216,7 +225,12 @@ inline void tf_ix_dec_row(const device uchar* Q, const device uchar* QS, const d
   const uint last = min(first + a.chunk, a.keys);
   // keys a query reaches: (start + row) / ratio (model.py:565 prefill with start 1, 568 decode with end_pos)
   const uint visible = (a.start + row) / a.ratio;
-  const threadgroup float* qh = qf + size_t(lane) * TF_IX_QPAD;
+  const threadgroup half* qh = qh_all + size_t(lane) * TF_IX_QHPAD;
+  const float qs0 = qsc_all[lane * 4u + 0u];
+  const float qs1 = qsc_all[lane * 4u + 1u];
+  const float qs2 = qsc_all[lane * 4u + 2u];
+  const float qs3 = qsc_all[lane * 4u + 3u];
+  const float qsv[4] = {qs0, qs1, qs2, qs3};
   const float wh = wf[lane];
   for (uint key = first + sg; key < last; key += sgs) {
 #if TF_CTL == 4 // gate 2's control: one float past the LAST output, into the guard bytes (lane 0, before any mask)
@@ -233,12 +247,25 @@ inline void tf_ix_dec_row(const device uchar* Q, const device uchar* QS, const d
     for (uint q = 0; q < 4u; ++q) {
 #if TF_CTL == 3 // gate 4's control: the group sums accumulated in half
       half h = 0.0h;
-      for (uint i = 32u * q; i < 32u * q + 32u; ++i) h += half(qh[i]) * half(tf_ix_e2m1((ik[i >> 1] >> (4u * (i & 1u))) & 0xFu));
+      for (uint i = 32u * q; i < 32u * q + 32u; ++i) h += half(float(qh[i]) * qsv[q]) * half(tf_ix_e2m1((ik[i >> 1] >> (4u * (i & 1u))) & 0xFu));
       p[q] = float(h);
 #else
+      const uint4 ikv = *(const device uint4*)(ik + 16u * q);
+      const uint wv[4] = {ikv.x, ikv.y, ikv.z, ikv.w};
       float acc = 0.0f;
-      for (uint i = 32u * q; i < 32u * q + 32u; ++i) acc += qh[i] * tf_ix_e2m1((ik[i >> 1] >> (4u * (i & 1u))) & 0xFu);
-      p[q] = acc;
+      UNR for (uint w = 0u; w < 4u; ++w) {
+        const uint v = wv[w];
+        const uint b0 = 32u * q + 8u * w;
+        acc += float(qh[b0 + 0u]) * float(tf_ix_lut[(v >>  0u) & 0xFu]);
+        acc += float(qh[b0 + 1u]) * float(tf_ix_lut[(v >>  4u) & 0xFu]);
+        acc += float(qh[b0 + 2u]) * float(tf_ix_lut[(v >>  8u) & 0xFu]);
+        acc += float(qh[b0 + 3u]) * float(tf_ix_lut[(v >> 12u) & 0xFu]);
+        acc += float(qh[b0 + 4u]) * float(tf_ix_lut[(v >> 16u) & 0xFu]);
+        acc += float(qh[b0 + 5u]) * float(tf_ix_lut[(v >> 20u) & 0xFu]);
+        acc += float(qh[b0 + 6u]) * float(tf_ix_lut[(v >> 24u) & 0xFu]);
+        acc += float(qh[b0 + 7u]) * float(tf_ix_lut[(v >> 28u) & 0xFu]);
+      }
+      p[q] = acc * qsv[q];
 #endif
     }
     const float prod = ((p[0] * tf_ix_e8m0(ks[0])) + (p[1] * tf_ix_e8m0(ks[1]))) + ((p[2] * tf_ix_e8m0(ks[2])) + (p[3] * tf_ix_e8m0(ks[3])));

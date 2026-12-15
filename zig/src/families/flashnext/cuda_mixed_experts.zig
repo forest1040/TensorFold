@@ -59,12 +59,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 return error.UnexpectedTensor;
             }
             // The shared branch participates exactly once in the sum across ranks.
+            // Column-split down_proj at TP=2 avoids 40 NCCL AllGathers/step (partial sum rides the single MoE AllReduce).
             if (rank == 0 or split) {
                 for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, 0..) |name, i| {
                     const n = if (i == 2) wt.dims else width;
                     const k = if (i == 2) width else wt.dims;
                     const key = try std.fmt.bufPrint(&buf, "{s}.shared_expert.{s}", .{ prefix, name });
-                    shared[i] = if (split) try projections.loadCut(a, d, store, key, n, k, try routed.Cut.init(n, world, rank), .rows) else try projections.load(a, d, store, key, n, k);
+                    shared[i] = if (split) (if (i == 2) try projections.loadCut(a, d, store, key, n, k, try routed.Cut.init(k, world, rank), .cols) else try projections.loadCut(a, d, store, key, n, k, try routed.Cut.init(n, world, rank), .rows)) else try projections.load(a, d, store, key, n, k);
                     if (shared[i].native == null) return error.UnsupportedQuantization;
                 }
             }

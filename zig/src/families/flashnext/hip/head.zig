@@ -21,7 +21,19 @@ pub fn caches(
     act: model.Kind,
     eos: i64,
 ) !cache.Caches {
-    return cache.Caches.init(gpa, d, h.dims, &.{false}, cap, act, eos);
+    return cachesQ8(gpa, d, h, cap, act, eos, false);
+}
+
+pub fn cachesQ8(
+    gpa: std.mem.Allocator,
+    d: *const hip.Runtime,
+    h: *const model.Head,
+    cap: usize,
+    act: model.Kind,
+    eos: i64,
+    kv_q8: bool,
+) !cache.Caches {
+    return cache.Caches.initQ8(gpa, d, h.dims, &.{false}, cap, act, eos, kv_q8);
 }
 
 /// `segs`' tokens over `streams` from each segment's `pos`; `prompt`: a chunk's rows, caches only, outputs unread.
@@ -98,6 +110,31 @@ pub fn run(
     return .{ .mixed = try forward.hcPre(o, m, w.mix, x, rows, null), .streams = h };
 }
 
+/// Adaptive script-range draft-vocabulary prefix limit (omlx #6260 / TF_FLASHNEXT_HIP_DRAFT_VOCAB).
+/// - "auto": picks smallest prefix tier covering `max_token_id` (32768 -> 65536 -> 131072 -> full),
+///   shrinking the MTP lm_head GEMV by 4-7.5x on ASCII/code/Latin while preserving 0-byte greedy parity!
+/// - integer N: fixed prefix N (with fallback_full -> full_n when a round emits > N).
+pub fn draftVocabLimitForMax(full_n: u32, max_token_id: u32, fallback_full: bool) u32 {
+    if (fallback_full) return full_n;
+    const raw = std.c.getenv("TF_FLASHNEXT_HIP_DRAFT_VOCAB") orelse return full_n;
+    const s = std.mem.span(raw);
+    if (s.len == 0) return full_n;
+    if (std.mem.eql(u8, s, "auto")) {
+        const tiers = [_]u32{ 32768, 65536, 131072 };
+        for (tiers) |tier| {
+            if (tier < full_n and max_token_id < tier) return tier;
+        }
+        return full_n;
+    }
+    const v = std.fmt.parseInt(u32, s, 10) catch return full_n;
+    if (v == 0 or v >= full_n) return full_n;
+    return v;
+}
+
+pub fn draftVocabLimit(full_n: u32, fallback_full: bool) u32 {
+    return draftVocabLimitForMax(full_n, 0, fallback_full);
+}
+
 /// Each mixed row's greedy draft token and probability; `window` for a shared round's rows, else a prompt's.
 pub fn draws(
     ops: Ops,
@@ -111,7 +148,40 @@ pub fn draws(
     probs: []f32,
     window: bool,
 ) !void {
-    const got = try drawQueued(ops, m, host, s, mixed, rows, window);
+    return drawsAdaptive(ops, m, host, s, mixed, rows, ids, out, probs, window, false);
+}
+
+pub fn drawsAdaptive(
+    ops: Ops,
+    m: *const model.Model,
+    host: *forward.Host,
+    s: hip.Stream,
+    mixed: Tensor,
+    rows: usize,
+    ids: []const u32,
+    out: []u32,
+    probs: []f32,
+    window: bool,
+    fallback_full: bool,
+) !void {
+    return drawsAdaptiveTier(ops, m, host, s, mixed, rows, ids, out, probs, window, 0, fallback_full);
+}
+
+pub fn drawsAdaptiveTier(
+    ops: Ops,
+    m: *const model.Model,
+    host: *forward.Host,
+    s: hip.Stream,
+    mixed: Tensor,
+    rows: usize,
+    ids: []const u32,
+    out: []u32,
+    probs: []f32,
+    window: bool,
+    max_token_id: u32,
+    fallback_full: bool,
+) !void {
+    const got = try drawQueuedAdaptiveTier(ops, m, host, s, mixed, rows, window, max_token_id, fallback_full);
     return finishDraws(s, got, ids, out, probs);
 }
 
@@ -119,13 +189,23 @@ pub const Drawn = struct { bytes: []u8, rows: usize };
 
 /// The original draw kernels and download queued together; the caller owns the staging until finishDraws.
 pub fn drawQueued(ops: Ops, m: *const model.Model, host: *forward.Host, s: hip.Stream, mixed: Tensor, rows: usize, window: bool) !Drawn {
+    return drawQueuedAdaptiveTier(ops, m, host, s, mixed, rows, window, 0, false);
+}
+
+pub fn drawQueuedAdaptive(ops: Ops, m: *const model.Model, host: *forward.Host, s: hip.Stream, mixed: Tensor, rows: usize, window: bool, fallback_full: bool) !Drawn {
+    return drawQueuedAdaptiveTier(ops, m, host, s, mixed, rows, window, 0, fallback_full);
+}
+
+pub fn drawQueuedAdaptiveTier(ops: Ops, m: *const model.Model, host: *forward.Host, s: hip.Stream, mixed: Tensor, rows: usize, window: bool, max_token_id: u32, fallback_full: bool) !Drawn {
     var o = ops;
     o.window = window;
     const w = &m.mtp.?;
-    const logits = try o.project(mixed, w.draft, rows, false);
+    var draft_mat = w.draft;
+    draft_mat.n = draftVocabLimitForMax(w.draft.n, max_token_id, fallback_full);
+    const logits = try o.project(mixed, draft_mat, rows, false);
     const arg = try o.arena.of(i32, 2 * rows);
-    try o.argmaxRows(logits, rows, w.draft.n, arg);
-    try o.tokenProb(logits, rows, w.draft.n, arg, arg + rows * 4);
+    try o.argmaxRows(logits, rows, draft_mat.n, arg);
+    try o.tokenProb(logits, rows, draft_mat.n, arg, arg + rows * 4);
     const at = std.mem.alignForward(usize, host.used, 16);
     const bytes = host.staging.bytes[at..][0 .. 2 * rows * 4];
     try hip.runtime.check(host.d.api.hipMemcpyDtoHAsync(bytes.ptr, @ptrFromInt(arg), 2 * rows * 4, s.handle));

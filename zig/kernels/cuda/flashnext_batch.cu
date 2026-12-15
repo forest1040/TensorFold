@@ -148,6 +148,15 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_h8(
     gdn_front<FLASHNEXT_NK / 2, FLASHNEXT_NV / 2, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
 }
 
+extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log_h8(
+        const __nv_bfloat16* P, const __nv_bfloat16* cs, const __nv_bfloat16* cw,
+        const float* a_log, const float* dt_bias, float* qn,
+        float* log, const unsigned* ctl, int log_rows) { flashnext_pdl::enter();
+    using namespace fn_gdn;
+    float* vl = log + (size_t)log_rows * (NK / 2) * DK;
+    gdn_front<NK / 2, NV / 2, true>(P, cs, cw, a_log, dt_bias, qn, log, vl, vl + (size_t)log_rows * (NV / 2) * DV, ctl, log_rows);
+}
+
 // The chain through the chunk from state_in to state_out (in place, or apart for a rollback): a warp 4 state rows.
 template <int NK, int NV>
 static __device__ __forceinline__ void gdn_rows(
@@ -229,15 +238,16 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to(
 }
 
 // A window's chain after its stream's pending rows: those first (state only), then its rows read out; fn_gdn_rows' sums
+template <int HNK = fn_gdn::NK, int HNV = fn_gdn::NV>
 static __device__ __forceinline__ void gdn_rows_late(
         const float* qn, const float* log, const unsigned* ctl, int log_rows,
         int store_above, float* state_in, float* state_out, int rows, float* ys_out) {
     using namespace fn_gdn;
-    const int hv = blockIdx.x, hk = hv / (NV / NK), warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int hv = blockIdx.x, hk = hv / (HNV / HNK), warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = blockIdx.y * 16 + warp * 4;
     const size_t sbase = (size_t)hv * DV * DK;
-    const float* vl = fn_late::vs(log, log_rows);
-    const float* gl = fn_late::gbs(log, log_rows);
+    const float* vl = log + (size_t)log_rows * HNK * DK;
+    const float* gl = vl + (size_t)log_rows * HNV * DV;
     const unsigned first = *ctl & 0xffffu, np = *ctl >> 16;
     float s[4][4];
 #pragma unroll
@@ -253,10 +263,10 @@ static __device__ __forceinline__ void gdn_rows_late(
                 for (int i = 0; i < 4; ++i) state_in[sbase + (size_t)(row0 + j) * DK + lane * 4 + i] = s[j][i];
         }
         const size_t lr = (first + p) % (unsigned)log_rows;
-        const float4 k4 = *reinterpret_cast<const float4*>(log + (lr * NK + hk) * DK + lane * 4);
-        const float4 v4 = *reinterpret_cast<const float4*>(vl + lr * NV * DV + hv * DV + row0);
+        const float4 k4 = *reinterpret_cast<const float4*>(log + (lr * HNK + hk) * DK + lane * 4);
+        const float4 v4 = *reinterpret_cast<const float4*>(vl + lr * HNV * DV + hv * DV + row0);
         const float kk[4] = {k4.x, k4.y, k4.z, k4.w}, vv[4] = {v4.x, v4.y, v4.z, v4.w};
-        const float g = gl[(lr * NV + hv) * 2], beta = gl[(lr * NV + hv) * 2 + 1];
+        const float g = gl[(lr * HNV + hv) * 2], beta = gl[(lr * HNV + hv) * 2 + 1];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float kv = 0.0f;
@@ -272,7 +282,7 @@ static __device__ __forceinline__ void gdn_rows_late(
         }
         if (p < np) continue;
         const int r = (int)(p - np);
-        const float4 q4 = *reinterpret_cast<const float4*>(qn + ((size_t)r * NK + hk) * DK + lane * 4);
+        const float4 q4 = *reinterpret_cast<const float4*>(qn + ((size_t)r * HNK + hk) * DK + lane * 4);
         const float qq[4] = {q4.x, q4.y, q4.z, q4.w};
         float o4[4];
 #pragma unroll
@@ -282,7 +292,7 @@ static __device__ __forceinline__ void gdn_rows_late(
             for (int i = 0; i < 4; ++i) o = o + s[j][i] * qq[i];
             o4[j] = bf(warp_sum(o));
         }
-        if (lane == 0) *reinterpret_cast<float4*>(ys_out + ((size_t)r * NV + hv) * DV + row0) = make_float4(o4[0], o4[1], o4[2], o4[3]);
+        if (lane == 0) *reinterpret_cast<float4*>(ys_out + ((size_t)r * HNV + hv) * DV + row0) = make_float4(o4[0], o4[1], o4[2], o4[3]);
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -293,7 +303,13 @@ static __device__ __forceinline__ void gdn_rows_late(
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late(
         const float* qn, const float* log, const unsigned* ctl, int log_rows,
         int store_above, float* state_in, float* state_out, int rows, float* ys_out) { flashnext_pdl::enter();
-    gdn_rows_late(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
+    gdn_rows_late<fn_gdn::NK, fn_gdn::NV>(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late_h8(
+        const float* qn, const float* log, const unsigned* ctl, int log_rows,
+        int store_above, float* state_in, float* state_out, int rows, float* ys_out) { flashnext_pdl::enter();
+    gdn_rows_late<fn_gdn::NK / 2, fn_gdn::NV / 2>(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
 }
 
 // A rolled-back lane's conv windows and n-gram tail in one launch: each window is its copy moved on by `keep` rows.
@@ -441,7 +457,16 @@ __device__ __forceinline__ void fn_qsa_bin_cut(const int* hist, int need, uint32
         }
         s += c[j];
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    int top_d = best;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const int u = __shfl_xor_sync(0xffffffffu, top_d, o);
+        if (u > top_d) top_d = u;
+    }
+#else
     const int top_d = __reduce_max_sync(0xffffffffu, best);
+#endif
     if (top_d < 0) {  // no bin from 1 up reaches it: bin 0, need - S[1]
         const int s1 = __shfl_sync(0xffffffffu, s - c[0], 0);
         if (lane == 0) {
@@ -590,5 +615,319 @@ extern "C" __global__ void fn_ep_picks(const int* picks, int* out, int n, int fi
 
 #include "flashnext_gdn_tpr.cuh"
 
+// Two-rank mapped-host zero-copy deterministic FP32 all-reduce over /dev/shm (Volta non-P2P PCIe).
+// Header (first 4096 bytes of shm_base):
+//   uint64_t flag[4][32][2] (indices 0..255: 4 ping-pong slots x up to 32 blocks x 2 ranks)
+//   uint64_t abort_flag (index 256)
+extern "C" __global__ void __launch_bounds__(512) fn_shm_sum_f32(
+        float* vals, unsigned char* shm_base,
+        int count, int rank, unsigned long long epoch, int slot_bytes) { flashnext_pdl::enter();
+    const int slot = (int)(epoch & 3ull);
+    const int peer = 1 - rank;
+    const int bid = blockIdx.x;
+    const int nblk = gridDim.x;
+    const int tid = threadIdx.x;
+    const int n4 = count >> 2;
+    const int per4 = (n4 + nblk - 1) / nblk;
+    const int lo4 = bid * per4;
+    const int hi4 = (lo4 + per4 < n4) ? (lo4 + per4) : n4;
+    const size_t base_off = 4096ull + (size_t)slot * 2ull * (size_t)slot_bytes;
+    float* my_buf   = reinterpret_cast<float*>(shm_base + base_off + (size_t)rank * (size_t)slot_bytes);
+    float* peer_buf = reinterpret_cast<float*>(shm_base + base_off + (size_t)peer * (size_t)slot_bytes);
+    const float4* src4 = reinterpret_cast<const float4*>(vals);
+    float4* dst4 = reinterpret_cast<float4*>(my_buf);
+    for (int i = lo4 + tid; i < hi4; i += blockDim.x) dst4[i] = src4[i];
+    if (bid == 0) {
+        for (int i = (n4 << 2) + tid; i < count; i += blockDim.x) my_buf[i] = vals[i];
+    }
+    // Every thread fences its own PCIe writes to system memory BEFORE the CTA barrier.
+    __threadfence_system();
+    __syncthreads();
+    volatile unsigned long long* hdr = reinterpret_cast<volatile unsigned long long*>(shm_base);
+    const int fidx = (slot * 32 + bid) * 2;
+    if (tid == 0) {
+        hdr[fidx + rank] = epoch;
+        while (hdr[fidx + peer] < epoch) {
+            if (hdr[256] != 0ull) break;
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    const float4* p4 = reinterpret_cast<const float4*>(peer_buf);
+    float4* out4 = reinterpret_cast<float4*>(vals);
+    if (rank == 0) {
+        for (int i = lo4 + tid; i < hi4; i += blockDim.x) {
+            float4 a = out4[i], b = p4[i];
+            out4[i] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+        }
+        if (bid == 0) {
+            for (int i = (n4 << 2) + tid; i < count; i += blockDim.x) vals[i] = __fadd_rn(vals[i], peer_buf[i]);
+        }
+    } else {
+        for (int i = lo4 + tid; i < hi4; i += blockDim.x) {
+            float4 b = out4[i], a = p4[i];
+            out4[i] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+        }
+        if (bid == 0) {
+            for (int i = (n4 << 2) + tid; i < count; i += blockDim.x) vals[i] = __fadd_rn(peer_buf[i], vals[i]);
+        }
+    }
+}
+
 // The prompt GDN block in one kernel a value head (front, chain, gated norm; their bits), no fp32 rows through memory.
 #include "flashnext_gdn_fused.cuh"
+
+// SiOQ v0.9 online orthonormal 1D FWHT-128 with deterministic SplitMix64 +-1 signs (matches sioq_math.c:sioq_gen_signs).
+// Grid: (rows, cols / 128, 1), Block: (32, 1, 1) — 1 warp per 128-element block; safe for in-place (x_out == x_in).
+extern "C" __global__ void tf_sioq_fwht128_bf16(
+    const __nv_bfloat16* __restrict__ x_in,
+    __nv_bfloat16* __restrict__ x_out,
+    int rows,
+    int cols,
+    int stride_in,
+    int stride_out,
+    unsigned long long seed) {
+  const int row = blockIdx.x;
+  const int blk = blockIdx.y;
+  if (row >= rows) return;
+  const int lane = threadIdx.x & 31;
+  const int k0 = blk * 128 + lane * 4;
+  // O(1) SplitMix64 sign lookup matching sioq_gen_signs(seed, cols): chunk = k0 >> 6 = blk*2 + (lane >> 4)
+  const unsigned long long chunk = static_cast<unsigned long long>(k0 >> 6);
+  unsigned long long z = seed + (chunk + 1ull) * 0x9E3779B97F4A7C15ull;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  const unsigned long long bits = z ^ (z >> 31);
+  const int sh = k0 & 63;
+
+  const __nv_bfloat16* src = x_in + static_cast<size_t>(row) * stride_in + k0;
+  const uint2 raw = *reinterpret_cast<const uint2*>(src);
+  const __nv_bfloat162 h0 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+  const __nv_bfloat162 h1 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+  float v0 = __bfloat162float(h0.x) * (((bits >> (sh + 0)) & 1ull) ? 1.0f : -1.0f);
+  float v1 = __bfloat162float(h0.y) * (((bits >> (sh + 1)) & 1ull) ? 1.0f : -1.0f);
+  float v2 = __bfloat162float(h1.x) * (((bits >> (sh + 2)) & 1ull) ? 1.0f : -1.0f);
+  float v3 = __bfloat162float(h1.y) * (((bits >> (sh + 3)) & 1ull) ? 1.0f : -1.0f);
+
+  // Stage 1 (stride 1) & Stage 2 (stride 2) in registers
+  {
+    const float a0 = v0 + v1, b0 = v0 - v1;
+    const float a1 = v2 + v3, b1 = v2 - v3;
+    v0 = a0 + a1; v1 = b0 + b1; v2 = a0 - a1; v3 = b0 - b1;
+  }
+  // Stages 3..7 (strides 4, 8, 16, 32, 64 across 32 warp lanes)
+#pragma unroll
+  for (int d = 1; d <= 16; d <<= 1) {
+    const float o0 = __shfl_xor_sync(0xffffffffu, v0, d);
+    const float o1 = __shfl_xor_sync(0xffffffffu, v1, d);
+    const float o2 = __shfl_xor_sync(0xffffffffu, v2, d);
+    const float o3 = __shfl_xor_sync(0xffffffffu, v3, d);
+    if ((lane & d) == 0) {
+      v0 += o0; v1 += o1; v2 += o2; v3 += o3;
+    } else {
+      v0 = o0 - v0; v1 = o1 - v1; v2 = o2 - v2; v3 = o3 - v3;
+    }
+  }
+  constexpr float inv_sqrt128 = 0.08838834764831845f;
+  const __nv_bfloat162 o0 = __floats2bfloat162_rn(v0 * inv_sqrt128, v1 * inv_sqrt128);
+  const __nv_bfloat162 o1 = __floats2bfloat162_rn(v2 * inv_sqrt128, v3 * inv_sqrt128);
+  uint2 out_raw;
+  out_raw.x = *reinterpret_cast<const uint32_t*>(&o0);
+  out_raw.y = *reinterpret_cast<const uint32_t*>(&o1);
+  *reinterpret_cast<uint2*>(x_out + static_cast<size_t>(row) * stride_out + k0) = out_raw;
+}
+
+// Exact rank-2 post-branch orthogonal projection: y[r, j] -= scale * (d0 * b0[j] + d1 * b1[j])
+// Active iff row_active[(r / row_div) % row_mod] != 0; inactive rows exit immediately (0-byte base parity, CUDA-Graph safe).
+extern "C" __global__ void fn_rank2_project_f32(
+    float* __restrict__ y,
+    const float* __restrict__ b0,
+    const float* __restrict__ b1,
+    const unsigned char* __restrict__ row_active,
+    float scale,
+    int total_rows,
+    int dims,
+    int row_div,
+    int row_mod) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= total_rows) return;
+  const int seq_row = (r / row_div) % row_mod;
+  if (row_active[seq_row] == 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  float* row = y + static_cast<size_t>(r) * dims;
+
+  float s0 = 0.0f;
+  float s1 = 0.0f;
+  for (int j = tid; j < dims; j += 256) {
+    const float v = row[j];
+    s0 += v * b0[j];
+    s1 += v * b1[j];
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    s0 += __shfl_down_sync(0xffffffffu, s0, off);
+    s1 += __shfl_down_sync(0xffffffffu, s1, off);
+  }
+  __shared__ float sm0[8];
+  __shared__ float sm1[8];
+  if (lane == 0) {
+    sm0[warp] = s0;
+    sm1[warp] = s1;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float v0 = (lane < 8) ? sm0[lane] : 0.0f;
+    float v1 = (lane < 8) ? sm1[lane] : 0.0f;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      v0 += __shfl_down_sync(0xffffffffu, v0, off);
+      v1 += __shfl_down_sync(0xffffffffu, v1, off);
+    }
+    if (lane == 0) {
+      sm0[0] = v0 * scale;
+      sm1[0] = v1 * scale;
+    }
+  }
+  __syncthreads();
+  const float c0 = sm0[0];
+  const float c1 = sm1[0];
+  for (int j = tid; j < dims; j += 256) {
+    row[j] -= c0 * b0[j] + c1 * b1[j];
+  }
+}
+
+struct Rank2BankSlot {
+  const float* b0;
+  const float* b1;
+  float scale;
+  unsigned int _pad;
+};
+
+// R3 W1: Static-graph K<=16 indirect rank-2 post-branch orthogonal projection.
+// `slots` is a fixed-address device array of 17 Rank2BankSlot entries for this (layer, site).
+// `row_adapter_id[seq_row]` in 0..16 selects the slot; 0 exits immediately (0-byte base parity, 0 graph recaptures).
+extern "C" __global__ void fn_rank2_bank_project_f32(
+    float* __restrict__ y,
+    const Rank2BankSlot* __restrict__ slots,
+    const unsigned char* __restrict__ row_adapter_id,
+    int total_rows,
+    int dims,
+    int row_div,
+    int row_mod) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= total_rows) return;
+  const int seq_row = (r / row_div) % row_mod;
+  const unsigned char aid = row_adapter_id[seq_row];
+  if (aid == 0 || aid > 16) return;
+  const Rank2BankSlot slot = slots[aid];
+  if (slot.b0 == nullptr || slot.b1 == nullptr || slot.scale == 0.0f) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  float* row = y + static_cast<size_t>(r) * dims;
+  const float* b0 = slot.b0;
+  const float* b1 = slot.b1;
+
+  float s0 = 0.0f;
+  float s1 = 0.0f;
+  for (int j = tid; j < dims; j += 256) {
+    const float v = row[j];
+    s0 += v * b0[j];
+    s1 += v * b1[j];
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    s0 += __shfl_down_sync(0xffffffffu, s0, off);
+    s1 += __shfl_down_sync(0xffffffffu, s1, off);
+  }
+  __shared__ float sm0[8];
+  __shared__ float sm1[8];
+  if (lane == 0) {
+    sm0[warp] = s0;
+    sm1[warp] = s1;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float v0 = (lane < 8) ? sm0[lane] : 0.0f;
+    float v1 = (lane < 8) ? sm1[lane] : 0.0f;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      v0 += __shfl_down_sync(0xffffffffu, v0, off);
+      v1 += __shfl_down_sync(0xffffffffu, v1, off);
+    }
+    if (lane == 0) {
+      sm0[0] = v0 * slot.scale;
+      sm1[0] = v1 * slot.scale;
+    }
+  }
+  __syncthreads();
+  const float c0 = sm0[0];
+  const float c1 = sm1[0];
+  for (int j = tid; j < dims; j += 256) {
+    row[j] -= c0 * b0[j] + c1 * b1[j];
+  }
+}
+
+struct PeftBankSlot {
+  const float* a; // [rank, in_dims]
+  const float* b; // [rank, out_dims]
+  float scale;
+  int rank; // <= 32
+};
+
+// R3 W1: Static-graph K<=16 1-block-per-row fused indexed PEFT LoRA: y[r] += scale * B^T (A x[r]) for rank <= 32.
+// Fixed reduction order per row guarantees 100% row-independence parity across batch compositions!
+extern "C" __global__ void fn_peft_bank_project_f32(
+    float* __restrict__ y,
+    const float* __restrict__ x,
+    const PeftBankSlot* __restrict__ slots,
+    const unsigned char* __restrict__ row_adapter_id,
+    int total_rows,
+    int in_dims,
+    int out_dims,
+    int row_div,
+    int row_mod) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= total_rows) return;
+  const int seq_row = (r / row_div) % row_mod;
+  const unsigned char aid = row_adapter_id[seq_row];
+  if (aid == 0 || aid > 16) return;
+  const PeftBankSlot slot = slots[aid];
+  if (slot.a == nullptr || slot.b == nullptr || slot.rank <= 0 || slot.rank > 32 || slot.scale == 0.0f) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const float* xrow = x + static_cast<size_t>(r) * in_dims;
+  float* yrow = y + static_cast<size_t>(r) * out_dims;
+  __shared__ float sm_h[32];
+  __shared__ float sm_part[8];
+
+  for (int k = 0; k < slot.rank; k++) {
+    const float* ak = slot.a + static_cast<size_t>(k) * in_dims;
+    float acc = 0.0f;
+    for (int j = tid; j < in_dims; j += 256) acc += xrow[j] * ak[j];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) sm_part[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+      float v = (lane < 8) ? sm_part[lane] : 0.0f;
+#pragma unroll
+      for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) sm_h[k] = v * slot.scale;
+    }
+    __syncthreads();
+  }
+  for (int j = tid; j < out_dims; j += 256) {
+    float add = 0.0f;
+    for (int k = 0; k < slot.rank; k++) {
+      add += sm_h[k] * slot.b[static_cast<size_t>(k) * out_dims + j];
+    }
+    yrow[j] += add;
+  }
+}

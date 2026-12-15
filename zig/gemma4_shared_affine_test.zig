@@ -107,7 +107,7 @@ test "landed Metal source bytes are pinned without shader compilation" {
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(ks.core_affine_mm, &hash, .{});
         // GLM's opt-in nonfinite groups go to the header's epilogue; Hy4's experts and SiLU stay behind caller defines
-        try std.testing.expectEqualStrings("a2116fd1a30b2de885aa159c56a3e4d3bae663d38b66c2c7162761a1fe6a4395", &std.fmt.bytesToHex(hash, .lower));
+        try std.testing.expectEqualStrings("ced2af4a1ccd790ff223f58d66478fc86c4e95771297e3ce6a9a8a6490af824a", &std.fmt.bytesToHex(hash, .lower));
     }
     {
         var hash: [32]u8 = undefined;

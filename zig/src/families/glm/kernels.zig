@@ -20,6 +20,7 @@ pub const hc_shape: hc.Shape = .{ .width = 4096, .sinkhorn = 20, .eps_e9 = 1000,
 pub const max_rows = 16;
 pub const MtpPrepArgs = extern struct { rows: u32, width: u32, eps: f32 };
 pub const HeadTop1Args = extern struct { k: u32, n: u32, pairs: u32 };
+pub const Kv8Args = extern struct { stride: u32, heads: u32, rows: u32, k: u32, n: u32, per_head: u32, row_off: u32 };
 
 pub const Kernels = struct {
     source_hash: u64, // every compiled source, hashed: part of a learned prompt state's identity
@@ -121,6 +122,10 @@ pub const Kernels = struct {
     mtp_prep_8b: mtl.Pipeline,
     head_top1_4b_one: mtl.Pipeline, // fused single-row 4/64 greedy LM head + local top-1 + reduce
     reduce_top1: mtl.Pipeline,
+    absorb_nax_8b: mtl.Pipeline, // prompt 8/64 kv_b absorb on tensor units
+    absorb_nax_8b_tp: mtl.Pipeline, // TP2: 32 heads
+    absorb_8b: mtl.Pipeline, // intact 8/64 kv_b decode/verify absorb and unabsorb
+    unabsorb_8b: mtl.Pipeline,
     sparse_nax_tp: mtl.Pipeline, // TP2: both over one Mac's 32 heads
     absorb_nax_tp: mtl.Pipeline,
     mm_bf16: affine_mm.Pipes, // prompt chunks' 4-bit g64 matmuls on the tensor units (core/affine_mm.zig): dense, gathers
@@ -163,6 +168,25 @@ pub const Kernels = struct {
         t.hash ^= std.hash.Wyhash.hash(0, src);
         w.tfq3 = t;
         k.source_hash ^= t.hash;
+    }
+
+    pub fn enableSioqHint(k: *Kernels, gpa: std.mem.Allocator, device: mtl.Device) !void {
+        try k.widen(gpa, device);
+        const w = &k.wide.?;
+        if (w.sioq_hint != null) return;
+        var sh = try wide.sioq_hint.Pipes.init(device);
+        errdefer sh.deinit();
+        const m3_def = if (k.m3_fast) "#define TF_GLM_M3_FAST 1\n" else "";
+        const src = try std.mem.concat(gpa, u8, &.{ comptime kernelOf("kda_rows").source, m3_def, sources.glm_kda_prompt, sources.glm_kda_window, sources.glm_kda_parts, sources.glm_kda_hint8 });
+        defer gpa.free(src);
+        const lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
+        defer lib.deinit();
+        const parts = try mtl.Pipeline.init(device, lib, "glm_kda_parts_hint8", false);
+        errdefer parts.deinit();
+        sh.kda_hint8 = .{ parts, try mtl.Pipeline.init(device, lib, "glm_kda_window_hint8", false) };
+        sh.hash ^= std.hash.Wyhash.hash(0, src);
+        w.sioq_hint = sh;
+        k.source_hash ^= sh.hash;
     }
 
     /// Main's KDA pipeline, unless `check.kdaQ8` names a TFQ3 layer's q8 parts or window (8-bit/64 gates).
@@ -339,6 +363,38 @@ pub fn tryHeadTop1(k: *const Kernels, e: mtl.ComputeEncoder, in: anytype, hw: an
     return true;
 }
 
+/// Assemble `k` from `device` with intact 4-bit or 8-bit `kv_b` absorb/unabsorb dispatchers.
+pub fn absorb8(k: *const Kernels, e: mtl.ComputeEncoder, q: anytype, in: anytype, out: anytype, stride: u32, heads: u32, rows: u32, nope: u32, latent: u32, per_head: u32) void {
+    e.setPipeline(k.absorb_8b);
+    inline for (.{ q.w, q.s, q.b, in, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(Kv8Args{ .stride = stride, .heads = heads, .rows = rows, .k = nope, .n = latent, .per_head = per_head, .row_off = 0 }, 5);
+    e.dispatchGroups(mtl.Size.of(1, (latent + 31) / 32, heads), mtl.Size.of(32 * rows, 1, 1));
+}
+
+pub fn unabsorb8(k: *const Kernels, e: mtl.ComputeEncoder, q: anytype, in: anytype, out: anytype, heads: u32, rows: u32, latent: u32, v_dim: u32, per_head: u32, row_off: u32) void {
+    e.setPipeline(k.unabsorb_8b);
+    inline for (.{ q.w, q.s, q.b, in, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(Kv8Args{ .stride = heads * latent, .heads = heads, .rows = rows, .k = latent, .n = v_dim, .per_head = per_head, .row_off = row_off }, 5);
+    e.dispatchGroups(mtl.Size.of(1, (v_dim + 3) / 4, heads), mtl.Size.of(32 * rows, 1, 1));
+}
+
+pub fn absorbKv(k: *const Kernels, e: mtl.ComputeEncoder, q: anytype, in: anytype, out: anytype, stride: u32, heads: u32, rows: u32, nope: u32, latent: u32, per_head: u32) void {
+    if (q.bits == 8) return absorb8(k, e, q, in, out, stride, heads, rows, nope, latent, per_head);
+    e.setPipeline(k.absorb);
+    inline for (.{ q.w, q.s, q.b, in, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(stride, 5);
+    e.setValue(heads, 6);
+    e.dispatchGroups(mtl.Size.of(1, latent / 64, rows * heads), mtl.Size.of(64, 1, 1));
+}
+
+pub fn unabsorbKv(k: *const Kernels, e: mtl.ComputeEncoder, q: anytype, in: anytype, out: anytype, heads: u32, rows: u32, latent: u32, v_dim: u32, per_head: u32, row_off: u32) void {
+    if (q.bits == 8) return unabsorb8(k, e, q, in, out, heads, rows, latent, v_dim, per_head, row_off);
+    e.setPipeline(k.unabsorb);
+    inline for (.{ q.w, q.s, q.b, in, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(heads, 5);
+    e.dispatchGroups(mtl.Size.of(1, v_dim / 4, rows * heads), mtl.Size.of(32, 1, 1));
+}
+
 /// Compile every library on worker threads.
 pub fn load(gpa: std.mem.Allocator, device: mtl.Device) !*Kernels {
     const k = try gpa.create(Kernels);
@@ -357,7 +413,7 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
     k.wide = null;
     const m3_fast = !device.tensorUnits();
     k.m3_fast = m3_fast;
-    var jobs: [generated.len + 29]Job = undefined;
+    var jobs: [generated.len + 32]Job = undefined;
     inline for (generated, 0..) |g, i| {
         const src = comptime kernelOf(g.key);
         const FT = @FieldType(Kernels, g.field);
@@ -470,11 +526,23 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
     jobs[generated.len + 24] = .{ .device = device, .source = softmax_rows_src, .names = &.{"glm_softmax_rows"}, .out = @as(*[1]mtl.Pipeline, &k.softmax_rows) };
     var mtp_out: [4]mtl.Pipeline = undefined;
     jobs[generated.len + 27] = .{ .device = device, .source = sources.glm_mtp_opt, .names = &.{ "glm_mtp_prep_4b", "glm_mtp_prep_8b", "glm_head_top1_4b_one", "glm_reduce_top1" }, .out = &mtp_out };
+    const absorb8_raw = try std.mem.concat(gpa, u8, &.{ "#define GLM_KV_BITS 8\n", sources.glm_absorb_nax });
+    defer gpa.free(absorb8_raw);
+    const absorb8_src = try frags.source(device, gpa, absorb8_raw);
+    defer gpa.free(absorb8_src);
+    jobs[generated.len + 28] = .{ .device = device, .source = absorb8_src, .names = &.{"glm_absorb_nax"}, .out = @as(*[1]mtl.Pipeline, &k.absorb_nax_8b) };
+    var kvb8_out: [2]mtl.Pipeline = undefined;
+    jobs[generated.len + 29] = .{ .device = device, .source = sources.glm_kvb_q8, .names = &.{ "glm_absorb_8b", "glm_unabsorb_8b" }, .out = &kvb8_out };
+    const absorb8_tp_raw = try std.mem.concat(gpa, u8, &.{ "#define GLM_HEADS 32\n#define GLM_KV_BITS 8\n", sources.glm_absorb_nax });
+    defer gpa.free(absorb8_tp_raw);
+    const absorb8_tp_src = try frags.source(device, gpa, absorb8_tp_raw);
+    defer gpa.free(absorb8_tp_src);
+    jobs[generated.len + 30] = .{ .device = device, .source = absorb8_tp_src, .names = &.{"glm_absorb_nax"}, .out = @as(*[1]mtl.Pipeline, &k.absorb_nax_8b_tp) };
 
     const m3_src = if (m3_fast) try affine_mm.source(device, gpa, .{ .glm_m3_fast = true, .exact_nonfinite = true }) else try gpa.dupe(u8, "");
     defer gpa.free(m3_src);
     var m3_out: affine_mm.Pipes = undefined;
-    if (m3_fast) jobs[generated.len + 28] = .{ .device = device, .source = m3_src, .names = &affine_mm.names, .out = &m3_out };
+    if (m3_fast) jobs[generated.len + 31] = .{ .device = device, .source = m3_src, .names = &affine_mm.names, .out = &m3_out };
     const active_jobs = jobs[0 .. jobs.len - @intFromBool(!m3_fast)];
     if (comptime @TypeOf(visitor) != void) {
         for (active_jobs, 0..) |j, i| {
@@ -483,10 +551,10 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
                 generated.len + 4 => &.{ sources.glm_attn, sources.nax },
                 generated.len + 5, generated.len + 6 => &.{ sources.core_moe_route, sources.glm_route_one },
                 generated.len + 7 => &.{ sources.core_affine_mm, sources.core_affine_nonfinite, sources.glm_mm_groups, sources.nax },
-                generated.len + 8, generated.len + 28 => &.{ sources.core_affine_mm, sources.core_affine_nonfinite, sources.nax },
+                generated.len + 8, generated.len + 31 => &.{ sources.core_affine_mm, sources.core_affine_nonfinite, sources.nax },
                 generated.len + 9 => &.{ comptime kernelOf("kda_rows").source, sources.glm_kda_prompt, sources.glm_kda_window, sources.glm_kda_parts },
                 generated.len + 10, generated.len + 13 => &.{ sources.glm_sparse_nax, sources.nax },
-                generated.len + 11, generated.len + 14 => &.{ sources.glm_absorb_nax, sources.nax },
+                generated.len + 11, generated.len + 14, generated.len + 28, generated.len + 30 => &.{ sources.glm_absorb_nax, sources.nax },
                 generated.len + 12 => &.{sources.core_hc_boundary},
                 generated.len + 15 => &.{ sources.glm_index_nax, sources.nax },
                 generated.len + 16 => &.{comptime kernelOf("moe_gateup_1").source},
@@ -556,6 +624,8 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
     k.mtp_prep_8b = mtp_out[1];
     k.head_top1_4b_one = mtp_out[2];
     k.reduce_top1 = mtp_out[3];
+    k.absorb_8b = kvb8_out[0];
+    k.unabsorb_8b = kvb8_out[1];
 }
 
 test "glm_tap_mean_ring unique source anchor in glm_glue.metal" {

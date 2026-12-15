@@ -63,6 +63,27 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
         return @import("layer_hash_forward.zig").trace(f, r, c, f.hash_phase);
     }
     if (std.mem.startsWith(u8, step, "kx_")) return (f.kv orelse return error.GlueNotBuilt).glue(r, c, step);
+    if (std.mem.eql(u8, step, "sioq_moe")) {
+        const dm = f.sioq_moe orelse return error.GlueNotBuilt;
+        const ops = try r.kernels.releaseSioqOps(r.stream);
+        const x_t = c.args[1].arg.t;
+        return dm.dispatch(ops, .{
+            .layer = @intCast(c.args[0].arg.i),
+            .n_rows = @intCast(x_t.shape[0]),
+            .x_bf16 = try r.tensorAddr(x_t),
+            .xq_codes = try r.tensorAddr(c.args[2].arg.t),
+            .xq_scales = try r.tensorAddr(c.args[3].arg.t),
+            .wts = try r.tensorAddr(c.args[4].arg.t),
+            .pair_tok = try r.tensorAddr(c.args[5].arg.t),
+            .offs = try r.tensorAddr(c.args[6].arg.t),
+            .active = try r.tensorAddr(c.args[7].arg.t),
+            .nactive = try r.tensorAddr(c.args[8].arg.t),
+            .hq_codes = try r.tensorAddr(c.args[9].arg.t),
+            .hq_scales = try r.tensorAddr(c.args[10].arg.t),
+            .act_cold = try r.tensorAddr(c.args[11].arg.t),
+            .part_bf16 = try r.tensorAddr(c.args[12].arg.t),
+        });
+    }
     const s = r.stream.handle;
     const k = r.kernels.others(r.stream);
     if (try selectionGlue(k, r, c, step)) return;

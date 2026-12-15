@@ -18,7 +18,7 @@ pub fn Beat(comptime Out: type) type {
             return .{ .ctx = b, .vt = &.{ .open = open, .event = event, .reply = reply, .keepalive = keepalive } };
         }
 
-        /// A chat.completion.chunk of this stream: one choice, {"content": ""} as its delta, no finish reason.
+        /// A chat.completion.chunk of this stream: one choice, empty {} delta, no finish reason (safe during thinking/tool_use).
         pub fn chunk(b: *const @This()) Allocator.Error!Value {
             const a = b.a;
             const o = try json.newObject(a);
@@ -27,7 +27,6 @@ pub fn Beat(comptime Out: type) type {
             try o.put(a, "created", try json.intValue(a, b.created));
             try o.put(a, "model", .{ .string = b.model });
             const delta = try json.newObject(a);
-            try delta.put(a, "content", .{ .string = "" });
             const choice = try json.newObject(a);
             try choice.put(a, "index", .{ .int = "0" });
             try choice.put(a, "delta", .{ .object = delta });
@@ -115,7 +114,7 @@ test "a delta keepalive is a whole chat chunk with an empty content delta; event
     try testing.expectEqualStrings("glm", root.get("model").?.string);
     const choice = root.get("choices").?.array.items[0].object;
     try testing.expectEqual(@as(i64, 0), choice.get("index").?.integer);
-    try testing.expectEqualStrings("", choice.get("delta").?.object.get("content").?.string);
+    try testing.expectEqual(@as(usize, 0), choice.get("delta").?.object.count());
     try testing.expect(choice.get("finish_reason").? == .null);
     try testing.expectEqualStrings("[DONE]", seen.events.items[1]);
 }

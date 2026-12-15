@@ -95,6 +95,9 @@ pub const Tally = struct {
     count: [9][3]u32 = @splat(@splat(0)), // by bits, then group 32, 64, 128
     tfq3: [6]u32 = @splat(0),
     fp8: u32 = 0,
+    hint8: u32 = 0,
+    int8_unrot: u32 = 0,
+    hint4: u32 = 0,
 
     pub fn add(t: *Tally, v: anytype) void {
         const T = @TypeOf(v);
@@ -106,7 +109,7 @@ pub const Tally = struct {
             for (0..@as(usize, v.more) + 1) |i| {
                 const r = v.run(i);
                 if (r.n > 0 and r.bits > 0) {
-                    if (r.group == 512 and r.bits < 6) t.tfq3[r.bits] += 1 else t.count[r.bits][std.math.log2_int(u16, r.group) - 5] += 1;
+                    if (r.group == 1024) t.hint8 += 1 else if (r.group == 1025) t.int8_unrot += 1 else if (r.group == 1026) t.hint4 += 1 else if (r.group == 512 and r.bits < 6) t.tfq3[r.bits] += 1 else t.count[r.bits][std.math.log2_int(u16, r.group) - 5] += 1;
                 }
             }
             return;
@@ -134,6 +137,9 @@ pub const Tally = struct {
             n += (std.fmt.bufPrint(buf[n..], "{s}TFQ3 {d}b x{d}", .{ sep, bits, x }) catch return buf[0..n]).len;
         };
         if (t.fp8 > 0) n += (std.fmt.bufPrint(buf[n..], "{s}FP8 E4M3/128x128 x{d}", .{ if (n == 0) "" else ", ", t.fp8 }) catch return buf[0..n]).len;
+        if (t.hint4 > 0) n += (std.fmt.bufPrint(buf[n..], "{s}HINT4-g16 x{d}", .{ if (n == 0) "" else ", ", t.hint4 }) catch return buf[0..n]).len;
+        if (t.hint8 > 0) n += (std.fmt.bufPrint(buf[n..], "{s}HINT8-g128 x{d}", .{ if (n == 0) "" else ", ", t.hint8 }) catch return buf[0..n]).len;
+        if (t.int8_unrot > 0) n += (std.fmt.bufPrint(buf[n..], "{s}INT8-g128 x{d}", .{ if (n == 0) "" else ", ", t.int8_unrot }) catch return buf[0..n]).len;
         return buf[0..n];
     }
 };
@@ -144,10 +150,10 @@ pub const Path = enum { embed, kda_in, kda_gate, kda_out, mla_in, mla_q, kv_b, m
 /// The code widths the row kernels (glm_rows.metal, after core/row_projection.metal) unpack, in groups of 32, 64, 128.
 pub const row_bits = [_]u8{ 2, 3, 4, 5, 6, 8 };
 
-/// Whether a path's kernels read `w`: kv_b 4/64, the embedding 4/6/8 in groups of 64, the rest the row kernels' widths.
+/// Whether a path's kernels read `w`: kv_b 4/64 or 8/64, embed 4/6/8 g64, else row kernels' widths.
 pub fn reads(path: Path, w: Width) bool {
     return switch (path) {
-        .kv_b => std.meta.eql(w, quant.uniform),
+        .kv_b => w.group == 64 and (w.bits == 4 or w.bits == 8),
         .embed => w.group == 64 and (w.bits == 4 or w.bits == 6 or w.bits == 8),
         else => (w.group == 512 and (w.bits == 4 or w.bits == 5)) or (std.mem.indexOfScalar(u8, &row_bits, w.bits) != null and (w.group == 32 or w.group == 64 or w.group == 128)),
     };
@@ -223,7 +229,8 @@ test "every device path admits 4/64; the oQ widths where their kernels read them
         for ([_]Path{ .kda_in, .kda_gate, .kda_out, .mla_in, .mla_q, .mla_out, .dense_mlp, .shared_expert, .routed_experts, .head, .eh_proj }) |p| try admit("x", p, w, 64);
     try admit("x", .embed, .{ .bits = 8, .group = 64 }, 64);
     try testing.expectError(error.UnsupportedWidth, admit("x", .embed, .{ .bits = 2, .group = 64 }, 64));
-    try testing.expectError(error.UnsupportedWidth, admit("x", .kv_b, .{ .bits = 8, .group = 64 }, 64));
+    try admit("x", .kv_b, .{ .bits = 8, .group = 64 }, 64);
+    try testing.expectError(error.UnsupportedWidth, admit("x", .kv_b, .{ .bits = 6, .group = 64 }, 64));
 }
 
 test "a matrix of another width or a split stack needs the other widths' pipelines; 4/64 and none do not" {

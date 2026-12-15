@@ -72,8 +72,21 @@ var mailbox_module: ?*std.Build.Module = null;
 /// The mailbox fatbin (-Dtp-fatbin / -Dtp-nvcc / -Dnvcc), built once for every runner that embeds it; null without any.
 fn mailboxImage(b: *std.Build, opts: @import("options.zig").Tp) ?std.Build.LazyPath {
     if (mailbox_image == null) {
-        const nvcc = opts.nvcc orelse @import("options.zig").cuda(b).nvcc;
-        mailbox_image = if (opts.fatbin) |p| b.graph.cwdRelativePath(p) else if (nvcc) |tool| mailboxFatbin(b, tool, null) else null;
+        const cuda = @import("options.zig").cuda(b);
+        const nvcc = opts.nvcc orelse cuda.nvcc;
+        if (opts.fatbin) |p| {
+            mailbox_image = b.graph.cwdRelativePath(p);
+        } else if (nvcc) |tool| {
+            if (std.mem.eql(u8, cuda.sms, "70")) {
+                mailbox_image = null;
+            } else if (std.mem.indexOfScalar(u8, cuda.sms, ',') == null and cuda.sms.len > 0) {
+                mailbox_image = mailboxFatbin(b, tool, cuda.sms);
+            } else {
+                mailbox_image = mailboxFatbin(b, tool, null);
+            }
+        } else {
+            mailbox_image = null;
+        }
     }
     return mailbox_image;
 }

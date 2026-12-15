@@ -117,10 +117,20 @@ pub fn run(e: *Engine, o: hip.ops.Ops, segs: []const forward.Seg, streams: hip.o
 }
 
 pub fn draws(e: *Engine, o: hip.ops.Ops, mixed: hip.ops.Tensor, ids: []const u32, out: []u32, probs: []f32) !void {
+    return drawsAdaptive(e, o, mixed, ids, out, probs, false);
+}
+
+pub fn drawsAdaptive(e: *Engine, o: hip.ops.Ops, mixed: hip.ops.Tensor, ids: []const u32, out: []u32, probs: []f32, fallback_full: bool) !void {
+    return drawsAdaptiveTier(e, o, mixed, ids, out, probs, 0, fallback_full);
+}
+
+pub fn drawsAdaptiveTier(e: *Engine, o: hip.ops.Ops, mixed: hip.ops.Tensor, ids: []const u32, out: []u32, probs: []f32, max_token_id: u32, fallback_full: bool) !void {
     const Ctx = struct {
         e: *Engine,
         o: hip.ops.Ops,
         mixed: hip.ops.Tensor,
+        max_token_id: u32,
+        fallback_full: bool,
         pub fn save(ctx: @This()) Mark {
             return @import("tail.zig").save(ctx.e);
         }
@@ -128,14 +138,17 @@ pub fn draws(e: *Engine, o: hip.ops.Ops, mixed: hip.ops.Tensor, ids: []const u32
             @import("tail.zig").restore(ctx.e, m);
         }
         fn body(ctx: @This()) anyerror!head.Drawn {
-            return head.drawQueued(ctx.o, &ctx.e.weights.model, &ctx.e.host, ctx.e.stream, ctx.mixed, 1, false);
+            return head.drawQueuedAdaptiveTier(ctx.o, &ctx.e.weights.model, &ctx.e.host, ctx.e.stream, ctx.mixed, 1, false, ctx.max_token_id, ctx.fallback_full);
         }
     };
     if (e.tail) |*t| {
-        const got = try t.submit(head.Drawn, .{ .phase = .draw, .rows = 1 }, e.stream, Ctx{ .e = e, .o = o, .mixed = mixed }, Ctx.body);
+        const w = &e.weights.model.mtp.?;
+        const eff_n = head.draftVocabLimitForMax(w.draft.n, max_token_id, fallback_full);
+        const tier_key: usize = if (eff_n >= w.draft.n) 2 else if (eff_n <= 32768) 1 else if (eff_n <= 65536) 3 else 4;
+        const got = try t.submit(head.Drawn, .{ .phase = .draw, .rows = tier_key }, e.stream, Ctx{ .e = e, .o = o, .mixed = mixed, .max_token_id = max_token_id, .fallback_full = fallback_full }, Ctx.body);
         try head.finishDraws(e.stream, got, ids, out, probs);
         t.afterRead();
         return;
     }
-    return head.draws(o, &e.weights.model, &e.host, e.stream, mixed, 1, ids, out, probs, false);
+    return head.drawsAdaptiveTier(o, &e.weights.model, &e.host, e.stream, mixed, 1, ids, out, probs, false, max_token_id, fallback_full);
 }

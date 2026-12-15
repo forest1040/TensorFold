@@ -209,9 +209,9 @@ struct AmRows {
 #include "affine_mm_nonfinite.h"
 
 // One step's MMAs and group epilogues for the first TL of TM row fragments (TL < TM: a tile's tail, the rest dead).
-template <int TM, int TL>
+template <int TM, int TL, typename ScalePointer>
 inline void am_step(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>& rows, int k,
-                    const threadgroup bfloat* tile, const threadgroup float* sb, int tn, short2 home) {
+                    const threadgroup bfloat* tile, ScalePointer sb, int tn, short2 home) {
   frag<float> part[TL][2];
   TF_UNROLL
   for (short q = 0; q < 4; q++) { // the step's four 16-deep slices, every row fragment's chain interleaved
@@ -237,7 +237,7 @@ inline void am_step(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>& r
     }
     if ((q + 1) % (TF_GROUP / 16) == 0) { // a group's sums done: its scale, its bias times the row sums
       const int g = q / (TF_GROUP / 16);
-      const threadgroup float* sg = sb + g * 128;
+      const auto sg = sb + g * 128;
       TF_UNROLL
       for (short m = 0; m < TL; m++) {
         const float xr0 = rows.s[m][0][k / TF_GROUP + g], xr1 = rows.s[m][1][k / TF_GROUP + g];
@@ -413,6 +413,137 @@ inline void am_block(const device bfloat* x, int ldx, const device float* xs, in
                      const device bfloat* biases, device TF_OUT_T* y, threadgroup bfloat* tile, threadgroup float* sb,
                      uint sg, uint lane, const device int32_t* dst = nullptr, const device int32_t* order = nullptr,
                      int topk = 1) {
+#if defined(TF_AM_A8_NAX) && TF_BITS == 8 && TF_GROUP == 64 && !defined(TF_SIMD_FRAGS)
+  // Metal 4.1 NAX A8 path (ml-explore/mlx #4802): zero weight repack on Q8_g64 affine weights.
+  // w = s * q_u8 + b = s * int8(q_u8 ^ 0x80) + (b + 128*s); 1x 16x32x64 int8 NAX MMA per 64-deep K step.
+  if (BM == 64) {
+    using namespace mpp::tensor_ops;
+    constexpr int SM = 32;
+    constexpr int TM = 2;
+    const int t = int(sg) * 32 + int(lane);
+    const int tm = SM * int(sg / 2), tn = 32 * int(sg % 2), live = clamp(rows - tm, 0, SM);
+    const long wrow = wrow0 + t / 2;
+    const device uchar* wq = (const device uchar*)w + wrow * K + 32 * (t % 2);
+    const device bfloat* sc_p = scales + wrow * (K / 64);
+    const device bfloat* bi_p = biases + wrow * (K / 64);
+    threadgroup int8_t* w_tile = (threadgroup int8_t*)tile;        // 4096 B
+    threadgroup int8_t* x_tile = w_tile + 4096;                     // 4096 B
+    threadgroup float* x_sc = (threadgroup float*)(x_tile + 4096);  // 256 B (total 8448 <= 9216 B)
+
+    const int xr_idx = t / 2;
+    const int xh_idx = t % 2;
+    const int x_at = row + (xr_idx < rows ? xr_idx : 0);
+    const long x_src = order != nullptr ? long(order[x_at] / topk) : long(x_at);
+    const device bfloat* x_row_p = x + x_src * ldx + 32 * xh_idx;
+
+    constexpr auto shape = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<shape, execution_simdgroup> op;
+    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> a_ten(x_tile, dextents<int32_t, 2>(64, 64));
+    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> b_ten(w_tile, dextents<int32_t, 2>(64, 64));
+    auto a_init = a_ten.slice(0, 0);
+    auto b_init = b_ten.slice(0, 0);
+    auto acc_i32 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a_init)>,
+                                                                  metal::remove_addrspace_t<decltype(b_init)>, int32_t>();
+    const uint cap = acc_i32.get_capacity();
+    float acc_f[TM][16];
+    TF_UNROLL
+    for (short m = 0; m < TM; ++m)
+      TF_UNROLL
+      for (uint e = 0; e < 16u; ++e) acc_f[m][e] = 0.0f;
+
+    // Precompute XS row pointers for each cooperative tensor element
+    const device float* xs_el[TM][16];
+    int el_row[TM][16];
+    int el_col[16];
+    TF_UNROLL
+    for (uint e = 0; e < 16u; ++e) {
+      if (e < cap) {
+        const auto idx = acc_i32.get_multidimensional_index(e);
+        el_col[e] = tn + int(idx[0]);
+        TF_UNROLL
+        for (short m = 0; m < TM; ++m) {
+          const int rr = tm + 16 * m + int(idx[1]);
+          el_row[m][e] = rr;
+          const int at_r = row + (rr < rows ? rr : 0);
+          const long src_r = order != nullptr ? long(order[at_r] / topk) : long(at_r);
+          xs_el[m][e] = xs + src_r * ldxs;
+        }
+      }
+    }
+
+    for (int k = 0; k < K; k += 64) {
+      const int g = k >> 6;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      // 1. Load 32 weight bytes -> XOR 0x80 signed int8 directly into w_tile
+      const device uint4* wp4 = (const device uint4*)wq;
+      threadgroup uint4* wt4 = (threadgroup uint4*)(w_tile + (t / 2) * 64 + 32 * (t % 2));
+      wt4[0] = wp4[0] ^ uint4(0x80808080u);
+      wt4[1] = wp4[1] ^ uint4(0x80808080u);
+      if (t % 2 == 0) {
+        const float s = float(sc_p[g]);
+        sb[t / 2] = s;
+        sb[64 + t / 2] = float(bi_p[g]) + 128.0f * s;
+      }
+      // 2. Quantize 32 activation bf16 values per thread (2 adjacent lanes per row -> 64-elem group)
+      float xv[32];
+      float amax = 0.0f;
+      const device bfloat* xp = x_row_p + k;
+      TF_UNROLL
+      for (int i = 0; i < 32; ++i) {
+        const float v = float(xp[i]);
+        xv[i] = v;
+        amax = max(amax, fabs(v));
+      }
+      const float g_amax = max(amax, simd_shuffle_xor(amax, 1u));
+      const float sx = g_amax > 0.0f ? (g_amax / 127.0f) : 0.0f;
+      const float inv_sx = g_amax > 0.0f ? (127.0f / g_amax) : 0.0f;
+      if (xh_idx == 0) x_sc[xr_idx] = sx;
+      threadgroup int8_t* xt = x_tile + xr_idx * 64 + 32 * xh_idx;
+      TF_UNROLL
+      for (int i = 0; i < 32; ++i) {
+        xt[i] = int8_t(clamp(rint(xv[i] * inv_sx), -127.0f, 127.0f));
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      // 3. Single 16x32x64 int8xint8->int32 NAX MMA per 16-row fragment
+      if (live > 0) {
+        auto b_sl = b_ten.slice(0, tn);
+        TF_UNROLL
+        for (short m = 0; m < TM; ++m) {
+          if (16 * m >= live) break;
+          auto a_sl = a_ten.slice(0, tm + 16 * m);
+          op.run(a_sl, b_sl, acc_i32);
+          TF_UNROLL
+          for (uint e = 0; e < 16u; ++e) {
+            if (e < cap) {
+              const int cc = el_col[e];
+              const int rr = el_row[m][e];
+              acc_f[m][e] += (sb[cc] * x_sc[rr]) * float(acc_i32[e]) + sb[64 + cc] * xs_el[m][e][g];
+            }
+          }
+        }
+      }
+      wq += 64;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (live > 0) {
+      TF_UNROLL
+      for (short m = 0; m < TM; ++m) {
+        if (16 * m >= live) break;
+        TF_UNROLL
+        for (uint e = 0; e < 16u; ++e) {
+          if (e < cap) {
+            const int local_r = el_row[m][e] - tm;
+            if (local_r < live) {
+              const int out_r = dst != nullptr ? dst[row + tm + local_r] : (row + tm + local_r);
+              y[long(out_r) * ldy + col + el_col[e]] = TF_OUT_T(acc_f[m][e]);
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+#endif
   constexpr int SM = BM / 2;
   constexpr int TM = SM / 16;
   const int t = int(sg) * 32 + int(lane);

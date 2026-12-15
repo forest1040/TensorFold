@@ -43,9 +43,24 @@ pub const Pipelines = struct {
     argmax: mtl.Pipeline,
     dense4: [6]mtl.Pipeline,
     dense6: [6]mtl.Pipeline,
+    router_nax_scores: ?mtl.Pipeline = null,
+    router_topk8_fast: ?mtl.Pipeline = null,
 
     pub fn load(device: mtl.Device) !Pipelines {
-        return loadSource(device, sources.glue);
+        var out = try loadSource(device, sources.glue);
+        errdefer out.deinit();
+        if (device.tensorUnits() and std.c.getenv("TF_INK2_ROUTER_LEGACY") == null) {
+            const lib = try mtl.Library.fromSource(device, sources.router_nax, mtl.CompileOptions.mlx());
+            defer lib.deinit();
+            const r_sc = try mtl.Pipeline.init(device, lib, "tf_inkling2_router_nax_scores", false);
+            errdefer r_sc.deinit();
+            const r_tk = try mtl.Pipeline.init(device, lib, "tf_inkling2_router_topk8_fast", false);
+            errdefer r_tk.deinit();
+            if (r_sc.maxThreads() < 128 or r_tk.maxThreads() < 32) return error.GlueThreads;
+            out.router_nax_scores = r_sc;
+            out.router_topk8_fast = r_tk;
+        }
+        return out;
     }
     pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
         const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
@@ -143,9 +158,11 @@ pub const Pipelines = struct {
     pub fn deinitWith(p: *Pipelines, comptime release: fn (mtl.Pipeline) void) void {
         inline for (@typeInfo(Pipelines).@"struct".field_names) |name| {
             const f = @field(p, name);
-            if (@typeInfo(@TypeOf(f)) == .array) {
-                for (f) |pipe| release(pipe);
-            } else release(f);
+            switch (@typeInfo(@TypeOf(f))) {
+                .array => for (f) |pipe| release(pipe),
+                .optional => if (f) |pipe| release(pipe),
+                else => release(f),
+            }
         }
     }
 };
@@ -338,6 +355,20 @@ pub fn routerSplit(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, weight: R
     inline for (.{ scores, bias, ids, weights }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
     e.setValue(RouteArgs{ .rows = rows }, 4);
     e.dispatchGroups(mtl.Size.of((rows + 31) / 32, 1, 1), unit);
+}
+
+/// Metal 4.1 NAX router scores (fixed SK=4 across all M=1..1024) + per-lane register top-8.
+pub fn routerNax(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, weight: Ref, bias: Ref, scores: Ref, ids: Ref, weights: Ref, rows: u32) void {
+    std.debug.assert(rows > 0);
+    e.setPipeline(p.router_nax_scores.?);
+    inline for (.{ x, weight, scores }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(RouteArgs{ .rows = rows }, 3);
+    e.dispatchGroups(mtl.Size.of(experts / 32, (rows + 15) / 16, 1), mtl.Size.of(128, 1, 1));
+    e.barrier();
+    e.setPipeline(p.router_topk8_fast.?);
+    inline for (.{ scores, bias, ids, weights }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(RouteArgs{ .rows = rows }, 4);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), unit);
 }
 
 const ActArgs = extern struct { rows: u32, width: u32 };

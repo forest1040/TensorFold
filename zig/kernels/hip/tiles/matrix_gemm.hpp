@@ -66,23 +66,23 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
         struct {
             alignas(16) uint32_t xs[2][kGemmM / 8 * kGroupW];
             alignas(16) uint32_t ws[2][kGemmN / 8 * kGroupW];
-            float sx[2][kGemmM];
-            float sc[3][kGemmN];
-            float bi[3][kGemmN];
+            float sx[Dec::kBias ? 2 : 1][Dec::kBias ? kGemmM : 1];
+            float sc[Dec::kBias ? 3 : 1][Dec::kBias ? kGemmN : 1];
+            float bi[Dec::kBias ? 3 : 1][Dec::kBias ? kGemmN : 1];
         } k32;
         struct {
-            alignas(16) uint32_t xs[kGemmM * kLdw64];
-            alignas(16) uint32_t ws[kGemmN * kLdw64];
-            float sx[kGemmM];
-            float sc[kGemmN];
-            float bi[kGemmN];
+            alignas(16) uint32_t xs[Dec::kBias ? kGemmM * kLdw64 : 1];
+            alignas(16) uint32_t ws[Dec::kBias ? kGemmN * kLdw64 : 1];
+            float sx[Dec::kBias ? kGemmM : 1];
+            float sc[Dec::kBias ? kGemmN : 1];
+            float bi[Dec::kBias ? kGemmN : 1];
         } k64;
     };
     __shared__ Shared sh;
 
     const int tid = threadIdx.x;
     const int words_row = Dec::template row_words<int>(a);
-    const int groups = a.k / a.group;
+    const int groups = Dec::kBias ? (a.k / a.group) : 1;
     const int rows_left = a.m - m0;
     const int line = tid & (kGemmN - 1);
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -95,6 +95,7 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
     const bool live1 = wm * 32 + 16 < rows_left;
 
     // Single-group K=64 fast path (group == 64): one 64-code group per iteration, register-prefetched, LDS-only sync.
+    if constexpr (Dec::kBias) {
     if (a.group == 64) {
         const bool is_w = (tid >= 128);
         const bool wlive = wn * 64 < a.n - n0;
@@ -295,16 +296,16 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
         }
         return;
     }
+    }
 
     auto& xs = sh.k32.xs;
     auto& ws = sh.k32.ws;
     auto& sx = sh.k32.sx;
     auto& sc = sh.k32.sc;
     auto& bi = sh.k32.bi;
-
     const int stages = a.k / kGemmK;
-    const int per = a.group / kGemmK;
-    const int per_log2 = __builtin_ctz(per);  // groups are 32, 64 or 128 codes: one, two or four stages
+    const int per = Dec::kBias ? (a.group / kGemmK) : 1;
+    const int per_log2 = Dec::kBias ? __builtin_ctz(per) : 0;  // groups are 32, 64 or 128 codes: one, two or four stages
     auto group_of = [&](int st) { return st >> per_log2; };
     auto group_start = [&](int st) { return (st & (per - 1)) == 0; };
     auto group_end = [&](int st) { return (st & (per - 1)) == per - 1; };
@@ -334,22 +335,28 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
 #pragma unroll
             for (int v = 0; v < 4; ++v) xreg[v] = xsrc[sx_ * 4 + v];
         }
-        const long long base = static_cast<long long>(col_s) * groups;
-        term[0] = Dec::term(a, base + group_of(st));
-        term[1] = Dec::term(a, base + group_of(st1));
+        if constexpr (Dec::kBias) {
+            const long long base = static_cast<long long>(col_s) * groups;
+            term[0] = Dec::term(a, base + group_of(st));
+            term[1] = Dec::term(a, base + group_of(st1));
+        }
     };
     auto stash = [&]<int J>(std::integral_constant<int, J>, int st, int buf) {
         u32x4* dst = reinterpret_cast<u32x4*>(ws[buf] + rowat(line) + side * 8);
         auto decode = [&]<int S>(std::integral_constant<int, S>) {
+            if constexpr (requires { Dec::template decode_half_bf16<T, S>(wreg[J], dst); }) {
+                Dec::template decode_half_bf16<T, S>(wreg[J], dst);
+            } else {
 #pragma unroll
-            for (int v = 0; v < 2; ++v) {
-                uint32_t d[4];
+                for (int v = 0; v < 2; ++v) {
+                    uint32_t d[4];
 #pragma unroll
-                for (int h = 0; h < 4; ++h) {
-                    const int t = S * 16 + v * 8 + h * 2;
-                    d[h] = __builtin_bit_cast(uint32_t, Dec::template pair<T>(wreg[J], t));
+                    for (int h = 0; h < 4; ++h) {
+                        const int t = S * 16 + v * 8 + h * 2;
+                        d[h] = __builtin_bit_cast(uint32_t, Dec::template pair<T>(wreg[J], t));
+                    }
+                    dst[v] = u32x4{d[0], d[1], d[2], d[3]};
                 }
-                dst[v] = u32x4{d[0], d[1], d[2], d[3]};
             }
         };
         if (side == 0) decode(std::integral_constant<int, 0>{}); else decode(std::integral_constant<int, 1>{});
@@ -358,9 +365,11 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
 #pragma unroll
             for (int v = 0; v < 4; ++v) xdst[v] = xreg[v];
         }
-        if (side == 0 && group_end(st)) {
-            sc[group_of(st) % 3][line] = Dec::scale_value(a, term[J]);
-            bi[group_of(st) % 3][line] = Dec::bias_value(a, term[J]);
+        if constexpr (Dec::kBias) {
+            if (side == 0 && group_end(st)) {
+                sc[group_of(st) % 3][line] = Dec::scale_value(a, term[J]);
+                bi[group_of(st) % 3][line] = Dec::bias_value(a, term[J]);
+            }
         }
     };
     auto sumx = [&](int st, int buf) {
@@ -412,7 +421,9 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
     __syncthreads();
     auto step = [&]<int P>(std::integral_constant<int, P>, int s) {
         constexpr int cur = P;
-        if (live0 && s > 0 && group_end(s - 1)) apply_bias(group_of(s - 1) % 3, group_of(s - 1) & 1);
+        if constexpr (Dec::kBias) {
+            if (live0 && s > 0 && group_end(s - 1)) apply_bias(group_of(s - 1) % 3, group_of(s - 1) & 1);
+        }
         if constexpr (P == 1) fetch(s + 1);
         if (live0) {
 #pragma unroll
@@ -420,36 +431,50 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
                 bf16x16 bf[4];
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) bf[nt] = frag16(ws[cur] + (wn * 8 + nt * 2) * kGroupW + rowat(rl) + t * 8);
-                // A group's first product starts from zero on a uniform branch, not a select per accumulator.
-                const bool first = t == 0 && group_start(s);
+                if constexpr (!Dec::kBias) {
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
-                    if (mt == 1 && !live1) continue;
-                    const bf16x16 af = frag16(xs[cur] + (wm * 4 + mt * 2) * kGroupW + rowat(rl) + t * 8);
-                    if (first) {
+                    for (int mt = 0; mt < 2; ++mt) {
+                        if (mt == 1 && !live1) continue;
+                        const bf16x16 af = frag16(xs[cur] + (wm * 4 + mt * 2) * kGroupW + rowat(rl) + t * 8);
 #pragma unroll
-                        for (int nt = 0; nt < 4; ++nt) d[mt][nt] = T::mma(af, bf[nt], zero);
-                    } else {
+                        for (int nt = 0; nt < 4; ++nt) acc[mt][nt] = T::mma(af, bf[nt], acc[mt][nt]);
+                    }
+                } else {
+                    // A group's first product starts from zero on a uniform branch, not a select per accumulator.
+                    const bool first = t == 0 && group_start(s);
 #pragma unroll
-                        for (int nt = 0; nt < 4; ++nt) d[mt][nt] = T::mma(af, bf[nt], d[mt][nt]);
+                    for (int mt = 0; mt < 2; ++mt) {
+                        if (mt == 1 && !live1) continue;
+                        const bf16x16 af = frag16(xs[cur] + (wm * 4 + mt * 2) * kGroupW + rowat(rl) + t * 8);
+                        if (first) {
+#pragma unroll
+                            for (int nt = 0; nt < 4; ++nt) d[mt][nt] = T::mma(af, bf[nt], zero);
+                        } else {
+#pragma unroll
+                            for (int nt = 0; nt < 4; ++nt) d[mt][nt] = T::mma(af, bf[nt], d[mt][nt]);
+                        }
                     }
                 }
             }
-            if (group_end(s)) {
-                const int g = group_of(s) % 3;
+            if constexpr (Dec::kBias) {
+                if (group_end(s)) {
+                    const int g = group_of(s) % 3;
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
-                    if (mt == 1 && !live1) continue;
+                    for (int mt = 0; mt < 2; ++mt) {
+                        if (mt == 1 && !live1) continue;
 #pragma unroll
-                    for (int nt = 0; nt < 4; ++nt) {
-                        const float scale = sc[g][wn * 64 + nt * 16 + rl];
+                        for (int nt = 0; nt < 4; ++nt) {
+                            const float scale = sc[g][wn * 64 + nt * 16 + rl];
 #pragma unroll
-                        for (int i = 0; i < 8; ++i) acc[mt][nt][i] = Dec::fold_scale(acc[mt][nt][i], d[mt][nt][i], scale);
+                            for (int i = 0; i < 8; ++i) acc[mt][nt][i] = Dec::fold_scale(acc[mt][nt][i], d[mt][nt][i], scale);
+                        }
                     }
                 }
             }
         }
-        if (sums) sumx(s, cur);
+        if constexpr (Dec::kBias) {
+            if (sums) sumx(s, cur);
+        }
         stash(std::integral_constant<int, P ^ 1>{}, s + 1, cur ^ 1);
         __syncthreads();
     };
@@ -457,7 +482,9 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
         step(std::integral_constant<int, 0>{}, s);
         if (s + 1 < stages) step(std::integral_constant<int, 1>{}, s + 1);
     }
-    if (live0 && group_end(stages - 1)) apply_bias(group_of(stages - 1) % 3, group_of(stages - 1) & 1);
+    if constexpr (Dec::kBias) {
+        if (live0 && group_end(stages - 1)) apply_bias(group_of(stages - 1) % 3, group_of(stages - 1) & 1);
+    }
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll

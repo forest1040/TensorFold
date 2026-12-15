@@ -300,6 +300,8 @@ pub fn run(h: *LaneHost, rd: Rounds) void {
 
 fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
     while (true) {
+        h.checkPaused();
+        h.serviceAdapterOp();
         @import("lane_host_backlog.zig").step(h); // holds precede activity: waits are idle
         var activity = @import("lane_activity.zig").Work.enter(h);
         defer activity.end();

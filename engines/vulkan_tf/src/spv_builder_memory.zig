@@ -17,7 +17,7 @@ pub fn ensurePsbWrap(self: *Builder, elem_ty: u32) PsbWrap {
     if (elem_ty == self.t_f16 or (elem_ty != 0 and elem_ty == self.t_bf16) or elem_ty == self.t_u16 or elem_ty == self.t_i16) {
         self.addCap(Cap.storage_buffer_16bit_access);
         self.addExt("SPV_KHR_16bit_storage");
-    } else if (elem_ty == self.t_u8) {
+    } else if (elem_ty == self.t_u8 or (elem_ty != 0 and elem_ty == self.t_i8)) {
         self.addCap(Cap.storage_buffer_8bit_access);
         self.addExt("SPV_KHR_8bit_storage");
     }

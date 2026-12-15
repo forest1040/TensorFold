@@ -14,6 +14,9 @@ pub const release_world = 4;
 pub const release_world_problem = "DeepSeek V4.1 CUDA: the release's FP8 and MXFP4 weights run at TF_TP_WORLD=4 " ++
     "(72 GiB a rank); other worlds need the EXL3 pack";
 
+pub const sioq_world_problem = "DeepSeek V4.1 CUDA: SiOQ v0.9.3 CPT-I8 EP packs run at TF_TP_WORLD=2 (or 1, 4) with " ++
+    "evenly divisible experts, heads and output groups";
+
 pub const release_preview_problem = "DeepSeek V4.1 CUDA: the release weights are not admitted yet (the FP32 " ++
     "compressor and mHC arms and the teacher-forced comparison are open); TF_DSV41_RELEASE_PREVIEW=1 runs them";
 
@@ -24,10 +27,27 @@ pub fn problem(c: *const Config, world: u32, preview: bool) ?[]const u8 {
     return if (preview) null else release_preview_problem;
 }
 
+/// Format gate that also admits SiOQ v0.9.3 Expert-Parallel MoE packs (`moe_pop25-*.sioq`) at world 1, 2 or 4.
+pub fn problemForPack(c: *const Config, world: u32, preview: bool, has_sioq_moe: bool) ?[]const u8 {
+    if (c.format != .release_fp8) return null;
+    if (has_sioq_moe) {
+        if ((world != 1 and world != 2 and world != 4) or
+            c.experts % world != 0 or c.heads % world != 0 or c.o_groups % world != 0)
+            return sioq_world_problem;
+        return null;
+    }
+    return problem(c, world, preview);
+}
+
 /// Gate format admission and boot release assets before opening the pack.
 pub fn admit(k: *dk.Kernels, ctx: *const cuda.Context, io: std.Io, c: *const Config, rank: u32, world: u32) !void {
+    return admitWithPack(k, ctx, io, c, rank, world, false);
+}
+
+/// Gate format admission with awareness of an optional SiOQ v0.9.3 `moe_pop25-*.sioq` Expert-Parallel MoE pack.
+pub fn admitWithPack(k: *dk.Kernels, ctx: *const cuda.Context, io: std.Io, c: *const Config, rank: u32, world: u32, has_sioq_moe: bool) !void {
     const preview = try environment.read(bool, "TF_DSV41_RELEASE_PREVIEW", false);
-    if (problem(c, world, preview)) |text| {
+    if (problemForPack(c, world, preview, has_sioq_moe)) |text| {
         if (!quiet) std.log.err("{s}", .{text});
         return error.UnsupportedCheckpoint;
     }
@@ -79,6 +99,9 @@ test "the CUDA gate admits EXL3 at any world and the release at world 4 only, re
     try std.testing.expect(problem(&release, 4, true) == null);
     try std.testing.expectEqualStrings(release_preview_problem, problem(&release, 4, false).?);
     for ([_]u32{ 1, 2, 3, 8 }) |w| for ([_]bool{ false, true }) |pv| try std.testing.expectEqualStrings(release_world_problem, problem(&release, w, pv).?);
+    // SiOQ v0.9.3 EP packs admit world 1, 2, 4 (even without preview flag) and refuse world 3 / 8
+    for ([_]u32{ 1, 2, 4 }) |w| try std.testing.expect(problemForPack(&release, w, false, true) == null);
+    for ([_]u32{ 3, 8 }) |w| try std.testing.expectEqualStrings(sioq_world_problem, problemForPack(&release, w, true, true).?);
 }
 
 test "a release run names the EXL3-only knob it refuses" {

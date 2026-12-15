@@ -118,7 +118,7 @@ pub fn absorb(o: Ops, net: Net, k: Chunk) !void {
 pub const Out = struct { top_ids: u64, top_vals: u64, hp: u64 };
 
 /// Graph cache key for one captured drafter frame shape.
-pub const Key = struct { streams: u16, block: u16, narrow: bool };
+pub const Key = struct { streams: u16, block: u16, narrow: bool, vocab_limit: u32 = 0 };
 pub const Graphs = hip.graph_cache.Cache(Key, Out);
 
 /// Inputs needed to run `forward` on a stream inside or outside HIP graph capture.
@@ -132,17 +132,18 @@ pub const Dispatch = struct {
     streams: usize,
     block: usize,
     narrow: bool,
+    vocab_limit: u32 = 0,
 
     pub fn run(r: Dispatch) anyerror!Out {
         r.arena.reset();
-        return forward(r.ops, r.net, r.layout, r.dev, r.streams, r.block, r.narrow);
+        return forward(r.ops, r.net, r.layout, r.dev, r.streams, r.block, r.narrow, r.vocab_limit);
     }
 };
 
 /// Replays a cached HIP graph for `r`'s shape, captures on first sight, or falls back eagerly.
 pub fn dispatch(graphs: *Graphs, enabled: bool, queued: *bool, r: Dispatch) !Out {
     if (enabled) {
-        const key: Key = .{ .streams = @intCast(r.streams), .block = @intCast(r.block), .narrow = r.narrow };
+        const key: Key = .{ .streams = @intCast(r.streams), .block = @intCast(r.block), .narrow = r.narrow, .vocab_limit = r.vocab_limit };
         graphs.rounds += 1;
         const e = try graphs.find(key);
         switch (e.state) {
@@ -171,7 +172,7 @@ pub fn dispatch(graphs: *Graphs, enabled: bool, queued: *bool, r: Dispatch) !Out
 }
 
 /// One frame of `streams` streams, `block` rows each (2 to the config's), over the scalars at `dev`: candidates.
-pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usize, narrow: bool) !Out {
+pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usize, narrow: bool, vocab_limit: u32) !Out {
     const c = net.c;
     if (block < 2 or block > c.block) return error.BadDraftFrame;
     const B = streams * block;
@@ -237,7 +238,12 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
     try o.rms(masked, net.w.final_norm, x, rows, hd, c.eps);
     const top_ids = try o.arena.of(i32, rows * c.topk);
     const top_vals = try o.arena.of(u16, rows * c.topk);
-    if (narrow) {
+    if (vocab_limit > 0 and vocab_limit < net.m.head.n) {
+        var head_mat = net.m.head;
+        head_mat.n = vocab_limit;
+        const logits = try o.project(x, head_mat, rows, false);
+        try o.topkRows(logits, rows, head_mat.n, dev + l.ks, c.topk, top_ids, top_vals);
+    } else if (narrow) {
         if (shortlist.headSlices(net.m.head)) |sl| {
             const head_logits = try o.project(x, sl.head, rows, false);
             try o.topkRows(head_logits, rows, sl.head.n, dev + l.ks, c.topk, top_ids, top_vals);
@@ -293,7 +299,7 @@ test "a frame refuses a block under two rows or past the config's, before it tak
     var l: Layout = undefined;
     l.ids = 0;
     for ([_]usize{ 0, 1, 9, 16 }) |block| {
-        try std.testing.expectError(error.BadDraftFrame, forward(o, net, l, 1 << 40, 2, block, false));
+        try std.testing.expectError(error.BadDraftFrame, forward(o, net, l, 1 << 40, 2, block, false, 0));
         try std.testing.expectEqual(@as(usize, 0), arena.peak);
     }
 }

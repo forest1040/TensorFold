@@ -45,7 +45,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (std.mem.indexOf(u8, name, ".mlp.experts.") != null) {
                 if (std.mem.endsWith(u8, name, ".weight_scale_2")) return bytes;
                 if (!std.mem.endsWith(u8, name, ".weight")) return 0;
-                if (e.dtype != .u8 or e.rank != 2 or bytes % (8 * world) != 0) return error.UnexpectedTensor;
+                if (e.dtype != .u8 or e.rank != 2) return error.UnexpectedTensor;
+                const is_e2m3 = (e.dim(0) == wt.moe_w and e.dim(1) == (wt.dims / 4) * 3) or (e.dim(0) == wt.dims and e.dim(1) == (wt.moe_w / 4) * 3);
+                if (is_e2m3) {
+                    if (bytes % (24 * world) != 0) return error.UnexpectedTensor;
+                    // FP6_E2M3 blocks hold 192 code words and 8 UE8M0 scale words (200/192 = 25/24).
+                    return try std.math.mul(u64, bytes / (24 * world), 25);
+                }
+                if (bytes % (8 * world) != 0) return error.UnexpectedTensor;
                 // NVFP4 blocks hold 128 code words and 16 scale words.
                 return try std.math.mul(u64, bytes / (8 * world), 9);
             }

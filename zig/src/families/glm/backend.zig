@@ -62,7 +62,9 @@ pub const Backend = struct {
 
     /// The facts without the drafter: the MTP head's own, also what prices its rounds beside DFlash2.
     pub fn headFacts(b: *const Backend) lanes.Model {
+        const copy_share = if (std.c.getenv("TF_GLM_COPY_SHARE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         return .{
+            .shared_copy_ramp = copy_share,
             .learn_row_costs = b.sl.e.ep == null and !b.sl.e.device.tensorUnits(), // the table is an M5 Ultra's: others pay more
             .allocate_shared_drafts = b.sl.e.hasMtp(),
             .limit_shared_drafts = b.sl.e.hasMtp(),

@@ -248,6 +248,221 @@ pub const Plan = struct {
     }
 };
 
+/// Multi-slot batch plan for concurrent verify rounds (`segs.len > 1`, e.g. c=4):
+/// packs all active streams + 1 empty sentinel slot into ONE `convSplit` + ONE `gatedDelta` launch per GDN layer (-180 launches/round!).
+pub const BatchPlan = struct {
+    r: *const hip.Runtime,
+    layers: usize,
+    max_slots: usize,
+    max_rows: usize,
+    key_heads: usize,
+    value_heads: usize,
+    key_dim: usize,
+    value_dim: usize,
+    conv: usize,
+    channels: usize,
+    kept_stride: usize,
+    samples_stride: usize,
+    host: hip.HostBuffer,
+    dev: hip.DeviceBuffer,
+    keep_host: hip.HostBuffer,
+    keep_dev: hip.DeviceBuffer,
+    kept: hip.DeviceBuffer,
+    samples: hip.DeviceBuffer,
+    rows: usize = 0,
+    active_slots: usize = 0,
+    slot_of_id: [forward.max_segs]?usize = @splat(null),
+    rows_of_id: [forward.max_segs]usize = @splat(0),
+
+    const L = struct {
+        first: usize,
+        count: usize,
+        keep: usize,
+        ptr: usize,
+        snaps: usize,
+        words: usize,
+        start: usize,
+        total: usize,
+
+        fn of(layers: usize, max_slots: usize) L {
+            const first: usize = 0;
+            const count = max_slots;
+            const keep = 2 * max_slots;
+            const ptr = std.mem.alignForward(usize, 3 * max_slots, 4);
+            const snaps = ptr + 2 * max_slots;
+            const words = snaps + 4 * layers;
+            const start = std.mem.alignForward(usize, words, 2);
+            const total = start + max_slots * Layout.desc(layers);
+            return .{ .first = first, .count = count, .keep = keep, .ptr = ptr, .snaps = snaps, .words = words, .start = start, .total = total };
+        }
+    };
+
+    pub fn init(d: *const hip.Runtime, dims: model.Dims, streams: usize) !BatchPlan {
+        const max_slots = streams + 1;
+        const max_rows = streams * window_rows;
+        const lay = L.of(dims.layers, max_slots);
+        var host = try hip.HostBuffer.alloc(d, 4 * lay.total);
+        errdefer host.free();
+        var dev = try hip.DeviceBuffer.alloc(d, host.bytes.len);
+        errdefer dev.free();
+        var keep_host = try hip.HostBuffer.alloc(d, 4 * streams * max_slots);
+        errdefer keep_host.free();
+        var keep_dev = try hip.DeviceBuffer.alloc(d, keep_host.bytes.len);
+        errdefer keep_dev.free();
+        const width = dims.key_heads * dims.key_dim + dims.value_heads * dims.value_dim + 2 * dims.value_heads;
+        var kept = try hip.DeviceBuffer.alloc(d, 4 * max_rows * width * dims.layers);
+        errdefer kept.free();
+        var samples = try hip.DeviceBuffer.alloc(d, 4 * max_rows * dims.convWidth() * dims.layers);
+        errdefer samples.free();
+        @memset(host.bytes, 0);
+        @memset(keep_host.bytes, 0xFF);
+        return .{
+            .r = d,
+            .layers = dims.layers,
+            .max_slots = max_slots,
+            .max_rows = max_rows,
+            .key_heads = dims.key_heads,
+            .value_heads = dims.value_heads,
+            .key_dim = dims.key_dim,
+            .value_dim = dims.value_dim,
+            .conv = dims.conv,
+            .channels = dims.convWidth(),
+            .kept_stride = 4 * max_rows * width,
+            .samples_stride = 4 * max_rows * dims.convWidth(),
+            .host = host,
+            .dev = dev,
+            .keep_host = keep_host,
+            .keep_dev = keep_dev,
+            .kept = kept,
+            .samples = samples,
+        };
+    }
+
+    pub fn deinit(b: *BatchPlan) void {
+        b.samples.free();
+        b.kept.free();
+        b.keep_dev.free();
+        b.keep_host.free();
+        b.dev.free();
+        b.host.free();
+    }
+
+    pub fn bytes(dims: model.Dims, streams: usize) usize {
+        if (streams <= 1) return 0;
+        const max_slots = streams + 1;
+        const max_rows = streams * window_rows;
+        const lay = L.of(dims.layers, max_slots);
+        const width = dims.key_heads * dims.key_dim + dims.value_heads * dims.value_dim + 2 * dims.value_heads;
+        return 4 * lay.total + 4 * streams * max_slots + 4 * max_rows * width * dims.layers + 4 * max_rows * dims.convWidth() * dims.layers;
+    }
+
+    fn descriptor(b: *BatchPlan, slot: usize) []u64 {
+        const lay = L.of(b.layers, b.max_slots);
+        const at = lay.start + slot * Layout.desc(b.layers);
+        return b.host.slice(u64)[at / 2 ..][0 .. Layout.desc(b.layers) / 2];
+    }
+
+    fn descAt(b: *const BatchPlan, slot: usize) u64 {
+        const lay = L.of(b.layers, b.max_slots);
+        return b.dev.base() + 4 * (lay.start + slot * Layout.desc(b.layers));
+    }
+
+    pub fn keptOf(b: *const BatchPlan, layer: usize) struct { k: u64, v: u64, gate: u64, beta: u64 } {
+        const kw = b.key_heads * b.key_dim;
+        const vw = b.value_heads * b.value_dim;
+        const rows = b.rows;
+        const base = b.kept.base() + layer * b.kept_stride;
+        const k = base;
+        const v = base + 4 * rows * kw;
+        const gate = base + 4 * rows * (kw + vw);
+        return .{ .k = k, .v = v, .gate = gate, .beta = gate + 4 * rows * b.value_heads };
+    }
+
+    pub fn fill(b: *BatchPlan, segs: []const forward.Seg) !void {
+        if (segs.len + 1 > b.max_slots) return error.TooManyStreams;
+        const lay = L.of(b.layers, b.max_slots);
+        const w = b.host.slice(u32);
+        const ptr = b.host.slice(u64);
+        b.slot_of_id = @splat(null);
+        b.rows_of_id = @splat(0);
+        const linear_flags = segs[0].c.linear;
+        for (0..b.layers) |i| {
+            ptr[lay.snaps / 2 + 2 * i] = if (linear_flags[i]) b.samples.base() + i * b.samples_stride else 0;
+            ptr[lay.snaps / 2 + 2 * i + 1] = if (linear_flags[i]) b.kept.base() + i * b.kept_stride else 0;
+        }
+        var off: usize = 0;
+        for (segs, 0..) |g, si| {
+            const desc = b.descriptor(si);
+            desc[0] = 0;
+            desc[1] = 0;
+            for (0..b.layers) |i| {
+                desc[2 + 2 * i ..][0..2].* = if (g.c.linear[i]) .{ g.c.linearAt(i).conv, g.c.linearAt(i).state } else .{ 0, 0 };
+            }
+            w[lay.first + si] = @intCast(off);
+            w[lay.count + si] = @intCast(g.tokens.len);
+            w[lay.keep + si] = std.math.maxInt(u32);
+            ptr[lay.ptr / 2 + si] = b.descAt(si);
+            if (g.c.id < b.slot_of_id.len) {
+                b.slot_of_id[g.c.id] = si;
+                b.rows_of_id[g.c.id] = g.tokens.len;
+            }
+            off += g.tokens.len;
+        }
+        if (off > b.max_rows) return error.TooManyRows;
+        // Trailing empty sentinel slot ensures slot + 1 < gridDim.z for every active slot (deferred replay).
+        const sent = segs.len;
+        @memset(b.descriptor(sent), 0);
+        w[lay.first + sent] = 0;
+        w[lay.count + sent] = 0;
+        w[lay.keep + sent] = std.math.maxInt(u32);
+        ptr[lay.ptr / 2 + sent] = b.descAt(sent);
+        b.rows = off;
+        b.active_slots = segs.len + 1;
+    }
+
+    pub fn send(b: *BatchPlan, s: hip.abi.Stream) !void {
+        try hip.raw.upload(b.dev, 0, b.host.bytes, s);
+    }
+
+    pub fn ref(b: *const BatchPlan) pops.Plan {
+        const lay = L.of(b.layers, b.max_slots);
+        const at = b.dev.base();
+        return .{
+            .args = .{
+                .first = at + 4 * lay.first,
+                .count = at + 4 * lay.count,
+                .desc = at + 4 * lay.ptr,
+                .snaps = at + 4 * lay.snaps,
+            },
+            .rows = b.rows,
+            .slots = b.active_slots,
+        };
+    }
+
+    pub fn keepSlot(b: *BatchPlan, o: Ops, id: u32, n: usize) !bool {
+        if (id >= b.slot_of_id.len) return false;
+        const si = b.slot_of_id[id] orelse return false;
+        if (b.rows_of_id[id] <= 1 or n == 0) return true;
+        const slice_words = b.max_slots;
+        const host_slice = b.keep_host.slice(u32)[si * slice_words ..][0..slice_words];
+        @memset(host_slice, std.math.maxInt(u32)); // -1: skipped by both tf_plan_keep and tf_gdn_replay_128
+        host_slice[si] = @bitCast(@as(i32, @intCast(n)));
+        const byte_off = 4 * si * slice_words;
+        try hip.raw.upload(b.keep_dev, byte_off, b.keep_host.bytes[byte_off..][0 .. 4 * slice_words], o.stream);
+        const kw_dev = b.keep_dev.base() + byte_off;
+        try pops.keep(o, b.ref(), .{
+            .keep = kw_dev,
+            .hidden = 0,
+            .hidden_words = 0,
+            .channels = b.channels,
+            .taps = b.conv - 1,
+            .layers = b.layers,
+        });
+        try pops.gdnReplay(o, kw_dev, b.ref(), b.key_heads, b.value_heads, b.key_dim, b.value_dim, b.layers);
+        return true;
+    }
+};
+
 /// Whether every segment in a decode round is a single token (eligible for batched 1-launch conv + GDN).
 pub fn allSingle(segs: []const forward.Seg) bool {
     if (segs.len == 0 or segs.len > forward.max_segs) return false;
@@ -344,9 +559,12 @@ pub const RoundPlan = struct {
     }
 };
 
+/// Every cache slot's window plan: a slot's keep reads its own rows, which the next round over it has not yet written.
 pub const Slots = struct {
     gpa: std.mem.Allocator,
     plans: []Plan,
+    batch: ?BatchPlan = null,
+    active_batch: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, d: *const hip.Runtime, dims: model.Dims, streams: usize) !Slots {
         const plans = try gpa.alloc(Plan, @max(streams, 1));
@@ -359,10 +577,12 @@ pub const Slots = struct {
             p.* = try Plan.init(d, dims);
             made += 1;
         }
-        return .{ .gpa = gpa, .plans = plans };
+        const batch: ?BatchPlan = if (streams > 1) try BatchPlan.init(d, dims, streams) else null;
+        return .{ .gpa = gpa, .plans = plans, .batch = batch };
     }
 
     pub fn deinit(s: *Slots) void {
+        if (s.batch) |*b| b.deinit();
         for (s.plans) |*p| p.deinit();
         s.gpa.free(s.plans);
     }
@@ -375,7 +595,7 @@ pub const Slots = struct {
 
     /// Device bytes the slots take.
     pub fn bytes(dims: model.Dims, streams: usize) usize {
-        return Plan.bytes(dims) * @max(streams, 1);
+        return Plan.bytes(dims) * @max(streams, 1) + BatchPlan.bytes(dims, streams);
     }
 };
 
@@ -398,6 +618,53 @@ pub fn linear(
     const kw = d.key_heads * d.key_dim;
     const vw = d.value_heads * d.value_dim;
     const y = try o.arena.of(f32, rows * vw);
+    if (segs.len > 1 and s.active_batch) if (s.batch) |*bp| {
+        const qn = try o.arena.of(f32, rows * kw);
+        const kept = bp.keptOf(index);
+        try pops.convSplit(
+            o,
+            qkv,
+            l.conv,
+            qn,
+            kept.k,
+            kept.v,
+            bp.ref(),
+            index,
+            ch,
+            d.conv,
+            kw,
+            vw,
+            .{ .q = m.qk.q, .k = m.qk.k, .eps = m.qk.eps },
+            .{
+                .a = a,
+                .b = b,
+                .a_log = l.a_log,
+                .dt_bias = l.dt_bias,
+                .gate = kept.gate,
+                .beta = kept.beta,
+                .count = rows * d.value_heads,
+                .heads = d.value_heads,
+            },
+        );
+        try pops.gatedDelta(
+            o,
+            qn,
+            kept.k,
+            kept.v,
+            kept.gate,
+            kept.beta,
+            y,
+            bp.ref(),
+            index,
+            d.key_heads,
+            d.value_heads,
+            d.key_dim,
+            d.value_dim,
+        );
+        const out = try take(o, m.act, rows * vw);
+        try o.gnormOut(y, l.norm, z, out, rows * d.value_heads, d.value_dim, d.eps, d.gate);
+        return o.project(out, l.out, rows, l.out.partial);
+    };
     var off: usize = 0;
     for (segs) |g| {
         const p = s.planFor(g.c.id) orelse return error.CachesNotPlanned;

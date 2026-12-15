@@ -494,6 +494,35 @@ pub const ErgoAttnParams = extern struct {
     scale: f32,
 };
 
+pub const ErgoM5AttnParams = extern struct {
+    rows: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    ring_size: u32,
+    sliding_window: u32,
+    scale: f32,
+    is_tree: u32 = 0,
+    base_pos: u32 = 0,
+};
+
+pub const ErgoSplitAttnParams = extern struct {
+    rows: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    ring_size: u32,
+    sliding_window: u32,
+    num_splits: u32,
+    scale: f32,
+    pad0: u32 = 0,
+};
+
+pub const ErgoRowKvDesc = extern struct {
+    local_base: u32,
+    local_ring: u32,
+    global_base: u32,
+    seq_len: u32,
+};
+
 pub const ErgoRouterParams = extern struct {
     rows: u32,
     hidden: u32,
@@ -508,4 +537,56 @@ pub const ErgoExpertCombineParams = extern struct {
     hidden: u32,
     top_k: u32,
     eps: f32,
+};
+
+pub const ErgoRowSumsParams = extern struct {
+    rows: u32,
+    width: u32,
+    sums_stride: u32,
+    pad0: u32 = 0,
+};
+
+pub const ErgoAneLayoutParams = extern struct {
+    row_offset: u32,
+    row_count: u32,
+    hidden: u32,
+    slice_s: u32,
+    scale: f32 = 1.0,
+    pad0: u32 = 0,
+};
+
+pub const Q8Params = extern struct {
+    M: i32,
+    K: i32,
+    N: i32,
+    G: i32,
+    first_row: i32,
+    add_res: i32,
+    tile_first: u32,
+    pad0: u32 = 0,
+};
+
+pub const SparseIndexParams = extern struct {
+    rows: u32,
+    width: u32,
+    pad0: u32 = 0,
+    pad1: u32 = 0,
+};
+
+pub const SparseNmParams = extern struct {
+    rows: u32,
+    K: u32,
+    N: u32,
+    add_res: u32,
+};
+
+pub const Sioq7MoeParams = extern struct {
+    rows: u32,
+    n: u32,
+    k: u32,
+    orig_n: u32,
+    orig_k: u32,
+    top_k: u32,
+    num_experts: u32,
+    mode_flags: u32 = 0,
 };

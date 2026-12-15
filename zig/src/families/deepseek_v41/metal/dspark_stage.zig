@@ -212,11 +212,49 @@ pub fn ingest(x: *const Ctx, e: mtl.ComputeEncoder, d: *const dw.Weights, taps: 
 
 /// Dense FP8 projection for ingest: decode kernels up to 16 rows, bit-equal prompt MMA above 16 rows.
 fn projIngest(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: weights.Fp8, out: Ref) !void {
-    if (x.rows > pipelines.max_rows) {
+    if (x.rows > pipelines.fp8.max_rows) {
         const m = pipelines.fp8_mma;
         return m.encode(&x.p.mma, e, ctx_.cv(m.Ref, in), ctx_.cv(m.Ref, w.w), ctx_.cv(m.Ref, w.s), ctx_.cv(m.Ref, out), .{ .k = w.k, .n = w.n, .rows = x.rows, .out = .bf16 });
     }
     return x.proj(e, in, w, out, false);
+}
+
+/// One slot's slice in a batched multi-slot concurrent ingest (rows land at `[r0 .. r0 + rows)` in `ib.quant`).
+pub const IngestPiece = struct { taps: Ref, r0: u32, rows: u32 };
+
+/// Batched multi-slot concurrent ingest: runs `actqRows` per slot in parallel, then ONE single `main_proj` (78.6 MB) +
+/// `normq` + `wkv` + `key` across all `x.rows` combined (eliminates 3x redundant weight streaming & 15 barriers at c=4!).
+pub fn ingestBatch(x: *const Ctx, e: mtl.ComputeEncoder, d: *const dw.Weights, ib: *const IngestBuf, pieces: []const IngestPiece, rings: []const mtl.Buffer, pos: Ref, dest: Ref) !void {
+    const c = x.c;
+    const f = pipelines.fused;
+    const cv = ctx_.cv;
+    for (pieces) |pc| {
+        try cl.actqRows(x.p, e, pc.taps, plus(ib.quant, @as(usize, pc.r0) * d.main_proj.k * 2), pc.rows, d.main_proj.k);
+    }
+    e.barrier();
+    try projIngest(x, e, ib.quant, d.main_proj, ib.h);
+    e.barrier();
+    try cl.normq(x.p, e, ib.h, d.main_norm, ib.hn, ib.hq, x.rows, c.hidden, c.eps);
+    e.barrier();
+    for (d.stages, 0..) |*w, i| {
+        try projIngest(x, e, ib.hq, w.wkv, ib.stageRef(ib.kv, i));
+    }
+    e.barrier();
+    for (d.stages, rings, 0..) |*w, ring, i| {
+        const k: f.Kv = .{
+            .kv = cv(f.Ref, ib.stageRef(ib.kv, i)),
+            .w = cv(f.Ref, w.kv_norm),
+            .kvn = cv(f.Ref, ib.stageRef(ib.kvn, i)),
+            .kvr = cv(f.Ref, ib.stageRef(ib.kvr, i)),
+            .kvq = cv(f.Ref, ib.stageRef(ib.kvq, i)),
+            .ring = .{ .buf = ring },
+            .pos = cv(f.Ref, pos),
+            .table = cv(f.Ref, x.table(w.layer)),
+            .dest = cv(f.Ref, dest),
+            .reps = 1,
+        };
+        try cl.key(x.p, e, k, x.rows, c.head_dim, c.eps);
+    }
 }
 
 /// Concurrent batched ingest (1..window rows): mainRows, parallel stages' wkv, then parallel stages' keyStore.
@@ -323,6 +361,7 @@ pub fn shape(x: *const Ctx) !moe.Shape {
         .topk = x.c.dspark_topk,
         .route = x.p.route_dspark orelse return error.NoDspark,
         .plan = x.p.gate_plan_dspark,
+        .plan_256 = x.p.gate_plan_256_dspark,
     };
 }
 
@@ -351,6 +390,13 @@ pub fn head(x: *const Ctx, e: mtl.ComputeEncoder, top: *const weights.Top, d: *c
     e.barrier();
     g.rmsnorm(gp, e, b.hf, d.norm, b.hfn, x.rows, c.hidden, c.eps);
     e.barrier();
-    if (d.head) |h| return x.proj(e, b.hfn, h.fp8, b.logits, true);
+    if (d.head) |h| {
+        if (h.is_fp4) {
+            const o = pipelines.fold;
+            o.mxfp4Head(&x.p.fold, e, ctx_.cv(o.Ref, b.hfn), ctx_.cv(o.Ref, h.fp8.w), ctx_.cv(o.Ref, h.fp8.s), ctx_.cv(o.Ref, b.logits), x.rows, h.fp8.k, h.fp8.n);
+            return;
+        }
+        return x.proj(e, b.hfn, h.fp8, b.logits, true);
+    }
     try g.mv(gp, e, b.hfn, top.head, b.logits, x.rows, c.hidden, c.vocab, true);
 }

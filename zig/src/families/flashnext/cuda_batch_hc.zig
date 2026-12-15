@@ -23,7 +23,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// Whether hc_w's read-out takes its normed rows from the writeback.
         pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
-            return n >= 64 and hc_w.down.isNative() and std.meta.eql(keep, parts.HcKeep{}) and dims == 2560 and
+            const min_rows: usize = if (dims == 2048) 1 else 64;
+            return n >= min_rows and hc_w.down.isNative() and std.meta.eql(keep, parts.HcKeep{}) and (dims == 2560 or dims == 2048) and
                 streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse and !promptFused(pass, hc_w, n);
         }
 
@@ -42,28 +43,48 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const norm = s.norm + r0 * wide * 2;
             const rs = pass.rows * dims;
             const scale = hc_w.scale.ptr;
-            if (pass.pending == null) return pass.tri.hcWritebackNorm(h, h, pss, dummy, dummy, dummy, dummy, scale, norm, eps, rs, n, dims, streams, 0, 1, 1, 1);
+            const use_sm70 = (dims == 2048 and streams == 4 and pass.k.native_lane.sm70_cublas != null);
+            const norm_f16: u64 = if (use_sm70 and pass.k.native_lane.sm70_cublas.?.w6_f16 and r0 == 0 and n <= 32) pass.k.native_lane.sm70_cublas.?.f16Norm() else 0;
+            if (pass.pending == null) {
+                if (use_sm70) return pass.k.native_lane.sm70_cublas.?.runHcWbNorm(pass.stream, 0, h, h, pss, dummy, dummy, dummy, dummy, scale, norm, norm_f16, rs, eps, 1, 1, 1, n);
+                return pass.tri.hcWritebackNorm(h, h, pss, dummy, dummy, dummy, dummy, scale, norm, eps, rs, n, dims, streams, 0, 1, 1, 1);
+            }
             pass.pending = null;
             if (pass.pending_f32) {
                 pass.pending_f32 = false;
+                if (use_sm70) return pass.k.native_lane.sm70_cublas.?.runHcWbNorm(pass.stream, 4, h, h, pss, s.moe_f32 + r0 * dims * 4, inj, dummy, dummy, scale, norm, norm_f16, rs, eps, 1, 1, 1, n);
                 return pass.tri.hcWritebackNorm(h, h, pss, s.moe_f32 + r0 * dims * 4, inj, dummy, dummy, scale, norm, eps, rs, n, dims, streams, 4, 1, 1, 1);
             }
             const y = s.y + r0 * s.slots * dims * 4;
             const wts = s.wts + r0 * s.slots * 4;
+            if (use_sm70) return pass.k.native_lane.sm70_cublas.?.runHcWbNorm(pass.stream, 2, h, h, pss, dummy, inj, y, wts, scale, norm, norm_f16, rs, eps, s.slots - 1, s.slots, 1, n);
             try pass.tri.hcWritebackNorm(h, h, pss, dummy, inj, y, wts, scale, norm, eps, rs, n, dims, streams, 2, s.slots - 1, s.slots, 1);
         }
 
-        /// Execute a multi-part NVFP4 projection preserving each part's own weight_scale_2 without recalibration.
+        /// Execute a multi-part NVFP4/mixed projection preserving each part's own weight_scale_2 without recalibration.
         pub fn laneParts(pass: anytype, x: u64, w: wt.Q4, out: u64, m: usize, sk: usize) !usize {
+            return lanePartsF16(pass, x, 0, w, out, m, sk);
+        }
+
+        pub fn lanePartsF16(pass: anytype, x: u64, x_f16: u64, w: wt.Q4, out: u64, m: usize, sk: usize) !usize {
+            const K = derefType(@TypeOf(pass.k));
             if (sk != 1 or w.parts_len == 0 or w.parts_len > w.parts.len) return error.UnexpectedTensor;
             var col_off: usize = 0;
             for (w.parts[0..w.parts_len]) |p| {
                 if (m == 1) {
-                    try pass.k.nativeMatmul(pass.stream, x, w.k, 1, p.weight, out + col_off * 2, pass.s.native_part, .bf16);
+                    if (@hasDecl(K, "nativeMatmulF16") and x_f16 != 0) {
+                        try pass.k.nativeMatmulF16(pass.stream, x, x_f16, w.k, 1, p.weight, out + col_off * 2, pass.s.native_part, .bf16);
+                    } else {
+                        try pass.k.nativeMatmul(pass.stream, x, w.k, 1, p.weight, out + col_off * 2, pass.s.native_part, .bf16);
+                    }
                 } else {
                     // s.y holds (cap + 1) * slots * dims * 4 bytes and is idle once writeback has run before readout.
                     if (p.weight.n * 2 > pass.s.slots * dims * 4) return error.UnexpectedTensor;
-                    try pass.k.nativeMatmul(pass.stream, x, w.k, m, p.weight, pass.s.y, pass.s.native_part, .bf16);
+                    if (@hasDecl(K, "nativeMatmulF16") and x_f16 != 0) {
+                        try pass.k.nativeMatmulF16(pass.stream, x, x_f16, w.k, m, p.weight, pass.s.y, pass.s.native_part, .bf16);
+                    } else {
+                        try pass.k.nativeMatmul(pass.stream, x, w.k, m, p.weight, pass.s.y, pass.s.native_part, .bf16);
+                    }
                     try pass.copyCols(pass.s.y, p.weight.n, out + col_off * 2, w.n, p.weight.n, m);
                 }
                 col_off += p.weight.n;
@@ -98,6 +119,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// A native read-out over rows [r0, r0 + n) whose normed rows are in: down, act and gates, up, the mix.
         pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
+            return readoutNativeF16(pass, hc_w, r0, n, false);
+        }
+
+        pub fn readoutNativeF16(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, norm_is_f16: bool) !void {
             const s = pass.s;
             const inj = s.inj + r0 * streams * 2;
             const norm = s.norm + r0 * wide * 2;
@@ -105,49 +130,88 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const xs_act = s.xs_act + r0 * (low / 32) * 4;
             if (!hc_w.down.isNative() or !hc_w.up.isNative()) return error.UnexpectedTensor;
             if (n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor; // one slice within hc_part (hcPartRows)
+            const K = derefType(@TypeOf(pass.k));
+            const P = derefType(@TypeOf(pass));
+            const sm70 = if (@hasField(K, "native_lane")) pass.k.native_lane.sm70_cublas else null;
+            const norm_f16_ptr: u64 = if (sm70) |sc| (if (sc.w6_f16 and norm_is_f16 and r0 == 0 and n <= 32) sc.f16Norm() else 0) else 0;
             const inj_ptr = if (hc_w.has_inj == 1) inj else act;
             const down_native = if (!hc_w.down.isSplitParts()) hc_w.down.native else null;
             const up_native = hc_w.up.native;
+            var act_f16_ptr: u64 = 0;
+            var small_down_done = false;
             if (comptime hasSmallTiles(@TypeOf(pass.k))) {
-                if (down_native != null and up_native != null and tiles.smallMxfp8DownEligible(down_native.?, n, hc_w.n_down, hc_w.has_inj, s.hc_part_bytes)) {
+                if (sm70 == null and down_native != null and up_native != null and tiles.smallMxfp8DownEligible(down_native.?, n, hc_w.n_down, hc_w.has_inj, s.hc_part_bytes)) {
                     try tiles.downActSmallMxfp8(pass.k.tiles.hcn_down_act_2w_sk8, pass.k.native_lane.pdl, pass.stream, norm, down_native.?, s.hc_part, pass.k.tiles.hc_cnt.ptr, act, inj_ptr, n, hc_w.has_inj);
-                } else if (hc_w.down.isSplitParts()) {
-                    try downSplitParts(pass, hc_w, norm, n);
-                    try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+                    small_down_done = true;
+                }
+            }
+            if (!small_down_done) {
+                if (hc_w.down.isSplitParts()) {
+                    try downSplitParts(pass, hc_w, norm, norm_f16_ptr, n);
                 } else {
-                    try pass.k.projectionMatmul(pass.stream, norm, wide, n, hc_w.down, s.hc_part, s.native_part, .f32);
+                    if (@hasDecl(K, "projectionMatmulF16") and norm_f16_ptr != 0) {
+                        try pass.k.projectionMatmulF16(pass.stream, norm, norm_f16_ptr, wide, n, hc_w.down, s.hc_part, s.native_part, .f32);
+                    } else {
+                        try pass.k.projectionMatmul(pass.stream, norm, wide, n, hc_w.down, s.hc_part, s.native_part, .f32);
+                    }
+                }
+                if (sm70) |sc| {
+                    if (sc.w6_f16 and dims == 2048 and streams == 4 and low <= 384 and (low % 32) == 0 and r0 == 0 and n <= 32) {
+                        act_f16_ptr = sc.f16Act();
+                        try sc.runHcReduceActF16(pass.stream, s.hc_part, act, act_f16_ptr, xs_act, inj_ptr, n, streams, low, hc_w.has_inj, hc_w.n_down);
+                    } else {
+                        try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+                    }
+                } else {
                     try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
                 }
-                if (up_native != null and tiles.smallMxfp8UpEligible(up_native.?, n)) {
+            }
+            if (comptime hasSmallTiles(@TypeOf(pass.k))) {
+                if (sm70 == null and up_native != null and tiles.smallMxfp8UpEligible(up_native.?, n)) {
+                    if (@hasField(P, "mixed_f16")) pass.mixed_f16 = false;
                     if (elideXsm(pass, hc_w)) {
                         return tiles.upMixSmallMxfp8N16(pass.k.tiles.hcn_up_mix_dec16_k4_n16, pass.k.native_lane.pdl, pass.stream, act, up_native.?, norm, s.mixed + r0 * dims * 2, n);
                     }
                     return tiles.upMixSmallMxfp8(pass.k.tiles.hcn_up_mix_dec16_k4, pass.k.native_lane.pdl, pass.stream, act, up_native.?, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n);
                 }
-                try pass.k.projectionMatmul(pass.stream, act, low, n, hc_w.up, s.hc_up, s.native_part, .bf16);
-                return pass.tri.hcDenseMix(s.hc_up, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, dims, streams);
             }
-            if (hc_w.down.isSplitParts()) {
-                try downSplitParts(pass, hc_w, norm, n);
+            if (@hasDecl(K, "projectionMatmulF16") and act_f16_ptr != 0) {
+                try pass.k.projectionMatmulF16(pass.stream, act, act_f16_ptr, low, n, hc_w.up, s.hc_up, s.native_part, .bf16);
             } else {
-                try pass.k.projectionMatmul(pass.stream, norm, wide, n, hc_w.down, s.hc_part, s.native_part, .f32);
+                try pass.k.projectionMatmul(pass.stream, act, low, n, hc_w.up, s.hc_up, s.native_part, .bf16);
             }
-            try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
-            try pass.k.projectionMatmul(pass.stream, act, low, n, hc_w.up, s.hc_up, s.native_part, .bf16);
+            if (sm70) |sc| {
+                if (dims == 2048 and streams == 4) {
+                    const emit_f16 = (sc.w6_f16 and r0 == 0 and n <= 32);
+                    try sc.runHcDenseMix8(pass.stream, s.hc_up, norm, s.mixed + r0 * dims * 2, if (emit_f16) sc.f16Mixed() else 0, s.xsm + r0 * (dims / 32) * 4, n);
+                    if (@hasField(P, "mixed_f16")) pass.mixed_f16 = emit_f16;
+                    return;
+                }
+            }
             try pass.tri.hcDenseMix(s.hc_up, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, dims, streams);
+            if (@hasField(P, "mixed_f16")) pass.mixed_f16 = false;
         }
 
-        fn downSplitParts(pass: anytype, hc_w: wt.HcW, norm: u64, n: usize) !void {
+        fn downSplitParts(pass: anytype, hc_w: wt.HcW, norm: u64, norm_f16_ptr: u64, n: usize) !void {
             const s = pass.s;
+            const K = derefType(@TypeOf(pass.k));
             if (hc_w.down.parts_len == 0 or hc_w.down.parts_len > hc_w.down.parts.len) return error.UnexpectedTensor;
             var col_off: usize = 0;
             for (hc_w.down.parts[0..hc_w.down.parts_len]) |p| {
                 if (n == 1) {
-                    try pass.k.nativeMatmul(pass.stream, norm, wide, 1, p.weight, s.hc_part + col_off * 4, s.native_part, .f32);
+                    if (@hasDecl(K, "nativeMatmulF16") and norm_f16_ptr != 0) {
+                        try pass.k.nativeMatmulF16(pass.stream, norm, norm_f16_ptr, wide, 1, p.weight, s.hc_part + col_off * 4, s.native_part, .f32);
+                    } else {
+                        try pass.k.nativeMatmul(pass.stream, norm, wide, 1, p.weight, s.hc_part + col_off * 4, s.native_part, .f32);
+                    }
                 } else {
                     // s.hc_up (cap * wide * 2 bytes) is idle until hc_w.up; copyCols copies 16-bit units.
                     if (p.weight.n * 4 > wide * 2) return error.UnexpectedTensor;
-                    try pass.k.nativeMatmul(pass.stream, norm, wide, n, p.weight, s.hc_up, s.native_part, .f32);
+                    if (@hasDecl(K, "nativeMatmulF16") and norm_f16_ptr != 0) {
+                        try pass.k.nativeMatmulF16(pass.stream, norm, norm_f16_ptr, wide, n, p.weight, s.hc_up, s.native_part, .f32);
+                    } else {
+                        try pass.k.nativeMatmul(pass.stream, norm, wide, n, p.weight, s.hc_up, s.native_part, .f32);
+                    }
                     try pass.copyCols(s.hc_up, p.weight.n * 2, s.hc_part + col_off * 4, hc_w.n_down * 2, p.weight.n * 2, n);
                 }
                 col_off += p.weight.n;

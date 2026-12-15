@@ -5,7 +5,9 @@ const platform = @import("sys");
 const abi = @import("abi.zig");
 const tp_watch = @import("tp_watch.zig");
 
-pub const minimum_version: c_int = 23000;
+const kernel_options = @import("kernel_options");
+
+pub const minimum_version: c_int = if (kernel_options.built_sm != null and kernel_options.built_sm.? == 70) 22700 else 23000;
 
 pub fn requireVersion(loaded: c_int) error{NcclVersion}!void {
     if (loaded < minimum_version) return error.NcclVersion;
@@ -42,6 +44,25 @@ pub const Config = extern struct {
     num_rma_ctx: c_int = std.math.minInt(c_int),
     max_p2p_peers: c_int = std.math.minInt(c_int),
     graph_stream_ordering: c_int = std.math.minInt(c_int),
+};
+
+/// NCCL 2.27 public ncclConfig_v22700 ABI (latest CUDA 12.x NCCL supporting Volta sm_70).
+pub const ConfigV227 = extern struct {
+    size: usize = @sizeOf(ConfigV227),
+    magic: u32 = 0xcafebeef,
+    version: u32 = 22700,
+    blocking: c_int = 0,
+    cga_cluster_size: c_int = std.math.minInt(c_int),
+    min_ctas: c_int = std.math.minInt(c_int),
+    max_ctas: c_int = std.math.minInt(c_int),
+    net_name: ?[*:0]const u8 = null,
+    split_share: c_int = std.math.minInt(c_int),
+    traffic_class: c_int = std.math.minInt(c_int),
+    comm_name: ?[*:0]const u8 = null,
+    collnet_enable: c_int = std.math.minInt(c_int),
+    cta_policy: c_int = std.math.minInt(c_int),
+    shrink_share: c_int = std.math.minInt(c_int),
+    nvls_ctas: c_int = std.math.minInt(c_int),
 };
 
 pub const Error = platform.optional_libraries.Failure || platform.environment.Error || error{ LibraryUnavailable, MissingSymbol, NcclFailed, NcclVersion };

@@ -33,7 +33,10 @@ test {
     _ = @import("paged_kv.zig");
     _ = @import("prefix_cache.zig");
     _ = @import("safetensors.zig");
+    _ = @import("sioq_weights.zig");
+    _ = @import("kernels_sioq.zig");
     _ = @import("server.zig");
+    _ = @import("server_qwen4.zig");
     _ = @import("server_slots.zig");
     _ = @import("speculate.zig");
     _ = @import("spv.zig");

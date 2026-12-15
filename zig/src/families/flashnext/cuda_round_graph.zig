@@ -7,8 +7,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const cuda = @import("cuda");
 
         pub fn enabled() bool {
-            // the startup check refused every malformed value already, so a plain default stands here
-            return @import("sys").environment.read(bool, "TF_FLASHNEXT_DECODE_GRAPH", false) catch false;
+            // Enable decode round graphs by default on Volta sm_70 (eliminates ~4 ms CPU launch overhead on plain M=1).
+            const default_on = cuda.kernels.built_sm == 70;
+            return @import("sys").environment.read(bool, "TF_FLASHNEXT_DECODE_GRAPH", default_on) catch default_on;
         }
 
         pub const Key = struct {
@@ -24,8 +25,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (seqs.len == 0 or seqs.len > 32) return error.UnexpectedTensor;
                 var key: Key = .{ .count = seqs.len, .scratch = scratch, .scores = scores, .output = output };
                 for (seqs, 0..) |q, i| {
-                    if (q.rank_id == 0) return error.UnsupportedRankOperation;
-                    key.owners[i] = q.rank_id;
+                    const owner: u64 = if (q.rank_id != 0)
+                        q.rank_id
+                    else if (@hasField(@TypeOf(q.*), "gen") and q.gen != 0)
+                        q.gen
+                    else
+                        return error.UnsupportedRankOperation;
+                    key.owners[i] = owner;
                     const end = q.fed + 1;
                     key.chunks[i] = @intCast((@min(end, 2051) + 511) / 512);
                     key.score_tiles[i] = if (end / 4 > 512) @intCast(((end + 3) / 4 + 63) / 64) else 0;

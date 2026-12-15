@@ -8,7 +8,7 @@ const Module = @import("module.zig").Module;
 const Function = @import("module.zig").Function;
 const Stream = @import("stream.zig").Stream;
 const caps = @import("caps.zig");
-const affine = @import("launches/affine.zig");
+pub const affine = @import("launches/affine.zig");
 const tuning = @import("tuning/tuning.zig");
 const nvfp4 = @import("launches/nvfp4.zig");
 const fp8 = @import("launches/fp8.zig");
@@ -207,6 +207,8 @@ pub const Launcher = struct {
         rope_prefill: Function,
         kv_write: Function,
         kv_write_at: Function,
+        kv_write_q8: Function,
+        kv_write_at_q8: Function,
         argmax: Function,
         argmax_part: Function,
         argmax_join: Function,
@@ -222,9 +224,11 @@ pub const Launcher = struct {
         router_small: [2]Function,
         rms_rows: Function,
         qk_rope: Function,
+        qk_rope_q8: Function,
         add_wide: Function,
         moe_localize: Function,
         moe_foreign_items: Function,
+        moe_dynamoe_split: Function,
         moe_zero_foreign: Function,
         token_prob: Function,
     };
@@ -309,6 +313,8 @@ pub const Launcher = struct {
             .rope_prefill = try ops.function("tf_rope_prefill"),
             .kv_write = try ops.function("tf_kv_write"),
             .kv_write_at = try ops.function("tf_kv_write_at"),
+            .kv_write_q8 = try ops.function("tf_kv_write_q8"),
+            .kv_write_at_q8 = try ops.function("tf_kv_write_at_q8"),
             .argmax = try ops.function("tf_argmax"),
             .argmax_part = try ops.function("tf_argmax_part"),
             .argmax_join = try ops.function("tf_argmax_join"),
@@ -324,9 +330,11 @@ pub const Launcher = struct {
             .router_small = .{ try ops.function("tf_router_small_f16"), try ops.function("tf_router_small_bf16") },
             .rms_rows = try ops.function("tf_rms_rows"),
             .qk_rope = try ops.function("tf_qk_rope"),
+            .qk_rope_q8 = try ops.function("tf_qk_rope_q8"),
             .add_wide = try ops.function("tf_add_wide"),
             .moe_localize = try ops.function("tf_moe_localize"),
             .moe_foreign_items = try ops.function("tf_moe_foreign_items"),
+            .moe_dynamoe_split = try ops.function("tf_hip_dynamoe_split_items"),
             .moe_zero_foreign = try ops.function("tf_moe_zero_foreign"),
             .token_prob = try ops.function("tf_token_prob"),
         };
@@ -432,6 +440,7 @@ pub const Launcher = struct {
     pub const tf_conv_prefill = conv.tf_conv_prefill;
     pub const tf_gdn_prompt_prep = conv.tf_gdn_prompt_prep;
     pub const tf_qk_rope = rope.tf_qk_rope;
+    pub const tf_qk_rope_q8 = rope.tf_qk_rope_q8;
     pub const tf_rope_decode = rope.tf_rope_decode;
     pub const tf_rope_prefill = rope.tf_rope_prefill;
     pub const routerTile = moe.routerTile;
@@ -450,6 +459,8 @@ pub const Launcher = struct {
     pub const tf_heads_rows = attention.tf_heads_rows;
     pub const tf_kv_write = attention.tf_kv_write;
     pub const tf_kv_write_at = attention.tf_kv_write_at;
+    pub const tf_kv_write_q8 = attention.tf_kv_write_q8;
+    pub const tf_kv_write_at_q8 = attention.tf_kv_write_at_q8;
     pub const tf_argmax_rows = draw.tf_argmax_rows;
     pub const tf_argmax_parts = draw.tf_argmax_parts;
     pub const tf_topk_rows = draw.tf_topk_rows;
@@ -457,6 +468,7 @@ pub const Launcher = struct {
     pub const tf_add_wide = tp.tf_add_wide;
     pub const tf_moe_localize = tp.tf_moe_localize;
     pub const tf_moe_foreign_items = tp.tf_moe_foreign_items;
+    pub const tf_hip_dynamoe_split_items = tp.tf_hip_dynamoe_split_items;
     pub const tf_moe_zero_foreign = tp.tf_moe_zero_foreign;
     pub const tf_token_prob = tp.tf_token_prob;
     pub const pagedCausal = attention.pagedCausal;
@@ -497,6 +509,7 @@ pub const Launcher = struct {
     pub const fn_hc_norm_shares = flashnext.hcNormShares;
     pub const fn_hc_gates = flashnext.hcGates;
     pub const fn_hc_mix = flashnext.hcMix;
+    pub const fn_rank2_project = flashnext.rank2Project;
     pub const fn_rms_wide = flashnext.rmsWide;
     pub const fn_wide_width = flashnext.wide_width;
     pub const fn_wide_waves = flashnext.wide_waves;
@@ -511,6 +524,8 @@ pub const Launcher = struct {
     pub const fn_idx_select_work = flashnext_decode.idxSelectWork;
     pub const fn_ple_shift = flashnext_decode.pleShift;
     pub const fn_sparse_attention = flashnext.sparseAttention;
+    pub const fn_sparse_attention_q8 = flashnext.sparseAttentionQ8;
+    pub const fn_sparse_flash_wmma = flashnext.sparseFlashWmma;
     pub const fn_sparse_attention_scalar = flashnext.sparseAttentionScalar;
     pub const fn_qk_rope_slot = flashnext_tree.qkRopeSlot;
     pub const fn_ple_conv_tree = flashnext_tree.pleConvTree;

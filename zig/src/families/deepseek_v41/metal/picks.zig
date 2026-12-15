@@ -5,7 +5,15 @@ const host = @import("dsv41");
 const lanes = host.lanes;
 
 /// Rows of a window picked at once (later rows wait for a thread of their own).
-pub const rows = 8;
+pub const rows = 16;
+
+/// One sampled row in a batched multi-slot pick wave.
+pub const RowTask = struct {
+    row: []const f32,
+    draw: u64,
+    s: lanes.Sampling,
+    out: *u32,
+};
 
 /// Each row's keyed pick (row r drawn at `draws[r]`): rows past the first on threads, each with its own row of `vals`.
 pub fn keyed(logits: []const f32, draws: []const u64, s: lanes.Sampling, vals: []f64, ids: []const u64, out: []u32) !void {
@@ -24,6 +32,24 @@ pub fn keyed(logits: []const f32, draws: []const u64, s: lanes.Sampling, vals: [
     }
 }
 
+/// Batched keyed picks across multiple segments/slots in one parallel thread wave per `rows` items.
+pub fn keyedBatch(tasks: []const RowTask, vals: []f64, ids: []const u64) !void {
+    const V = ids.len;
+    var at: usize = 0;
+    while (at < tasks.len) : (at += rows) {
+        const n = @min(rows, tasks.len - at);
+        var jobs: [rows]Job = undefined;
+        var threads: [rows]?std.Thread = @splat(null);
+        for (jobs[0..n], tasks[at..][0..n], 0..) |*j, t, r| {
+            j.* = .{ .row = t.row, .vals = vals[r * V ..][0..V], .ids = ids, .draw = t.draw, .s = t.s };
+        }
+        for (1..n) |r| threads[r] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, Job.run, .{&jobs[r]}) catch null;
+        for (0..n) |r| if (threads[r] == null) jobs[r].run();
+        for (threads[1..n]) |t| if (t) |th| th.join();
+        for (jobs[0..n], tasks[at..][0..n]) |j, t| t.out.* = try j.got;
+    }
+}
+
 const Job = struct {
     row: []const f32,
     vals: []f64,
@@ -33,12 +59,21 @@ const Job = struct {
     got: anyerror!u32 = error.NotPicked,
 
     fn run(j: *Job) void {
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
         for (j.vals, j.row) |*v, x| v.* = x;
-        const id = lanes.sampling.choose(arena.allocator(), j.vals, j.ids, j.draw, j.s) catch |e| {
-            j.got = e;
-            return;
+        var stack_buf: [128 * 1024]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+        const id = lanes.sampling.choose(fba.allocator(), j.vals, j.ids, j.draw, j.s) catch |e| blk: {
+            if (e != error.OutOfMemory) {
+                j.got = e;
+                return;
+            }
+            for (j.vals, j.row) |*v, x| v.* = x;
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            break :blk lanes.sampling.choose(arena.allocator(), j.vals, j.ids, j.draw, j.s) catch |e2| {
+                j.got = e2;
+                return;
+            };
         };
         j.got = @intCast(id);
     }

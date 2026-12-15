@@ -46,6 +46,9 @@ pub const Generation = struct {
     reply_id: []const u8, // the id the client gets, which the done line prints
     asked: ?*const std.atomic.Value(bool) = null, // POST /v1/requests/{id}/cancel's ask (cancel_ids.zig)
     cancel_sent: bool = false, // the ask went to the engine once; the loop then reads until the engine finishes
+    preempt: ?*const std.atomic.Value(bool) = null, // SiOQ-Switch cooperative preemption flag (separate from admin cancel; fixes B8)
+    preempt_sent: bool = false, // scheduler preemption cancelled this generation at a clean boundary
+    on_first_token: ?*std.atomic.Value(bool) = null, // cleared once streaming has emitted a token (guard against mid-stream B1)
     seed: ?u64 = null,
     report_seed: bool = false, // one of n > 1 choices: the tensorfold block names its seed
     sink: ?Sink,
@@ -309,8 +312,13 @@ pub const Generation = struct {
                 g.cancel();
                 return error.Cancelled;
             }
+            // SiOQ-Switch cooperative preemption: checked BEFORE admin cancel so scheduler preemption is never misclassified as user cancel (B8)
+            if (g.preempt) |px| if (!g.preempt_sent and !g.cancel_sent and g.reason == null and px.load(.acquire)) {
+                g.srv.engine.cancel(g.id);
+                g.preempt_sent = true;
+            };
             // the cancel route: the engine's cancel, as a disconnect sends it; the reply then ends "cancelled"
-            if (g.asked) |x| if (!g.cancel_sent and g.reason == null and x.load(.acquire)) {
+            if (g.asked) |x| if (!g.cancel_sent and !g.preempt_sent and g.reason == null and x.load(.acquire)) {
                 g.srv.engine.cancel(g.id);
                 g.cancel_sent = true;
             };

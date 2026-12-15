@@ -36,7 +36,11 @@ const main_draft_check = @import("main_draft_check.zig");
 const main_bench = @import("main_bench.zig");
 const main_demo = @import("main_demo.zig");
 const main_convert = @import("main_convert.zig");
+const main_eval = @import("main_eval.zig");
+const main_ergo_batch = @import("main_ergo_batch.zig");
 const cmdConvert = main_convert.cmdConvert;
+const cmdEvalHidden = main_eval.cmdEvalHidden;
+const cmdErgoBatchBench = main_ergo_batch.cmdErgoBatchBench;
 const cmdDualRewind = main_demo.cmdDualRewind;
 const cmdNeedleDemo = main_demo.cmdNeedleDemo;
 const cmdTimeline = main_demo.cmdTimeline;
@@ -56,8 +60,35 @@ pub const nowMs = model_mod.nowMs;
 
 extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+extern "c" fn statfs(path: [*:0]const u8, buf: [*]u8) c_int;
 
 pub const version_str = "0.4.0";
+
+fn allowNetworkFs() bool {
+    const raw = getenv("MLX_TF_ALLOW_NETWORK_FS") orelse return false;
+    const s = std.mem.span(raw);
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
+/// Refuse to load serving/benchmark weights from network filesystems (NFS/SMB/etc.):
+/// clean mmap'd pages can be evicted under memory pressure and silently refault over LAN.
+fn ensureLocalFs(path: [:0]const u8, label: []const u8) bool {
+    if (allowNetworkFs()) return true;
+    var buf: [2168]u8 align(8) = undefined;
+    if (statfs(path.ptr, &buf) != 0) return true; // let downstream open report ENOENT/EACCES
+    const f_flags = std.mem.readInt(u32, buf[64..68], .little);
+    const mnt_local: u32 = 0x00001000;
+    if ((f_flags & mnt_local) != 0) return true;
+    const raw_fstype = buf[72..88];
+    const end = std.mem.indexOfScalar(u8, raw_fstype, 0) orelse raw_fstype.len;
+    const fstype = raw_fstype[0..end];
+    std.debug.print(
+        "error: refusing to load {s} from non-local filesystem '{s}' ({s}); copy weights to local NVMe first (or pass --allow-network-fs / MLX_TF_ALLOW_NETWORK_FS=1)\n",
+        .{ label, fstype, path },
+    );
+    return false;
+}
 
 fn writeStdout(bytes: []const u8) void {
     var off: usize = 0;
@@ -92,8 +123,25 @@ pub fn main(init: std.process.Init) !u8 {
     const model_dir = args[2];
 
     // Global runtime flags that can appear anywhere in args[3..]
-    for (args[3..]) |arg| {
-        if (std.mem.eql(u8, arg, "--bf16")) _ = setenv("MLX_TF_BF16", "1", 1);
+    {
+        var ai: usize = 3;
+        while (ai < args.len) : (ai += 1) {
+            if (std.mem.eql(u8, args[ai], "--bf16")) {
+                _ = setenv("MLX_TF_BF16", "1", 1);
+            } else if (std.mem.eql(u8, args[ai], "--ergo-dense") and ai + 1 < args.len) {
+                ai += 1;
+                _ = setenv("MLX_TF_ERGO_DENSE", args[ai].ptr, 1);
+            } else if (std.mem.eql(u8, args[ai], "--ergo-kv") and ai + 1 < args.len) {
+                ai += 1;
+                if (std.mem.eql(u8, args[ai], "i8") or std.mem.eql(u8, args[ai], "q8") or std.mem.eql(u8, args[ai], "int8")) {
+                    _ = setenv("MLX_TF_ERGO_KV_I8", "1", 1);
+                } else {
+                    _ = setenv("MLX_TF_ERGO_KV_I8", "0", 1);
+                }
+            } else if (std.mem.eql(u8, args[ai], "--allow-network-fs")) {
+                _ = setenv("MLX_TF_ALLOW_NETWORK_FS", "1", 1);
+            }
+        }
     }
 
     if (std.mem.eql(u8, cmd, "convert")) {
@@ -102,6 +150,25 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         }
         return cmdConvert(a, model_dir, args[3], args[4..]);
+    }
+
+    // Always load inference/serving/benchmark weights from local NVMe (never NFS/SMB).
+    if (!std.mem.eql(u8, cmd, "inspect") and !std.mem.eql(u8, cmd, "pack")) {
+        if (!ensureLocalFs(model_dir, "model")) return 2;
+        if ((std.mem.eql(u8, cmd, "cross-check") or std.mem.eql(u8, cmd, "dflash-check")) and args.len >= 4) {
+            if (!ensureLocalFs(args[3], "drafter")) return 2;
+        }
+        var ai: usize = 3;
+        while (ai + 1 < args.len) : (ai += 1) {
+            if (std.mem.eql(u8, args[ai], "--draft") or
+                std.mem.eql(u8, args[ai], "--drafter") or
+                std.mem.eql(u8, args[ai], "-d") or
+                std.mem.eql(u8, args[ai], "--cross-draft"))
+            {
+                ai += 1;
+                if (!ensureLocalFs(args[ai], "drafter")) return 2;
+            }
+        }
     }
 
     var ctx = try mtl.Context.init(1024);
@@ -157,6 +224,10 @@ pub fn main(init: std.process.Init) !u8 {
         return cmdDflashCheck(a, &ctx, model_dir, args[3]);
     } else if (std.mem.eql(u8, cmd, "timeline")) {
         return cmdTimeline(a, &ctx, model_dir, args[3..]);
+    } else if (std.mem.eql(u8, cmd, "eval-hidden")) {
+        return cmdEvalHidden(a, &ctx, model_dir, args[3..]);
+    } else if (std.mem.eql(u8, cmd, "ergo-batch-bench")) {
+        return cmdErgoBatchBench(a, &ctx, model_dir, args[3..]);
     }
 
     printUsage();
@@ -491,6 +562,7 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
     var port: u16 = 8080;
     var model_name: []const u8 = std.fs.path.basename(model_dir);
     var draft_dir: ?[]const u8 = null;
+    var dspark_conf: ?f32 = null;
     var cross_draft_dir: ?[]const u8 = null;
     var max_streams: usize = 16;
     var max_context: u32 = 8192;
@@ -509,6 +581,9 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
         } else if ((std.mem.eql(u8, rest[i], "--draft") or std.mem.eql(u8, rest[i], "-d")) and i + 1 < rest.len) {
             i += 1;
             draft_dir = rest[i];
+        } else if (std.mem.eql(u8, rest[i], "--dspark-confidence") and i + 1 < rest.len) {
+            i += 1;
+            dspark_conf = try std.fmt.parseFloat(f32, rest[i]);
         } else if (std.mem.eql(u8, rest[i], "--cross-draft") and i + 1 < rest.len) {
             i += 1;
             cross_draft_dir = rest[i];
@@ -529,19 +604,27 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
 
     var dr: ?draft_mod.Drafter = null;
     var dr_dec: ?draft_mod.HybridDFlashDecoder = null;
+    var eds: ?ergo_dspark_mod.ErgoDspark = null;
+    var eds_dec: ?ergo_dspark_mod.ErgoDsparkDecoder = null;
     var cross_m: ?Model = null;
     var cross_dec: ?cross_mod.CrossModelDecoder = null;
 
     defer {
         if (dr_dec) |*x| x.deinit();
         if (dr) |*x| x.deinit();
+        if (eds) |*x| x.deinit();
         if (cross_dec) |*x| x.deinit();
         if (cross_m) |*x| x.deinit();
     }
 
     if (draft_dir) |dd| {
-        dr = try draft_mod.Drafter.init(a, ctx, &m, dd);
-        dr_dec = try draft_mod.HybridDFlashDecoder.init(a, &dr.?, 15);
+        if (m.c.arch == .ergo) {
+            eds = try ergo_dspark_mod.ErgoDspark.init(a, ctx, &m, dd, .{ .confidence_threshold = dspark_conf });
+            eds_dec = ergo_dspark_mod.ErgoDsparkDecoder.init(a, &eds.?);
+        } else {
+            dr = try draft_mod.Drafter.init(a, ctx, &m, dd);
+            dr_dec = try draft_mod.HybridDFlashDecoder.init(a, &dr.?, 15);
+        }
     } else if (cross_draft_dir) |cd| {
         cross_m = try Model.init(a, ctx, cd, .{ .max_context = max_context });
         cross_dec = try cross_mod.CrossModelDecoder.init(a, &m, &cross_m.?, 5);
@@ -555,9 +638,10 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
     });
 
     const dd_ptr: ?*draft_mod.HybridDFlashDecoder = if (dr_dec) |*x| x else null;
+    const eds_ptr: ?*ergo_dspark_mod.ErgoDsparkDecoder = if (eds_dec) |*x| x else null;
     const cd_ptr: ?*cross_mod.CrossModelDecoder = if (cross_dec) |*x| x else null;
     const ve_ptr: ?*vision_mod.VisionEncoder = if (ve) |*v| v else null;
-    var srv = try srv_mod.ServerEngine.init(a, ctx, &m, &tok, model_name, dd_ptr, cd_ptr, ve_ptr, max_streams);
+    var srv = try srv_mod.ServerEngine.init(a, ctx, &m, &tok, model_name, dd_ptr, eds_ptr, cd_ptr, ve_ptr, max_streams);
     defer srv.deinit();
     try srv.serveHost(host, port);
     return 0;

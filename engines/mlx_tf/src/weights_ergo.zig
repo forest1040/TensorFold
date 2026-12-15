@@ -6,21 +6,370 @@ const mtl = @import("metal4.zig");
 const st = @import("safetensors.zig");
 const std = @import("std");
 const tfq5_mod = @import("tfq5.zig");
+const sioq_mod = @import("sioq_store.zig");
+const sioq7_mod = @import("sioq7_store.zig");
 const Buffer = weights.Buffer;
 const BufferRef = weights.BufferRef;
+const ErgoDenseMode = weights.ErgoDenseMode;
 const LinearWeight = weights.LinearWeight;
 const ModelConfig = weights.ModelConfig;
 const ModelWeights = weights.ModelWeights;
+const Qk8Matrix = weights.Qk8Matrix;
+const Qk6Matrix = weights.Qk6Matrix;
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 const SbDType = weights.SbDType;
 const align64 = weights.align64;
 const allocTracked = weights.allocTracked;
 const copyAsF32 = weights.copyAsF32;
 const copyInto = weights.copyInto;
 const copyTensorAsBf16Into = weights.copyTensorAsBf16Into;
+const f32ToBf16 = weights.f32ToBf16;
 const getLayer = weights.getLayer;
 const getLayerOpt = weights.getLayerOpt;
 const getPrefixed = weights.getPrefixed;
 const getPrefixedOpt = weights.getPrefixedOpt;
+const readScalarAsF32 = weights.readScalarAsF32;
+
+inline fn bf16BitsToF32(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+const PackQ8Ctx = struct {
+    t: st.Tensor,
+    dst: [*]u8,
+    n: usize,
+    k: usize,
+    transposed: bool,
+};
+
+fn packQ8TileWorker(raw_ctx: ?*anyopaque, tile_idx: usize) callconv(.c) void {
+    const p: *const PackQ8Ctx = @ptrCast(@alignCast(raw_ctx.?));
+    const n = p.n;
+    const k = p.k;
+    const g_cnt = k / weights.q8_gs;
+    const row_base = tile_idx * weights.q8_nt;
+    const tile_dst = p.dst + tile_idx * g_cnt * weights.q8_block_bytes;
+    const is_bf16 = (p.t.dtype == .bf16);
+    const bf16_src: [*]align(1) const u16 = if (is_bf16) @ptrCast(p.t.bytes.ptr) else undefined;
+
+    for (0..g_cnt) |g| {
+        const blk = tile_dst + g * weights.q8_block_bytes;
+        const codes: [*]i8 = @ptrCast(blk);
+        const scales: [*]align(1) u16 = @ptrCast(blk + weights.q8_codes_per_block);
+        const col_base = g * weights.q8_gs;
+
+        for (0..weights.q8_nt) |r| {
+            const out_row = row_base + r;
+            var vals: [weights.q8_gs]f32 = undefined;
+            var max_abs: f32 = 0.0;
+            if (is_bf16 and !p.transposed) {
+                const row_ptr = bf16_src + out_row * k + col_base;
+                for (0..weights.q8_gs) |c| {
+                    const v = bf16BitsToF32(row_ptr[c]);
+                    vals[c] = v;
+                    const av = @abs(v);
+                    if (av > max_abs) max_abs = av;
+                }
+            } else if (is_bf16) {
+                for (0..weights.q8_gs) |c| {
+                    const v = bf16BitsToF32(bf16_src[(col_base + c) * n + out_row]);
+                    vals[c] = v;
+                    const av = @abs(v);
+                    if (av > max_abs) max_abs = av;
+                }
+            } else {
+                for (0..weights.q8_gs) |c| {
+                    const in_col = col_base + c;
+                    const elem_idx = if (p.transposed) in_col * n + out_row else out_row * k + in_col;
+                    const v = readScalarAsF32(p.t, elem_idx);
+                    vals[c] = v;
+                    const av = @abs(v);
+                    if (av > max_abs) max_abs = av;
+                }
+            }
+            const s_bf = f32ToBf16(if (max_abs > 1e-12) max_abs / 127.0 else 0.0);
+            scales[r] = s_bf;
+            const s_f = bf16BitsToF32(s_bf);
+            const inv_s: f32 = if (s_f > 0.0) 1.0 / s_f else 0.0;
+            const row_codes = codes + r * weights.q8_gs;
+            for (0..weights.q8_gs) |c| {
+                const q: i8 = @intFromFloat(@round(std.math.clamp(vals[c] * inv_s, -127.0, 127.0)));
+                row_codes[c] = q;
+            }
+        }
+    }
+}
+
+pub fn packTensorToQk8(
+    w: *ModelWeights,
+    ctx: *mtl.Context,
+    t: st.Tensor,
+    n: usize,
+    k: usize,
+    transposed: bool,
+) !LinearWeight {
+    const byte_len = align64(Qk8Matrix.byteSize(n, k));
+    const buf = try allocTracked(w, ctx, byte_len);
+    var pctx = PackQ8Ctx{
+        .t = t,
+        .dst = buf.ptr,
+        .n = n,
+        .k = k,
+        .transposed = transposed,
+    };
+    const tiles_n = n / weights.q8_nt;
+    weights.dispatch_apply_f(tiles_n, weights.dispatch_get_global_queue(0, 0), &pctx, packQ8TileWorker);
+    return .{ .q8 = .{ .ref = buf.view(0), .n = @intCast(n), .k = @intCast(k) } };
+}
+
+fn packQ6TileWorker(raw_ctx: ?*anyopaque, tile_idx: usize) callconv(.c) void {
+    const p: *const PackQ8Ctx = @ptrCast(@alignCast(raw_ctx.?));
+    const n = p.n;
+    const k = p.k;
+    const g_cnt = k / weights.q6_gs;
+    const row_base = tile_idx * weights.q6_nt;
+    const tile_dst = p.dst + tile_idx * g_cnt * weights.q6_block_bytes;
+    const is_bf16 = (p.t.dtype == .bf16);
+    const bf16_src: [*]align(1) const u16 = if (is_bf16) @ptrCast(p.t.bytes.ptr) else undefined;
+
+    for (0..g_cnt) |g| {
+        const blk = tile_dst + g * weights.q6_block_bytes;
+        const lo_dst: [*]u8 = blk;
+        const hi_dst: [*]u8 = blk + weights.q6_lo_bytes;
+        const scales: [*]align(1) u16 = @ptrCast(blk + weights.q6_codes_per_block);
+        const col_base = g * weights.q6_gs;
+
+        for (0..weights.q6_nt) |r| {
+            const out_row = row_base + r;
+            var vals: [weights.q6_gs]f32 = undefined;
+            var max_abs: f32 = 0.0;
+            if (is_bf16 and !p.transposed) {
+                const row_ptr = bf16_src + out_row * k + col_base;
+                for (0..weights.q6_gs) |c| {
+                    const v = bf16BitsToF32(row_ptr[c]);
+                    vals[c] = v;
+                    const av = @abs(v);
+                    if (av > max_abs) max_abs = av;
+                }
+            } else if (is_bf16) {
+                for (0..weights.q6_gs) |c| {
+                    const v = bf16BitsToF32(bf16_src[(col_base + c) * n + out_row]);
+                    vals[c] = v;
+                    const av = @abs(v);
+                    if (av > max_abs) max_abs = av;
+                }
+            } else {
+                for (0..weights.q6_gs) |c| {
+                    const in_col = col_base + c;
+                    const elem_idx = if (p.transposed) in_col * n + out_row else out_row * k + in_col;
+                    const v = readScalarAsF32(p.t, elem_idx);
+                    vals[c] = v;
+                    const av = @abs(v);
+                    if (av > max_abs) max_abs = av;
+                }
+            }
+            const s_bf = f32ToBf16(if (max_abs > 1e-12) max_abs / 31.0 else 0.0);
+            scales[r] = s_bf;
+            const s_f = bf16BitsToF32(s_bf);
+            const inv_s: f32 = if (s_f > 0.0) 1.0 / s_f else 0.0;
+
+            var uq: [weights.q6_gs]u8 = undefined;
+            for (0..weights.q6_gs) |c| {
+                const q_i: i32 = @intFromFloat(@round(std.math.clamp(vals[c] * inv_s, -31.0, 31.0)));
+                uq[c] = @intCast(q_i + 32); // in [1..63]
+            }
+            const row_lo = lo_dst + r * 32;
+            const row_hi = hi_dst + r * 16;
+            for (0..4) |pc| {
+                const base = pc * 16;
+                for (0..4) |kk| {
+                    const v0 = uq[base + kk];
+                    const v1 = uq[base + kk + 4];
+                    const v2 = uq[base + kk + 8];
+                    const v3 = uq[base + kk + 12];
+                    row_lo[pc * 8 + kk] = (v0 & 0x0F) | ((v1 & 0x0F) << 4);
+                    row_lo[pc * 8 + 4 + kk] = (v2 & 0x0F) | ((v3 & 0x0F) << 4);
+                    row_hi[pc * 4 + kk] = ((v0 >> 4) & 0x03) | (((v1 >> 4) & 0x03) << 2) | (((v2 >> 4) & 0x03) << 4) | (((v3 >> 4) & 0x03) << 6);
+                }
+            }
+        }
+    }
+}
+
+pub fn packTensorToQk6(
+    w: *ModelWeights,
+    ctx: *mtl.Context,
+    t: st.Tensor,
+    n: usize,
+    k: usize,
+    transposed: bool,
+) !LinearWeight {
+    const byte_len = align64(Qk6Matrix.byteSize(n, k));
+    const buf = try allocTracked(w, ctx, byte_len);
+    var pctx = PackQ8Ctx{
+        .t = t,
+        .dst = buf.ptr,
+        .n = n,
+        .k = k,
+        .transposed = transposed,
+    };
+    const tiles_n = n / weights.q6_nt;
+    weights.dispatch_apply_f(tiles_n, weights.dispatch_get_global_queue(0, 0), &pctx, packQ6TileWorker);
+    return .{ .q6 = .{ .ref = buf.view(0), .n = @intCast(n), .k = @intCast(k) } };
+}
+
+const PackSparseQ8NmCtx = struct {
+    t: st.Tensor,
+    w_dst: [*]i8,
+    s_dst: [*]u16,
+    n: usize,
+    k: usize,
+};
+
+fn packSparseQ8NmRowWorker(raw_ctx: ?*anyopaque, k_idx: usize) callconv(.c) void {
+    const p: *const PackSparseQ8NmCtx = @ptrCast(@alignCast(raw_ctx.?));
+    const n = p.n;
+    const n_groups = n / weights.q8_gs;
+    const src_base = k_idx * n;
+    const w_row = p.w_dst + k_idx * n;
+    const s_row = p.s_dst + k_idx * n_groups;
+    const is_bf16 = (p.t.dtype == .bf16);
+    const bf16_row: [*]align(1) const u16 = if (is_bf16) @as([*]align(1) const u16, @ptrCast(p.t.bytes.ptr)) + src_base else undefined;
+
+    for (0..n_groups) |g| {
+        const col_base = g * weights.q8_gs;
+        var vals: [weights.q8_gs]f32 = undefined;
+        var max_abs: f32 = 0.0;
+        if (is_bf16) {
+            for (0..weights.q8_gs) |c| {
+                const v = bf16BitsToF32(bf16_row[col_base + c]);
+                vals[c] = v;
+                const av = @abs(v);
+                if (av > max_abs) max_abs = av;
+            }
+        } else {
+            for (0..weights.q8_gs) |c| {
+                const v = readScalarAsF32(p.t, src_base + col_base + c);
+                vals[c] = v;
+                const av = @abs(v);
+                if (av > max_abs) max_abs = av;
+            }
+        }
+        const s_bf = f32ToBf16(if (max_abs > 1e-12) max_abs / 127.0 else 0.0);
+        s_row[g] = s_bf;
+        const s_f = bf16BitsToF32(s_bf);
+        const inv_s: f32 = if (s_f > 0.0) 1.0 / s_f else 0.0;
+        for (0..weights.q8_gs) |c| {
+            const q: i8 = @intFromFloat(@round(std.math.clamp(vals[c] * inv_s, -127.0, 127.0)));
+            w_row[col_base + c] = q;
+        }
+    }
+}
+
+pub fn packTensorToSparseQ8Nm(
+    w: *ModelWeights,
+    ctx: *mtl.Context,
+    t: st.Tensor,
+    n: usize,
+    k: usize,
+) !LinearWeight {
+    const w_bytes = align64(k * n);
+    const s_bytes = align64(k * (n / weights.q8_gs) * 2);
+    const buf = try allocTracked(w, ctx, w_bytes + s_bytes);
+    var pctx = PackSparseQ8NmCtx{
+        .t = t,
+        .w_dst = @ptrCast(buf.ptr),
+        .s_dst = @ptrCast(@alignCast(buf.ptr + w_bytes)),
+        .n = n,
+        .k = k,
+    };
+    weights.dispatch_apply_f(k, weights.dispatch_get_global_queue(0, 0), &pctx, packSparseQ8NmRowWorker);
+    return .{ .sparse_q8_nm = .{
+        .weights = buf.view(0),
+        .scales = buf.view(w_bytes),
+        .n = @intCast(n),
+        .k = @intCast(k),
+    } };
+}
+
+const PackQk4Ctx = struct {
+    t: st.Tensor,
+    dst: [*]u8,
+    n: usize,
+    k: usize,
+    transposed: bool,
+};
+
+fn packQk4TileWorker(raw_ctx: ?*anyopaque, tile_idx: usize) callconv(.c) void {
+    const p: *const PackQk4Ctx = @ptrCast(@alignCast(raw_ctx.?));
+    const n = p.n;
+    const k = p.k;
+    const g_cnt = k / weights.qk_gs;
+    const row_base = tile_idx * weights.qk_nt;
+    const tile_dst = p.dst + tile_idx * g_cnt * weights.qk_block_bytes;
+    const is_bf16 = (p.t.dtype == .bf16);
+    const bf16_src: [*]align(1) const u16 = if (is_bf16) @ptrCast(p.t.bytes.ptr) else undefined;
+
+    for (0..weights.qk_nt) |r| {
+        const out_row = row_base + r;
+        for (0..g_cnt) |g| {
+            const blk = tile_dst + g * weights.qk_block_bytes;
+            const col_base = g * weights.qk_gs;
+            var bf_row: [weights.qk_gs]u16 = undefined;
+            if (is_bf16 and !p.transposed) {
+                const src_ptr = bf16_src + out_row * k + col_base;
+                for (0..weights.qk_gs) |c| bf_row[c] = src_ptr[c];
+            } else if (is_bf16) {
+                for (0..weights.qk_gs) |c| bf_row[c] = bf16_src[(col_base + c) * n + out_row];
+            } else {
+                for (0..weights.qk_gs) |c| {
+                    const in_col = col_base + c;
+                    const elem_idx = if (p.transposed) in_col * n + out_row else out_row * k + in_col;
+                    bf_row[c] = f32ToBf16(readScalarAsF32(p.t, elem_idx));
+                }
+            }
+            const sb_pair = weights.quantGroup64Bf16(&bf_row, blk + r * 32);
+            const sb: u32 = @as(u32, sb_pair.s) | (@as(u32, sb_pair.b) << 16);
+            std.mem.writeInt(u32, blk[weights.qk_codes_per_block + r * 4 ..][0..4], sb, .little);
+        }
+    }
+}
+
+pub fn packTensorToQk4(
+    w: *ModelWeights,
+    ctx: *mtl.Context,
+    t: st.Tensor,
+    n: usize,
+    k: usize,
+    transposed: bool,
+) !LinearWeight {
+    const byte_len = align64(weights.QkMatrix.byteSize(n, k));
+    const buf = try allocTracked(w, ctx, byte_len);
+    var pctx = PackQk4Ctx{
+        .t = t,
+        .dst = buf.ptr,
+        .n = n,
+        .k = k,
+        .transposed = transposed,
+    };
+    const tiles_n = n / weights.qk_nt;
+    const g_cnt = k / weights.qk_gs;
+    weights.dispatch_apply_f(tiles_n, weights.dispatch_get_global_queue(0, 0), &pctx, packQk4TileWorker);
+    @memset(buf.ptr[tiles_n * g_cnt * weights.qk_block_bytes ..][0..weights.qk_block_bytes], 0);
+    return .{ .qk4 = .{ .ref = buf.view(0), .n = @intCast(n), .k = @intCast(k) } };
+}
+
+pub const ErgoPackKind = enum { bf16, q8, q6, qk4, sparse_q8_nm };
+
+fn envPackOverride(env_name: [*:0]const u8, fallback: ErgoPackKind) ErgoPackKind {
+    const raw = getenv(env_name) orelse return fallback;
+    const s = std.mem.span(raw);
+    if (std.mem.eql(u8, s, "q6")) return .q6;
+    if (std.mem.eql(u8, s, "q8")) return .q8;
+    if (std.mem.eql(u8, s, "q4") or std.mem.eql(u8, s, "qk4")) return .qk4;
+    if (std.mem.eql(u8, s, "bf16")) return .bf16;
+    return fallback;
+}
 
 pub fn loadErgoLinear(
     w: *ModelWeights,
@@ -31,6 +380,7 @@ pub fn loadErgoLinear(
     ckpt_names: []const []const u8,
     expected_n: usize,
     expected_k: usize,
+    pack_kind: ErgoPackKind,
 ) !LinearWeight {
     if (t5_ptr) |t5| {
         if (t5.find(tfq5_mod_name, expected_n, expected_k)) |m| {
@@ -48,6 +398,15 @@ pub fn loadErgoLinear(
         std.debug.print("Missing Ergo linear tensor: {s}\n", .{ckpt_names[0]});
         return error.MissingTensor;
     };
+    if (pack_kind == .qk4 and expected_n % weights.qk_nt == 0 and expected_k % weights.qk_gs == 0) {
+        return packTensorToQk4(w, ctx, t, expected_n, expected_k, false);
+    }
+    if (pack_kind == .q8 and expected_n % weights.q8_nt == 0 and expected_k % weights.q8_gs == 0) {
+        return packTensorToQk8(w, ctx, t, expected_n, expected_k, false);
+    }
+    if (pack_kind == .q6 and expected_n % weights.q6_nt == 0 and expected_k % weights.q6_gs == 0) {
+        return packTensorToQk6(w, ctx, t, expected_n, expected_k, false);
+    }
     const byte_len = align64(expected_n * expected_k * 2);
     const buf = try allocTracked(w, ctx, byte_len);
     try copyRawAsBf16(buf.ptr, t);
@@ -77,6 +436,7 @@ pub fn loadErgoTransposedLinear(
     ckpt_names: []const []const u8,
     expected_n: usize,
     expected_k: usize,
+    pack_kind: ErgoPackKind,
 ) !LinearWeight {
     if (t5_ptr) |t5| {
         if (t5.find(tfq5_mod_name, expected_n, expected_k)) |m| {
@@ -102,6 +462,18 @@ pub fn loadErgoTransposedLinear(
     if (t.rank != 2 or t.shape[0] != expected_k or t.shape[1] != expected_n or t.bytes.len < expected_k * expected_n * elem_bytes) {
         return error.InvalidShape;
     }
+    if (pack_kind == .sparse_q8_nm and expected_n % weights.q8_gs == 0 and expected_k % weights.q8_gs == 0) {
+        return packTensorToSparseQ8Nm(w, ctx, t, expected_n, expected_k);
+    }
+    if (pack_kind == .qk4 and expected_n % weights.qk_nt == 0 and expected_k % weights.qk_gs == 0) {
+        return packTensorToQk4(w, ctx, t, expected_n, expected_k, true);
+    }
+    if (pack_kind == .q8 and expected_n % weights.q8_nt == 0 and expected_k % weights.q8_gs == 0) {
+        return packTensorToQk8(w, ctx, t, expected_n, expected_k, true);
+    }
+    if (pack_kind == .q6 and expected_n % weights.q6_nt == 0 and expected_k % weights.q6_gs == 0) {
+        return packTensorToQk6(w, ctx, t, expected_n, expected_k, true);
+    }
     const buf = try allocTracked(w, ctx, align64(expected_n * expected_k * 2));
     var off: usize = 0;
     const ref = loadErgoTransposedBf16(buf, &off, t, expected_k, expected_n);
@@ -114,11 +486,48 @@ pub fn loadErgo(
     c: ModelConfig,
     ckpt: *const st.Checkpoint,
     t5_ptr: ?*const tfq5_mod.Store,
+    sq_ptr: ?*const sioq_mod.Store,
+    s7_ptr: ?*const sioq7_mod.Store,
 ) !void {
     const prefix: []const u8 = if (ckpt.getOptional("model.layers.0.attention_norm.weight") != null)
         "model."
     else
         "";
+    const req_dense_mode: ErgoDenseMode = weights.ergoDenseMode();
+    const can_nax: bool = ctx.has_metal4 and !ctx.force_simd;
+    const base_attn_pack: ErgoPackKind = if (!can_nax) .bf16 else switch (req_dense_mode) {
+        .bf16 => .bf16,
+        .q8, .q8all, .q8q4 => .q8,
+        .q6, .q6q4 => .q6,
+        .q4 => .qk4,
+    };
+    const base_ffn_pack: ErgoPackKind = if (!can_nax) .bf16 else switch (req_dense_mode) {
+        .bf16 => .bf16,
+        .q8, .q8all => .q8,
+        .q6 => .q6,
+        .q8q4, .q6q4, .q4 => .qk4,
+    };
+    const wqkv_pack: ErgoPackKind = if (!can_nax) .bf16 else envPackOverride("MLX_TF_ERGO_Q_WQKV", base_attn_pack);
+    const wo_pack: ErgoPackKind = if (!can_nax) .bf16 else envPackOverride("MLX_TF_ERGO_Q_WO", base_attn_pack);
+    const l00_pack: ErgoPackKind = if (!can_nax) .bf16 else envPackOverride("MLX_TF_ERGO_Q_L00", base_ffn_pack);
+    const shared_pack: ErgoPackKind = if (!can_nax) .bf16 else envPackOverride("MLX_TF_ERGO_Q_SHARED", base_ffn_pack);
+    const sdn_pack: ErgoPackKind = if (!can_nax or req_dense_mode == .bf16) .bf16 else .sparse_q8_nm;
+    const base_head_pack: ErgoPackKind = if (!can_nax) .bf16 else switch (req_dense_mode) {
+        .bf16, .q8 => .bf16,
+        .q8all, .q8q4, .q4, .q6, .q6q4 => .q8,
+    };
+    const head_pack: ErgoPackKind = if (!can_nax) .bf16 else envPackOverride("MLX_TF_ERGO_Q_LMHEAD", base_head_pack);
+    if (req_dense_mode != .bf16 and can_nax) {
+        std.debug.print("Ergo dense mode: {s} (wqkv={s}, wo={s}, L00={s}, shared_up={s}, shared_down={s}, lm_head={s})\n", .{
+            @tagName(req_dense_mode),
+            @tagName(wqkv_pack),
+            @tagName(wo_pack),
+            @tagName(l00_pack),
+            @tagName(shared_pack),
+            @tagName(sdn_pack),
+            @tagName(head_pack),
+        });
+    }
 
     // 1. Token embeddings (F32 -> kept F32 so residual stream stays FP32!)
     {
@@ -137,7 +546,7 @@ pub fn loadErgo(
         };
     }
 
-    // 2. Final RMSNorm (F32) & LM Head (`output.weight` BF16 or TFQ5)
+    // 2. Final RMSNorm (F32) & LM Head (`output.weight` BF16, Q8_g64, or TFQ5)
     {
         const fn_t = getPrefixedOpt(ckpt, prefix, "norm.weight") orelse try ckpt.get("norm.weight");
         const fnbuf = try allocTracked(w, ctx, align64(c.hidden_size * 4));
@@ -145,7 +554,7 @@ pub fn loadErgo(
         w.final_norm = try copyAsF32(fnbuf, &off, fn_t);
 
         const head_names = [_][]const u8{ "output.weight", "lm_head.weight" };
-        w.lm_head = try loadErgoLinear(w, ctx, ckpt, t5_ptr, "output", &head_names, c.vocab_size, c.hidden_size);
+        w.lm_head = try loadErgoLinear(w, ctx, ckpt, t5_ptr, "output", &head_names, c.vocab_size, c.hidden_size, head_pack);
     }
 
     // 3. Per-layer weights (`L00` dense ReLU^2, `L01..L63` MoE + shared expert)
@@ -199,11 +608,11 @@ pub fn loadErgo(
         // Attention projections (`wqkv`, `wo` — standard [out, in])
         const wqkv_mod = std.fmt.bufPrint(&kbuf0, "layers.{d}.attention.wqkv", .{li}) catch return error.NameTooLong;
         const wqkv_ck = std.fmt.bufPrint(&kbuf1, "{s}layers.{d}.attention.wqkv.weight", .{ prefix, li }) catch return error.NameTooLong;
-        el.wqkv = try loadErgoLinear(w, ctx, ckpt, t5_ptr, wqkv_mod, &.{wqkv_ck}, qkv_out, H);
+        el.wqkv = try loadErgoLinear(w, ctx, ckpt, t5_ptr, wqkv_mod, &.{wqkv_ck}, qkv_out, H, wqkv_pack);
 
         const wo_mod = std.fmt.bufPrint(&kbuf0, "layers.{d}.attention.wo", .{li}) catch return error.NameTooLong;
         const wo_ck = std.fmt.bufPrint(&kbuf1, "{s}layers.{d}.attention.wo.weight", .{ prefix, li }) catch return error.NameTooLong;
-        el.wo = try loadErgoLinear(w, ctx, ckpt, t5_ptr, wo_mod, &.{wo_ck}, H, attn_o_in);
+        el.wo = try loadErgoLinear(w, ctx, ckpt, t5_ptr, wo_mod, &.{wo_ck}, H, attn_o_in, wo_pack);
 
         if (!is_moe) {
             // Layer 0 Dense non-gated ReLU^2 FFN (`up [32768, 8192]`, `down [8192, 32768]`)
@@ -212,13 +621,13 @@ pub fn loadErgo(
             const up_ck0 = std.fmt.bufPrint(&kbuf1, "{s}layers.{d}.feed_forward.up_proj.weight", .{ prefix, li }) catch return error.NameTooLong;
             const up_ck1 = std.fmt.bufPrint(&kbuf2, "{s}layers.{d}.feed_forward.up.weight", .{ prefix, li }) catch return error.NameTooLong;
             const up_ck2 = std.fmt.bufPrint(&kbuf3, "{s}layers.{d}.feed_forward.w_up.weight", .{ prefix, li }) catch return error.NameTooLong;
-            el.dense_up = try loadErgoLinear(w, ctx, ckpt, t5_ptr, up_mod, &.{ up_ck0, up_ck1, up_ck2 }, D0, H);
+            el.dense_up = try loadErgoLinear(w, ctx, ckpt, t5_ptr, up_mod, &.{ up_ck0, up_ck1, up_ck2 }, D0, H, l00_pack);
 
             const dn_mod = std.fmt.bufPrint(&kbuf0, "layers.{d}.feed_forward.down_proj", .{li}) catch return error.NameTooLong;
             const dn_ck0 = std.fmt.bufPrint(&kbuf1, "{s}layers.{d}.feed_forward.down_proj.weight", .{ prefix, li }) catch return error.NameTooLong;
             const dn_ck1 = std.fmt.bufPrint(&kbuf2, "{s}layers.{d}.feed_forward.down.weight", .{ prefix, li }) catch return error.NameTooLong;
             const dn_ck2 = std.fmt.bufPrint(&kbuf3, "{s}layers.{d}.feed_forward.w_down.weight", .{ prefix, li }) catch return error.NameTooLong;
-            el.dense_down = try loadErgoLinear(w, ctx, ckpt, t5_ptr, dn_mod, &.{ dn_ck0, dn_ck1, dn_ck2 }, H, D0);
+            el.dense_down = try loadErgoLinear(w, ctx, ckpt, t5_ptr, dn_mod, &.{ dn_ck0, dn_ck1, dn_ck2 }, H, D0, l00_pack);
         } else {
             // Router (`gate_kernel [H, E]` -> TRANSPOSE to `[E, H]` BF16, `router_bias` -> F32)
             const gk_t = getLayerOpt(ckpt, &kbuf0, prefix, li, "feed_forward.gate_kernel") orelse
@@ -232,24 +641,44 @@ pub fn loadErgo(
             el.expert_output_norm = try copyTensorAsBf16Into(sbuf, &soff, try getLayer(ckpt, &kbuf0, prefix, li, "feed_forward.expert_output_norm.scale"));
             el.shared_output_norm = try copyAsF32(sbuf, &soff, try getLayer(ckpt, &kbuf0, prefix, li, "feed_forward.shared_expert_output_norm.scale"));
 
-            // Shared expert: TFQ5 [out, in] when present, else BF16 [in, out] transposed on load
+            // Shared expert: TFQ5 [out, in] when present, else Q4/Q8_g64 / sparse neuron-major Q8 / BF16
             const sup_mod = std.fmt.bufPrint(&kbuf0, "layers.{d}.feed_forward.shared_up_proj", .{li}) catch return error.NameTooLong;
             const sup_ck0 = std.fmt.bufPrint(&kbuf1, "{s}layers.{d}.feed_forward.shared_up_proj", .{ prefix, li }) catch return error.NameTooLong;
             const sup_ck1 = std.fmt.bufPrint(&kbuf2, "{s}layers.{d}.feed_forward.shared_up_proj.weight", .{ prefix, li }) catch return error.NameTooLong;
-            el.shared_up = try loadErgoTransposedLinear(w, ctx, ckpt, t5_ptr, sup_mod, &.{ sup_ck0, sup_ck1 }, S, H);
+            el.shared_up = try loadErgoTransposedLinear(w, ctx, ckpt, t5_ptr, sup_mod, &.{ sup_ck0, sup_ck1 }, S, H, shared_pack);
 
             const sdn_mod = std.fmt.bufPrint(&kbuf0, "layers.{d}.feed_forward.shared_down_proj", .{li}) catch return error.NameTooLong;
             const sdn_ck0 = std.fmt.bufPrint(&kbuf1, "{s}layers.{d}.feed_forward.shared_down_proj", .{ prefix, li }) catch return error.NameTooLong;
             const sdn_ck1 = std.fmt.bufPrint(&kbuf2, "{s}layers.{d}.feed_forward.shared_down_proj.weight", .{ prefix, li }) catch return error.NameTooLong;
-            el.shared_down = try loadErgoTransposedLinear(w, ctx, ckpt, t5_ptr, sdn_mod, &.{ sdn_ck0, sdn_ck1 }, H, S);
+            el.shared_down = try loadErgoTransposedLinear(w, ctx, ckpt, t5_ptr, sdn_mod, &.{ sdn_ck0, sdn_ck1 }, H, S, sdn_pack);
 
-            // Zero-copy TFQ5 2-projection routed experts (`moe_L{ll}.tffp5`)
-            if (t5_ptr) |t5| {
-                if (t5.findMoeLayer(li)) |ml| {
-                    if (ml.has_gate or ml.num_experts != E or ml.hidden_size != H or ml.moe_inter != c.moe_intermediate_size) {
-                        return error.Tfq5BadMoeShard;
+            // Zero-copy Ergo-SiOQ v0.7 (TFP6 up + SIOQ7DN1 sparse down), else SiOQ v0.6 or TFQ5
+            if (s7_ptr) |s7| {
+                if (s7.findMoeLayer(li)) |ml| {
+                    if (ml.num_experts != E or ml.hidden_size != H or ml.moe_inter != c.moe_intermediate_size) {
+                        return error.Sioq7BadMoeShard;
                     }
-                    el.tfq5_moe = ml;
+                    el.sioq7_moe = ml;
+                }
+            }
+            if (el.sioq7_moe == null) {
+                if (sq_ptr) |sq| {
+                    if (sq.findMoeLayer(li)) |ml| {
+                        if (ml.has_gate or ml.num_experts != E or ml.hidden_size != H or ml.moe_inter != c.moe_intermediate_size) {
+                            return error.SioqBadMoeShard;
+                        }
+                        el.tfq5_moe = ml;
+                    }
+                }
+            }
+            if (el.sioq7_moe == null and el.tfq5_moe == null) {
+                if (t5_ptr) |t5| {
+                    if (t5.findMoeLayer(li)) |ml| {
+                        if (ml.has_gate or ml.num_experts != E or ml.hidden_size != H or ml.moe_inter != c.moe_intermediate_size) {
+                            return error.Tfq5BadMoeShard;
+                        }
+                        el.tfq5_moe = ml;
+                    }
                 }
             }
         }

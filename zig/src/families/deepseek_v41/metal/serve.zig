@@ -90,7 +90,7 @@ pub const Metal = struct {
         const m = try a.create(Metal);
         errdefer a.destroy(m);
         m.* = .{ .a = a, .parts = parts, .opt = opt, .t = undefined };
-        m.t = try target_.Target.init(a, parts.env, .{ .slots = opt.slots, .limit = opt.limit, .prompt = opt.prompt, .cache_bytes = opt.cache_bytes, .resident = parts.resident, .pool = opt.pool, .front = parts.front, .front_timing = opt.front_timing });
+        m.t = try target_.Target.init(a, parts.env, .{ .slots = opt.slots, .limit = opt.limit, .prompt = opt.prompt, .cache_bytes = opt.cache_bytes, .identity = opt.identity, .resident = parts.resident, .pool = opt.pool, .front = parts.front, .front_timing = opt.front_timing });
         errdefer m.t.deinit();
         if (opt.round_prof) {
             // a diagnostic: without memory for it the server runs unprofiled
@@ -154,6 +154,8 @@ pub const Metal = struct {
             .calib = knobs(),
             .steps = m.opt.steps,
             .decode_share = m.opt.decode_share,
+            .prompt_cache = m.opt.cache_bytes > 0,
+            .lora_cache_isolated = m.parts.env.lora != null,
         };
     }
 

@@ -69,6 +69,10 @@ pub const Model = struct {
     steps: bool = false,
     /// --decode-share: the replies' share of wall time beside a prompt's steps (null: `steps_decode_share` in steps)
     decode_share: ?f64 = null,
+    /// whether the backend retains prompt states (--prompt-cache-gib > 0)
+    prompt_cache: bool = false,
+    /// whether the backend isolates single-LoRA alias slots from base prompt cache
+    lora_cache_isolated: bool = false,
     /// the lanes' speculative pass while TF_DSV41_SPEC_DRAFT is unset (a backend that drafts behind its windows)
     spec_default: bool = false,
     /// speculative nucleus passes while TF_DSV41_SPEC_NUCLEUS is unset (backends with GPU filtered early picks)
@@ -180,6 +184,8 @@ pub const Served = struct {
         applyShare(&s.host, backend);
         if (backend.steps) std.log.info("dsv41 prompts: {d} rows a step between the other streams' rounds, prompts {d:.2} of wall time beside replies", .{ backend.prefill_step, s.host.share.p });
         s.host.info_.logprobs = tgt.vtable.scored_prompt != null;
+        s.host.info_.prompt_cache = backend.prompt_cache;
+        s.host.info_.lora_cache_isolated = backend.lora_cache_isolated;
         s.host.info_.draft_sources = draftSources(dspark_on, s.cfg.max_copy > 0);
         // the lanes run on LaneHost's thread: a backend whose state is per thread binds it there
         s.host.on_thread = backend.on_thread;

@@ -31,11 +31,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var d = try std.Io.Dir.cwd().openDir(io, dir, .{});
             defer d.close(io);
             var names: std.ArrayList([]const u8) = .empty;
-            try names.appendSlice(arena, &.{ "config.json", "model.safetensors.index.json" });
-            const text = d.readFileAlloc(io, "model.safetensors.index.json", arena, .limited(1 << 26)) catch |e| switch (e) {
-                error.FileNotFound => return core.shard_edit.linked(arena, io, dir),
-                else => return e,
-            };
+            const found = (try core.safetensors.index.readIndex(arena, io, dir)) orelse return core.shard_edit.linked(arena, io, dir);
+            try names.appendSlice(arena, &.{ "config.json", found.name });
+            const text = found.text;
             const index = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
             if (index != .object) return error.BadIndex;
             const map = index.object.get("weight_map") orelse return error.BadIndex;

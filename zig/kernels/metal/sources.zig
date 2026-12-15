@@ -119,6 +119,14 @@ pub const glm_dsa_mla = @embedFile("glm_dsa/mla.metal");
 pub const glm_dsa_index = @embedFile("glm_dsa/index.metal");
 pub const glm_dsa_glue = @embedFile("glm_dsa/glue.metal");
 pub const glm_dsa_moe_jobs = @embedFile("glm_dsa/moe_jobs.metal");
+/// GLM-5.3 (glm_moe_dsa) native Metal MLX-4bit + SiOQ v0.9 (glm_ax) kernels.
+pub const glm_ax = @embedFile("glm_ax/glm_ax.metal");
+pub const glm_ax_sparse = @embedFile("glm_ax/glm_ax_sparse.metal");
+pub const glm_ax_dflash2 = @embedFile("glm_ax/glm_ax_dflash2.metal");
+pub const glm_ax_split_k = @embedFile("glm_ax/glm_ax_split_k.metal");
+pub const glm_ax_moe = @embedFile("glm_ax/glm_ax_moe.metal");
+pub const glm_ax_sioq = @embedFile("glm_ax/glm_ax_sioq.metal");
+pub const glm_ax_prompt_output = @embedFile("glm_ax/prompt_output.metal");
 pub const core_grammar_mask = @embedFile("core/grammar_mask.metal");
 pub const counter_probe = @embedFile("core/counter_probe.metal");
 
@@ -215,6 +223,10 @@ pub const glm = @import("glm/kernels.zig");
 pub const glm_glue = core_copy_u32 ++ @embedFile("glm_glue.metal");
 /// Fused MTP embedding+enorm+hnorm prep and fused 4-bit/64 greedy LM head+top1 kernels.
 pub const glm_mtp_opt = @embedFile("glm_mtp_opt.metal");
+/// Intact 8-bit/64 kv_b decode/verify absorb and unabsorb kernels (glm/forward.zig).
+pub const glm_kvb_q8 = @embedFile("glm_kvb_q8.metal");
+pub const glm_hint = @embedFile("glm_hint.metal");
+pub const glm_kda_hint8 = @embedFile("glm_kda_hint8.metal");
 /// Its products at the widths the generated kernels do not read, after core_row_projection (glm/wide.zig).
 pub const glm_rows = @embedFile("glm_rows.metal");
 pub const glm_gather = @embedFile("glm_gather.metal");

@@ -201,10 +201,11 @@ pub const Pass = struct {
         return x.adapt.blockOf(slot, x.opt.narrow, x.c.dspark_block);
     }
 
-    /// The drafts a pass makes for these asks: the least of their slots'.
+    /// The drafts a pass makes for these asks: the least of their slots', capped to fit R=16 in one launch.
     pub fn blockFor(x: *const Pass, asks: []const Ask) u32 {
         var n = x.c.dspark_block;
         for (asks) |a| n = @min(n, x.blockOf(a.slot));
+        if (asks.len > 0) n = @min(n, @max(1, R / @as(u32, @intCast(asks.len))));
         return n;
     }
 
@@ -338,6 +339,13 @@ pub const Pass = struct {
         return st.ingestConcurrent(&cx, e, x.w, &x.ib, .{ .buf = taps.buf, .off = taps.off }, x.rings, p, d);
     }
 
+    /// Batched multi-slot ingest for `early.zig`: streams `main_proj` (78.6 MB) and `wkv` ONCE for all `G` slots!
+    pub fn encodeIngestBatch(x: *const Pass, e: mtl.ComputeEncoder, pieces: []const st.IngestPiece, total_rows: u32) !void {
+        const cx = x.ctx(total_rows);
+        const refs = x.plan.ingestRefs();
+        return st.ingestBatch(&cx, e, x.w, &x.ib, pieces, x.rings, refs.pos, refs.dest);
+    }
+
     /// The ingest's encoders for `n` rows of `taps` (from its first row) with the plan's ingest rows.
     pub fn encodeIngest(x: *const Pass, e: mtl.ComputeEncoder, taps: Taps, n: u32) !void {
         return x.encodeIngestAt(e, taps, 0, n);
@@ -356,9 +364,10 @@ pub const Pass = struct {
         return m.topk > 0 or !x.needsTopK(p);
     }
 
-    /// The most slots a launch carries (rows are limited to 16).
+    /// The most slots a launch carries (rows are limited to R = 16; blockFor caps drafts per slot to R / asks.len).
     pub fn group(x: *const Pass) u32 {
-        return @max(1, R / x.c.dspark_block);
+        _ = x;
+        return R;
     }
 
     /// The plan and the block ids of a launch for these asks (at most `group`, distinct slots).

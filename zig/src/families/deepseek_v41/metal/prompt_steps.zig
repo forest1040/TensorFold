@@ -16,9 +16,9 @@ pub fn begin(ptr: *anyopaque, slot: u32, ids: []const u32) anyerror!iface.Target
     const st = try t.startPrompt(slot, ids);
     errdefer pooled.giveBackAll(t, slot);
     const s = st.s;
-    if (st.hit) |e| if (e.ids.len == ids.len) {
+    if (st.hit) |h| if (h.exact and h.len == ids.len) {
         s.hit.clearRetainingCapacity();
-        try s.hit.appendSlice(t.a, e.logits.?);
+        try s.hit.appendSlice(t.a, h.entry.logits.?);
         s.hit_on = true;
     };
     // the profile (TF_DSV41_PROMPT_PROF) counts every prompt's encoder chunks from here to this one's `finish`
@@ -42,7 +42,7 @@ pub fn piece(ptr: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64,
     if (start > s.resumed) t.stats.most_between = @max(t.stats.most_between, t.stats.launches - s.mark);
     // the shorter states `prefill` keeps as the prompt passes them (Target.keepPoints), kept as the pieces pass them
     for (t.keepPoints(s.hist.items, s.resumed)) |k| if (k > s.tail.end and k <= end) try t.keepAt(s, k);
-    t.pr.?.encode(t.promptEnv(), &s.kv, &s.tail, s.hist.items, @intCast(end)) catch |e| return t.fail(e);
+    t.pr.?.encode(t.promptEnvFor(s), &s.kv, &s.tail, s.hist.items, @intCast(end)) catch |e| return t.fail(e);
     t.stats.pieces += 1;
     s.mark = t.stats.launches;
 }
@@ -59,7 +59,7 @@ pub fn finish(ptr: *anyopaque, slot: u32, ids: []const u32, smp: ?lanes.Sampling
         return t.endPrompt(s, s.hit.items, smp, draw);
     }
     for (t.keepPoints(s.hist.items, s.resumed)) |k| if (k > s.tail.end) try t.keepAt(s, k);
-    const env = t.promptEnv();
+    const env = t.promptEnvFor(s);
     const pr = &t.pr.?;
     pr.encode(env, &s.kv, &s.tail, s.hist.items, n) catch |e| return t.fail(e);
     const td = prompt.now();

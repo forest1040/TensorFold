@@ -24,6 +24,7 @@ pub const ArArgs = extern struct {
 
 pub const Kernels = struct {
     mod: cuda.Module,
+    sm70_cublas: ?*cuda.qmmf.Sm70Cublas = null,
     ar_fn: cuda.Function,
     ar_reg_fn: cuda.Function, // C <= ar_reg_width: each thread's columns in registers, ar_fn's bits
     messages_fn: cuda.Function,
@@ -251,6 +252,15 @@ pub fn projectQkv(
     q_width: usize,
     kv_width: usize,
 ) !void {
+    if (k.sm70_cublas) |sc| {
+        if (rows >= 17 and c % 64 == 0 and q_width >= 256 and kv_width >= 256) {
+            if (try sc.tryMatmulRowMajorBf16(s, u_q, rows, wq, q_width, c, raw_q, true)) {
+                if (try sc.tryMatmulRowMajorBf16(s, u_k, rows, wk, kv_width, c, raw_k, true)) {
+                    if (try sc.tryMatmulRowMajorBf16(s, u_v, rows, wv, kv_width, c, raw_v, true)) return;
+                }
+            }
+        }
+    }
     const at = [9]u64{ u_q, u_k, u_v, wq, wk, wv, raw_q, raw_k, raw_v };
     return qkvLaunch(k, s, at, rows, c, q_width, kv_width, qkvForm(rows, c, at));
 }
@@ -276,7 +286,14 @@ fn qkvLaunch(k: *const Kernels, s: cuda.Stream, at: [9]u64, rows: usize, c: usiz
     for (at) |v| a.add(v);
     for ([_]i32{ int(rows), int(c), int(q_width), int(kv_width) }) |v| a.add(v);
     const widest = @max(q_width, kv_width);
-    if (form == .decode) { // a warp 32 outputs, the same sums in the same order
+    if (form == .decode) {
+        if (cuda.kernels.built_sm == 70 and rows >= 2) {
+            // Volta sm_70 WPT_K=8 HMMA.884 with tight Q+K+V grid (zero dead CTAs, R=8 for rows<=8!)
+            const f = k.qkv_rows_fns[if (rows <= 8) 1 else 2];
+            const nq = (q_width + 31) / 32;
+            const nkv = (kv_width + 31) / 32;
+            return go(f, s, .{ .x = @intCast(nq + 2 * nkv), .y = 1 }, 256, &a);
+        }
         const f = k.qkv_rows_fns[if (rows == 1) 0 else if (rows <= 4) 1 else 2];
         return go(f, s, .{ .x = @intCast((widest + 31) / 32), .y = 3 }, 32, &a);
     }

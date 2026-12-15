@@ -12,8 +12,20 @@ pub const alignment = if (builtin.os.tag == .macos) 16384 else 4096;
 pub const chunk = 8 << 20;
 
 /// Only TF_LOAD_DIRECT=0 disables direct loader reads.
+/// When TF_SIOQ_KEEP_PAGE_CACHE=1 is active (and TF_LOAD_DIRECT is not explicitly forced to "1"),
+/// disable O_DIRECT so warm .sioq switches read straight from the Linux RAM page cache instead of disk.
 pub fn enabled() bool {
-    return platform.environment.loadDirect();
+    if (!platform.environment.loadDirect()) return false;
+    if (platform.c.getenv("TF_SIOQ_KEEP_PAGE_CACHE")) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) {
+            if (platform.c.getenv("TF_LOAD_DIRECT")) |ld| {
+                if (std.mem.eql(u8, std.mem.trim(u8, std.mem.span(ld), " \t\r\n"), "1")) return true;
+            }
+            return false;
+        }
+    }
+    return true;
 }
 
 pub const Buffer = []align(alignment) u8;

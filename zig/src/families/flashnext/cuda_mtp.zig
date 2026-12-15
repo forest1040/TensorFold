@@ -161,8 +161,23 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         }
 
         /// The draft vocabulary's ids, sorted: column j of the head is ids[j].
+        /// Optional TF_FLASHNEXT_CUDA_DRAFT_VOCAB=N trims the draft projection to the first N frequent BPE tokens
+        /// (target verify always uses full 248K lm_head -> 0-byte greedy parity).
         pub fn draftIds(gpa: std.mem.Allocator) ![]u32 {
-            return proposal.legacy.ids(gpa, @import("proposal_table.zig").text, .{ .vocab = vocab, .skip_past_vocab = true, .delimiters = " \t\r\n," });
+            const full = try proposal.legacy.ids(gpa, @import("proposal_table.zig").text, .{ .vocab = vocab, .skip_past_vocab = true, .delimiters = " \t\r\n," });
+            if (std.c.getenv("TF_FLASHNEXT_CUDA_DRAFT_VOCAB")) |raw| {
+                const s = std.mem.span(raw);
+                if (s.len > 0) {
+                    if (std.fmt.parseInt(usize, s, 10)) |lim| {
+                        if (lim > 0 and lim < full.len) {
+                            const trimmed = try gpa.dupe(u32, full[0..lim]);
+                            gpa.free(full);
+                            return trimmed;
+                        }
+                    } else |_| {}
+                }
+            }
+            return full;
         }
 
         // ---- sampling ----
@@ -326,7 +341,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const head_load = @import("cuda_mtp_load.zig").NS(S);
                 const role = try head_load.mode();
                 const head_t = try store.tensor("language_model.lm_head.weight");
-                const dense_head = head_t.dtype == .bf16 or (head_t.dtype == .u32 and head_t.rank == 2 and head_t.dim(1) == dims / 4);
+                const dense_head = head_t.dtype == .bf16 or head_t.dtype == .f8_e4m3 or (head_t.dtype == .u8 and head_t.rank == 2 and head_t.dim(1) == (dims / 4) * 3) or (head_t.dtype == .u32 and head_t.rank == 2 and head_t.dim(1) == dims / 4);
                 h.artifact = try proposal.legacy.artifact(gpa, ids, .{ .vocab = vocab, .hidden = dims, .format = if (dense_head) "bf16" else "affine4", .group = if (dense_head) 0 else 32, .scale_recipe = if (dense_head) @tagName(role) else "stored affine4 group32" });
                 errdefer h.artifact.deinit();
                 h.ids = h.artifact.ids();

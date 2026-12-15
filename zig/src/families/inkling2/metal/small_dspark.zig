@@ -119,6 +119,9 @@ pub const Drafter = struct {
     pub fn streamBytes(capacity: usize) u64 {
         return state.laneBytes(capacity);
     }
+    pub fn tokenBytes() u64 {
+        return state.laneTokenBytes();
+    }
 
     pub fn setContext(d: *Drafter, window: u32) !void {
         const capacity: usize = @intCast(window);
@@ -280,8 +283,13 @@ pub const Drafter = struct {
             const c = at(d.scratch.fused, i * total_rows * state.hidden * 2);
             const ck_ref = at(d.scratch.ck, i * total_rows * state.kv * 2);
             const cv_ref = at(d.scratch.cv, i * total_rows * state.kv * 2);
-            fwd.dense(d.target, e, layer.k_ctx, c, ck_ref, total_rows);
-            fwd.dense(d.target, e, layer.v_ctx, c, cv_ref, total_rows);
+            if (d.weights.sioq_pack) |*sp| {
+                sp.run(sp.proj_1024_4608, e, sp.layers[i].k_ctx, c, ck_ref, total_rows);
+                sp.run(sp.proj_1024_4608, e, sp.layers[i].v_ctx, c, cv_ref, total_rows);
+            } else {
+                fwd.dense(d.target, e, layer.k_ctx, c, ck_ref, total_rows);
+                fwd.dense(d.target, e, layer.v_ctx, c, cv_ref, total_rows);
+            }
         }
         e.barrier();
         for (batch) |b| for (d.weights.weights.layers, 0..) |layer, i| {
@@ -370,44 +378,83 @@ pub const Drafter = struct {
             newest_fs[i] = at(lane.newest, 0);
         }
         small_ops.embedNorm(&d.target.pipes.small, e, at(s.ids, 0), r(d.target.weights.embed), r(d.target.weights.embed_norm), at(s.y, 0), @intCast(n));
+        e.barrier();
         k.initializeRows(&d.pipelines, e, at(s.y, 0), r(d.weights.weights.mask), at(s.x, 0), @intCast(n));
+        e.barrier();
         k.residualNorm(&d.pipelines, e, at(s.x, 0), at(s.resid, 0), r(d.weights.weights.layers[0].input_norm), at(s.resid, 0), at(s.x, 0), @intCast(rows), true);
+        e.barrier();
         for (d.weights.weights.layers, 0..) |layer, li| {
             for (lanes_in, 0..) |lane, si| {
                 ctx_k[si] = at(lane.k[li], 0);
                 ctx_v[si] = at(lane.v[li], 0);
                 ring[si] = @intCast(lane.rings[li]);
             }
-            fwd.dense(d.target, e, layer.q, at(s.x, 0), at(s.q_raw, 0), rows);
-            fwd.dense(d.target, e, layer.k, at(s.x, 0), at(s.k_raw, 0), rows);
-            fwd.dense(d.target, e, layer.v, at(s.x, 0), at(s.v_raw, 0), rows);
+            if (d.weights.sioq_pack) |*sp| {
+                const sl = &sp.layers[li];
+                sp.run(sp.proj_6144_4608, e, sl.q, at(s.x, 0), at(s.q_raw, 0), rows);
+                sp.run(sp.proj_1024_4608, e, sl.k, at(s.x, 0), at(s.k_raw, 0), rows);
+                sp.run(sp.proj_1024_4608, e, sl.v, at(s.x, 0), at(s.v_raw, 0), rows);
+            } else {
+                fwd.dense(d.target, e, layer.q, at(s.x, 0), at(s.q_raw, 0), rows);
+                fwd.dense(d.target, e, layer.k, at(s.x, 0), at(s.k_raw, 0), rows);
+                fwd.dense(d.target, e, layer.v, at(s.x, 0), at(s.v_raw, 0), rows);
+            }
+            e.barrier();
             k.blockQkv(&d.pipelines, e, at(s.q_raw, 0), at(s.k_raw, 0), at(s.v_raw, 0), r(layer.q_norm), r(layer.k_norm), at(s.q, 0), at(s.kb, 0), at(s.vb, 0), anchors);
+            e.barrier();
             k.attend(&d.pipelines, e, at(s.q, 0), at(s.kb, 0), at(s.vb, 0), at(s.attn, 0), ctx_k[0..n], ctx_v[0..n], committed[0..n], ring[0..n], from[0..n], li != state.global_layer);
-            fwd.dense(d.target, e, layer.o, at(s.attn, 0), at(s.y, 0), rows);
+            e.barrier();
+            if (d.weights.sioq_pack) |*sp| {
+                sp.run(sp.proj_4608_6144, e, sp.layers[li].o, at(s.attn, 0), at(s.y, 0), rows);
+            } else {
+                fwd.dense(d.target, e, layer.o, at(s.attn, 0), at(s.y, 0), rows);
+            }
+            e.barrier();
             k.residualNorm(&d.pipelines, e, at(s.y, 0), at(s.resid, 0), r(layer.post_norm), at(s.next_resid, 0), at(s.x, 0), @intCast(rows), false);
-            fwd.dense(d.target, e, layer.gate, at(s.x, 0), at(s.gate, 0), rows);
-            fwd.dense(d.target, e, layer.up, at(s.x, 0), at(s.up, 0), rows);
+            e.barrier();
+            if (d.weights.sioq_pack) |*sp| {
+                const sl = &sp.layers[li];
+                sp.run(sp.proj_18432_4608, e, sl.gate, at(s.x, 0), at(s.gate, 0), rows);
+                sp.run(sp.proj_18432_4608, e, sl.up, at(s.x, 0), at(s.up, 0), rows);
+            } else {
+                fwd.dense(d.target, e, layer.gate, at(s.x, 0), at(s.gate, 0), rows);
+                fwd.dense(d.target, e, layer.up, at(s.x, 0), at(s.up, 0), rows);
+            }
+            e.barrier();
             k.swiglu(&d.pipelines, e, at(s.gate, 0), at(s.up, 0), at(s.act, 0), @intCast(rows * state.intermediate));
-            fwd.dense(d.target, e, layer.down, at(s.act, 0), at(s.y, 0), rows);
+            e.barrier();
+            if (d.weights.sioq_pack) |*sp| {
+                sp.run(sp.proj_4608_18432, e, sp.layers[li].down, at(s.act, 0), at(s.y, 0), rows);
+            } else {
+                fwd.dense(d.target, e, layer.down, at(s.act, 0), at(s.y, 0), rows);
+            }
+            e.barrier();
             const next_norm = if (li + 1 < d.weights.weights.layers.len) d.weights.weights.layers[li + 1].input_norm else d.weights.weights.norm;
             k.residualNorm(&d.pipelines, e, at(s.y, 0), at(s.next_resid, 0), r(next_norm), at(s.resid, 0), at(s.x, 0), @intCast(rows), false);
+            e.barrier();
         }
         const single = n == 1;
         const base_in = at(s.x, if (single) state.hidden * 2 else 0);
         const base_rows: usize = if (single) max_depth else rows;
-        k.base(&d.pipelines, e, r(d.target.weights.unembed), base_in, at(s.base, 0), @intCast(base_rows), d.vocab());
+        if (d.target.sioq_trunk) |*sioq| {
+            sioq.encodeBaseLogits(e, .{ .buf = base_in.buf, .off = base_in.off }, .{ .buf = s.base, .off = 0 }, @intCast(base_rows), d.vocab());
+        } else {
+            k.base(&d.pipelines, e, r(d.target.weights.unembed), base_in, at(s.base, 0), @intCast(base_rows), d.vocab());
+        }
         k.kappa(&d.pipelines, e, base_in, newest_fs[0..n], at(d.weights.rnn_kappa, 0), r(d.weights.weights.rnn_bias), at(s.kappa, 0), @intCast(max_depth), if (single) 7 else 8, if (single) 0 else 1);
+        e.barrier();
     }
 
     fn runHoldBatch(d: *Drafter, lane_ptrs: []const *const state.Lane, anchors: []const u32, base_pos: []const u32, samps: []const ?lanes.Sampling, flags: u32, max_depth: usize) !void {
         const s = &d.scratch;
         const count = lane_ptrs.len;
         const vocab_n = d.vocab();
+        const draft_vocab: u32 = vocab_n;
         @memset(s.state.slice(u16, count * state.rank), 0);
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = d.target.queue.commandBuffer();
-        const e = cb.compute(.serial);
+        const e = cb.compute(.concurrent);
         if (d.last_absorb) |prev| if (!d.target.queue.isMetal4()) d.absorb_fences[prev].waitCompute(e);
         d.encodeBatchBlock(e, lane_ptrs, anchors, max_depth);
         var second_bank = false;
@@ -418,13 +465,19 @@ pub const Drafter = struct {
             const cur = if (second_bank) s.next_state else s.state;
             const nxt = if (second_bank) s.state else s.next_state;
             k.recurrentStep(&d.pipelines, e, at(cur, 0), at(s.kappa, step * count * 3 * state.rank * 4), at(d.weights.rnn_rec, 0), r(d.weights.weights.markov_w1), at(s.z, 0), at(nxt, 0), at(s.lambda, 0), at(s.held, 0), @intCast(count), 0, @intCast(step), true);
+            e.barrier();
             const base_off = (if (single) step else 1 + step) * @as(usize, vocab_n) * 2;
-            const la: k.LogitsArgs = .{ .count = vocab_n, .phi_stride = @intCast(d.weights.vocab), .base_stride = base_stride, .streams = @intCast(count), .step = @intCast(step), .mode = 0, .flags = flags };
+            const la: k.LogitsArgs = .{ .count = draft_vocab, .phi_stride = @intCast(d.weights.vocab), .base_stride = base_stride, .streams = @intCast(count), .step = @intCast(step), .mode = 0, .flags = flags };
             k.finalLogits(&d.pipelines, e, at(s.base, base_off), at(d.weights.phi, 0), at(d.weights.beta, 0), at(s.lambda, 0), at(s.logits, 0), at(s.group_stats, 0), at(s.held, 0), at(s.probs, 0), at(s.sample_tok, 0), la);
-            if (flags != 0) d.sampler.encodeRuns(e, s.logits, s.sample_tok, s.sample_ck, s.sample_ci, samps, base_pos, @intCast(step));
+            e.barrier();
+            if (flags != 0) {
+                d.sampler.encodeRuns(e, s.logits, s.sample_tok, s.sample_ck, s.sample_ci, samps, base_pos, @intCast(step));
+                e.barrier();
+            }
             var la1 = la;
             la1.mode = 1;
             k.finalLogits(&d.pipelines, e, at(s.base, base_off), at(d.weights.phi, 0), at(d.weights.beta, 0), at(s.lambda, 0), at(s.logits, 0), at(s.group_stats, 0), at(s.held, 0), at(s.probs, 0), at(s.sample_tok, 0), la1);
+            e.barrier();
         }
         e.end();
         cb.commit();
@@ -502,6 +555,12 @@ pub const Drafter = struct {
             }
         }
         d.step_ms = @max(ms7 - ms1, 0.0) / 6.0;
+        if (fwd.profEnabled()) {
+            for (d.hold_costs[0..d.hold_timed]) |hc| {
+                std.log.info("[SMALL_PROF] dspark_hold streams={d} depth={d} {d:.2}ms", .{ hc.streams, hc.depth, hc.ms });
+            }
+            std.log.info("[SMALL_PROF] dspark step_ms={d:.2}ms", .{d.step_ms});
+        }
     }
 
     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {

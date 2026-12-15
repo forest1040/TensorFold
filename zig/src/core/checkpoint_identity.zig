@@ -47,25 +47,50 @@ pub fn shardsFromText(a: std.mem.Allocator, io: Io, dir: []const u8, index_text:
     return out.items;
 }
 
-/// No index: model.safetensors when it is there (the one file, as before), else every model-N-of-M.safetensors shard.
+/// No index: model.safetensors (or model-N-of-M.safetensors), else model.sioq (or model-N.sioq).
 fn unindexed(a: std.mem.Allocator, io: Io, dir: []const u8, names: *std.ArrayList([]const u8)) !void {
     if (Io.Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ dir, "model.safetensors" }), .{})) |_| {
         return names.append(a, "model.safetensors");
     } else |err| if (err != error.FileNotFound) return err;
+    var sioq_names: std.ArrayList([]const u8) = .empty;
     var d = try Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
     defer d.close(io);
     var it = d.iterate();
     while (try it.next(io)) |e| {
-        if (!numberedShard(e.name)) continue;
+        const is_sf = numberedShard(e.name);
+        const is_sioq = !is_sf and (std.mem.eql(u8, e.name, "model.sioq") or numberedSioqShard(e.name));
+        if (!is_sf and !is_sioq) continue;
         // a file system that reports no entry type (some NFS, FUSE and XFS mounts) is asked per entry
         const file = switch (e.kind) {
             .file, .sym_link => true,
             .unknown => if (d.statFile(io, e.name, .{})) |st| st.kind == .file else |_| false,
             else => false,
         };
-        if (file) try names.append(a, try a.dupe(u8, e.name));
+        if (!file) continue;
+        if (is_sf) try names.append(a, try a.dupe(u8, e.name)) else try sioq_names.append(a, try a.dupe(u8, e.name));
+    }
+    if (names.items.len == 0 and sioq_names.items.len > 0) {
+        try names.appendSlice(a, sioq_names.items);
     }
     if (names.items.len == 0) return error.FileNotFound;
+}
+
+/// model-00000.sioq or model-00001-of-00004.sioq: digits after "model-".
+fn numberedSioqShard(name: []const u8) bool {
+    const head = "model-";
+    const tail = ".sioq";
+    if (!std.mem.startsWith(u8, name, head) or !std.mem.endsWith(u8, name, tail)) return false;
+    const mid = name[head.len .. name.len - tail.len];
+    if (mid.len == 0) return false;
+    const digits = struct {
+        fn all(s: []const u8) bool {
+            if (s.len == 0) return false;
+            for (s) |c| if (!std.ascii.isDigit(c)) return false;
+            return true;
+        }
+    };
+    if (std.mem.indexOf(u8, mid, "-of-")) |of| return digits.all(mid[0..of]) and digits.all(mid[of + 4 ..]);
+    return digits.all(mid);
 }
 
 /// model-00001-of-00004.safetensors: digits on both sides of "-of-".
@@ -85,26 +110,19 @@ fn numberedShard(name: []const u8) bool {
     return digits.all(mid[0..of]) and digits.all(mid[of + 4 ..]);
 }
 
-/// The index's shard names (or the one model.safetensors) in name order, each once; the index text goes into `h`.
+/// The index's shard names (or the one model.safetensors / model.sioq) in name order, each once; the index text goes into `h`.
 fn shards(a: std.mem.Allocator, io: Io, dir: []const u8, h: ?*Sha256) ![]const []const u8 {
-    const index = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-    const text: ?[]const u8 = Io.Dir.cwd().readFileAlloc(io, index, a, .limited(1 << 26)) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
+    const found = try index_format.readIndex(a, io, dir);
+    const text: ?[]const u8 = if (found) |f| f.text else null;
     if (text) |t| if (h) |x| x.update(t);
     return shardsFromText(a, io, dir, text);
 }
 
-/// A shard's JSON header, checked against its size.
-fn header(a: std.mem.Allocator, io: Io, file: Io.File, size: u64) ![]u8 {
-    var head: [8]u8 = undefined;
-    if (try file.readPositionalAll(io, &head, 0) != 8) return error.BadHeader;
-    const n = std.mem.readInt(u64, &head, .little);
-    const length = @import("safetensors.zig").headerSize(n, size) catch return error.BadHeader;
-    const text = try a.alloc(u8, length);
-    if (try file.readPositionalAll(io, text, 8) != text.len) return error.BadHeader;
-    return text;
+/// A shard's JSON header, checked against its size (supports `.safetensors` and `SIOQ0001`).
+fn header(a: std.mem.Allocator, io: Io, file: Io.File, size: u64) ![]const u8 {
+    const sz = std.math.cast(usize, size) orelse return error.BadHeader;
+    const span = @import("safetensors.zig").readHeaderFromFile(a, a, io, file, sz) catch return error.BadHeader;
+    return span.json;
 }
 
 /// A JSON value in a fixed form; our split's record (tensorfold_tp) is digested without its rank, which differs.
@@ -263,10 +281,11 @@ pub const Content = struct {
         defer arena.deinit();
         const a = arena.allocator();
         var ranges: std.ArrayList(Range) = .empty;
-        const text = try header(a, c.io, f, size);
-        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+        const sz = std.math.cast(usize, size) orelse return error.BadHeader;
+        const span = @import("safetensors.zig").readHeaderFromFile(a, a, c.io, f, sz) catch return error.BadHeader;
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, span.json, .{});
         if (root != .object) return error.BadHeader;
-        const start_at = 8 + @as(u64, text.len);
+        const start_at: u64 = span.data_offset;
         for (root.object.keys(), root.object.values()) |k, t| {
             if (expert(k) or std.mem.eql(u8, k, "__metadata__")) continue;
             const offs = if (t == .object) t.object.get("data_offsets") else null;

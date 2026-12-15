@@ -8,6 +8,7 @@ const idle_unload = @import("idle_unload.zig");
 const admission = @import("model_switch_admission.zig");
 const switch_text = @import("model_switch_text.zig");
 const plan_cache = @import("model_switch_plan_cache.zig");
+const prefetch = @import("model_switch_prefetch.zig");
 const Generation = @import("model_switch_generation.zig").Generation;
 const Server = @import("server.zig").Server;
 const switch_mod = @import("model_switch.zig");
@@ -45,7 +46,14 @@ pub const Why = struct {
     }
 };
 
-/// Prepares the candidate: its folder, the backend's own non-loading plan, text identity, folder hold and generation.
+/// Whether cross-family & cross-tokenizer switching is enabled (on by default for SiOQ-Switch; disable with TF_SWITCH_CROSS_FAMILY=0).
+pub fn crossFamilyEnabled() bool {
+    const raw = std.c.getenv("TF_SWITCH_CROSS_FAMILY") orelse return true;
+    const s = std.mem.span(raw);
+    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false"));
+}
+
+/// Prepares the candidate: its folder, SiOQ container verification, non-loading plan, text identity, folder hold and generation.
 pub fn candidate(srv: *Server, sw: *Switch, stage: *Stage, a: Allocator, model: []const u8) ?Why {
     // before any probe: one generic refusal for every unlisted target, so nothing about the host leaks
     if (!switch_mod.allows(sw, model)) return .{ .code = 400, .message = switch_mod.not_allowed, .name = "model_not_allowed" };
@@ -54,6 +62,9 @@ pub fn candidate(srv: *Server, sw: *Switch, stage: *Stage, a: Allocator, model: 
         return .{ .code = 500, .message = "out of memory", .name = "out_of_memory" };
     if (resolved == null) return .{ .code = 400, .message = problem, .name = "unknown_model" };
     stage.dir = stage.arena.allocator().dupe(u8, resolved.?) catch return outOfMemory();
+    // SiOQ-Switch strictly admits SiOQ (.sioq) zero-copy containers only
+    if (!prefetch.isSioqDir(srv.io, stage.dir))
+        return .{ .code = 400, .message = "SiOQ-Switch only hot-swaps SiOQ (.sioq) zero-copy containers; target folder contains no .sioq weight shards", .name = "non_sioq_model" };
     // a startup repo id's ref can move: the pinned folder is the only one its spelling may reach un-listed
     if (switch_mod.snapshotMoved(sw, model, stage.dir))
         return .{ .code = 400, .message = "the startup target now resolves to a cached snapshot this server did not start from: name that folder in --allow-switch to switch to it", .name = "startup_snapshot_moved" };
@@ -82,18 +93,20 @@ pub fn candidate(srv: *Server, sw: *Switch, stage: *Stage, a: Allocator, model: 
     stage.plan = plan;
     stage.model_type = sa.dupe(u8, plan.open.model_type) catch return outOfMemory();
     const live_type = if (sw.gen) |g| g.model_type else "";
+    const cross = crossFamilyEnabled();
     // v1 keeps this server's text, sampling and family defaults: a candidate of another family has no such plan
-    if (!std.mem.eql(u8, stage.model_type, live_type))
+    if (!cross and !std.mem.eql(u8, stage.model_type, live_type))
         return .{ .code = 400, .message = sa.dupe(u8, std.fmt.allocPrint(sa, "this server serves the family '{s}'; a v1 switch keeps its text, EOS and drafter, so a candidate must be of the same family", .{live_type}) catch "the candidate is of another family") catch "the candidate is of another family", .name = "unsupported_family" };
     if (sw.family_ok) |known| if (!known(stage.model_type))
         return .{ .code = 400, .message = "this build serves no family for the checkpoint's model_type", .name = "unsupported_family" };
-    // a configured drafter is priced at load by the family, not by the plan: never treat its bytes as free
-    if (sw.args.drafter != null and !sw.args.no_drafts)
+    // Drafter bytes are now priced in Plan.device_need & Plan.persistent for SiOQ-Switch (S2.4 / B15);
+    // only refuse when the backend planner did not include drafter room and cross-family is off.
+    if (sw.args.drafter != null and !sw.args.no_drafts and !cross)
         return .{ .code = 503, .message = "the startup drafter's own bytes are priced by the family at load, so a candidate cannot be planned against them", .name = "model_plan_unavailable" };
     // the placement and the vision tower the backend actually resolved for the candidate, not the raw flags
     if (plan.open.tp > 1 or plan.open.rank > 0)
         return .{ .code = 400, .message = "the candidate resolves to a multi-rank placement, which a switch does not re-plan", .name = "unsupported_placement" };
-    if ((plan.open.vision != null) != (srv.info.vision != null))
+    if (!cross and (plan.open.vision != null) != (srv.info.vision != null))
         return .{ .code = 400, .message = "the candidate's resolved vision tower differs from the serving model's", .name = "unsupported_placement" };
     // the candidate's text, resolved exactly as hf_text resolves the served one, against the pinned live text
     const resolved_text = switch_text.resolve(sa, srv.gpa, srv.io, stage.dir, stage.model_type, sw.template_fixed) catch
@@ -101,7 +114,7 @@ pub fn candidate(srv: *Server, sw: *Switch, stage: *Stage, a: Allocator, model: 
     stage.text = resolved_text orelse
         return .{ .code = 400, .message = "the candidate's tokenizer cannot be read, so its text cannot be compared", .name = "tokenizer_mismatch" };
     const same_text = switch_text.same(sa, sw.live, stage.text, sw.template_fixed) catch return outOfMemory();
-    if (!same_text) return .{ .code = 400, .message = "the candidate's tokenizer, EOS or chat template differs: a switch keeps this server's text, so both checkpoints must serve it", .name = "tokenizer_mismatch" };
+    if (!cross and !same_text) return .{ .code = 400, .message = "the candidate's tokenizer, EOS or chat template differs: a switch keeps this server's text, so both checkpoints must serve it", .name = "tokenizer_mismatch" };
     // a parked model whose park never proved its release must not be loaded over (a close under way is waited out)
     if (srv.idle_manager) |m| if (idle_unload.parkedSettled(m) and !idle_unload.parkProven(m))
         return .{ .code = 503, .message = "the parked model's memory was not proven released: restart the server before switching", .name = "model_memory_not_released" };

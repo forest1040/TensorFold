@@ -30,6 +30,11 @@ pub fn qkRope(o: Ops, src: Tensor, s_row: usize, s_head: usize, weight: u64, eps
     try o.l.tf_qk_rope(p(src.ptr), @backingInt(src.kind), @intCast(s_row), int(s_head), f(weight), eps, int(rows), int(heads), int(width), int(rotary), theta, @ptrFromInt(pos), if (wide) |w| f(w) else null, if (cache) |c| p(c) else null, int(total), o.stream);
 }
 
+pub fn qkRopeQ8(o: Ops, src: Tensor, s_row: usize, s_head: usize, weight: u64, eps: f32, rows: usize, heads: usize, width: usize, rotary: usize, theta: f32, pos: u64, cache_q8: u64, cache_s: u64, total: usize) Error!void {
+    if (width > 512 or width % 32 != 0 or src.kind == .f32) return error.BadShape;
+    try o.l.tf_qk_rope_q8(p(src.ptr), @backingInt(src.kind), @intCast(s_row), int(s_head), f(weight), eps, int(rows), int(heads), int(width), int(rotary), theta, @ptrFromInt(pos), p(cache_q8), p(cache_s), int(total), o.stream);
+}
+
 /// The decode RoPE over fp32 rows; `pos_dev` (int32, one a group of `per` rows) or the host `pos`.
 pub fn ropeDecode(o: Ops, x: u64, y: u64, rows: usize, width: usize, rotary: usize, pos: usize, theta: f32, pos_dev: ?u64, per: usize) Error!void {
     try o.l.tf_rope_decode(f(x), f(y), int(rows), int(width), int(rotary), int(pos), theta, o.stream, if (pos_dev) |a| @ptrFromInt(a) else null, int(per));
@@ -42,6 +47,14 @@ pub fn kvWrite(o: Ops, src: Tensor, cache: u64, len: usize, kv_heads: usize, d: 
 /// kv_write with the first slot read from the device (one int32), for graphs replayed at new positions.
 pub fn kvWriteAt(o: Ops, src: Tensor, cache: u64, len: usize, kv_heads: usize, d: usize, total: usize, pos: u64) Error!void {
     try o.l.tf_kv_write_at(p(src.ptr), p(cache), @backingInt(src.kind), int(len), int(kv_heads), int(d), int(total), @ptrFromInt(pos), o.stream);
+}
+
+pub fn kvWriteQ8(o: Ops, src: Tensor, cache_q8: u64, cache_s: u64, len: usize, kv_heads: usize, d: usize, total: usize, pos0: usize) Error!void {
+    try o.l.tf_kv_write_q8(p(src.ptr), p(cache_q8), p(cache_s), @backingInt(src.kind), int(len), int(kv_heads), int(d), int(total), int(pos0), o.stream);
+}
+
+pub fn kvWriteAtQ8(o: Ops, src: Tensor, cache_q8: u64, cache_s: u64, len: usize, kv_heads: usize, d: usize, total: usize, pos: u64) Error!void {
+    try o.l.tf_kv_write_at_q8(p(src.ptr), p(cache_q8), p(cache_s), @backingInt(src.kind), int(len), int(kv_heads), int(d), int(total), @ptrFromInt(pos), o.stream);
 }
 
 /// The cache's layout: `kv_heads` heads of `total` slots of `d` values (batch 1).

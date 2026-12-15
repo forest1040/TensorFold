@@ -41,13 +41,16 @@ pub const Pipelines = struct {
     /// act_quant of the rows once, and the gate/up over its values (the decode layers'): slots of one row, of more
     quant: mtl.Pipeline,
     upc: [2]mtl.Pipeline,
+    upc_c: mtl.Pipeline,
     /// Kimi's down for the slots of one row, and of 2 to 16 (one weight decode for every row of a pass)
     down: [2]mtl.Pipeline,
+    down_c: mtl.Pipeline,
     combine: mtl.Pipeline,
     combine_f32: mtl.Pipeline,
 
     pub fn load(a: std.mem.Allocator, device: mtl.Device) !Pipelines {
-        const text = try source(a, "", &.{});
+        const m3_opt = @import("sys").environment.read(bool, "TF_DSV41_M3_OPT", true) catch true;
+        const text = try source(a, if (m3_opt) "#define TF_DSV41_M3_OPT 1\n" else "", &.{});
         defer a.free(text);
         return loadSource(device, text);
     }
@@ -63,7 +66,9 @@ pub const Pipelines = struct {
         inline for (up_rows, 0..) |r, i| p.up[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_dsv41_xp_up_r{d}", .{r}), false);
         p.quant = try mtl.Pipeline.init(device, lib, "tf_dsv41_xp_quant", false);
         inline for (.{ "one", "rows" }, 0..) |k, i| p.upc[i] = try mtl.Pipeline.init(device, lib, "tf_dsv41_xp_upc_" ++ k, false);
+        p.upc_c = try mtl.Pipeline.init(device, lib, "tf_dsv41_xp_upc_rows_c", false);
         p.down = .{ try mtl.Pipeline.init(device, lib, "tf_dsv41_xp_down_one", false), try mtl.Pipeline.init(device, lib, "tf_dsv41_xp_down_rows", false) };
+        p.down_c = try mtl.Pipeline.init(device, lib, "tf_dsv41_xp_down_rows_c", false);
         return p;
     }
 
@@ -74,7 +79,9 @@ pub const Pipelines = struct {
         for (p.up) |x| x.deinit();
         p.quant.deinit();
         for (p.upc) |x| x.deinit();
+        p.upc_c.deinit();
         for (p.down) |x| x.deinit();
+        p.down_c.deinit();
     }
 };
 
@@ -89,7 +96,7 @@ pub fn perGroup(c: Call) u32 {
 }
 
 pub fn check(c: Call) !void {
-    if (c.rows == 0 or c.rows > 16 or c.k % 32 != 0 or c.k == 0 or c.k > 5120 or c.n % 32 != 0 or c.n == 0) return error.BadExpertShape;
+    if (c.rows == 0 or c.rows > 32 or c.k % 32 != 0 or c.k == 0 or c.k > 5120 or c.n % 32 != 0 or c.n == 0) return error.BadExpertShape;
     if (c.topk == 0 or c.topk > topk or c.experts % 8 != 0 or c.experts < c.topk or c.experts > 1024) return error.BadExpertShape;
 }
 
@@ -103,9 +110,17 @@ fn bind(e: mtl.ComputeEncoder, refs: []const Ref) void {
     for (refs, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
 }
 
-/// Declare every buffer an expert table points into: the kernels reach them by address.
+/// Declare every buffer an expert table points into in one batched Metal call.
 pub fn use(e: mtl.ComputeEncoder, backing: []const mtl.Buffer) void {
-    for (backing) |b| e.useResource(b, 1);
+    if (backing.len == 0) return;
+    var ids: [64]mtl.objc.Id = undefined;
+    var at: usize = 0;
+    while (at < backing.len) {
+        const take = @min(ids.len, backing.len - at);
+        for (0..take) |i| ids[i] = backing[at + i].id;
+        e.useResources(ids[0..take], mtl.ResourceUsage.read);
+        at += take;
+    }
 }
 
 pub fn plan(p: *const Pipelines, e: mtl.ComputeEncoder, r: Route, c: Call) void {
@@ -148,6 +163,20 @@ pub fn upCoded(p: *const Pipelines, e: mtl.ComputeEncoder, codes: Ref, scales: R
     }
 }
 
+/// `upCoded` using GPU-computed compact indirect dispatch grids from `gatePlan256Indirect`.
+pub fn upCodedIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, codes: Ref, scales: Ref, table: Ref, r: Route, act: Ref, c: Call) void {
+    const pipes = [2]mtl.Pipeline{ p.upc[0], p.upc_c };
+    const offs = [2]usize{ 16, 32 };
+    for (0..if (c.rows > 1) @as(usize, 2) else @as(usize, 1)) |i| {
+        e.setPipeline(pipes[i]);
+        bind(e, &.{ codes, table, r.slots, r.nslots, r.pairs, act });
+        e.setValue(UpArgs{ .K = c.k, .N = c.n, .topk = c.topk, .rows_max = c.rows, .limit = swiglu_limit }, 6);
+        e.setBuffer(r.weights.buf, r.weights.off, 7);
+        e.setBuffer(scales.buf, scales.off, 8);
+        e.dispatchIndirect(r.nslots.buf, r.nslots.off + offs[i], mtl.Size.of(256, 1, 1));
+    }
+}
+
 /// Kimi's down: act [pair position][width] to out [pair position][hidden] (bf16); the slots of one row, then of more.
 pub fn down(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, table: Ref, r: Route, out: Ref, c: Call) void {
     for (p.down[0..if (c.rows > 1) 2 else 1]) |pipe| {
@@ -155,6 +184,18 @@ pub fn down(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, table: Ref, r:
         bind(e, &.{ act, table, r.slots, r.nslots, r.pairs, out });
         e.setValue(XpArgs{ .K = c.n, .N = c.k, .topk = c.topk, .rows_max = c.rows }, 6);
         e.dispatchGroups(groups(c, c.k), mtl.Size.of(256, 1, 1));
+    }
+}
+
+/// `down` using GPU-computed compact indirect dispatch grids from `gatePlan256Indirect`.
+pub fn downIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, table: Ref, r: Route, out: Ref, c: Call) void {
+    const pipes = [2]mtl.Pipeline{ p.down[0], p.down_c };
+    const offs = [2]usize{ 48, 64 };
+    for (0..if (c.rows > 1) @as(usize, 2) else @as(usize, 1)) |i| {
+        e.setPipeline(pipes[i]);
+        bind(e, &.{ act, table, r.slots, r.nslots, r.pairs, out });
+        e.setValue(XpArgs{ .K = c.n, .N = c.k, .topk = c.topk, .rows_max = c.rows }, 6);
+        e.dispatchIndirect(r.nslots.buf, r.nslots.off + offs[i], mtl.Size.of(256, 1, 1));
     }
 }
 

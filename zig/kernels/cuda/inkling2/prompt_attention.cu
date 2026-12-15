@@ -107,6 +107,11 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
             qa[k][i + 2] = ok[i] ? src[4] : 0u;
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    qmm_frag::Sm70A qa_p[8];
+    for (int k = 0; k < 8; ++k)
+        qa_p[k] = qmm_frag::sm70_prep_a<true, true>(qa[k][0], qa[k][1], qa[k][2], qa[k][3]);
+#endif
     float acc[16][4];
     float m[2], l[2];
     float O[16][4];
@@ -143,6 +148,23 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
         const uint16_t* vs = ks + kTile;
         if (busy && kt <= w_last) {  // a tile past all of a warp's rows is an exact no-op
             float sc[8][4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            for (int j = 0; j < 8; ++j) {
+                float d_lo[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                float d_hi[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                for (int k = 0; k < 8; k += 2) {
+                    uint32_t b[4];
+                    qmm_frag::ldmatrix4(b, tf_common::smem(ks + piece(8 * j + k_row, 2 * k + k_pc)));
+                    const qmm_frag::Sm70B pb0 = qmm_frag::sm70_prep_b<true>(b[0], b[1]);
+                    const qmm_frag::Sm70B pb1 = qmm_frag::sm70_prep_b<true>(b[2], b[3]);
+                    qmm_frag::mma884_sm70(d_lo, qa_p[k].lo0, qa_p[k].lo1, pb0.b0, pb0.b1);
+                    qmm_frag::mma884_sm70(d_lo, qa_p[k + 1].lo0, qa_p[k + 1].lo1, pb1.b0, pb1.b1);
+                    qmm_frag::mma884_sm70(d_hi, qa_p[k].hi0, qa_p[k].hi1, pb0.b0, pb0.b1);
+                    qmm_frag::mma884_sm70(d_hi, qa_p[k + 1].hi0, qa_p[k + 1].hi1, pb1.b0, pb1.b1);
+                }
+                qmm_frag::sm70_reduce_scatter_to_d<false, true>(sc[j], d_lo, d_hi);
+            }
+#else
             for (int j = 0; j < 8; ++j) {
                 sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
                 for (int k = 0; k < 8; k += 2) {
@@ -152,6 +174,7 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
                     qmm_frag::mma(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
                 }
             }
+#endif
             float mx[2] = {-INFINITY, -INFINITY};
             if (full && kt + kKeys - 1 + kExtent <= w_first) {  // every key live, every bias 0
                 for (int j = 0; j < 8; ++j) {
@@ -202,6 +225,20 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
                 acc[n][2] *= alpha[1];
                 acc[n][3] *= alpha[1];
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            for (int u = 0; u < 4; ++u) {
+                const qmm_frag::Sm70A pa =
+                    qmm_frag::sm70_prep_a<true, true>(pk[2 * u][0], pk[2 * u][1], pk[2 * u + 1][0], pk[2 * u + 1][1]);
+                for (int n = 0; n < 16; n += 2) {
+                    uint32_t b[4];
+                    qmm_frag::ldmatrix4t(b, tf_common::smem(vs + piece(16 * u + v_row, n + v_pc)));
+                    const qmm_frag::Sm70B pb0 = qmm_frag::sm70_prep_b<true>(b[0], b[1]);
+                    const qmm_frag::Sm70B pb1 = qmm_frag::sm70_prep_b<true>(b[2], b[3]);
+                    qmm_frag::sm70_mma_prepped<true, true>(acc[n], pa, pb0);
+                    qmm_frag::sm70_mma_prepped<true, true>(acc[n + 1], pa, pb1);
+                }
+            }
+#else
             for (int u = 0; u < 4; ++u) {
                 const uint32_t a0 = pk[2 * u][0], a1 = pk[2 * u][1], a2 = pk[2 * u + 1][0], a3 = pk[2 * u + 1][1];
                 for (int n = 0; n < 16; n += 2) {
@@ -211,6 +248,7 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
                     qmm_frag::mma(acc[n + 1], a0, a1, a2, a3, b[2], b[3]);
                 }
             }
+#endif
         }
         if (busy && (it % (kSub / kKeys) == kSub / kKeys - 1 || it == n_tiles - 1)) {
             for (int i = 0; i < 2; ++i) {
@@ -296,6 +334,11 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
             qa[k][i + 2] = ok[i] ? src[4] : 0u;
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    qmm_frag::Sm70A qa_p[8];
+    for (int k = 0; k < 8; ++k)
+        qa_p[k] = qmm_frag::sm70_prep_a<true, true>(qa[k][0], qa[k][1], qa[k][2], qa[k][3]);
+#endif
     float acc[16][4];
     float m[2], l[2];
     float O[16][4];
@@ -330,6 +373,23 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
         // a tile outside every key of a warp's rows is an exact no-op: before them the chunk's sums are still zero
         if (busy && kt <= w_last && kt + kKeys - 1 >= w_lo) {
             float sc[8][4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            for (int j = 0; j < 8; ++j) {
+                float d_lo[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                float d_hi[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                for (int k = 0; k < 8; k += 2) {
+                    uint32_t b[4];
+                    qmm_frag::ldmatrix4(b, tf_common::smem(ks + piece(8 * j + k_row, 2 * k + k_pc)));
+                    const qmm_frag::Sm70B pb0 = qmm_frag::sm70_prep_b<true>(b[0], b[1]);
+                    const qmm_frag::Sm70B pb1 = qmm_frag::sm70_prep_b<true>(b[2], b[3]);
+                    qmm_frag::mma884_sm70(d_lo, qa_p[k].lo0, qa_p[k].lo1, pb0.b0, pb0.b1);
+                    qmm_frag::mma884_sm70(d_lo, qa_p[k + 1].lo0, qa_p[k + 1].lo1, pb1.b0, pb1.b1);
+                    qmm_frag::mma884_sm70(d_hi, qa_p[k].hi0, qa_p[k].hi1, pb0.b0, pb0.b1);
+                    qmm_frag::mma884_sm70(d_hi, qa_p[k + 1].hi0, qa_p[k + 1].hi1, pb1.b0, pb1.b1);
+                }
+                qmm_frag::sm70_reduce_scatter_to_d<false, true>(sc[j], d_lo, d_hi);
+            }
+#else
             for (int j = 0; j < 8; ++j) {
                 sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
                 for (int k = 0; k < 8; k += 2) {
@@ -339,6 +399,7 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
                     qmm_frag::mma(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
                 }
             }
+#endif
             float mx[2] = {-INFINITY, -INFINITY};
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -386,6 +447,20 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
                 acc[n][2] *= alpha[1];
                 acc[n][3] *= alpha[1];
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            for (int u = 0; u < 4; ++u) {
+                const qmm_frag::Sm70A pa =
+                    qmm_frag::sm70_prep_a<true, true>(pk[2 * u][0], pk[2 * u][1], pk[2 * u + 1][0], pk[2 * u + 1][1]);
+                for (int n = 0; n < 16; n += 2) {
+                    uint32_t b[4];
+                    qmm_frag::ldmatrix4t(b, tf_common::smem(vs + piece(16 * u + v_row, n + v_pc)));
+                    const qmm_frag::Sm70B pb0 = qmm_frag::sm70_prep_b<true>(b[0], b[1]);
+                    const qmm_frag::Sm70B pb1 = qmm_frag::sm70_prep_b<true>(b[2], b[3]);
+                    qmm_frag::sm70_mma_prepped<true, true>(acc[n], pa, pb0);
+                    qmm_frag::sm70_mma_prepped<true, true>(acc[n + 1], pa, pb1);
+                }
+            }
+#else
             for (int u = 0; u < 4; ++u) {
                 const uint32_t a0 = pk[2 * u][0], a1 = pk[2 * u][1], a2 = pk[2 * u + 1][0], a3 = pk[2 * u + 1][1];
                 for (int n = 0; n < 16; n += 2) {
@@ -395,6 +470,7 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
                     qmm_frag::mma(acc[n + 1], a0, a1, a2, a3, b[2], b[3]);
                 }
             }
+#endif
         }
         if (busy && ((kt + kKeys) % chunk == 0 || it == n_tiles - 1)) {
 #pragma unroll

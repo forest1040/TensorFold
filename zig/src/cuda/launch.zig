@@ -190,6 +190,17 @@ pub fn validateDynamicSharedLive(f: Function, shared: u32) Error!void {
     return validateDynamicSharedFor(current_ctx, f, shared, false);
 }
 
+var sync_launch_cached: std.atomic.Value(i8) = .init(-1);
+
+fn syncLaunchEnabled() bool {
+    if (@import("builtin").is_test) return false;
+    const v = sync_launch_cached.load(.monotonic);
+    if (v >= 0) return v != 0;
+    const on = if (std.c.getenv("TF_CUDA_SYNC_LAUNCH")) |p| p[0] == '1' else false;
+    sync_launch_cached.store(if (on) 1 else 0, .monotonic);
+    return on;
+}
+
 /// cuLaunchKernel for plain launches, cuLaunchKernelEx when a cluster, PDL or cooperative attribute is set.
 pub fn launch(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void {
     try cfg.validate();
@@ -198,7 +209,11 @@ pub fn launch(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void 
     const g = cfg.grid;
     const b = cfg.block;
     if (cfg.plain()) {
-        return launched(f, cfg, d.api.cuLaunchKernel(f.handle, g.x, g.y, g.z, b.x, b.y, b.z, cfg.shared, stream.handle, args.pointers(), null), "cuLaunchKernel");
+        try launched(f, cfg, d.api.cuLaunchKernel(f.handle, g.x, g.y, g.z, b.x, b.y, b.z, cfg.shared, stream.handle, args.pointers(), null), "cuLaunchKernel");
+        if (syncLaunchEnabled()) {
+            try launched(f, cfg, d.api.cuStreamSynchronize(stream.handle), "cuStreamSynchronize(sync_launch)");
+        }
+        return;
     }
     var attrs: [4]abi.LaunchAttribute = undefined;
     const n = fillAttributes(cfg, &attrs);
@@ -215,6 +230,9 @@ pub fn launch(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void 
         .num_attrs = @intCast(n),
     };
     try launched(f, cfg, d.api.cuLaunchKernelEx(&lc, f.handle, args.pointers(), null), "cuLaunchKernelEx");
+    if (syncLaunchEnabled()) {
+        try launched(f, cfg, d.api.cuStreamSynchronize(stream.handle), "cuStreamSynchronize(sync_launch)");
+    }
 }
 
 /// A launch's result; a failure names the kernel and its configuration with the code.

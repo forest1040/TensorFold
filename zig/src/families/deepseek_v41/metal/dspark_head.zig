@@ -7,15 +7,22 @@ const weights = @import("weights.zig");
 const Config = host.config.Config;
 const Pack = host.pack.Pack;
 
-/// The drafter's head in one buffer: codes [vocab][hidden], then scales [vocab / 32][hidden / 32].
+/// The drafter's head in one buffer: codes [vocab][hidden] (FP8) or [vocab][hidden/2] (MXFP4), then scales.
 pub const Head = struct {
     buf: mtl.Buffer,
     fp8: weights.Fp8,
+    is_fp4: bool = false,
 
     pub fn deinit(h: *Head) void {
         h.buf.deinit();
     }
 };
+
+fn useFp4Head() bool {
+    const o = std.c.getenv("TF_DSV41_DSPARK_FP4_HEAD") orelse return false;
+    const os = std.mem.span(o);
+    return std.mem.eql(u8, os, "1") or std.mem.eql(u8, os, "true");
+}
 
 /// The release's bf16 head quantized for the drafter's rows; null when a dimension is not a whole number of 32s.
 pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config) !?Head {
@@ -27,13 +34,71 @@ pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const P
     const src = try a.alloc(u16, n * k);
     defer a.free(src);
     try pack.read(io, info, .{ .offset = 0, .len = info.nbytes }, std.mem.sliceAsBytes(src));
+    if (useFp4Head()) {
+        const cbytes = n * (k / 2);
+        const soff = std.mem.alignForward(usize, cbytes, 256);
+        const sbytes = n * (k / 32);
+        const buf = try device.buffer(soff + sbytes, mtl.ResourceOptions.shared);
+        errdefer buf.deinit();
+        const out = buf.contents();
+        quantizeFp4(src, n, k, out[0..cbytes], out[soff..][0..sbytes]);
+        return .{ .buf = buf, .fp8 = .{ .w = .{ .buf = buf }, .s = .{ .buf = buf, .off = soff }, .k = @intCast(k), .n = @intCast(n) }, .is_fp4 = true };
+    }
     const soff = std.mem.alignForward(usize, n * k, 256);
     const sbytes = n / 32 * (k / 32);
     const buf = try device.buffer(soff + sbytes, mtl.ResourceOptions.shared);
     errdefer buf.deinit();
     const out = buf.contents();
     quantize(src, n, k, out[0 .. n * k], out[soff..][0..sbytes]);
-    return .{ .buf = buf, .fp8 = .{ .w = .{ .buf = buf }, .s = .{ .buf = buf, .off = soff }, .k = @intCast(k), .n = @intCast(n) } };
+    return .{ .buf = buf, .fp8 = .{ .w = .{ .buf = buf }, .s = .{ .buf = buf, .off = soff }, .k = @intCast(k), .n = @intCast(n) }, .is_fp4 = false };
+}
+
+fn e2m1Nibble(v: f32) u8 {
+    const sign: u8 = if (v < 0.0) 8 else 0;
+    const a = @abs(v);
+    const code: u8 = if (a < 0.25) 0 else if (a < 0.75) 1 else if (a < 1.25) 2 else if (a < 1.75) 3 else if (a < 2.5) 4 else if (a < 3.5) 5 else if (a < 5.0) 6 else 7;
+    return sign | code;
+}
+
+fn scaleExpFp4(amax: f32) i32 {
+    if (!(amax > 0) or !std.math.isFinite(amax)) return -126;
+    var e: i32 = @intFromFloat(@ceil(std.math.log2(amax / 6.0)));
+    while (e < 120 and amax > std.math.ldexp(@as(f32, 6.0), e)) e += 1;
+    while (e > -126 and amax <= std.math.ldexp(@as(f32, 6.0), e - 1)) e -= 1;
+    return std.math.clamp(e, -126, 120);
+}
+
+fn fp4Rows(w: []const u16, k: usize, codes: []u8, scales: []u8, first: usize, last: usize) void {
+    const ng = k / 32;
+    const kh = k / 2;
+    for (first..last) |r| {
+        const wrow = w[r * k ..][0..k];
+        const crow = codes[r * kh ..][0..kh];
+        const srow = scales[r * ng ..][0..ng];
+        for (0..ng) |g| {
+            const blk = wrow[g * 32 ..][0..32];
+            var amax: f32 = 0;
+            for (blk) |b| amax = @max(amax, @abs(bf16(b)));
+            const e = scaleExpFp4(amax);
+            srow[g] = @intCast(e + 127);
+            const inv = std.math.ldexp(@as(f32, 1.0), -e);
+            const dst = crow[g * 16 ..][0..16];
+            for (0..16) |p| {
+                const lo = e2m1Nibble(bf16(blk[2 * p]) * inv);
+                const hi = e2m1Nibble(bf16(blk[2 * p + 1]) * inv);
+                dst[p] = lo | (hi << 4);
+            }
+        }
+    }
+}
+
+pub fn quantizeFp4(w: []const u16, n: usize, k: usize, codes: []u8, scales: []u8) void {
+    const workers = @min(max_workers, std.Thread.getCpuCount() catch 1, @max(1, n / 2048));
+    const per = (n + workers - 1) / workers;
+    var threads: [max_workers]?std.Thread = @splat(null);
+    for (1..workers) |i| threads[i] = std.Thread.spawn(.{}, fp4Rows, .{ w, k, codes, scales, @min(n, i * per), @min(n, (i + 1) * per) }) catch null;
+    fp4Rows(w, k, codes, scales, 0, @min(n, per));
+    for (1..workers) |i| if (threads[i]) |t| t.join() else fp4Rows(w, k, codes, scales, @min(n, i * per), @min(n, (i + 1) * per));
 }
 
 const max_workers = 16;

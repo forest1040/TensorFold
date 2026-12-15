@@ -78,6 +78,10 @@ pub const Request = struct {
     audios: []const Audio = &.{},
     /// The prompt as the prompt cache matches it (each image's placeholders by its content); empty: ``prompt``.
     cache_key: []const u32 = &.{},
+    /// Runtime PEFT LoRA overlay active for this request (true when model matches TF_DSV41_LORA_ALIAS).
+    lora_active: bool = false,
+    /// R3 W1: multi-adapter bank slot index (0 = base model, 1..16 = active adapter slot).
+    adapter_id: u8 = 0,
     handoff: ?@import("lane_export.zig").Handoff = null, // kv_transfer_params.mcdma_handoff (#1594 step 2b)
     /// A streamed reply's tokens its client has not read yet (the server's mailbox counts them); null: not watched.
     unread: ?*const std.atomic.Value(u32) = null,

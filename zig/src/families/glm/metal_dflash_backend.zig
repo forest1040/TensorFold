@@ -100,6 +100,14 @@ pub const Backend = struct {
     copies: ?@import("metal_dflash_prepared.zig").Copies = null, // --drafter-bits 4: the linears' copies
     stamps: Stamps = .{}, // the last pass's host and GPU times, for GLM_WINDOWS' draft line
     follow: ?Device = null, // while set, the block reads its ids, positions and attention mask from these buffers
+    /// omlx #6260 script-range dynamic draft vocabulary (TF_GLM_DRAFT_SCRIPT_VOCAB=1): Latin+code+special (98,432 rows)
+    script_head: ?wts.Affine = null,
+    script_head_buf: ?mtl.Buffer = null,
+    script_ids_buf: ?mtl.Buffer = null,
+    script_latin_only: bool = false,
+    pub const script_lo: u32 = 98304;
+    pub const script_hi_start: u32 = 154752;
+    pub const script_vocab: u32 = script_lo + (154880 - script_hi_start); // 98,432 (multiple of 64)
     pub fn init(a: std.mem.Allocator, target: *Target, checkpoint: *core.checkpoint_metal.Checkpoint, c: draft_cfg.Config) !Backend {
         try c.check();
         if (target.c.tp != 1 or target.c.tp_rank != 0) return error.TargetBinding;
@@ -116,9 +124,49 @@ pub const Backend = struct {
         const draft_topk = try dtopk.TopK.init(a, target.device, null);
         errdefer draft_topk.deinit();
         const caches = try newCaches(a, target.device, c, c.layers);
-        return .{ .allocator = a, .target = target, .checkpoint = checkpoint, .config = c, .primitives = primitives, .attention = attention, .draft_attention = draft_attention, .topk = topk, .draft_topk = draft_topk, .frame = .{ .allocator = a, .device = target.device, .queue = target.queue }, .queue = target.queue, .caches = caches };
+        var b: Backend = .{ .allocator = a, .target = target, .checkpoint = checkpoint, .config = c, .primitives = primitives, .attention = attention, .draft_attention = draft_attention, .topk = topk, .draft_topk = draft_topk, .frame = .{ .allocator = a, .device = target.device, .queue = target.queue }, .queue = target.queue, .caches = caches };
+        b.maybeInitScriptVocab();
+        return b;
+    }
+    fn maybeInitScriptVocab(b: *Backend) void {
+        const on = if (std.c.getenv("TF_GLM_DRAFT_SCRIPT_VOCAB")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (!on) return;
+        const src = b.target.w.draft_head orelse b.target.w.head;
+        if (src.more != 0 or src.n != 154880 or src.group != 64 or (src.bits != 4 and src.bits != 8)) return;
+        const fmt: @import("affine.zig").Width = .{ .bits = src.bits, .group = src.group };
+        const n_lo: usize = script_lo;
+        const n_hi: usize = 154880 - script_hi_start;
+        const n_tot: usize = script_vocab;
+        const row_wb = @import("affine.zig").wBytes(1, src.k, fmt);
+        const row_sb = @import("affine.zig").sBytes(1, src.k, fmt);
+        const wb = n_tot * row_wb;
+        const sb = n_tot * row_sb;
+        const s_off = std.mem.alignForward(usize, wb, 256);
+        const b_off = std.mem.alignForward(usize, s_off + sb, 256);
+        const need = std.mem.alignForward(usize, b_off + sb, 256);
+        const buf = b.target.device.buffer(need, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked) catch return;
+        const ids_buf = b.target.device.buffer(n_tot * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked) catch {
+            buf.deinit();
+            return;
+        };
+        const dst = buf.contents();
+        @memcpy(dst[0 .. n_lo * row_wb], src.w.addr()[0 .. n_lo * row_wb]);
+        @memcpy(dst[n_lo * row_wb .. wb], src.w.addr()[script_hi_start * row_wb ..][0 .. n_hi * row_wb]);
+        @memcpy(dst[s_off .. s_off + n_lo * row_sb], src.s.addr()[0 .. n_lo * row_sb]);
+        @memcpy(dst[s_off + n_lo * row_sb .. s_off + sb], src.s.addr()[script_hi_start * row_sb ..][0 .. n_hi * row_sb]);
+        @memcpy(dst[b_off .. b_off + n_lo * row_sb], src.b.addr()[0 .. n_lo * row_sb]);
+        @memcpy(dst[b_off + n_lo * row_sb .. b_off + sb], src.b.addr()[script_hi_start * row_sb ..][0 .. n_hi * row_sb]);
+        const ids = ids_buf.slice(u32, n_tot);
+        for (0..n_lo) |i| ids[i] = @intCast(i);
+        for (0..n_hi) |i| ids[n_lo + i] = script_hi_start + @as(u32, @intCast(i));
+        b.script_head_buf = buf;
+        b.script_ids_buf = ids_buf;
+        b.script_head = .{ .w = .{ .buf = buf, .off = 0 }, .s = .{ .buf = buf, .off = s_off }, .b = .{ .buf = buf, .off = b_off }, .n = script_vocab, .k = src.k, .bits = src.bits, .group = src.group };
+        if (!@import("builtin").is_test) std.log.info("glm metal dflash2: TF_GLM_DRAFT_SCRIPT_VOCAB=1 active (Latin+special {d}/{d} rows, {d}b, {d} MiB)", .{ n_tot, src.n, src.bits, need >> 20 });
     }
     pub fn deinit(b: *Backend) void {
+        if (b.script_head_buf) |buf| buf.deinit();
+        if (b.script_ids_buf) |buf| buf.deinit();
         if (b.copies) |*c| c.deinit();
         b.frame.deinit();
         freeCaches(b.allocator, b.caches);
@@ -265,15 +313,17 @@ fn maskRows(ptr: *anyopaque, epoch: u64, x: op.View, first: u32, rows: u32) !op.
     const r = try b.frame.ref(x);
     return b.frame.add(.{ .buf = r.buf, .off = r.off + @as(usize, first) * x.stride * 2 }, rows, x.width, x.stride, .bf16);
 }
-/// Full-vocabulary logits through the target's own head: no span remap, so no token ids ride along.
+/// Full-vocabulary or omlx #6260 script-range logits through the draft head.
 fn head(ptr: *anyopaque, epoch: u64, x: op.View) !op.Head {
     const b = backend(ptr);
     const e = try b.encoder(epoch);
-    const hw = b.headWeights(x);
+    const use_script = b.script_latin_only and b.script_head != null and b.script_ids_buf != null;
+    const hw = if (use_script) b.script_head.? else b.headWeights(x);
     const y = try b.frame.alloc(x.rows, hw.n, .bf16);
     const input = try b.frame.ref(x);
     const output = try b.frame.ref(y);
-    if (blockHead(b, x)) |pipes| {
+    const tok_ids: ?op.View = if (use_script) try b.frame.add(.{ .buf = b.script_ids_buf.?, .off = 0 }, 1, hw.n, hw.n, .u32) else null;
+    if (blockHeadFor(b, x, hw)) |pipes| {
         const q = hw;
         const sums = try b.frame.ref(try b.frame.alloc(x.rows, q.k / 64, .f32));
         const offsets = try b.frame.ref(try b.frame.alloc(1, 1, .u32));
@@ -282,20 +332,29 @@ fn head(ptr: *anyopaque, epoch: u64, x: op.View) !op.Head {
         e.barrier();
         headGather(e, pipes, input, sums, q, offsets, output, x.rows);
         e.barrier();
-        return .{ .logits = y, .token_ids = null };
+        return .{ .logits = y, .token_ids = tok_ids };
     }
     var x_ctx = b.shim();
+    const runHead = struct {
+        fn call(ctx: *const fwd.Ctx, enc: mtl.ComputeEncoder, pipe: mtl.Pipeline, in: wts.Ref, q: wts.Affine, out: wts.Ref, rows: u32, script: bool) void {
+            if (script) {
+                wide.dense(&ctx.k.wide.?, enc, q, .{ .in = in, .ldx = q.k, .out = out, .ldo = q.n, .rows = rows });
+            } else {
+                fwd.qmv(ctx, enc, pipe, in, q, out, rows);
+            }
+        }
+    }.call;
     if (b.batch_block == 0) {
         var s: u32 = 0;
         while (s < x.rows) {
             const step = @min(x.rows - s, 16);
             const at = @as(usize, s) * x.stride * 2;
             const to = @as(usize, s) * hw.n * 2;
-            fwd.qmv(&x_ctx, e, b.target.k.qmv_head, .{ .buf = input.buf, .off = input.off + at }, hw, .{ .buf = output.buf, .off = output.off + to }, step);
+            runHead(&x_ctx, e, b.target.k.qmv_head, .{ .buf = input.buf, .off = input.off + at }, hw, .{ .buf = output.buf, .off = output.off + to }, step, use_script);
             s += step;
         }
         e.barrier();
-        return .{ .logits = y, .token_ids = null };
+        return .{ .logits = y, .token_ids = tok_ids };
     }
     if (b.batch.len > 1 and b.batch_block > 1 and x.rows == @as(u32, @intCast(b.batch.len)) * (b.batch_block - 1)) {
         const step = b.batch_block - 1;
@@ -303,10 +362,10 @@ fn head(ptr: *anyopaque, epoch: u64, x: op.View) !op.Head {
         while (s < x.rows) : (s += step) {
             const at = @as(usize, s) * x.stride * 2;
             const to = @as(usize, s) * hw.n * 2;
-            fwd.qmv(&x_ctx, e, b.target.k.qmv_head, .{ .buf = input.buf, .off = input.off + at }, hw, .{ .buf = output.buf, .off = output.off + to }, step);
+            runHead(&x_ctx, e, b.target.k.qmv_head, .{ .buf = input.buf, .off = input.off + at }, hw, .{ .buf = output.buf, .off = output.off + to }, step, use_script);
         }
         e.barrier();
-        return .{ .logits = y, .token_ids = null };
+        return .{ .logits = y, .token_ids = tok_ids };
     }
     // the row kernels take a lone stream's mask rows as its own pass does: a batch heads each stream's apart
     const block = if (b.batch_block > 1 and x.rows % b.batch_block == 0) b.batch_block else x.rows;
@@ -315,10 +374,10 @@ fn head(ptr: *anyopaque, epoch: u64, x: op.View) !op.Head {
     while (s < x.rows) : (s += block) {
         const at = (@as(usize, s) + first) * x.stride * 2;
         const to = (@as(usize, s) + first) * hw.n * 2;
-        fwd.qmv(&x_ctx, e, b.target.k.qmv_head, .{ .buf = input.buf, .off = input.off + at }, hw, .{ .buf = output.buf, .off = output.off + to }, block - first);
+        runHead(&x_ctx, e, b.target.k.qmv_head, .{ .buf = input.buf, .off = input.off + at }, hw, .{ .buf = output.buf, .off = output.off + to }, block - first, use_script);
     }
     e.barrier();
-    return .{ .logits = y, .token_ids = null };
+    return .{ .logits = y, .token_ids = tok_ids };
 }
 /// x through the head as one matrix: affine_mm's 32-row gather tile to 32 rows, else its 64-row tile (same bits).
 pub fn headGather(e: mtl.ComputeEncoder, p: affine_mm.Pipes, x: Ref, sums: Ref, q: wts.Affine, offsets: Ref, y: Ref, rows: u32) void {
@@ -341,12 +400,15 @@ pub fn headPath(tensor_units: bool, q: wts.Affine, contiguous: bool) HeadPath {
     if (wide.native(q)) return .block4;
     return if (q.bits == 8) .block8 else .rows;
 }
-fn blockHead(b: *const Backend, x: op.View) ?affine_mm.Pipes {
-    return switch (headPath(b.target.device.tensorUnits(), b.headWeights(x), x.stride == x.width)) {
+fn blockHeadFor(b: *const Backend, x: op.View, hw: wts.Affine) ?affine_mm.Pipes {
+    return switch (headPath(b.target.device.tensorUnits(), hw, x.stride == x.width)) {
         .block4 => b.target.k.mm_bf16,
         .block8 => b.target.k.wide.?.mm8,
         .rows => null,
     };
+}
+fn blockHead(b: *const Backend, x: op.View) ?affine_mm.Pipes {
+    return blockHeadFor(b, x, b.headWeights(x));
 }
 fn lattice(ptr: *anyopaque, epoch: u64, h: op.Head, projected: op.View, c: draft_cfg.Config) !op.Lattice {
     const b = backend(ptr);
