@@ -34,7 +34,9 @@ pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*r
         if (!g.kv.resident) all_resident = false;
         if (g.lora_on) {
             var k: u32 = 0;
-            while (k < n) : (k += 1) lora_mask |= (@as(u32, 1) << @intCast(r0 + k));
+            while (k < n) : (k += 1) {
+                if (r0 + k < 32) lora_mask |= (@as(u32, 1) << @intCast(r0 + k));
+            }
         }
         r0 += n;
     }

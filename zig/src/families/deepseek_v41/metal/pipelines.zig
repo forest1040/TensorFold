@@ -24,8 +24,8 @@ pub const topk_bounded = @import("topk_bounded.zig");
 pub const gate_fast = @import("gate_fast.zig");
 pub const lora = @import("lora.zig");
 
-/// Rows a decode launch carries at most (the row kernels' widest tier).
-pub const max_rows = 32;
+/// Rows a decode launch carries at most (matches 64-slot high-concurrency batching).
+pub const max_rows = 64;
 
 /// The shapes the kernels fix at compile time: a config that differs is refused before anything is built.
 pub fn check(c: *const Config) !void {
@@ -68,6 +68,7 @@ pub const Pipelines = struct {
     gate_plan_256_dspark: ?mtl.Pipeline = null,
     gate_plan_256: ?mtl.Pipeline,
     m3_opt: bool = true,
+    prefill_mode: xmma.PrefillMode = .exact,
     topk512: mtl.Pipeline,
     /// the decode top-512 of rows past topk_bounded.long keys: chunk bounds, then their candidates
     topk_bounded: topk_bounded.Pipelines,
@@ -107,7 +108,14 @@ pub const Pipelines = struct {
         errdefer p.mma.deinit();
         p.attn = if (c.mtp_layers > 0) try attn.Pipelines.loadWithDspark(device) else try attn.Pipelines.load(device);
         errdefer p.attn.deinit();
-        if (try @import("sys").environment.read(bool, "TF_DSV41_CSA2_SGMM", false)) try p.attn.enableSgmm(device);
+        p.prefill_mode = xmma.prefillMode(device);
+        const sgmm_env = std.c.getenv("TF_DSV41_CSA2_SGMM");
+        const sgmm_decode = try @import("sys").environment.read(bool, "TF_DSV41_CSA2_SGMM", false);
+        const sgmm_prompt = if (sgmm_env != null) sgmm_decode else (p.prefill_mode != .exact and device.tensorUnits());
+        if (sgmm_decode or sgmm_prompt) try p.attn.enableSgmm(device, sgmm_decode);
+        std.log.info("dsv41 metal: prefill={s}, prompt_attn={s} (TF_DSV41_PREFILL_MODE=exact|bf16|int8_experts|int8)", .{
+            @tagName(p.prefill_mode), if (p.attn.sgmm_pipes != null) "nax-sgmm" else "exact",
+        });
         p.index = try index.Pipelines.load(device);
         errdefer p.index.deinit();
         p.experts = try experts.Pipelines.load(a, device);

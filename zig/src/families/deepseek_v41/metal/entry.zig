@@ -37,7 +37,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     };
     const stage_link = try env.path("TF_DSV41_STAGE_LINK", env.Process.get(.{}, "TF_DSV41_STAGE_LINK"));
     const opts: pkg.boot.Options = .{
-        .slots = if (stage_link != null) 1 else @max(1, @min(o.lanes, 16)),
+        .slots = if (stage_link != null) 1 else @max(1, @min(o.lanes, 64)),
         .context = if (o.context) |c| @intCast(@max(c, 1)) else null,
         .drafts = o.drafts,
         .cache_bytes = if (stage_link != null) 0 else if (o.prompt_cache_gib) |g| @intFromFloat(@max(g, 0) * (1 << 30)) else 4 << 30,

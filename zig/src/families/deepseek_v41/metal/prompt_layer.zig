@@ -66,11 +66,28 @@ pub const Px = struct {
         return .{ .buf = x.tables.of(if (x.c.compressRatio(layer) > 0) .compressed else .window) };
     }
 
-    /// A dense FP8 projection by the prompt MMA tiles (each row's bits equal the decode row kernel's).
+    /// A dense FP8 projection by the prompt MMA tiles (dispatches exact, optimized FP16-direct, or opt-in INT8-direct NAX).
     fn proj(x: *const Px, e: mtl.ComputeEncoder, in: Ref, w: weights.Fp8, out: Ref, rows: u32) !void {
         // an EXL3 layer's FP8 fields are empty: a launch that reaches one is refused, never run on them
         if (w.n == 0) return error.UnwiredExl3Projection;
-        try mma.encode(&x.p.mma, e, cv(mma.Ref, in), cv(mma.Ref, w.w), cv(mma.Ref, w.s), cv(mma.Ref, out), .{ .k = w.k, .n = w.n, .rows = rows, .out = .bf16 });
+        const call: mma.Call = .{ .k = w.k, .n = w.n, .rows = rows, .out = .bf16 };
+        switch (x.p.prefill_mode) {
+            .exact => try mma.encode(&x.p.mma, e, cv(mma.Ref, in), cv(mma.Ref, w.w), cv(mma.Ref, w.s), cv(mma.Ref, out), call),
+            .bf16, .int8_experts => {
+                if (x.s.units and w.k <= 8192) {
+                    try mma.encodeFast(&x.p.mma, e, cv(mma.Ref, in), cv(mma.Ref, w.w), cv(mma.Ref, w.s), cv(mma.Ref, out), cv(mma.Ref, x.s.xcodes), cv(mma.Ref, x.s.w_tmp), call);
+                } else {
+                    try mma.encode(&x.p.mma, e, cv(mma.Ref, in), cv(mma.Ref, w.w), cv(mma.Ref, w.s), cv(mma.Ref, out), call);
+                }
+            },
+            .int8 => {
+                if (x.s.units and w.k <= 8192) {
+                    try mma.encodeInt8(&x.p.mma, e, cv(mma.Ref, in), cv(mma.Ref, w.w), cv(mma.Ref, w.s), cv(mma.Ref, out), cv(mma.Ref, x.s.xcodes), cv(mma.Ref, x.s.xscales), cv(mma.Ref, x.s.w_tmp), call);
+                } else {
+                    try mma.encode(&x.p.mma, e, cv(mma.Ref, in), cv(mma.Ref, w.w), cv(mma.Ref, w.s), cv(mma.Ref, out), call);
+                }
+            },
+        }
     }
 
     /// A layer's dense linear `f` of `rows` rows: its EXL3 group on an EXL3 pack, else its FP8 projection.
@@ -369,11 +386,12 @@ fn moe(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !v
     if (run_hot_moe) ex.use(e.*, w.backing());
     if (w.x3) |*m| return moeExl3(x, e, w.layer, m, o);
     const table: ex.Ref = .{ .buf = w.table };
+    // Compute act_quant(hn2) -> s.hq2 once up front so both fast BF16/INT8 routed experts and shared experts reuse it!
+    try cl.actqRows(x.p, e.*, hn2, x.at(s.hq2, o, 2 * H), R, H);
     if (w.has_pop25_moe and x.dynamoe != null) {
         try expertsPop25Mma(x, e, w, o, table, x.dynamoe.?);
     } else if (x.expert_loop) try expertsLoop(x, e.*, o, table) else try expertsMma(x, e, o, table);
     try cut(x, e, .experts);
-    try cl.actqRows(x.p, e.*, hn2, x.at(s.hq2, o, 2 * H), R, H);
     try x.proj(e.*, x.at(s.hq2, o, 2 * H), w.shared[0], x.at(s.sg, o, 2 * W), R);
     if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e.*, w.layer, .shared_w1, x.at(s.hq2, o, 2 * H), x.at(s.sg, o, 2 * W), R, false, 0xFFFFFFFF, false);
     try x.proj(e.*, x.at(s.hq2, o, 2 * H), w.shared[2], x.at(s.su, o, 2 * W), R);
@@ -513,13 +531,33 @@ fn expertsMma(x: *const Px, e: *mtl.ComputeEncoder, o: u32, table: ex.Ref) !void
     const dcall: ex.Call = .{ .rows = R, .k = H, .n = c.expert_width, .experts = c.experts };
     ex.plan(&x.p.experts, e.*, route, dcall);
     const xp = &x.p.xmma;
-    xm.tiles(xp, e.*, route, cv(xm.Ref, s.xtiles));
-    xm.quant(xp, e.*, cv(xm.Ref, x.at(s.hn2, o, 2 * H)), cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), call);
-    try cut(x, e, .xe_plan);
-    xm.up(xp, e.*, cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
-    try cut(x, e, .xe_up);
-    xm.down(xp, e.*, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
-    try cut(x, e, .xe_down);
+    const use_bf16 = x.p.prefill_mode == .bf16 and xp.xbf != null and (H % 64) == 0 and (c.expert_width % 64) == 0;
+    const use_i8 = (x.p.prefill_mode == .int8 or x.p.prefill_mode == .int8_experts) and xp.xbf != null and xp.xi8 != null and (H % 128) == 0 and (c.expert_width % 128) == 0;
+    if (use_bf16) {
+        xm.tiles64(xp, e.*, route, cv(xm.Ref, s.xtiles));
+        xm.gatherBf16(xp, e.*, cv(xm.Ref, x.at(s.hq2, o, 2 * H)), route, cv(xm.Ref, s.xgath), call);
+        try cut(x, e, .xe_plan);
+        xm.upBf16(xp, e.*, cv(xm.Ref, s.xgath), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
+        try cut(x, e, .xe_up);
+        xm.downBf16(xp, e.*, cv(xm.Ref, s.act), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
+        try cut(x, e, .xe_down);
+    } else if (use_i8) {
+        xm.tiles64(xp, e.*, route, cv(xm.Ref, s.xtiles));
+        xm.quantGatherI8(xp, e.*, cv(xm.Ref, x.at(s.hq2, o, 2 * H)), route, cv(xm.Ref, s.xgath), call);
+        try cut(x, e, .xe_plan);
+        xm.upI8(xp, e.*, cv(xm.Ref, s.xgath), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
+        try cut(x, e, .xe_up);
+        xm.downI8(xp, e.*, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
+        try cut(x, e, .xe_down);
+    } else {
+        xm.tiles(xp, e.*, route, cv(xm.Ref, s.xtiles));
+        xm.quant(xp, e.*, cv(xm.Ref, x.at(s.hn2, o, 2 * H)), cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), call);
+        try cut(x, e, .xe_plan);
+        xm.up(xp, e.*, cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
+        try cut(x, e, .xe_up);
+        xm.down(xp, e.*, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
+        try cut(x, e, .xe_down);
+    }
     ex.combine(&x.p.experts, e.*, cv(ex.Ref, s.eout), route, cv(ex.Ref, s.ones), cv(ex.Ref, x.at(s.yr, o, 4 * H)), true, dcall);
 }
 
@@ -541,17 +579,48 @@ fn expertsPop25Mma(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer
     dm.encodeTally(e.*, w.layer, route.slots, route.nslots);
     dm.useColdResources(e.*, w.layer);
     const xp = &x.p.xmma;
+    const hot_bf16 = run_hot and x.p.prefill_mode == .bf16 and xp.xbf != null and (H % 64) == 0 and (c.expert_width % 64) == 0;
+    const hot_i8 = run_hot and (x.p.prefill_mode == .int8 or x.p.prefill_mode == .int8_experts) and xp.xbf != null and xp.xi8 != null and (H % 128) == 0 and (c.expert_width % 128) == 0;
     if (run_hot) {
-        xm.tiles(xp, e.*, route, cv(xm.Ref, s.xtiles));
-        xm.quant(xp, e.*, cv(xm.Ref, x.at(s.hn2, o, 2 * H)), cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), call);
+        if (hot_bf16) {
+            xm.tiles64(xp, e.*, route, cv(xm.Ref, s.xtiles));
+            xm.gatherBf16(xp, e.*, cv(xm.Ref, x.at(s.hq2, o, 2 * H)), route, cv(xm.Ref, s.xgath), call);
+        } else if (hot_i8) {
+            xm.tiles64(xp, e.*, route, cv(xm.Ref, s.xtiles));
+            xm.quantGatherI8(xp, e.*, cv(xm.Ref, x.at(s.hq2, o, 2 * H)), route, cv(xm.Ref, s.xgath), call);
+        } else {
+            xm.tiles(xp, e.*, route, cv(xm.Ref, s.xtiles));
+            xm.quant(xp, e.*, cv(xm.Ref, x.at(s.hn2, o, 2 * H)), cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), call);
+        }
     }
     if (dm.needsFwhtX(w.layer)) dm.encodeFwhtX(e.*, w.layer, hn2, R);
     try cut(x, e, .xe_plan);
-    if (run_hot) xm.up(xp, e.*, cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
+    if (run_hot) {
+        if (hot_bf16) {
+            xm.upBf16(xp, e.*, cv(xm.Ref, s.xgath), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
+        } else if (hot_i8) {
+            xm.upI8(xp, e.*, cv(xm.Ref, s.xgath), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
+        } else {
+            xm.up(xp, e.*, cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
+        }
+    }
     dm.encodeUp(e.*, w.layer, w.table, route, hn2, R, true);
     try cut(x, e, .xe_up);
-    if (run_hot) xm.down(xp, e.*, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
-    dm.encodeDown(e.*, w.layer, w.table, route, cv(ex.Ref, s.eout), R, true);
+    const amort_w2 = dm.canAmortizeDownRot(w.layer, run_hot);
+    if (run_hot) {
+        if (hot_bf16) {
+            xm.downBf16(xp, e.*, cv(xm.Ref, s.act), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
+        } else if (hot_i8) {
+            xm.downI8(xp, e.*, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
+        } else {
+            xm.down(xp, e.*, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
+        }
+    }
+    dm.encodeDown(e.*, w.layer, w.table, route, cv(ex.Ref, s.eout), R, true, amort_w2);
     try cut(x, e, .xe_down);
     ex.combine(&x.p.experts, e.*, cv(ex.Ref, s.eout), route, cv(ex.Ref, s.ones), cv(ex.Ref, x.at(s.yr, o, 4 * H)), true, dcall);
+    if (amort_w2) {
+        e.*.barrier();
+        dm.encodeInvFwhtYr(e.*, w.layer, cv(ex.Ref, x.at(s.yr, o, 4 * H)), R);
+    }
 }

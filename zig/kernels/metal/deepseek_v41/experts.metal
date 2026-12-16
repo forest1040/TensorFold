@@ -205,11 +205,11 @@ inline void ds_fp4_word(uint u, thread float (&w)[8]) {
 // A row staged a 32-value group on a stride of 40 (16-bit values), so the eight chains of an output read apart.
 constant constexpr uint DS_GS = 40;
 
-// Zero-alloca register epilogue for RP in {1, 2, 4}: exact same FP32 math and rounding as ds_up_out.
+// Zero-alloca register epilogue for RP in {1, 2, 4}: parallel simd_max per row + coalesced stores (0-ULP exact!).
 template <uint RP>
 inline void ds_up_out_reg(float4 acc0, float4 acc1, threadgroup float (&vals)[4][32], device bfloat* act,
                           device const float* wts, device const uint* pairs, constant DsArgs& a, uint first, uint r0,
-                          uint rn, uint nl, uint n, uint c) {
+                          uint rn, uint nl, uint n, uint c, uint sg, uint lane) {
   #pragma clang loop unroll(full)
   for (uint r = 0; r < RP; ++r) {
     const float g = ds_clip(float(bfloat(k3_xtree8(acc0[r]))), -INFINITY, a.limit);
@@ -218,17 +218,15 @@ inline void ds_up_out_reg(float4 acc0, float4 acc1, threadgroup float (&vals)[4]
     if (c == 0) vals[r][nl] = TF_CTL == 2 ? v : float(bfloat(v));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  #pragma clang loop unroll(full)
-  for (uint r = 0; r < RP; ++r) {
-    if (c != 0 || r >= rn) continue;
-    float amax = 0.0f;
-    bool bad = false;
-    for (uint j = 0; j < 32; ++j) bad |= !isfinite(vals[r][j]), amax = max(amax, fabs(vals[r][j]));
+  if (sg < rn) {
+    const float v = vals[sg][lane];
+    const float amax = simd_max(fabs(v));
+    const bool bad = simd_any(!isfinite(v));
     const int s = ds_exp(amax);
-    const float v = vals[r][nl];
     const float q = ds_val(ds_code(min(fabs(v) * ds_pow2(-s), 448.0f), signbit(v))) * ds_pow2(s);
-    act[(first + r0 + r) * a.N + n] = bfloat(bad ? NAN : q);
-    if (TF_CTL == 4 && n == 0 && first + r0 + r == 0) act[a.rows_max * a.topk * a.N] = bfloat(1.0f);
+    const uint n0 = n - nl;
+    act[(first + r0 + sg) * a.N + n0 + lane] = bfloat(bad ? NAN : q);
+    if (TF_CTL == 4 && n0 == 0u && lane == 0u && first + r0 + sg == 0u) act[a.rows_max * a.topk * a.N] = bfloat(1.0f);
   }
 }
 
@@ -286,7 +284,7 @@ inline void ds_up_out_reg(float4 acc0, float4 acc1, threadgroup float (&vals)[4]
     acc0 = k3_scaled_fma(p0 * xsg, ws0[g], acc0);
     acc1 = k3_scaled_fma(p1 * xsg, ws1[g], acc1);
   }
-  ds_up_out_reg<1u>(float4(acc0, 0.0f, 0.0f, 0.0f), float4(acc1, 0.0f, 0.0f, 0.0f), vals, act, wts, pairs, a, first, 0, 1, nl, n, c);
+  ds_up_out_reg<1u>(float4(acc0, 0.0f, 0.0f, 0.0f), float4(acc1, 0.0f, 0.0f, 0.0f), vals, act, wts, pairs, a, first, 0, 1, nl, n, c, sg, lane);
 }
 
 // NW matrices' chains over RP rows of a slot, each group decoded once for all rows; a row's chain is the one-row one's.
@@ -413,7 +411,7 @@ template <uint RP>
 inline void ds_upc_pass_reg(threadgroup float (&vals)[4][32], device const half* XH, device const float* XS,
                             device const uint* pairs, device bfloat* act, constant DsArgs& a, device const float* wts,
                             device const uchar* wp0, device const uchar* wp1, device const uchar* ws0, device const uchar* ws1,
-                            uint first, uint r0, uint rn, uint nl, uint n, uint c) {
+                            uint first, uint r0, uint rn, uint nl, uint n, uint c, uint sg, uint lane) {
   const uint G = a.K / 32;
   uint4 src = uint4(0u);
   #pragma clang loop unroll(full)
@@ -452,7 +450,7 @@ inline void ds_upc_pass_reg(threadgroup float (&vals)[4][32], device const half*
       acc1[r] = k3_scaled_fma(p1[r] * xsr, sw1, acc1[r]);
     }
   }
-  ds_up_out_reg<RP>(acc0, acc1, vals, act, wts, pairs, a, first, r0, rn, nl, n, c);
+  ds_up_out_reg<RP>(acc0, acc1, vals, act, wts, pairs, a, first, r0, rn, nl, n, c, sg, lane);
 }
 
 // tf_dsv41_xp_upc_one for the slots of 2 to 16 rows: each row's bits as alone, whatever rows share its pass (0-alloca!).
@@ -479,8 +477,8 @@ template <bool COMPACT>
     rp = (count - r0 <= 2u) ? 2u : 4u;
     const uint rn = min(rp, count - r0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (rp == 2u) ds_upc_pass_reg<2u>(vals, XH, XS, pairs, act, a, wts, wp0, wp1, ws0, ws1, first, r0, rn, nl, n, c);
-    else          ds_upc_pass_reg<4u>(vals, XH, XS, pairs, act, a, wts, wp0, wp1, ws0, ws1, first, r0, rn, nl, n, c);
+    if (rp == 2u) ds_upc_pass_reg<2u>(vals, XH, XS, pairs, act, a, wts, wp0, wp1, ws0, ws1, first, r0, rn, nl, n, c, sg, lane);
+    else          ds_upc_pass_reg<4u>(vals, XH, XS, pairs, act, a, wts, wp0, wp1, ws0, ws1, first, r0, rn, nl, n, c, sg, lane);
   }
 }
 template [[host_name("tf_dsv41_xp_upc_rows")]] [[kernel]] decltype(tf_dsv41_xp_upc_rows_t<false>) tf_dsv41_xp_upc_rows_t<false>;

@@ -465,6 +465,7 @@ pub const DynaMoE = struct {
                 td.codebook != @intFromEnum(sioq.Codebook.pop25))
                 return error.Unsupported;
             if (td.scale_mode != @intFromEnum(sioq.ScaleMode.tile128_fp16) and
+                td.scale_mode != @intFromEnum(sioq.ScaleMode.trellis_g128_f16) and
                 td.scale_mode != @intFromEnum(sioq.ScaleMode.trellis_row_u4_g128))
                 return error.Unsupported;
             if (td.state_bits != 12 and td.state_bits != 16) return error.Unsupported;

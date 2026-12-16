@@ -328,13 +328,13 @@ TF_TILE(2, 2, float, "tf_dsv41_fp8_tile_r16_c16_f32")
 TF_TILE(2, 2, bfloat, "tf_dsv41_fp8_tile_r16_c16_bf16")
 
 #if TF_FP8_TILE_HAS_NAX
-// Metal 4.1 NAX MXFP8 decode (R = 1..16, K % 64 == 0, N % 32 == 0): 4 SGs split K by 4 with 1-chunk software prefetch!
-// Grid: (N / 32, batch_n, 1), TG: (128, 1, 1), 8 KiB TG SRAM (4 TGs/core!), shared 32x32 block E8M0 scale!
+// Metal 4.1 NAX MXFP8 decode (R = 1..64, K % 64 == 0, N % 32 == 0): 4 SGs split K by 4 with 1-chunk software prefetch!
+// Grid: (N / 32, batch_n, ceil(R / 16)), TG: (128, 1, 1), 8 KiB TG SRAM (4 TGs/core!), shared 32x32 block E8M0 scale!
 template <typename T>
 [[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_fp8_nax_dec(
     const device uchar* X0 [[buffer(0)]], const device uchar* W0 [[buffer(1)]],
     const device uchar* S0 [[buffer(2)]], device uchar* Y0 [[buffer(3)]],
-    constant TfDsv41Fp8TileArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+    constant TfDsv41Fp8TileArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint tid [[thread_index_in_threadgroup]]) {
   using namespace mpp::tensor_ops;
@@ -346,11 +346,14 @@ template <typename T>
   device T* Y = (device T*)(Y0 + long(tg.y) * a.ys);
 
   const uint n0 = tg.x * 32u;
+  const uint r0 = tg.z * 16u;
   const uint qid = lane >> 2u;
   const uint fm = (qid & 4u) | ((lane >> 1u) & 3u); // 0..7
   const uint f4 = (qid & 2u) | (lane & 1u);         // 0..3
-  const bool live0 = (fm < a.R);
-  const bool live1 = (fm + 8u < a.R);
+  const uint row0 = r0 + fm;
+  const uint row1 = r0 + fm + 8u;
+  const bool live0 = (row0 < a.R);
+  const bool live1 = (row1 < a.R);
 
   const uint nch = a.K >> 6u;     // K / 64 chunks
   const uint kw4 = a.K >> 4u;     // K / 16 uint4s per weight row
@@ -362,8 +365,8 @@ template <typename T>
   const device uint4* wr2 = W4 + ulong(n0 + fm + 16u) * ulong(kw4) + f4;
   const device uint4* wr3 = W4 + ulong(n0 + fm + 24u) * ulong(kw4) + f4;
   const device uchar* sr = S + ulong(tg.x) * ulong(grps) + (f4 >> 1u);
-  const device uint4* xr0 = X4 + ulong(live0 ? fm : 0u) * ulong(xw4) + f4 * 2u;
-  const device uint4* xr1 = X4 + ulong(live1 ? (fm + 8u) : 0u) * ulong(xw4) + f4 * 2u;
+  const device uint4* xr0 = X4 + ulong(live0 ? row0 : 0u) * ulong(xw4) + f4 * 2u;
+  const device uint4* xr1 = X4 + ulong(live1 ? row1 : 0u) * ulong(xw4) + f4 * 2u;
 
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
@@ -462,9 +465,10 @@ template <typename T>
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint r = sg; r < a.R; r += 4u) {
+  const uint rem = (r0 < a.R) ? min(16u, a.R - r0) : 0u;
+  for (uint r = sg; r < rem; r += 4u) {
     const float v = (tg_y[0][r][lane] + tg_y[1][r][lane]) + (tg_y[2][r][lane] + tg_y[3][r][lane]);
-    Y[ulong(r) * a.N + n0 + lane] = T(v);
+    Y[ulong(r0 + r) * a.N + n0 + lane] = T(v);
   }
 }
 

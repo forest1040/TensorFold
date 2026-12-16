@@ -216,6 +216,20 @@ const TallyArgs = extern struct {
     experts: u32,
 };
 
+const CombInvFwhtArgs = extern struct {
+    rows: u32,
+    hidden: u32,
+    topk: u32,
+    per_group: u32,
+};
+
+const InvFwhtYrArgs = extern struct {
+    rows: u32,
+    hidden: u32,
+    pad0: u32 = 0,
+    pad1: u32 = 0,
+};
+
 const metal_source =
     \\#include <metal_stdlib>
     \\using namespace metal;
@@ -254,8 +268,13 @@ const metal_source =
     \\  uint max_count, scale_mode;
     \\};
     \\struct TallyArgs { uint layer; uint experts; };
+    \\struct CombInvFwhtArgs { uint rows; uint hidden; uint topk; uint per_group; };
+    \\struct InvFwhtYrArgs { uint rows; uint hidden; uint pad0; uint pad1; };
     \\
     \\inline float sioq_trellis_scale(const device half* s_base, uint out_r, uint rows, uint tr, uint tc, uint tc_cnt, uint scale_mode) {
+    \\  if (scale_mode == 16u) {
+    \\    return float(s_base[ulong(out_r) * ulong(tc_cnt) + ulong(tc)]);
+    \\  }
     \\  if (scale_mode == 17u) {
     \\    const float sup = float(s_base[out_r]);
     \\    const uint u4_bytes = (tc_cnt + 1u) >> 1u;
@@ -447,6 +466,9 @@ const metal_source =
     \\        case 10u: pop25_ring128_dot_fast_rn<10u, 2u, 3u, 2u, 3u, 16u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        case 11u: pop25_ring128_dot_fast_rn<11u, 2u, 3u, 3u, 3u, 16u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        case 12u: pop25_ring128_dot_fast_rn<12u, 3u, 3u, 3u, 3u, 16u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 13u: pop25_ring128_dot_fast_rn<13u, 3u, 3u, 3u, 4u, 16u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 14u: pop25_ring128_dot_fast_rn<14u, 3u, 4u, 3u, 4u, 16u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 16u: pop25_ring128_dot_fast_rn<16u, 4u, 4u, 4u, 4u, 16u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        default: break;
     \\      }
     \\    } else if (s_bits == 12u) {
@@ -456,6 +478,9 @@ const metal_source =
     \\        case 10u: pop25_ring128_dot_fast_rn<10u, 2u, 3u, 2u, 3u, 12u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        case 11u: pop25_ring128_dot_fast_rn<11u, 2u, 3u, 3u, 3u, 12u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        case 12u: pop25_ring128_dot_fast_rn<12u, 3u, 3u, 3u, 3u, 12u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 13u: pop25_ring128_dot_fast_rn<13u, 3u, 3u, 3u, 4u, 12u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 14u: pop25_ring128_dot_fast_rn<14u, 3u, 4u, 3u, 4u, 12u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 16u: pop25_ring128_dot_fast_rn<16u, 4u, 4u, 4u, 4u, 12u, 1u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        default: break;
     \\      }
     \\    }
@@ -467,6 +492,9 @@ const metal_source =
     \\        case 10u: pop25_ring128_dot_fast_rn<10u, 2u, 3u, 2u, 3u, 16u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        case 11u: pop25_ring128_dot_fast_rn<11u, 2u, 3u, 3u, 3u, 16u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        case 12u: pop25_ring128_dot_fast_rn<12u, 3u, 3u, 3u, 3u, 16u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 13u: pop25_ring128_dot_fast_rn<13u, 3u, 3u, 3u, 4u, 16u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 14u: pop25_ring128_dot_fast_rn<14u, 3u, 4u, 3u, 4u, 16u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 16u: pop25_ring128_dot_fast_rn<16u, 4u, 4u, 4u, 4u, 16u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        default: break;
     \\      }
     \\    } else if (s_bits == 12u) {
@@ -476,6 +504,9 @@ const metal_source =
     \\        case 10u: pop25_ring128_dot_fast_rn<10u, 2u, 3u, 2u, 3u, 12u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        case 11u: pop25_ring128_dot_fast_rn<11u, 2u, 3u, 3u, 3u, 12u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        case 12u: pop25_ring128_dot_fast_rn<12u, 3u, 3u, 3u, 3u, 12u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 13u: pop25_ring128_dot_fast_rn<13u, 3u, 3u, 3u, 4u, 12u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 14u: pop25_ring128_dot_fast_rn<14u, 3u, 4u, 3u, 4u, 12u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
+    \\        case 16u: pop25_ring128_dot_fast_rn<16u, 4u, 4u, 4u, 4u, 12u, 8u, RN>(sg_ptr, tg_x, cpt_lut12, lane, out); return;
     \\        default: break;
     \\      }
     \\    }
@@ -715,6 +746,9 @@ const metal_source =
     \\      case 10u: trellis_ring128_mma_lut12<10u, 2u, 3u, 2u, 3u>(sg_ptr, tg_x, tg_w, cpt_lut12, lane, do_m1, sc_h, acc); return;
     \\      case 11u: trellis_ring128_mma_lut12<11u, 2u, 3u, 3u, 3u>(sg_ptr, tg_x, tg_w, cpt_lut12, lane, do_m1, sc_h, acc); return;
     \\      case 12u: trellis_ring128_mma_lut12<12u, 3u, 3u, 3u, 3u>(sg_ptr, tg_x, tg_w, cpt_lut12, lane, do_m1, sc_h, acc); return;
+    \\      case 13u: trellis_ring128_mma_lut12<13u, 3u, 3u, 3u, 4u>(sg_ptr, tg_x, tg_w, cpt_lut12, lane, do_m1, sc_h, acc); return;
+    \\      case 14u: trellis_ring128_mma_lut12<14u, 3u, 4u, 3u, 4u>(sg_ptr, tg_x, tg_w, cpt_lut12, lane, do_m1, sc_h, acc); return;
+    \\      case 16u: trellis_ring128_mma_lut12<16u, 4u, 4u, 4u, 4u>(sg_ptr, tg_x, tg_w, cpt_lut12, lane, do_m1, sc_h, acc); return;
     \\      default: break;
     \\    }
     \\  }
@@ -1357,8 +1391,8 @@ const metal_source =
     \\  }
     \\}
     \\
-    \\// Pure-register CPT-I8 12-bit trellis words (ZERO stack allocas!).
-    \\struct CptWords { uint4 a, b, c; };
+    \\// Pure-register CPT-I8 12-bit trellis words up to 4.0 bpw (NW=16, ZERO stack allocas!).
+    \\struct CptWords { uint4 a, b, c, d; };
     \\
     \\template <uint NW>
     \\inline CptWords cpt_load_words(const device uint* sg_ptr, ushort lane) {
@@ -1367,16 +1401,31 @@ const metal_source =
     \\  w.b = *(const device uint4*)(sg_ptr + 128u + uint(lane) * 4u);
     \\  if constexpr (NW == 8u) {
     \\    w.c = uint4(0u);
+    \\    w.d = uint4(0u);
     \\  } else if constexpr (NW == 9u) {
     \\    w.c = uint4(sg_ptr[256u + uint(lane)], 0u, 0u, 0u);
+    \\    w.d = uint4(0u);
     \\  } else if constexpr (NW == 10u) {
     \\    uint2 v = *(const device uint2*)(sg_ptr + 256u + uint(lane) * 2u);
     \\    w.c = uint4(v.x, v.y, 0u, 0u);
+    \\    w.d = uint4(0u);
     \\  } else if constexpr (NW == 11u) {
     \\    uint2 v = *(const device uint2*)(sg_ptr + 256u + uint(lane) * 2u);
     \\    w.c = uint4(v.x, v.y, sg_ptr[320u + uint(lane)], 0u);
+    \\    w.d = uint4(0u);
+    \\  } else if constexpr (NW == 12u) {
+    \\    w.c = *(const device uint4*)(sg_ptr + 256u + uint(lane) * 4u);
+    \\    w.d = uint4(0u);
+    \\  } else if constexpr (NW == 13u) {
+    \\    w.c = *(const device uint4*)(sg_ptr + 256u + uint(lane) * 4u);
+    \\    w.d = uint4(sg_ptr[384u + uint(lane)], 0u, 0u, 0u);
+    \\  } else if constexpr (NW == 14u) {
+    \\    w.c = *(const device uint4*)(sg_ptr + 256u + uint(lane) * 4u);
+    \\    uint2 v = *(const device uint2*)(sg_ptr + 384u + uint(lane) * 2u);
+    \\    w.d = uint4(v.x, v.y, 0u, 0u);
     \\  } else {
     \\    w.c = *(const device uint4*)(sg_ptr + 256u + uint(lane) * 4u);
+    \\    w.d = *(const device uint4*)(sg_ptr + 384u + uint(lane) * 4u);
     \\  }
     \\  return w;
     \\}
@@ -1448,6 +1497,9 @@ const metal_source =
     \\      case 10u: sioq_cpt_decode_k32_lut12<10u, 2u, 3u, 2u, 3u>(w, cpt_lut12, k_blk, sc_h, dst32); return;
     \\      case 11u: sioq_cpt_decode_k32_lut12<11u, 2u, 3u, 3u, 3u>(w, cpt_lut12, k_blk, sc_h, dst32); return;
     \\      case 12u: sioq_cpt_decode_k32_lut12<12u, 3u, 3u, 3u, 3u>(w, cpt_lut12, k_blk, sc_h, dst32); return;
+    \\      case 13u: sioq_cpt_decode_k32_lut12<13u, 3u, 3u, 3u, 4u>(w, cpt_lut12, k_blk, sc_h, dst32); return;
+    \\      case 14u: sioq_cpt_decode_k32_lut12<14u, 3u, 4u, 3u, 4u>(w, cpt_lut12, k_blk, sc_h, dst32); return;
+    \\      case 16u: sioq_cpt_decode_k32_lut12<16u, 4u, 4u, 4u, 4u>(w, cpt_lut12, k_blk, sc_h, dst32); return;
     \\      default: break;
     \\    }
     \\  }
@@ -2159,6 +2211,9 @@ const metal_source =
     \\      case 10u: sioq_cpt_decode_k64_i8_fast<10u, 2u, 3u, 2u, 3u>(sg_ptr, tg_lut, lane, k_half, dst64); return;
     \\      case 11u: sioq_cpt_decode_k64_i8_fast<11u, 2u, 3u, 3u, 3u>(sg_ptr, tg_lut, lane, k_half, dst64); return;
     \\      case 12u: sioq_cpt_decode_k64_i8_fast<12u, 3u, 3u, 3u, 3u>(sg_ptr, tg_lut, lane, k_half, dst64); return;
+    \\      case 13u: sioq_cpt_decode_k64_i8_fast<13u, 3u, 3u, 3u, 4u>(sg_ptr, tg_lut, lane, k_half, dst64); return;
+    \\      case 14u: sioq_cpt_decode_k64_i8_fast<14u, 3u, 4u, 3u, 4u>(sg_ptr, tg_lut, lane, k_half, dst64); return;
+    \\      case 16u: sioq_cpt_decode_k64_i8_fast<16u, 4u, 4u, 4u, 4u>(sg_ptr, tg_lut, lane, k_half, dst64); return;
     \\      default: break;
     \\    }
     \\  }
@@ -2512,7 +2567,8 @@ const metal_source =
     \\inline uint cpt_word_at(CptWords w) {
     \\  if constexpr (WI < 4u) return w.a[WI];
     \\  else if constexpr (WI < 8u) return w.b[WI - 4u];
-    \\  else return w.c[WI - 8u];
+    \\  else if constexpr (WI < 12u) return w.c[WI - 8u];
+    \\  else return w.d[WI - 12u];
     \\}
     \\
     \\template <uint NW, uint END_BIT>
@@ -2584,6 +2640,9 @@ const metal_source =
     \\    case 10u: cpt_dec16_bf_sub<10u, 2u, 3u, 2u, 3u, KB>(w, lut, sc, sub_k, dst16); return;
     \\    case 11u: cpt_dec16_bf_sub<11u, 2u, 3u, 3u, 3u, KB>(w, lut, sc, sub_k, dst16); return;
     \\    case 12u: cpt_dec16_bf_sub<12u, 3u, 3u, 3u, 3u, KB>(w, lut, sc, sub_k, dst16); return;
+    \\    case 13u: cpt_dec16_bf_sub<13u, 3u, 3u, 3u, 4u, KB>(w, lut, sc, sub_k, dst16); return;
+    \\    case 14u: cpt_dec16_bf_sub<14u, 3u, 4u, 3u, 4u, KB>(w, lut, sc, sub_k, dst16); return;
+    \\    case 16u: cpt_dec16_bf_sub<16u, 4u, 4u, 4u, 4u, KB>(w, lut, sc, sub_k, dst16); return;
     \\    default: return;
     \\  }
     \\}
@@ -2596,6 +2655,9 @@ const metal_source =
     \\    case 10u: cpt_dec16_h_sub<10u, 2u, 3u, 2u, 3u, KB>(w, lut, sc_h, sub_k, dst16); return;
     \\    case 11u: cpt_dec16_h_sub<11u, 2u, 3u, 3u, 3u, KB>(w, lut, sc_h, sub_k, dst16); return;
     \\    case 12u: cpt_dec16_h_sub<12u, 3u, 3u, 3u, 3u, KB>(w, lut, sc_h, sub_k, dst16); return;
+    \\    case 13u: cpt_dec16_h_sub<13u, 3u, 3u, 3u, 4u, KB>(w, lut, sc_h, sub_k, dst16); return;
+    \\    case 14u: cpt_dec16_h_sub<14u, 3u, 4u, 3u, 4u, KB>(w, lut, sc_h, sub_k, dst16); return;
+    \\    case 16u: cpt_dec16_h_sub<16u, 4u, 4u, 4u, 4u, KB>(w, lut, sc_h, sub_k, dst16); return;
     \\    default: return;
     \\  }
     \\}
@@ -2606,7 +2668,10 @@ const metal_source =
     \\    case  9u: return cpt_load_words< 9u>(sg_ptr, lane);
     \\    case 10u: return cpt_load_words<10u>(sg_ptr, lane);
     \\    case 11u: return cpt_load_words<11u>(sg_ptr, lane);
-    \\    default:  return cpt_load_words<12u>(sg_ptr, lane);
+    \\    case 12u: return cpt_load_words<12u>(sg_ptr, lane);
+    \\    case 13u: return cpt_load_words<13u>(sg_ptr, lane);
+    \\    case 14u: return cpt_load_words<14u>(sg_ptr, lane);
+    \\    default:  return cpt_load_words<16u>(sg_ptr, lane);
     \\  }
     \\}
     \\
@@ -2830,11 +2895,11 @@ const metal_source =
     \\      const uint bp = TOTAL_BITS - base_eb;
     \\      const uint wi = bp >> 5u;
     \\      const uint bo = bp & 31u;
-    \\      uint w0 = (wi < 4u) ? w.a[wi] : (wi < 8u) ? w.b[wi - 4u] : w.c[wi - 8u];
+    \\      uint w0 = (wi < 4u) ? w.a[wi] : (wi < 8u) ? w.b[wi - 4u] : (wi < 12u) ? w.c[wi - 8u] : w.d[wi - 12u];
     \\      uint val = w0 >> bo;
     \\      if (bo > 20u) {
     \\        const uint wi1 = (wi + 1u < NW) ? (wi + 1u) : 0u;
-    \\        uint w1 = (wi1 < 4u) ? w.a[wi1] : (wi1 < 8u) ? w.b[wi1 - 4u] : w.c[wi1 - 8u];
+    \\        uint w1 = (wi1 < 4u) ? w.a[wi1] : (wi1 < 8u) ? w.b[wi1 - 4u] : (wi1 < 12u) ? w.c[wi1 - 8u] : w.d[wi1 - 12u];
     \\        val |= w1 << (32u - bo);
     \\      }
     \\      w4[j] = float(lut[val & 4095u]);
@@ -2871,6 +2936,9 @@ const metal_source =
     \\    case 10u: return cpt_s32_dot_fast_rn<10u, 2u, 3u, 2u, 3u, RN>(sg_ptr, tg_x, lut, lane);
     \\    case 11u: return cpt_s32_dot_fast_rn<11u, 2u, 3u, 3u, 3u, RN>(sg_ptr, tg_x, lut, lane);
     \\    case 12u: return cpt_s32_dot_fast_rn<12u, 3u, 3u, 3u, 3u, RN>(sg_ptr, tg_x, lut, lane);
+    \\    case 13u: return cpt_s32_dot_fast_rn<13u, 3u, 3u, 3u, 4u, RN>(sg_ptr, tg_x, lut, lane);
+    \\    case 14u: return cpt_s32_dot_fast_rn<14u, 3u, 4u, 3u, 4u, RN>(sg_ptr, tg_x, lut, lane);
+    \\    case 16u: return cpt_s32_dot_fast_rn<16u, 4u, 4u, 4u, 4u, RN>(sg_ptr, tg_x, lut, lane);
     \\    default:  return float4(0.0f);
     \\  }
     \\}
@@ -3076,6 +3144,63 @@ const metal_source =
     \\  }
     \\}
     \\
+    \\// W2 Amortized post-sum MoE output inverse-FWHT (prefill): applies 1x inverse FWHT-128 + signs_l2 in-place on FP32 `yr`!
+    \\[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_pop25_inv_fwht_yr(
+    \\    device float*            yr       [[buffer(0)]],
+    \\    const device float*      signs_l2 [[buffer(1)]],
+    \\    constant InvFwhtYrArgs&  a        [[buffer(2)]],
+    \\    uint2                    gid      [[threadgroup_position_in_grid]],
+    \\    ushort                   lane     [[thread_index_in_simdgroup]])
+    \\{
+    \\  const uint row = gid.y, c0 = gid.x * 128u;
+    \\  if (row >= a.rows) return;
+    \\  device float* p = yr + ulong(row) * ulong(a.hidden) + c0;
+    \\  float4 v = float4(p[lane + 0u], p[lane + 32u], p[lane + 64u], p[lane + 96u]);
+    \\  fwht128_simd4(v, lane);
+    \\  const device float* sl = signs_l2 + c0;
+    \\  p[lane +  0u] = v.x * sl[lane +  0u];
+    \\  p[lane + 32u] = v.y * sl[lane + 32u];
+    \\  p[lane + 64u] = v.z * sl[lane + 64u];
+    \\  p[lane + 96u] = v.w * sl[lane + 96u];
+    \\}
+    \\
+    \\// W2 Amortized post-sum MoE output combine + single inverse-FWHT (decode):
+    \\// Sums topk rotated expert partials in Kimi 8-group tree order -> 1x FWHT-128 + signs_l2 -> BF16 out (into dead x_rot)!
+    \\[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_pop25_combine_inv_fwht(
+    \\    const device bfloat*      eout     [[buffer(0)]],
+    \\    const device uint*        where    [[buffer(1)]],
+    \\    const device uint*        ids      [[buffer(2)]],
+    \\    const device float*       signs_l2 [[buffer(3)]],
+    \\    device bfloat*            out_bf16 [[buffer(4)]],
+    \\    constant CombInvFwhtArgs& a        [[buffer(5)]],
+    \\    uint2                     gid      [[threadgroup_position_in_grid]],
+    \\    ushort                    lane     [[thread_index_in_simdgroup]])
+    \\{
+    \\  const uint row = gid.y, c0 = gid.x * 128u;
+    \\  if (row >= a.rows) return;
+    \\  float4 part[8];
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint g = 0u; g < 8u; ++g) part[g] = float4(0.0f);
+    \\  for (uint k = 0u; k < a.topk; ++k) {
+    \\    const uint pos = where[row * a.topk + k];
+    \\    if (pos == 0xFFFFFFFFu) continue;
+    \\    const uint grp = ids[row * a.topk + k] / a.per_group;
+    \\    const device bfloat* src = eout + ulong(pos) * ulong(a.hidden) + c0;
+    \\    part[grp] += float4(float(src[lane + 0u]), float(src[lane + 32u]), float(src[lane + 64u]), float(src[lane + 96u]));
+    \\  }
+    \\  for (uint w = 8u; w > 1u; w >>= 1u) {
+    \\    for (uint i = 0u; i < (w >> 1u); ++i) part[i] = part[2u * i] + part[2u * i + 1u];
+    \\  }
+    \\  float4 v = part[0];
+    \\  fwht128_simd4(v, lane);
+    \\  const device float* sl = signs_l2 + c0;
+    \\  device bfloat* dst = out_bf16 + ulong(row) * ulong(a.hidden) + c0;
+    \\  dst[lane +  0u] = bfloat(v.x * sl[lane +  0u]);
+    \\  dst[lane + 32u] = bfloat(v.y * sl[lane + 32u]);
+    \\  dst[lane + 64u] = bfloat(v.z * sl[lane + 64u]);
+    \\  dst[lane + 96u] = bfloat(v.w * sl[lane + 96u]);
+    \\}
+    \\
     \\// Lightweight per-layer routing telemetry tally for DynaMoE controller.
     \\[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_dynamoe_tally(
     \\    const device uint*  slots  [[buffer(0)]],
@@ -3246,6 +3371,7 @@ pub const DynaMoE = struct {
     x_rot: mtl.Buffer,
     act_rot: mtl.Buffer,
     cpt_tiles: mtl.Buffer,
+    iota_buf: mtl.Buffer,
     scratch_max_rows: u32,
 
     // Routing tally buffer [num_layers * num_experts] u32
@@ -3253,6 +3379,8 @@ pub const DynaMoE = struct {
 
     // Compiled Metal 4.1 POP25 + MMA + NAX + tally pipelines
     p_fwht_x: mtl.Pipeline,
+    p_inv_fwht_yr: mtl.Pipeline,
+    p_combine_inv_fwht: mtl.Pipeline,
     p_cpt_tiles: ?mtl.Pipeline = null,
     p_up: mtl.Pipeline,
     p_up_mma: mtl.Pipeline,
@@ -3272,6 +3400,7 @@ pub const DynaMoE = struct {
     use_cpt_nax_i8: bool = false,
     use_cpt_nax_bf64: bool = false,
     use_cpt_s32: bool = true,
+    use_w2_amort: bool = true,
     p_tally: mtl.Pipeline,
 
     // Hot lossless MXFP4 SIOQHI01 companion + single fixed wired MTLBuffer pool
@@ -3403,6 +3532,7 @@ pub const DynaMoE = struct {
                 if (d.codebook != @intFromEnum(sioq.Codebook.pop25) and d.codebook != @intFromEnum(sioq.Codebook.cpt_i8))
                     return error.Unsupported;
                 if (d.scale_mode != @intFromEnum(sioq.ScaleMode.tile128_fp16) and
+                    d.scale_mode != @intFromEnum(sioq.ScaleMode.trellis_g128_f16) and
                     d.scale_mode != @intFromEnum(sioq.ScaleMode.trellis_row_u4_g128))
                     return error.Unsupported;
                 if (d.state_bits != 12 and d.state_bits != 16) return error.Unsupported;
@@ -3512,6 +3642,9 @@ pub const DynaMoE = struct {
         const init_max_tiles: usize = (@as(usize, init_rows) * c.topk) / 64 + @min(c.experts, init_rows * c.topk) + 1;
         const cpt_tiles = try device.buffer(init_max_tiles * 16, mtl.ResourceOptions.private);
         errdefer cpt_tiles.deinit();
+        const iota_buf = try device.buffer(@as(usize, init_rows) * @sizeOf(u32), mtl.ResourceOptions.shared);
+        errdefer iota_buf.deinit();
+        for (iota_buf.slice(u32, init_rows), 0..) |*v, i| v.* = @intCast(i);
         const tally_bytes = @as(usize, c.layers) * c.experts * @sizeOf(u32);
         const tally_buf = try device.buffer(@max(tally_bytes, 256), mtl.ResourceOptions.shared);
         errdefer tally_buf.deinit();
@@ -3522,6 +3655,10 @@ pub const DynaMoE = struct {
         defer lib.deinit();
         const p_fwht_x = try mtl.Pipeline.init(device, lib, "tf_dsv41_pop25_fwht_x", false);
         errdefer p_fwht_x.deinit();
+        const p_inv_fwht_yr = try mtl.Pipeline.init(device, lib, "tf_dsv41_pop25_inv_fwht_yr", false);
+        errdefer p_inv_fwht_yr.deinit();
+        const p_combine_inv_fwht = try mtl.Pipeline.init(device, lib, "tf_dsv41_pop25_combine_inv_fwht", false);
+        errdefer p_combine_inv_fwht.deinit();
         const p_up = try mtl.Pipeline.init(device, lib, "tf_dsv41_pop25_up", false);
         errdefer p_up.deinit();
         const p_up_mma = try mtl.Pipeline.init(device, lib, "tf_dsv41_pop25_up_mma", false);
@@ -3572,6 +3709,11 @@ pub const DynaMoE = struct {
             const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
             break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
         };
+        const w2_amort_env: bool = blk: {
+            const raw = std.c.getenv("TF_DSV41_W2_AMORT") orelse break :blk true;
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+        };
         const use_cpt_nax = cpt_nax_env and p_up_nax != null and p_down_nax != null;
         const use_cpt_nax_i8 = use_cpt_nax and cpt_nax_i8_env and p_up_nax128_i8 != null and p_down_nax128_i8 != null;
         const use_cpt_nax_bf64 = use_cpt_nax and cpt_nax_bf64_env and p_cpt_tiles != null and p_up_nax_bf64 != null and p_down_nax_h64 != null;
@@ -3599,9 +3741,12 @@ pub const DynaMoE = struct {
             .x_rot = x_rot,
             .act_rot = act_rot,
             .cpt_tiles = cpt_tiles,
+            .iota_buf = iota_buf,
             .scratch_max_rows = init_rows,
             .tally_buf = tally_buf,
             .p_fwht_x = p_fwht_x,
+            .p_inv_fwht_yr = p_inv_fwht_yr,
+            .p_combine_inv_fwht = p_combine_inv_fwht,
             .p_cpt_tiles = p_cpt_tiles,
             .p_up = p_up,
             .p_up_mma = p_up_mma,
@@ -3621,6 +3766,7 @@ pub const DynaMoE = struct {
             .use_cpt_nax_i8 = use_cpt_nax_i8,
             .use_cpt_nax_bf64 = use_cpt_nax_bf64,
             .use_cpt_s32 = use_cpt_s32,
+            .use_w2_amort = w2_amort_env,
             .p_tally = p_tally,
         };
 
@@ -3894,6 +4040,8 @@ pub const DynaMoE = struct {
         for (dm.cold_shards) |s| try out.append(a, s.buf);
         try out.append(a, dm.signs_buf);
         try out.append(a, dm.cpt_lut12);
+        try out.append(a, dm.cpt_lut12_i8);
+        try out.append(a, dm.iota_buf);
         try out.append(a, dm.tally_buf);
         if (dm.hot_pool) |hp| try out.append(a, hp);
     }
@@ -3908,18 +4056,23 @@ pub const DynaMoE = struct {
         errdefer new_a.deinit();
         const max_tiles: usize = (@as(usize, cap) * dm.topk) / 64 + @min(dm.num_experts, cap * dm.topk) + 1;
         const new_t = try dm.device.buffer(max_tiles * 16, mtl.ResourceOptions.private);
+        errdefer new_t.deinit();
+        const new_iota = try dm.device.buffer(@as(usize, cap) * @sizeOf(u32), mtl.ResourceOptions.shared);
+        for (new_iota.slice(u32, cap), 0..) |*v, i| v.* = @intCast(i);
         dm.x_rot.deinit();
         dm.act_rot.deinit();
         dm.cpt_tiles.deinit();
+        dm.iota_buf.deinit();
         dm.x_rot = new_x;
         dm.act_rot = new_a;
         dm.cpt_tiles = new_t;
+        dm.iota_buf = new_iota;
         dm.scratch_max_rows = cap;
     }
 
     pub fn useColdResources(dm: *const DynaMoE, e: mtl.ComputeEncoder, layer: u32) void {
         const lv = &dm.layers[layer];
-        var ids: [7]mtl.objc.Id = undefined;
+        var ids: [8]mtl.objc.Id = undefined;
         var n: usize = 0;
         const cand = [_]mtl.Buffer{
             dm.cold_shards[lv.w1.shard_idx].buf,
@@ -3928,6 +4081,7 @@ pub const DynaMoE = struct {
             dm.signs_buf,
             dm.cpt_lut12,
             dm.cpt_lut12_i8,
+            dm.iota_buf,
         };
         for (cand) |b| {
             var dup = false;
@@ -3955,6 +4109,50 @@ pub const DynaMoE = struct {
         e.setBuffer(dm.tally_buf, 0, 2);
         e.setValue(TallyArgs{ .layer = layer, .experts = dm.num_experts }, 3);
         e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    fn isFastCptRate(r: u16) bool {
+        return (r >= 8 and r <= 14) or r == 16;
+    }
+
+    /// W2: True when all active experts in `layer` are cold rotated trellis experts sharing `signs_l_w2`,
+    /// allowing inverse-FWHT to be amortized ONCE after expert summation (eliminating (top_k-1)/top_k FWHTs
+    /// and unlocking fast `s32` / `nax_h64` / `nax128_i8` down kernels on ROT_H128 packs!).
+    pub fn canAmortizeDownRot(dm: *const DynaMoE, layer: u32, run_hot: bool) bool {
+        if (!dm.use_w2_amort) return false;
+        if (run_hot and dm.layer_hot_count[layer] > 0) return false;
+        const lv = &dm.layers[layer];
+        return lv.w2.tier == @intFromEnum(sioq.Tier.trellis_i8) and hasRotation(lv.w2);
+    }
+
+    pub fn encodeInvFwhtYr(dm: *const DynaMoE, e: mtl.ComputeEncoder, layer: u32, yr: experts_mod.Ref, rows: u32) void {
+        const lv = &dm.layers[layer];
+        e.setPipeline(dm.p_inv_fwht_yr);
+        e.setBuffer(yr.buf, yr.off, 0);
+        e.setBuffer(dm.signs_buf, lv.signs_l_w2_off, 1);
+        e.setValue(InvFwhtYrArgs{ .rows = rows, .hidden = dm.hidden }, 2);
+        e.dispatchGroups(mtl.Size.of(dm.hidden / 128, rows, 1), mtl.Size.of(32, 1, 1));
+    }
+
+    pub fn encodeCombineInvFwht(
+        dm: *const DynaMoE,
+        e: mtl.ComputeEncoder,
+        layer: u32,
+        eout: experts_mod.Ref,
+        route: experts_mod.Route,
+        topk: u32,
+        per_group: u32,
+        rows: u32,
+    ) void {
+        const lv = &dm.layers[layer];
+        e.setPipeline(dm.p_combine_inv_fwht);
+        e.setBuffer(eout.buf, eout.off, 0);
+        e.setBuffer(route.where.buf, route.where.off, 1);
+        e.setBuffer(route.ids.buf, route.ids.off, 2);
+        e.setBuffer(dm.signs_buf, lv.signs_l_w2_off, 3);
+        e.setBuffer(dm.x_rot, 0, 4);
+        e.setValue(CombInvFwhtArgs{ .rows = rows, .hidden = dm.hidden, .topk = topk, .per_group = per_group }, 5);
+        e.dispatchGroups(mtl.Size.of(dm.hidden / 128, rows, 1), mtl.Size.of(32, 1, 1));
     }
 
     pub fn needsFwhtX(dm: *const DynaMoE, layer: u32) bool {
@@ -4044,7 +4242,7 @@ pub const DynaMoE = struct {
             lv.w1.tier == @intFromEnum(sioq.Tier.trellis_i8) and lv.w3.tier == @intFromEnum(sioq.Tier.trellis_i8) and
             lv.w1.codebook == @intFromEnum(sioq.Codebook.cpt_i8) and lv.w3.codebook == @intFromEnum(sioq.Codebook.cpt_i8) and
             lv.w1.state_bits == 12 and lv.w3.state_bits == 12 and
-            lv.w1.rate_q4 >= 8 and lv.w1.rate_q4 <= 12 and lv.w3.rate_q4 >= 8 and lv.w3.rate_q4 <= 12;
+            isFastCptRate(lv.w1.rate_q4) and isFastCptRate(lv.w3.rate_q4);
         if (can_mma) {
             if (dm.use_cpt_nax) {
                 const can_bf64_up = dm.use_cpt_nax_bf64 and can_s32_up and use_bf16_x;
@@ -4141,9 +4339,10 @@ pub const DynaMoE = struct {
         eout: experts_mod.Ref,
         rows: u32,
         allow_mma: bool,
+        defer_rot_l: bool,
     ) void {
         const lv = &dm.layers[layer];
-        const w2_rot = hasRotation(lv.w2);
+        const w2_rot = hasRotation(lv.w2) and !defer_rot_l;
         const max_slots = @min(dm.num_experts, rows * dm.topk);
         const can_mma = allow_mma and rows >= 8 and lv.w2.tier == @intFromEnum(sioq.Tier.trellis_i8);
         const base_args = DownArgs{
@@ -4173,12 +4372,22 @@ pub const DynaMoE = struct {
         const can_s32_dn = dm.use_cpt_s32 and !w2_rot and
             lv.w2.tier == @intFromEnum(sioq.Tier.trellis_i8) and
             lv.w2.codebook == @intFromEnum(sioq.Codebook.cpt_i8) and
-            lv.w2.state_bits == 12 and lv.w2.rate_q4 >= 8 and lv.w2.rate_q4 <= 12;
+            lv.w2.state_bits == 12 and isFastCptRate(lv.w2.rate_q4);
         if (can_mma) {
             if (dm.use_cpt_nax) {
-                const can_h64_dn = dm.use_cpt_nax_bf64 and can_s32_dn and !dm.needsFwhtX(layer);
+                const can_h64_dn = dm.use_cpt_nax_bf64 and can_s32_dn;
                 if (can_h64_dn) {
                     const max_tiles: u32 = (rows * dm.topk) / 64 + @min(dm.num_experts, rows * dm.topk);
+                    if (dm.needsFwhtX(layer)) {
+                        const CptTileArgs = extern struct { experts: u32, max_tiles: u32 };
+                        e.setPipeline(dm.p_cpt_tiles.?);
+                        e.setBuffer(route.slots.buf, route.slots.off, 0);
+                        e.setBuffer(route.nslots.buf, route.nslots.off, 1);
+                        e.setBuffer(table, 0, 2);
+                        e.setBuffer(dm.cpt_tiles, 0, 3);
+                        e.setValue(CptTileArgs{ .experts = dm.num_experts, .max_tiles = max_tiles }, 4);
+                        e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(32, 1, 1));
+                    }
                     e.setPipeline(dm.p_down_nax_h64.?);
                     e.setBuffer(dm.cold_shards[lv.w2.shard_idx].buf, lv.w2.data_off, 0);
                     e.setBuffer(dm.cold_shards[lv.w2.shard_idx].buf, lv.w2.scale_off, 1);
@@ -4453,8 +4662,11 @@ pub const DynaMoE = struct {
         dm.p_up_mma.deinit();
         dm.p_up.deinit();
         if (dm.p_cpt_tiles) |p| p.deinit();
+        dm.p_combine_inv_fwht.deinit();
+        dm.p_inv_fwht_yr.deinit();
         dm.p_fwht_x.deinit();
         dm.tally_buf.deinit();
+        dm.iota_buf.deinit();
         dm.cpt_tiles.deinit();
         dm.act_rot.deinit();
         dm.x_rot.deinit();
@@ -4525,6 +4737,9 @@ fn cpuDecodeTrellisRow(sg_ptr: []const u32, lane: usize, nw: usize, s_bits: u5, 
         10 => .{ 2, 3, 2, 3 },
         11 => .{ 2, 3, 3, 3 },
         12 => .{ 3, 3, 3, 3 },
+        13 => .{ 3, 3, 3, 4 },
+        14 => .{ 3, 4, 3, 4 },
+        16 => .{ 4, 4, 4, 4 },
         else => .{ 2, 3, 2, 3 },
     };
     const total_bits: u32 = @intCast(nw * 32);
@@ -5590,6 +5805,190 @@ test "dsv41 sioq_dynamoe GPU parity: CPT_LUT12, direct BF16 ROT_NONE, and simdgr
             }
         }
         try std.testing.expect(max_diff < 1e-2);
+    }
+}
+
+test "dsv41 sioq_dynamoe GPU parity: W2 amortized inv-FWHT + W3 rates 14/16 + G128_F16 scale_mode=16" {
+    const dev = mtl.Device.init() catch return;
+    defer dev.deinit();
+    const q = try dev.queue();
+    defer q.deinit();
+
+    const lib = try mtl.Library.fromSource(dev, metal_source, mtl.CompileOptions.mlx());
+    defer lib.deinit();
+    const p_dn = try mtl.Pipeline.init(dev, lib, "tf_dsv41_pop25_down", false);
+    defer p_dn.deinit();
+    const p_dn_s32 = try mtl.Pipeline.init(dev, lib, "tf_dsv41_cpt_down_dec_s32", false);
+    defer p_dn_s32.deinit();
+    const p_comb = try mtl.Pipeline.init(dev, lib, "tf_dsv41_pop25_combine_inv_fwht", false);
+    defer p_comb.deinit();
+    const p_yr = try mtl.Pipeline.init(dev, lib, "tf_dsv41_pop25_inv_fwht_yr", false);
+    defer p_yr.deinit();
+
+    const H: u32 = 256;
+    const N: u32 = 256;
+    const E: u32 = 4;
+    const TOPK: u32 = 4;
+    const ROWS: u32 = 3;
+    const opts = mtl.ResourceOptions.shared;
+
+    const cpt_lut12 = try dev.buffer(4096 * @sizeOf(f16), opts);
+    defer cpt_lut12.deinit();
+    fillCptLut12(cpt_lut12.slice(f16, 4096));
+    const cpt_lut12_i8 = try dev.buffer(4096, opts);
+    defer cpt_lut12_i8.deinit();
+    fillCptLut12I8(cpt_lut12_i8.slice(i8, 4096));
+
+    const signs_l2 = try dev.buffer(H * 4, opts);
+    defer signs_l2.deinit();
+    fillSigns(0x55AA_7711, signs_l2.slice(f32, H));
+
+    const act_rot = try dev.buffer(ROWS * TOPK * N * 2, opts);
+    defer act_rot.deinit();
+    const eout_ref = try dev.buffer(ROWS * TOPK * H * 2, opts);
+    defer eout_ref.deinit();
+    const eout_rot = try dev.buffer(ROWS * TOPK * H * 2, opts);
+    defer eout_rot.deinit();
+    const out_comb = try dev.buffer(ROWS * H * 2, opts);
+    defer out_comb.deinit();
+    const yr_buf = try dev.buffer(ROWS * H * 4, opts);
+    defer yr_buf.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0xC703_2026);
+    const rand = prng.random();
+    for (act_rot.slice(f16, ROWS * TOPK * N)) |*v| v.* = @floatCast((rand.float(f32) - 0.5) * 0.5);
+
+    const table = try dev.buffer(E * @sizeOf(ExpertPtrs), opts);
+    defer table.deinit();
+    @memset(table.contents()[0 .. E * @sizeOf(ExpertPtrs)], 0);
+
+    const slots = try dev.buffer(E * 3 * 4, opts);
+    defer slots.deinit();
+    const sl = slots.slice(u32, E * 3);
+    for (0..E) |ei| {
+        sl[3 * ei + 0] = @intCast(ei);
+        sl[3 * ei + 1] = @intCast(ei * ROWS);
+        sl[3 * ei + 2] = ROWS;
+    }
+    const nslots = try dev.buffer(16, opts);
+    defer nslots.deinit();
+    nslots.slice(u32, 1)[0] = E;
+
+    const where = try dev.buffer(ROWS * TOPK * 4, opts);
+    defer where.deinit();
+    const ids = try dev.buffer(ROWS * TOPK * 4, opts);
+    defer ids.deinit();
+    for (0..ROWS) |r| {
+        for (0..TOPK) |k| {
+            where.slice(u32, ROWS * TOPK)[r * TOPK + k] = @intCast(k * ROWS + r);
+            ids.slice(u32, ROWS * TOPK)[r * TOPK + k] = @intCast(k);
+        }
+    }
+
+    for ([_]u32{ 14, 16 }) |nw| {
+        const sg_words: usize = @as(usize, nw) * 32;
+        const w_dn_exp_words: usize = (H / 32) * (N / 128) * sg_words;
+        const s_g128_cnt: usize = @as(usize, H) * (N / 128); // scale_mode = 16 (G128_F16)
+
+        const w2_buf = try dev.buffer(E * w_dn_exp_words * 4, opts);
+        defer w2_buf.deinit();
+        const s2_buf = try dev.buffer(E * s_g128_cnt * 2, opts);
+        defer s2_buf.deinit();
+        for (w2_buf.slice(u32, E * w_dn_exp_words)) |*x| x.* = rand.int(u32);
+        for (s2_buf.slice(f16, E * s_g128_cnt)) |*x| x.* = @floatCast(0.002 + 0.0015 * rand.float(f32));
+
+        const cb = q.commandBuffer();
+        const enc = cb.compute(.serial);
+
+        // Reference: per-expert rot_l=1 with scale_mode=16 (G128_F16)
+        const da_ref = DownArgs{
+            .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+            .rate_q4 = nw, .state_bits = 12,
+            .per_expert_data = w_dn_exp_words * 4, .per_expert_scale = s_g128_cnt * 2,
+            .tier = @intFromEnum(sioq.Tier.trellis_i8), .cb = @intFromEnum(sioq.Codebook.cpt_i8),
+            .rot_l = 1, .max_count = 0xFFFFFFFF, .scale_mode = @intFromEnum(sioq.ScaleMode.trellis_g128_f16),
+        };
+        enc.setPipeline(p_dn);
+        enc.setBuffer(w2_buf, 0, 0);
+        enc.setBuffer(s2_buf, 0, 1);
+        enc.setBuffer(act_rot, 0, 2);
+        enc.setBuffer(table, 0, 3);
+        enc.setBuffer(slots, 0, 4);
+        enc.setBuffer(nslots, 0, 5);
+        enc.setBuffer(signs_l2, 0, 6);
+        enc.setBuffer(eout_ref, 0, 7);
+        enc.setBytes(std.mem.asBytes(&da_ref), 8);
+        enc.setBuffer(cpt_lut12, 0, 9);
+        enc.dispatchGroups(mtl.Size.of(H / 128, E, 1), mtl.Size.of(256, 1, 1));
+
+        // W2+W3 fast path: s32 down (rot_l=0) + single amortized combine_inv_fwht!
+        var da_w2 = da_ref;
+        da_w2.rot_l = 0;
+        enc.setPipeline(p_dn_s32);
+        enc.setBuffer(w2_buf, 0, 0);
+        enc.setBuffer(s2_buf, 0, 1);
+        enc.setBuffer(act_rot, 0, 2);
+        enc.setBuffer(table, 0, 3);
+        enc.setBuffer(slots, 0, 4);
+        enc.setBuffer(nslots, 0, 5);
+        enc.setBuffer(signs_l2, 0, 6);
+        enc.setBuffer(eout_rot, 0, 7);
+        enc.setBytes(std.mem.asBytes(&da_w2), 8);
+        enc.setBuffer(cpt_lut12_i8, 0, 9);
+        enc.dispatchGroups(mtl.Size.of(H / 32, E, 1), mtl.Size.of(128, 1, 1));
+
+        enc.setPipeline(p_comb);
+        enc.setBuffer(eout_rot, 0, 0);
+        enc.setBuffer(where, 0, 1);
+        enc.setBuffer(ids, 0, 2);
+        enc.setBuffer(signs_l2, 0, 3);
+        enc.setBuffer(out_comb, 0, 4);
+        const ca = CombInvFwhtArgs{ .rows = ROWS, .hidden = H, .topk = TOPK, .per_group = 1 };
+        enc.setBytes(std.mem.asBytes(&ca), 5);
+        enc.dispatchGroups(mtl.Size.of(H / 128, ROWS, 1), mtl.Size.of(32, 1, 1));
+
+        enc.end();
+        cb.commit();
+        cb.wait();
+
+        // Also test prefill in-place inv_fwht_yr on CPU-summed eout_rot
+        const erot = eout_rot.slice(u16, ROWS * TOPK * H);
+        const yr_s = yr_buf.slice(f32, ROWS * H);
+        for (0..ROWS) |r| {
+            for (0..H) |h| {
+                var sum: f32 = 0;
+                for (0..TOPK) |k| sum += bf16ToF32(erot[(k * ROWS + r) * H + h]);
+                yr_s[r * H + h] = sum;
+            }
+        }
+        const cb2 = q.commandBuffer();
+        const enc2 = cb2.compute(.serial);
+        enc2.setPipeline(p_yr);
+        enc2.setBuffer(yr_buf, 0, 0);
+        enc2.setBuffer(signs_l2, 0, 1);
+        const ya = InvFwhtYrArgs{ .rows = ROWS, .hidden = H };
+        enc2.setBytes(std.mem.asBytes(&ya), 2);
+        enc2.dispatchGroups(mtl.Size.of(H / 128, ROWS, 1), mtl.Size.of(32, 1, 1));
+        enc2.end();
+        cb2.commit();
+        cb2.wait();
+
+        const eref = eout_ref.slice(u16, ROWS * TOPK * H);
+        const got_comb = out_comb.slice(u16, ROWS * H);
+        var max_diff_comb: f32 = 0.0;
+        var max_diff_yr: f32 = 0.0;
+        for (0..ROWS) |r| {
+            for (0..H) |h| {
+                var ref_sum: f32 = 0;
+                for (0..TOPK) |k| ref_sum += bf16ToF32(eref[(k * ROWS + r) * H + h]);
+                const dc = @abs(ref_sum - bf16ToF32(got_comb[r * H + h]));
+                const dy = @abs(ref_sum - yr_s[r * H + h]);
+                if (dc > max_diff_comb) max_diff_comb = dc;
+                if (dy > max_diff_yr) max_diff_yr = dy;
+            }
+        }
+        try std.testing.expect(max_diff_comb < 0.02);
+        try std.testing.expect(max_diff_yr < 0.02);
     }
 }
 

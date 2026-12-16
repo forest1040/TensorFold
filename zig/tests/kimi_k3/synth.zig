@@ -75,9 +75,9 @@ pub const Synth = struct {
         const cb = s.queue.commandBuffer();
         const e = cb.compute(.serial);
         s.k.fill(e, t.ref, switch (dtype) {
-            .bf16 => .bf16,
+            .bf16, .f16 => .bf16,
             .f32 => .f32,
-            .u8 => .u8,
+            .u8, .i8 => .u8,
         }, .{ .seed = fnv1a(name), .count = @intCast(t.count()), .kind = r.kind, .e0 = r.e0 });
         e.end();
         cb.commit();

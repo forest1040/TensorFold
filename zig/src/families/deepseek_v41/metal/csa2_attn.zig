@@ -53,8 +53,10 @@ pub const Pipelines = struct {
     segs_2sg: mtl.Pipeline,
     /// dedicated DSpark bidirectional block attention (null when loaded without DSpark)
     dspark: ?mtl.Pipeline = null,
-    /// opt-in pure Metal 3.2 simdgroup_matrix sparse CSA2 attention (TF_DSV41_CSA2_SGMM=1)
+    /// pure Metal 3.2/4.1 simdgroup_matrix/NAX sparse CSA2 attention (prompt auto on M5+; decode via TF_DSV41_CSA2_SGMM=1)
     sgmm_pipes: ?sgmm.Pipelines = null,
+    /// whether decode also routes through sgmm_pipes (TF_DSV41_CSA2_SGMM=1)
+    sgmm_decode: bool = false,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, sources.dsv41.csa2_attn_dec);
@@ -90,12 +92,14 @@ pub const Pipelines = struct {
         p.segs_2sg = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_segs_2sg_pf_bf16", false);
         p.dspark = null;
         p.sgmm_pipes = null;
+        p.sgmm_decode = false;
         return p;
     }
 
-    /// Enable the opt-in pure Metal 3.2 simdgroup_matrix CSA2 kernels on this pipeline bundle.
-    pub fn enableSgmm(p: *Pipelines, device: mtl.Device) !void {
+    /// Enable the pure Metal 3.2/4.1 simdgroup_matrix/NAX CSA2 kernels on this pipeline bundle.
+    pub fn enableSgmm(p: *Pipelines, device: mtl.Device, for_decode: bool) !void {
         if (p.sgmm_pipes == null) p.sgmm_pipes = try sgmm.Pipelines.load(device);
+        if (for_decode) p.sgmm_decode = true;
     }
 
     pub fn deinit(p: *Pipelines) void {

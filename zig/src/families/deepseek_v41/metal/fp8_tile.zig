@@ -24,7 +24,8 @@ pub const Pipelines = struct {
     p: [2][2][2]mtl.Pipeline,
     /// M5 Metal 4.1 NAX MXFP8 decode [out f32, bf16]
     nax_dec: ?[2]mtl.Pipeline = null,
-    nax_dec_min: u32 = 17,
+    nax_dec_min: u32 = 65,
+    nax_dec_max: u32 = 64,
 
     pub fn load(device: mtl.Device) !Pipelines {
         // Stock FP32-staged fp8_tile beats M3_OPT half-MMA by -2.2 ms on M3 Ultra rows>=6 (no xbuf/simd_all/dual-branch reg bloat).
@@ -35,7 +36,7 @@ pub const Pipelines = struct {
     pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
         const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
         defer lib.deinit();
-        var out: Pipelines = .{ .p = undefined, .nax_dec = null, .nax_dec_min = 17 };
+        var out: Pipelines = .{ .p = undefined, .nax_dec = null, .nax_dec_min = 65, .nax_dec_max = 64 };
         var made: usize = 0;
         errdefer for (0..made) |i| out.p[i / 4][(i / 2) % 2][i % 2].deinit();
         inline for (.{ "r8", "r16" }, 0..) |t, i| inline for (.{ "c8", "c16" }, 0..) |cb, j| inline for (.{ "f32", "bf16" }, 0..) |o, k| {
@@ -56,6 +57,11 @@ pub const Pipelines = struct {
                     const raw = std.c.getenv("TF_DSV41_FP8_DEC_NAX_MIN") orelse break :blk 5;
                     const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
                     break :blk std.fmt.parseInt(u32, s, 10) catch 5;
+                };
+                out.nax_dec_max = blk: {
+                    const raw = std.c.getenv("TF_DSV41_FP8_DEC_NAX_MAX") orelse break :blk 64;
+                    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                    break :blk std.fmt.parseInt(u32, s, 10) catch 64;
                 };
             } else if (f32p) |p| p.deinit();
         }
@@ -113,9 +119,9 @@ pub fn takesOpt(c: Call, launches: u32, m3_opt: bool) bool {
     return takes(c, launches);
 }
 
-/// Whether M5 Metal 4.1 NAX decode handles this call (rows in [nax_dec_min..16], K % 64 == 0, N % 32 == 0).
+/// Whether M5 Metal 4.1 NAX decode handles this call (rows in [nax_dec_min..nax_dec_max], K % 64 == 0, N % 32 == 0).
 pub fn takesNax(p: *const Pipelines, c: Call) bool {
-    return p.nax_dec != null and c.rows >= p.nax_dec_min and c.rows <= max_rows and c.k >= 64 and (c.k % 64) == 0 and c.n >= 32 and (c.n % 32) == 0;
+    return p.nax_dec != null and c.rows >= p.nax_dec_min and c.rows <= p.nax_dec_max and c.k >= 64 and (c.k % 64) == 0 and c.n >= 32 and (c.n % 32) == 0;
 }
 
 pub fn encodeNax(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: Ref, y: Ref, c: Call, b: Batch) void {
@@ -126,7 +132,7 @@ pub fn encodeNax(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: 
     e.setBuffer(s.buf, s.off, 2);
     e.setBuffer(y.buf, y.off, 3);
     e.setValue(args, 4);
-    e.dispatchGroups(mtl.Size.of(c.n / 32, b.n, 1), mtl.Size.of(128, 1, 1));
+    e.dispatchGroups(mtl.Size.of(c.n / 32, b.n, (c.rows + 15) / 16), mtl.Size.of(128, 1, 1));
 }
 
 /// X [rows][K] bf16, W [N][K] E4M3, S [N/32][K/32] E8M0, Y [rows][N]; equal to fp8_rows at any row count or form.

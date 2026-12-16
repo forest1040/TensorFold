@@ -516,6 +516,9 @@ __device__ __forceinline__ float4 trellis_ring128_dot_tile_rn(
             case 10u: return cpt12_ring128_dot_fast_rn<10u, 2u, 3u, 2u, 3u, RN>(sg_ptr, sh_x, sh_lut12, lane);
             case 11u: return cpt12_ring128_dot_fast_rn<11u, 2u, 3u, 3u, 3u, RN>(sg_ptr, sh_x, sh_lut12, lane);
             case 12u: return cpt12_ring128_dot_fast_rn<12u, 3u, 3u, 3u, 3u, RN>(sg_ptr, sh_x, sh_lut12, lane);
+            case 13u: return cpt12_ring128_dot_fast_rn<13u, 3u, 3u, 3u, 4u, RN>(sg_ptr, sh_x, sh_lut12, lane);
+            case 14u: return cpt12_ring128_dot_fast_rn<14u, 3u, 4u, 3u, 4u, RN>(sg_ptr, sh_x, sh_lut12, lane);
+            case 16u: return cpt12_ring128_dot_fast_rn<16u, 4u, 4u, 4u, 4u, RN>(sg_ptr, sh_x, sh_lut12, lane);
             default: break;
         }
     } else if (cb == 2u && s_bits == 12u) {
@@ -526,6 +529,9 @@ __device__ __forceinline__ float4 trellis_ring128_dot_tile_rn(
             case 10u: return cpt12_fp8_ring128_dot_fast_rn<10u, 2u, 3u, 2u, 3u, RN>(sg_ptr, sh_x, lut_fp8, lane);
             case 11u: return cpt12_fp8_ring128_dot_fast_rn<11u, 2u, 3u, 3u, 3u, RN>(sg_ptr, sh_x, lut_fp8, lane);
             case 12u: return cpt12_fp8_ring128_dot_fast_rn<12u, 3u, 3u, 3u, 3u, RN>(sg_ptr, sh_x, lut_fp8, lane);
+            case 13u: return cpt12_fp8_ring128_dot_fast_rn<13u, 3u, 3u, 3u, 4u, RN>(sg_ptr, sh_x, lut_fp8, lane);
+            case 14u: return cpt12_fp8_ring128_dot_fast_rn<14u, 3u, 4u, 3u, 4u, RN>(sg_ptr, sh_x, lut_fp8, lane);
+            case 16u: return cpt12_fp8_ring128_dot_fast_rn<16u, 4u, 4u, 4u, 4u, RN>(sg_ptr, sh_x, lut_fp8, lane);
             default: break;
         }
     }
@@ -680,6 +686,9 @@ __device__ __forceinline__ void dequant_tile_to_shw(
             case 10u: dequant_k32_dispatch_q<10u, 2u, 3u, 2u, 3u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
             case 11u: dequant_k32_dispatch_q<11u, 2u, 3u, 3u, 3u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
             case 12u: dequant_k32_dispatch_q<12u, 3u, 3u, 3u, 3u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
+            case 13u: dequant_k32_dispatch_q<13u, 3u, 3u, 3u, 4u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
+            case 14u: dequant_k32_dispatch_q<14u, 3u, 4u, 3u, 4u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
+            case 16u: dequant_k32_dispatch_q<16u, 4u, 4u, 4u, 4u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
             default: break;
         }
     }
@@ -788,6 +797,9 @@ __device__ __forceinline__ float sioq_trellis_scale(
         const uint32_t q = ((tc & 1u) != 0u) ? ((uint32_t)(b >> 4u) & 0xFu) : ((uint32_t)b & 0xFu);
         return sup * ((float)(q + 1u) * (1.0f / 16.0f));
     }
+    if (scale_mode == 16u) {
+        return __half2float(__ldg(s_base + (uint64_t)out_r * tc_cnt + tc));
+    }
     return __half2float(__ldg(s_base + (uint64_t)tr * tc_cnt + tc));
 }
 
@@ -809,6 +821,10 @@ __device__ __forceinline__ float sioq_trellis_scale_dec(
         const uint32_t q = ((tc & 1u) != 0u) ? ((uint32_t)(b >> 4u) & 0xFu) : ((uint32_t)b & 0xFu);
         return sup * ((float)(q + 1u) * (1.0f / 16.0f));
     }
+    if (scale_mode == 16u) {
+        const uint16_t s_bits = ld_u16_evict_first(reinterpret_cast<const uint16_t*>(s_base + (uint64_t)out_r * tc_cnt + tc));
+        return __half2float(*reinterpret_cast<const __half*>(&s_bits));
+    }
     const uint16_t s_bits = ld_u16_evict_first(reinterpret_cast<const uint16_t*>(s_base + (uint64_t)tr * tc_cnt + tc));
     return __half2float(*reinterpret_cast<const __half*>(&s_bits));
 }
@@ -829,7 +845,7 @@ __device__ __forceinline__ void mma_full_k128_and_scale_row(
     uint32_t scale_mode,
     float (&acc)[4][4])
 {
-    if (scale_mode != 17u) {
+    if (scale_mode != 17u && scale_mode != 18u) {
         const float sc = __half2float(__ldg(s_base + (uint64_t)tr * tc_cnt + tc));
         mma_full_k128_and_scale(sh_x, sh_w, warp_m, r_sg, lane, rn, sc, acc);
         return;
@@ -869,8 +885,8 @@ __device__ __forceinline__ void mma_full_k128_and_scale_row(
     const uint32_t col_base = sg_row * 32u + (lane & 3u) * 2u;
 #pragma unroll
     for (uint32_t ni = 0u; ni < 4u; ++ni) {
-        const float sc0 = sioq_trellis_scale(s_base, col_base + ni * 8u + 0u, rows, tr, tc, tc_cnt, 17u);
-        const float sc1 = sioq_trellis_scale(s_base, col_base + ni * 8u + 1u, rows, tr, tc, tc_cnt, 17u);
+        const float sc0 = sioq_trellis_scale(s_base, col_base + ni * 8u + 0u, rows, tr, tc, tc_cnt, scale_mode);
+        const float sc1 = sioq_trellis_scale(s_base, col_base + ni * 8u + 1u, rows, tr, tc, tc_cnt, scale_mode);
         acc[ni][0] = fmaf(tile_acc[ni][0], sc0, acc[ni][0]);
         acc[ni][1] = fmaf(tile_acc[ni][1], sc1, acc[ni][1]);
         acc[ni][2] = fmaf(tile_acc[ni][2], sc0, acc[ni][2]);
@@ -948,6 +964,9 @@ __device__ __forceinline__ void dequant_tile_to_shw_fp8(
         case 10u: dequant_k32_fp8_dispatch_q<10u, 2u, 3u, 2u, 3u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
         case 11u: dequant_k32_fp8_dispatch_q<11u, 2u, 3u, 3u, 3u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
         case 12u: dequant_k32_fp8_dispatch_q<12u, 3u, 3u, 3u, 3u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
+        case 13u: dequant_k32_fp8_dispatch_q<13u, 3u, 3u, 3u, 4u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
+        case 14u: dequant_k32_fp8_dispatch_q<14u, 3u, 4u, 3u, 4u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
+        case 16u: dequant_k32_fp8_dispatch_q<16u, 4u, 4u, 4u, 4u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
         default: break;
     }
 }
@@ -1024,12 +1043,12 @@ __device__ __forceinline__ void mma_full_k128_fp8_and_scale_row(
 
     const float xsc_lo = sh_xsc[m0 + g];
     const float xsc_hi = sh_xsc[m0 + g + 8u];
-    if (scale_mode == 17u) {
+    if (scale_mode == 17u || scale_mode == 16u) {
         const uint32_t col_base = sg_row * 32u + t * 2u;
 #pragma unroll
         for (uint32_t ni = 0u; ni < 4u; ++ni) {
-            const float sc0 = sioq_trellis_scale(s_base, col_base + ni * 8u + 0u, rows, tr, tc, tc_cnt, 17u);
-            const float sc1 = sioq_trellis_scale(s_base, col_base + ni * 8u + 1u, rows, tr, tc, tc_cnt, 17u);
+            const float sc0 = sioq_trellis_scale(s_base, col_base + ni * 8u + 0u, rows, tr, tc, tc_cnt, scale_mode);
+            const float sc1 = sioq_trellis_scale(s_base, col_base + ni * 8u + 1u, rows, tr, tc, tc_cnt, scale_mode);
             acc[ni][0] = fmaf(tile_acc[ni][0], sc0 * xsc_lo, acc[ni][0]);
             acc[ni][1] = fmaf(tile_acc[ni][1], sc1 * xsc_lo, acc[ni][1]);
             acc[ni][2] = fmaf(tile_acc[ni][2], sc0 * xsc_hi, acc[ni][2]);

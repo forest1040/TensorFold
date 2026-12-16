@@ -283,12 +283,8 @@ fn engram(x: *const Ctx, e: mtl.ComputeEncoder, b: *const Bufs, l: *const weight
     try eng.encodeAq(p, e, cv(eng.Ref, b.rows[li]), cv(eng.Ref, b.emb), call);
     e.barrier();
     if (x3) |v| try x.x3Proj(e, v, b.emb, b.ekv, false) else {
-        // the projection on the MMA tile at the rows it takes (the same bits), else on the row kernel
-        const t = pipelines.fp8_tile;
-        const tc: t.Call = .{ .k = w.wkv.k, .n = w.wkv.n, .rows = x.rows, .out = .bf16 };
-        if (t.takes(tc, 1)) {
-            try t.encode(&x.p.tile, e, cv(t.Ref, b.emb), cv(t.Ref, w.wkv.w), cv(t.Ref, w.wkv.s), cv(t.Ref, b.ekv), tc, .{});
-        } else try eng.encodeWkv(p, e, cv(eng.Ref, b.emb), cv(eng.Ref, w.wkv.w), cv(eng.Ref, w.wkv.s), cv(eng.Ref, b.roots), cv(eng.Ref, b.ekv), call);
+        // Route through x.proj so M5 uses NAX decode (c=5..64) and M3 uses tiled/MMA FP8 (c=6..64).
+        try x.proj(e, b.emb, w.wkv, b.ekv, false);
     }
     e.barrier();
     try eng.encodeGate(p, e, cv(eng.Ref, streams), cv(eng.Ref, b.ekv), cv(eng.Ref, w.q), cv(eng.Ref, w.k), cv(eng.Ref, b.mask), cv(eng.Ref, b.gate), call);
@@ -307,6 +303,10 @@ pub fn encodeHead(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs
     g.rmsnorm(gp, e, b.hf, m.top.norm, b.hfn, x.rows, c.hidden, c.eps);
     e.barrier();
     if (m.top.head_x3) |h| return x.x3Proj(e, h, b.hfn, b.logits, true);
+    const mma_call: pipelines.mv_mma.Call = .{ .k = c.hidden, .n = c.vocab, .rows = x.rows, .out = .f32 };
+    if (pipelines.mv_mma.takesNax(&x.p.mv_mma, mma_call) or (x.rows >= 9 and c.hidden >= 32)) {
+        return pipelines.mv_mma.encode(&x.p.mv_mma, e, cv(pipelines.mv_mma.Ref, b.hfn), cv(pipelines.mv_mma.Ref, m.top.head), cv(pipelines.mv_mma.Ref, b.logits), mma_call);
+    }
     try g.mv(gp, e, b.hfn, m.top.head, b.logits, x.rows, c.hidden, c.vocab, true);
 }
 
@@ -455,7 +455,7 @@ fn encodeRange(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs, l
     if (run_head and hi == m.layers.len) try encodeHead(x, e, m, b);
 }
 
-test "a round's command buffers: one layer, then four even parts of the rest" {
+test "a round's command buffers: one layer, then two parts (split at second Engram layer 14)" {
     var lo: usize = 0;
     var ends: [8]usize = undefined;
     var n: usize = 0;
@@ -463,7 +463,7 @@ test "a round's command buffers: one layer, then four even parts of the rest" {
         lo = chunkEnd(lo, 43);
         ends[n] = lo;
     }
-    try std.testing.expectEqualSlices(usize, &.{ 1, 12, 23, 34, 43 }, ends[0..n]);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 14, 43 }, ends[0..n]);
     try std.testing.expectEqual(@as(usize, 1), chunkEnd(0, 1));
 }
 

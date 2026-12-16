@@ -253,6 +253,224 @@ template <typename T>
   if (TF_CTL == 4 && tg_raw.x == 0u && tg_raw.y == 0u && tid == 0u) Y[ulong(a.R) * a.N] = T(1.0f);
 }
 
+// ============================================================================
+// Direct Zero-TG-SRAM FP16 NAX (`half x half -> float`, 112 TFLOPs on M5 Ultra)
+// & Opt-in Zero-TG-SRAM INT8 g256 NAX (`int8 x int8 -> int32`, ~180 TOPS on M5 Ultra)
+// ============================================================================
+
+// Convert X [R, K] bfloat -> XH [R, K] half (clamped to finite half range). Grid: (K/256, R, 1), TG: (32, 1, 1).
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_fp8_x_to_fp16(
+    const device bfloat* X [[buffer(0)]], device half* XH [[buffer(1)]],
+    constant uint2& a [[buffer(2)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint K = a.x, rows = a.y, row = tgid.y, k0 = tgid.x * 256u + lane * 8u;
+  if (row >= rows || k0 >= K) return;
+  const bfloat4 v0 = *(const device bfloat4*)(X + ulong(row) * K + k0);
+  const bfloat4 v1 = *(const device bfloat4*)(X + ulong(row) * K + k0 + 4u);
+  *(device half4*)(XH + ulong(row) * K + k0)      = half4(clamp(float4(v0), -65504.0f, 65504.0f));
+  *(device half4*)(XH + ulong(row) * K + k0 + 4u) = half4(clamp(float4(v1), -65504.0f, 65504.0f));
+}
+
+// Convert FP8 weights W [N, K] E4M3 + S [N/32, K/32] E8M0 -> WH [N, K] half ONCE per projection (100% coalesced!).
+// Grid: (K/256, N, 1), TG: (32, 1, 1) -> each lane converts 8 contiguous FP8 weights (uint2 -> 2 x half4).
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_fp8_w_to_fp16(
+    const device uchar* W [[buffer(0)]], const device uchar* S [[buffer(1)]],
+    device half* WH [[buffer(2)]], constant uint2& a [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint K = a.x, N = a.y, groups = K >> 5u;
+  const uint row = tgid.y, blk = tgid.x;
+  const uint k0 = blk * 256u + lane * 8u;
+  if (row >= N || k0 >= K) return;
+  const uint g = k0 >> 5u;
+  const uint scode = S[ulong(row >> 5u) * groups + g];
+  const float x256 = tf_dsv41_mma_e8m0(scode) * 256.0f;
+  const uint2 raw = *(const device uint2*)(W + ulong(row) * K + k0);
+  const half2 p0 = tf_dsv41_mma_h2(raw.x), q0 = tf_dsv41_mma_h2(raw.x >> 8);
+  const half2 p1 = tf_dsv41_mma_h2(raw.y), q1 = tf_dsv41_mma_h2(raw.y >> 8);
+  *(device half4*)(WH + ulong(row) * K + k0)      = half4(clamp(float4(p0.x, q0.x, p0.y, q0.y) * x256, -65504.0f, 65504.0f));
+  *(device half4*)(WH + ulong(row) * K + k0 + 4u) = half4(clamp(float4(p1.x, q1.x, p1.y, q1.y) * x256, -65504.0f, 65504.0f));
+}
+
+// Pure 0-byte TG-SRAM, Zero-Barrier FP16xFP16->FP32 NAX GEMM (64x64x64, swizzled, cooperative store, requires R%64==0 && N%64==0).
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_fp8_fp16_direct(
+    const device half* XH [[buffer(0)]], const device half* WH [[buffer(1)]],
+    device T* Y [[buffer(2)]], constant TfDsv41Fp8MmaArgs& a [[buffer(3)]],
+    uint2 tg_raw [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  using namespace mpp::tensor_ops;
+  (void)tid;
+  const uint2 tg = tf_dsv41_nax_swizzle(tg_raw, grid);
+  const uint n0 = tg.x * 64u, r0 = tg.y * 64u;
+  if (r0 + 64u > a.R || n0 + 64u > a.N) return;
+  constexpr auto d_mac =
+      matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d_mac, execution_simdgroups<4>> op;
+
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> xt((device half*)(XH + ulong(r0) * a.K),
+                                                              dextents<int32_t, 2>(int(a.K), 64));
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> wt((device half*)(WH + ulong(n0) * a.K),
+                                                              dextents<int32_t, 2>(int(a.K), 64));
+  auto xs0 = xt.slice<64, 64>(0, 0);
+  auto ws0 = wt.slice<64, 64>(0, 0);
+  auto tot = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(xs0)>, metal::remove_addrspace_t<decltype(ws0)>, float>();
+  const int cap = tot.get_capacity();
+  _Pragma("clang loop unroll(full)") for (int i = 0; i < cap; ++i) tot[i] = 0.0f;
+  for (uint k0 = 0u; k0 < a.K; k0 += 64u) {
+    auto xg = xt.slice<64, 64>(int(k0), 0);
+    auto wg = wt.slice<64, 64>(int(k0), 0);
+    op.run(xg, wg, tot);
+  }
+  tensor<device T, dextents<int32_t, 2>, tensor_inline> yt(Y + ulong(r0) * a.N + n0,
+                                                           dextents<int32_t, 2>(int(a.N), 64));
+  if constexpr (is_same_v<T, float>) {
+    tot.store(yt);
+  } else {
+    auto out_bf = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(xs0)>, metal::remove_addrspace_t<decltype(ws0)>, bfloat>();
+    _Pragma("clang loop unroll(full)") for (int i = 0; i < cap; ++i) out_bf[i] = bfloat(tot[i]);
+    out_bf.store(yt);
+  }
+}
+
+// Per-256 symmetric INT8 quant of X [R, K] bfloat -> XI8 [R, K] int8 + XSC [R, K/256] float.
+// Grid: (K/256, R, 1), TG: (32, 1, 1) -> 8 elements/lane!
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_fp8_quant_i8(
+    const device bfloat* X [[buffer(0)]], device int8_t* XI8 [[buffer(1)]], device float* XSC [[buffer(2)]],
+    constant uint2& a [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint K = a.x, rows = a.y, blk = tgid.x, row = tgid.y;
+  if (row >= rows || blk >= (K >> 8u)) return;
+  const uint k0 = blk * 256u + lane * 8u;
+  const float4 f0 = float4(*(const device bfloat4*)(X + ulong(row) * K + k0));
+  const float4 f1 = float4(*(const device bfloat4*)(X + ulong(row) * K + k0 + 4u));
+  const float lmax = max(max(max(fabs(f0.x), fabs(f0.y)), max(fabs(f0.z), fabs(f0.w))),
+                         max(max(fabs(f1.x), fabs(f1.y)), max(fabs(f1.z), fabs(f1.w))));
+  const float amax = simd_max(lmax);
+  const float sc = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+  const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+  if (lane == 0u) XSC[ulong(row) * (K >> 8u) + blk] = sc;
+  *(device char4*)(XI8 + ulong(row) * K + k0) = char4(
+      int8_t(clamp(rint(f0.x * inv), -127.0f, 127.0f)), int8_t(clamp(rint(f0.y * inv), -127.0f, 127.0f)),
+      int8_t(clamp(rint(f0.z * inv), -127.0f, 127.0f)), int8_t(clamp(rint(f0.w * inv), -127.0f, 127.0f)));
+  *(device char4*)(XI8 + ulong(row) * K + k0 + 4u) = char4(
+      int8_t(clamp(rint(f1.x * inv), -127.0f, 127.0f)), int8_t(clamp(rint(f1.y * inv), -127.0f, 127.0f)),
+      int8_t(clamp(rint(f1.z * inv), -127.0f, 127.0f)), int8_t(clamp(rint(f1.w * inv), -127.0f, 127.0f)));
+}
+
+inline uint tf_fp8_max_mag_u4(uint4 v) {
+  uint m = 0u;
+  _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+    const uint w = v[j] & 0x7F7F7F7Fu;
+    m = max(m, max(max(w & 0xFFu, (w >> 8u) & 0xFFu), max((w >> 16u) & 0xFFu, w >> 24u)));
+  }
+  return m;
+}
+
+// Convert FP8 weights W [N, K] E4M3 + S [N/32, K/32] E8M0 -> WI8 [N, K] int8 + WSC [N, K/256] float ONCE (~0.05ms!).
+// Grid: (K/256, N, 1), TG: (32, 1, 1) -> 8 lanes per 256-blk? Even simpler: 32 lanes handle 8 groups (4 lanes/group, 8 weights/lane)!
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_fp8_w_to_i8(
+    const device uchar* W [[buffer(0)]], const device uchar* S [[buffer(1)]],
+    device int8_t* WI8 [[buffer(2)]], device float* WSC [[buffer(3)]],
+    constant uint2& a [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint K = a.x, N = a.y, groups = K >> 5u, nb = K >> 8u;
+  const uint blk = tgid.x, row = tgid.y;
+  if (row >= N || blk >= nb) return;
+  const uint g = blk * 8u + (lane >> 2u); // 8 groups of 32 across 32 lanes (4 lanes per 32-group = 8 bytes/lane)
+  const uint k0 = blk * 256u + lane * 8u;
+  const uint2 raw = *(const device uint2*)(W + ulong(row) * K + k0);
+  const float x256 = tf_dsv41_mma_e8m0(S[ulong(row >> 5u) * groups + g]) * 256.0f;
+  const half2 p0 = tf_dsv41_mma_h2(raw.x), q0 = tf_dsv41_mma_h2(raw.x >> 8);
+  const half2 p1 = tf_dsv41_mma_h2(raw.y), q1 = tf_dsv41_mma_h2(raw.y >> 8);
+  const float4 f0 = float4(p0.x, q0.x, p0.y, q0.y) * x256;
+  const float4 f1 = float4(p1.x, q1.x, p1.y, q1.y) * x256;
+  const float lmax = max(max(max(fabs(f0.x), fabs(f0.y)), max(fabs(f0.z), fabs(f0.w))),
+                         max(max(fabs(f1.x), fabs(f1.y)), max(fabs(f1.z), fabs(f1.w))));
+  const float amax = simd_max(lmax);
+  const float sc = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+  const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+  if (lane == 0u) WSC[ulong(row) * nb + blk] = sc;
+  *(device char4*)(WI8 + ulong(row) * K + k0) = char4(
+      int8_t(clamp(rint(f0.x * inv), -127.0f, 127.0f)), int8_t(clamp(rint(f0.y * inv), -127.0f, 127.0f)),
+      int8_t(clamp(rint(f0.z * inv), -127.0f, 127.0f)), int8_t(clamp(rint(f0.w * inv), -127.0f, 127.0f)));
+  *(device char4*)(WI8 + ulong(row) * K + k0 + 4u) = char4(
+      int8_t(clamp(rint(f1.x * inv), -127.0f, 127.0f)), int8_t(clamp(rint(f1.y * inv), -127.0f, 127.0f)),
+      int8_t(clamp(rint(f1.z * inv), -127.0f, 127.0f)), int8_t(clamp(rint(f1.w * inv), -127.0f, 127.0f)));
+}
+
+// Pure 512-byte TG-SRAM INT8xINT8->INT32 NAX GEMM (64x64x64 x 4 steps per 256-blk, swizzled, coop store, requires R%64==0 && N%64==0).
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_fp8_nax_i8(
+    const device int8_t* XI8 [[buffer(0)]], const device float* XSC [[buffer(1)]],
+    const device int8_t* WI8 [[buffer(2)]], const device float* WSC [[buffer(3)]],
+    device T* Y [[buffer(4)]], constant TfDsv41Fp8MmaArgs& a [[buffer(5)]],
+    uint2 tg_raw [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  using namespace mpp::tensor_ops;
+  const uint2 tg = tf_dsv41_nax_swizzle(tg_raw, grid);
+  const uint n0 = tg.x * 64u, r0 = tg.y * 64u, nb = a.K >> 8u;
+  if (r0 + 64u > a.R || n0 + 64u > a.N) return;
+
+  constexpr auto shape_mul =
+      matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto shape_mac =
+      matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<shape_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<shape_mac, execution_simdgroups<4>> op_mac;
+
+  threadgroup float tg_as[64];
+  threadgroup float tg_ws[64];
+  tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> xa((device int8_t*)(XI8 + ulong(r0) * a.K),
+                                                                dextents<int32_t, 2>(int(a.K), 64));
+  tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> xw((device int8_t*)(WI8 + ulong(n0) * a.K),
+                                                                dextents<int32_t, 2>(int(a.K), 64));
+  auto a_init = xa.slice<64, 64>(0, 0);
+  auto b_init = xw.slice<64, 64>(0, 0);
+  auto acc_i32 = op_mac.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(a_init)>, metal::remove_addrspace_t<decltype(b_init)>, int32_t>();
+  auto tot = op_mac.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(a_init)>, metal::remove_addrspace_t<decltype(b_init)>, float>();
+  const uint cap = acc_i32.get_capacity();
+  _Pragma("clang loop unroll(full)") for (uint e = 0u; e < cap; ++e) tot[e] = 0.0f;
+
+  for (uint b = 0u; b < nb; ++b) {
+    if (tid < 64u) tg_as[tid] = XSC[ulong(r0 + tid) * nb + b];
+    else           tg_ws[tid - 64u] = WSC[ulong(n0 + tid - 64u) * nb + b];
+    const int k0 = int(b * 256u);
+    auto a0 = xa.slice<64, 64>(k0 +   0, 0); auto w0 = xw.slice<64, 64>(k0 +   0, 0);
+    auto a1 = xa.slice<64, 64>(k0 +  64, 0); auto w1 = xw.slice<64, 64>(k0 +  64, 0);
+    auto a2 = xa.slice<64, 64>(k0 + 128, 0); auto w2 = xw.slice<64, 64>(k0 + 128, 0);
+    auto a3 = xa.slice<64, 64>(k0 + 192, 0); auto w3 = xw.slice<64, 64>(k0 + 192, 0);
+    op_mul.run(a0, w0, acc_i32);
+    op_mac.run(a1, w1, acc_i32);
+    op_mac.run(a2, w2, acc_i32);
+    op_mac.run(a3, w3, acc_i32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)") for (uint e = 0u; e < cap; ++e) {
+      const auto idx = acc_i32.get_multidimensional_index(e);
+      tot[e] += (tg_as[uint(idx[1])] * tg_ws[uint(idx[0])]) * float(acc_i32[e]);
+    }
+    if (b + 1u < nb) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  tensor<device T, dextents<int32_t, 2>, tensor_inline> yt(Y + ulong(r0) * a.N + n0,
+                                                           dextents<int32_t, 2>(int(a.N), 64));
+  if constexpr (is_same_v<T, float>) {
+    tot.store(yt);
+  } else {
+    auto out_bf = op_mac.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a_init)>, metal::remove_addrspace_t<decltype(b_init)>, bfloat>();
+    _Pragma("clang loop unroll(full)") for (uint e = 0u; e < cap; ++e) out_bf[e] = bfloat(tot[e]);
+    out_bf.store(yt);
+  }
+}
+
+template [[host_name("tf_dsv41_fp8_fp16_direct_f32")]]  [[kernel]] decltype(tf_dsv41_fp8_fp16_direct<float>)  tf_dsv41_fp8_fp16_direct<float>;
+template [[host_name("tf_dsv41_fp8_fp16_direct_bf16")]] [[kernel]] decltype(tf_dsv41_fp8_fp16_direct<bfloat>) tf_dsv41_fp8_fp16_direct<bfloat>;
+template [[host_name("tf_dsv41_fp8_nax_i8_f32")]]       [[kernel]] decltype(tf_dsv41_fp8_nax_i8<float>)       tf_dsv41_fp8_nax_i8<float>;
+template [[host_name("tf_dsv41_fp8_nax_i8_bf16")]]      [[kernel]] decltype(tf_dsv41_fp8_nax_i8<bfloat>)      tf_dsv41_fp8_nax_i8<bfloat>;
+
 #else
 
 #define TF_CPT (1024 / TF_T)

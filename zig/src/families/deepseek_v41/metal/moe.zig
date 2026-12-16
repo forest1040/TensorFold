@@ -88,9 +88,10 @@ pub fn encodeWithXq(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Laye
             }
         }
         e.barrier();
+        const amort_w2 = w.has_pop25_moe and (if (x.dynamoe) |dm| dm.canAmortizeDownRot(w.layer, run_hot) else false);
         try x.proj(e, s.sactq, w.shared[1], s.sout, false);
         if (w.has_pop25_moe) if (x.dynamoe) |dm| {
-            dm.encodeDown(e, w.layer, w.table, route, cv(ex.Ref, s.eout), R, false);
+            dm.encodeDown(e, w.layer, w.table, route, cv(ex.Ref, s.eout), R, false, amort_w2);
         };
         if (run_hot) {
             if (use_indirect) {
@@ -101,11 +102,12 @@ pub fn encodeWithXq(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Laye
         }
         const la_w2 = if (x.lora) |la| la.applyA(&x.p.lora, e, w.layer, .shared_w2, s.sactq, x.rows, x.lora_mask, 0) else false;
         e.barrier();
-        if (la_w2) {
-            x.lora.?.applyB(&x.p.lora, e, w.layer, .shared_w2, s.sout, x.rows, false, x.lora_mask, 0);
+        if (la_w2 or amort_w2) {
+            if (la_w2) x.lora.?.applyB(&x.p.lora, e, w.layer, .shared_w2, s.sout, x.rows, false, x.lora_mask, 0);
+            if (amort_w2) x.dynamoe.?.encodeCombineInvFwht(e, w.layer, cv(ex.Ref, s.eout), route, sh.topk, ex.perGroup(call), R);
             e.barrier();
         }
-        return join(x, e, sh, j, call);
+        return joinWith(x, e, sh, j, call, amort_w2);
     }
     // the gate's fp32 logits of the bf16 weight beside the shared expert's FP8 w1 and w3 on act_quant(x)
     try g.mv(gp, e, s.hn2, w.gate_w, s.logits, R, c.hidden, sh.experts, true);
@@ -134,19 +136,47 @@ pub fn encodeWithXq(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Laye
     };
     if (run_hot) ex.upCoded(&x.p.experts, e, cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), table, route, cv(ex.Ref, s.act), call);
     e.barrier();
+    const amort_w2 = w.has_pop25_moe and (if (x.dynamoe) |dm| dm.canAmortizeDownRot(w.layer, run_hot) else false);
     if (w.has_pop25_moe) if (x.dynamoe) |dm| {
-        dm.encodeDown(e, w.layer, w.table, route, cv(ex.Ref, s.eout), R, false);
+        dm.encodeDown(e, w.layer, w.table, route, cv(ex.Ref, s.eout), R, false, amort_w2);
     };
     if (run_hot) ex.down(&x.p.experts, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
     e.barrier();
-    join(x, e, sh, j, call);
+    if (amort_w2) {
+        x.dynamoe.?.encodeCombineInvFwht(e, w.layer, cv(ex.Ref, s.eout), route, sh.topk, ex.perGroup(call), R);
+        e.barrier();
+    }
+    joinWith(x, e, sh, j, call, amort_w2);
 }
 
 /// Kimi's combine, the join with the shared expert and hc_post (optionally fused with next layer's prenorm) in one launch.
 pub fn join(x: *const Ctx, e: mtl.ComputeEncoder, sh: Shape, j: Join, call: ex.Call) void {
+    joinWith(x, e, sh, j, call, false);
+}
+
+fn joinWith(x: *const Ctx, e: mtl.ComputeEncoder, sh: Shape, j: Join, call: ex.Call, amort_w2: bool) void {
     const s = x.s;
     const o = pipelines.fold;
-    const r: o.Routed = .{ .out = cv(o.Ref, s.eout), .where = cv(o.Ref, s.plan[3]), .weights = cv(o.Ref, s.ones), .ids = cv(o.Ref, s.picks), .sum = cv(o.Ref, s.yr), .topk = sh.topk, .per_group = ex.perGroup(call) };
+    const r: o.Routed = if (amort_w2) blk: {
+        const dm = x.dynamoe.?;
+        break :blk .{
+            .out = .{ .buf = dm.x_rot, .off = 0 },
+            .where = .{ .buf = dm.iota_buf, .off = 0 },
+            .weights = cv(o.Ref, s.ones),
+            .ids = .{ .buf = dm.iota_buf, .off = 0 },
+            .sum = cv(o.Ref, s.yr),
+            .topk = 1,
+            .per_group = 65536,
+        };
+    } else .{
+        .out = cv(o.Ref, s.eout),
+        .where = cv(o.Ref, s.plan[3]),
+        .weights = cv(o.Ref, s.ones),
+        .ids = cv(o.Ref, s.picks),
+        .sum = cv(o.Ref, s.yr),
+        .topk = sh.topk,
+        .per_group = ex.perGroup(call),
+    };
     if (j.next_pre != null and j.next_w != null) {
         o.combpostPrenorm(&x.p.fold, e, r, cv(o.Ref, s.sout), cv(o.Ref, s.mout), cv(o.Ref, j.res), cv(o.Ref, j.post), cv(o.Ref, j.comb), cv(o.Ref, j.out), cv(o.Ref, j.next_pre.?), cv(o.Ref, j.next_w.?), cv(o.Ref, s.h), cv(o.Ref, s.hn), cv(o.Ref, s.hq), x.rows, x.c.hidden, x.c.eps);
     } else {

@@ -93,11 +93,13 @@ pub const Scratch = struct {
     ones: Ref = undefined,
     image: Ref = undefined,
     plan: [4]Ref = undefined,
-    /// the grouped experts' tile table, act_quant codes and scales, down's input halves (tensor units), gate scratch
+    /// the grouped experts' tile table, act_quant codes and scales, down's input halves (tensor units), contiguous gathered X, dense FP16/INT8 weight staging
     xtiles: Ref = undefined,
     xcodes: Ref = undefined,
     xscales: Ref = undefined,
     xdq: Ref = undefined,
+    xgath: Ref = undefined,
+    w_tmp: Ref = undefined,
     /// the grouped experts run on tensor units (xm.units)
     units: bool = false,
     act: Ref = undefined,
@@ -188,9 +190,11 @@ pub const Scratch = struct {
         s.image = L.take(s, &off, R);
         for (&s.plan, [4]usize{ 12 * P, 4, 4 * P, 4 * P }) |*m, n| m.* = L.take(s, &off, n);
         s.xtiles = L.take(s, &off, xb[0]);
-        s.xcodes = L.take(s, &off, xb[1]);
+        s.xcodes = L.take(s, &off, if (s.units) @max(xb[1], R * 8192 * 2) else xb[1]);
         s.xscales = L.take(s, &off, xb[2]);
         s.xdq = L.take(s, &off, xb[5]);
+        s.xgath = L.take(s, &off, xm.xgathBytes(.{ .rows = rows, .k = c.hidden, .n = c.expert_width, .experts = c.experts }, s.units));
+        s.w_tmp = L.take(s, &off, if (s.units) pipelines.fp8_mma.w_tmp_bytes else 0);
         s.act = L.take(s, &off, P * W * 2);
         s.eout = L.take(s, &off, P * H * 2);
         s.yr = L.take(s, &off, R * H * 4);

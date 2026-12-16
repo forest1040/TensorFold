@@ -439,14 +439,13 @@ pub const Target = struct {
                 last = u;
             }
         }
-        // 2. Periodic landmarks for long single-turn prompts (aligned to >= max(16384, prompt.chunk) so 8K chunks aren't split to 4K!)
+        // 2. Periodic landmarks for long single-turn prompts (opt-in via TF_DSV41_LANDMARK_STEP; default 0 avoids running full decoder cones on intermediate chunks of single-turn prompts)
         const landmark_step: usize = blk: {
             if (std.c.getenv("TF_DSV41_LANDMARK_STEP")) |raw| {
                 const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
                 if (std.fmt.parseInt(usize, s, 10)) |v| break :blk v else |_| {}
             }
-            const ch: usize = t.opt.prompt.chunk;
-            break :blk if (ch >= 8192) @max(@as(usize, 16384), ch) else 4096;
+            break :blk 0;
         };
         if (landmark_step > 0 and cap_limit >= landmark_step * 2 and count < 15) {
             var mark: usize = ((last + landmark_step) / landmark_step) * landmark_step;

@@ -20,7 +20,7 @@ pub const Pass = struct {
     passes: u64 = 0,
     ingests: u64 = 0,
     begun: Begun = .none,
-    asks: [16]dspark.Ask = undefined,
+    asks: [64]dspark.Ask = undefined,
     n_asks: usize = 0,
 
     pub fn pass(p: *Pass) iface.Pass {
@@ -78,7 +78,7 @@ pub const Pass = struct {
     fn propose(ptr: *anyopaque, asks: []const iface.Ask, out: []iface.Proposal) anyerror!void {
         const p = self(ptr);
         if (p.begun != .none) return error.PassBegun;
-        var ys: [16]dspark.Proposal = undefined;
+        var ys: [64]dspark.Proposal = undefined;
         try p.convert(asks, out, &ys);
         try p.chainDone();
         p.passes += 1;
@@ -105,7 +105,7 @@ pub const Pass = struct {
         const p = self(ptr);
         const how = p.begun;
         p.begun = .none;
-        var ys: [16]dspark.Proposal = undefined;
+        var ys: [64]dspark.Proposal = undefined;
         if (out.len != p.n_asks) return error.BadOutput;
         for (out, ys[0..out.len]) |o, *y| y.* = .{ .drafts = o.drafts, .conf = o.conf, .cand = o.cand, .base = o.base };
         const asks = p.asks[0..p.n_asks];
