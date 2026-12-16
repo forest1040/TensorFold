@@ -16,6 +16,7 @@ pub const exl3_ngram = @import("exl3_ngram.zig");
 pub const exlr8 = @import("exlr8.zig");
 pub const eaq_container = @import("eaq_container.zig");
 pub const sioq_loader = @import("sioq_loader.zig");
+pub const sioq_dynamoe_proto = @import("sioq_dynamoe_proto.zig");
 pub const siokv_cache = @import("siokv_cache.zig");
 pub const sam_lookup = @import("sam_lookup.zig");
 pub const digest_cache = @import("digest_cache.zig");

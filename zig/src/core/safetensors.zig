@@ -25,6 +25,8 @@ pub const HeaderSpan = struct {
     /// Byte range of `__sioq_tensor_meta__` AUX_BLOB in a SIOQ0001 shard (0..0 for safetensors).
     meta_begin: usize = 0,
     meta_end: usize = 0,
+    /// `FileHeader.abi_flags` for SIOQ0001 shards (0 for safetensors).
+    abi_flags: u16 = 0,
 };
 
 pub fn isSioqMagic(prefix: *const [8]u8) bool {
@@ -62,6 +64,8 @@ fn validateSioqHeaderBytes(raw: *const [256]u8, file_size: usize) error{BadSafet
         if (!kvp.isValid()) return error.BadSafetensors;
     }
     if (hdr.shard_count == 0 or hdr.shard_count > sioq.MAX_SHARDS or hdr.shard_index >= hdr.shard_count or !sioq.isValidLayoutAbi(hdr.layout_abi))
+        return error.BadSafetensors;
+    if ((hdr.abi_flags & ~sioq.AbiFlags.KNOWN_MASK) != 0)
         return error.BadSafetensors;
 
     const eff_align = if (hdr.payload_align_bytes != 0) hdr.payload_align_bytes else sioq.abiDefaultAlign(hdr.layout_abi);
@@ -141,6 +145,7 @@ pub fn locateHeaderInMemory(mem: []const u8) error{BadSafetensors}!HeaderSpan {
         .min_tensor_offset = info.payload_offset,
         .meta_begin = meta_off,
         .meta_end = meta_off + meta_len,
+        .abi_flags = info.hdr.abi_flags,
     };
 }
 
@@ -187,6 +192,7 @@ pub fn readHeaderWith(
         .min_tensor_offset = info.payload_offset,
         .meta_begin = meta_off,
         .meta_end = meta_off + meta_len,
+        .abi_flags = info.hdr.abi_flags,
     };
 }
 
@@ -366,6 +372,8 @@ pub const Tensor = struct {
     rank: u8,
     shape: [max_rank]usize,
     bytes: []const u8,
+    /// True when this tensor comes from a SIOQ0001 v0.9.6 shard with `SIOQ_ABI_FLAG_FP6_SPLIT_4_2` set.
+    fp6_split_4_2: bool = false,
 
     pub fn dim(self: Tensor, i: usize) usize {
         return if (i < self.rank) self.shape[i] else 1;
@@ -429,6 +437,8 @@ pub const File = struct {
     snapshot_gpa: ?std.mem.Allocator = null,
     /// Set by `openLazy`: `map.memory` is empty, and `get` maps one tensor's pages at a time (safetensors_lazy.zig).
     lazy: ?*Lazy = null,
+    /// `FileHeader.abi_flags` for SIOQ0001 shards (0 for safetensors).
+    abi_flags: u16 = 0,
 
     pub const Lazy = @import("safetensors_lazy.zig").Views;
 
@@ -457,7 +467,7 @@ pub const File = struct {
         const names = try parseHeaderPrefixes(arena.allocator(), span.json, span.data_len, prefixes);
         try validateSpanEntries(span, names);
         const own = try arena.allocator().dupeSentinel(u8, label, 0);
-        return .{ .path = own, .file = owned, .map = map, .data = span.data_offset, .names = names, .arena = arena };
+        return .{ .path = own, .file = owned, .map = map, .data = span.data_offset, .names = names, .arena = arena, .abi_flags = span.abi_flags };
     }
 
     /// As `openHandlePrefixes`, reading into an immutable private buffer and closing the descriptor immediately.
@@ -484,6 +494,7 @@ pub const File = struct {
             .arena = arena,
             .snapshot = snap,
             .snapshot_gpa = gpa,
+            .abi_flags = span.abi_flags,
         };
     }
 
@@ -504,7 +515,7 @@ pub const File = struct {
         lazy.* = .{};
         lazy.clock = &lazy.ticks;
         const map: Io.File.MemoryMap = .{ .file = file, .offset = 0, .memory = Lazy.none, .section = null };
-        return .{ .path = own, .file = file, .map = map, .data = span.data_offset, .names = names, .arena = arena, .lazy = lazy };
+        return .{ .path = own, .file = file, .map = map, .data = span.data_offset, .names = names, .arena = arena, .lazy = lazy, .abi_flags = span.abi_flags };
     }
 
     /// Bytes [from, from + dest.len) of tensor `name`, read and not mapped; false when this file does not hold it.
@@ -598,7 +609,13 @@ pub const File = struct {
             try l.view(self.arena.child_allocator, self.file.handle, self.names.keys()[at], self.data + e.begin, e.end - e.begin)
         else
             self.map.memory[self.data + e.begin .. self.data + e.end];
-        return .{ .dtype = e.dtype, .rank = e.rank, .shape = e.shape, .bytes = bytes };
+        return .{
+            .dtype = e.dtype,
+            .rank = e.rank,
+            .shape = e.shape,
+            .bytes = bytes,
+            .fp6_split_4_2 = (self.abi_flags & sioq.AbiFlags.FP6_SPLIT_4_2) != 0,
+        };
     }
 };
 

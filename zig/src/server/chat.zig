@@ -92,6 +92,8 @@ pub const Input = struct {
     execution_witness: bool = false,
     /// The reply continues the final assistant message (continue_final_message, or a Messages prefill): prefill.zig.
     prefill: bool = false,
+    /// OpenAI `prediction` content text parts for lossless copy-drafting (0072); never enters prompt/KV.
+    prediction: []const []const u8 = &.{},
     /// Optional token-ID checkpoint filled if cooperatively preempted by SiOQ-Switch mid-generation.
     preempt_capture: ?*PreemptCapture = null,
     /// Separate scheduler preemption flag (never conflated with admin /v1/requests/{id}/cancel; fixes B8).
@@ -435,6 +437,26 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
             std.mem.eql(u32, rendered.ids[0..srv.empty_system_prefix.len], srv.empty_system_prefix))
         {
             request.memory_strip = @intCast(srv.empty_system_prefix.len);
+        }
+    }
+    // OpenAI `prediction` copy-drafting (0072): tokenize parts without BOS, separated by >= vbase sentinel.
+    if (srv.info.prediction and input.prediction.len > 0 and drafts and rendered.images.len == 0 and rendered.audios.len == 0 and !background) {
+        const pred_sep: u32 = (1 << 24) + 1;
+        const cap: usize = srv.info.prediction_max;
+        if (cap > 0) {
+            var pred_ids: std.ArrayList(u32) = .empty;
+            for (input.prediction) |part| {
+                if (part.len == 0 or pred_ids.items.len >= cap) continue;
+                const enc = srv.text.encode(a, part, false) catch continue;
+                if (enc.len == 0) continue;
+                if (pred_ids.items.len > 0) {
+                    if (pred_ids.items.len + 1 >= cap) break;
+                    pred_ids.append(a, pred_sep) catch break;
+                }
+                const take = @min(enc.len, cap - pred_ids.items.len);
+                pred_ids.appendSlice(a, enc[0..take]) catch break;
+            }
+            if (pred_ids.items.len > 0) request.prediction = pred_ids.items;
         }
     }
     const salt = if (input.cache_salt != 0) input.cache_salt else cx.cache_salt;

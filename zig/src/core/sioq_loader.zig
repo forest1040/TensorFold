@@ -5,11 +5,11 @@
 //! - Accepts v0.5 ("SIOQ0000") and v0.6..v0.9 ("SIOQ0001") 256-byte headers.
 //! - Enforces fail-closed validation on unknown/reserved tiers, codebooks,
 //!   ABIs, and required unknown AUX_BLOBs.
-//! - Encodes per-silicon memory policy (`layout_abi` 0..12, 16):
+//! - Encodes per-silicon memory policy (`layout_abi` 0..13, 16):
 //!     * Apple Silicon (`nax`/`msimd`): 16 KiB `mmap` -> `MTLDevice.newBufferWithBytesNoCopy`
 //!     * AMD RDNA 3.5/4 (`gfx115x`/`rdna4`): 4 KiB `mmap` -> `hipHostRegisterMapped`
 //!     * AMD CDNA 3/4 (`cdna3`/`cdna4`): 4 KiB `mmap` -> 64 MiB-chunked VRAM staging
-//!     * NVIDIA (`sm12x`/`sm8x`/`sm70`/`sm90`/`sm100`): 4 KiB `mmap` -> 64 MiB-chunked `cudaMalloc` + `MADV_DONTNEED`
+//!     * NVIDIA (`sm12x`/`sm8x`/`sm89`/`sm70`/`sm90`/`sm100`): 4 KiB `mmap` -> 64 MiB-chunked `cudaMalloc` + `MADV_DONTNEED`
 //!       (with `SIOQ_MMAP_ZERO_COPY=1` opt-in for `cudaHostRegisterMapped`).
 //!     * Intel Xe2 (`intel_xe2`): 4 KiB `mmap` -> 64 MiB-chunked discrete VRAM staging (or UMA zero-copy).
 //!     * Canonical (`canonical = 16`): 4 KiB portable unswizzled host `mmap` (for repack/export/fallback).
@@ -27,7 +27,7 @@ pub const VERSION_MAJOR_V6: u16 = 6;
 pub const VERSION_MAJOR_V7: u16 = 7;
 pub const VERSION_MAJOR_V8: u16 = 8;
 pub const VERSION_MAJOR_V9: u16 = 9;
-pub const VERSION_MINOR: u16 = 3;
+pub const VERSION_MINOR: u16 = 6;
 
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_SHARDS: usize = 64;
@@ -73,6 +73,8 @@ pub const TensorFlags = struct {
 pub const AbiFlags = struct {
     pub const CDNA3_FNUZ: u16 = 1 << 0;
     pub const DISCRETE_STAGING: u16 = 1 << 1;
+    pub const FP6_SPLIT_4_2: u16 = 1 << 2;
+    pub const KNOWN_MASK: u16 = CDNA3_FNUZ | DISCRETE_STAGING | FP6_SPLIT_4_2;
 };
 
 pub const Tier = enum(u32) {
@@ -87,11 +89,11 @@ pub const Tier = enum(u32) {
     prq_fp4 = 8,
     engram_tans_fp8 = 9,
     l0_bf16_top3 = 10,
-    // 11 unassigned
+    fp6_e3m2 = 11,
     i8_head = 12,
     draft_mxfp4 = 13,
     mixed_expert_bank = 14,
-    // 15 unassigned
+    affine_q8_g64 = 15,
     fp4_head = 16,
     hi8 = 17,
     hsq4 = 18,
@@ -102,6 +104,13 @@ pub const Tier = enum(u32) {
     hi6 = 23,
     hi4 = 24,
     aux_blob = 25,
+};
+
+pub const ActMode = enum(u32) {
+    fp16 = 0,
+    bf16 = 1,
+    i8_rot = 2,
+    i8_blk128 = 3,
 };
 
 pub const ScaleMode = enum(u32) {
@@ -121,6 +130,8 @@ pub const ScaleMode = enum(u32) {
     hi4_g128_u4 = 13,
     hsq4_row_u2_g8 = 14,
     hi4_row_u4 = 15,
+    trellis_g128_f16 = 16,
+    trellis_row_u4_g128 = 17,
 };
 
 pub const TIER_MAX_V7: u32 = @intFromEnum(Tier.affine_q6_g64);
@@ -512,11 +523,12 @@ pub const LayoutAbi = enum(u32) {
     amd_cdna4 = 10,
     amd_rdna4 = 11,
     intel_xe2 = 12,
+    nv_sm89 = 13,
     canonical = 16,
 };
 
 pub fn isValidLayoutAbi(abi: u32) bool {
-    return abi <= @intFromEnum(LayoutAbi.intel_xe2) or abi == @intFromEnum(LayoutAbi.canonical);
+    return abi <= @intFromEnum(LayoutAbi.nv_sm89) or abi == @intFromEnum(LayoutAbi.canonical);
 }
 
 pub const MemoryPolicy = enum {
@@ -539,7 +551,7 @@ pub fn selectMemoryPolicy(abi: LayoutAbi, zero_copy_opt_in: bool) MemoryPolicy {
     return switch (abi) {
         .default, .apple_nax, .apple_msimd => .metal_no_copy_16k,
         .amd_gfx115x, .amd_rdna4 => .hip_host_register_mapped_4k,
-        .nv_sm12x, .nv_sm8x, .nv_sm70, .nv_sm90, .nv_sm100 => if (zero_copy_opt_in)
+        .nv_sm12x, .nv_sm8x, .nv_sm89, .nv_sm70, .nv_sm90, .nv_sm100 => if (zero_copy_opt_in)
             .cuda_host_register_mapped_4k
         else
             .cuda_chunked_64m_dmem,
@@ -560,7 +572,7 @@ pub fn tierSupportedByVersion(tier: u32, max_version_major: u16) bool {
     return switch (tier) {
         0, 1, 2, 3, 4, 5, 6, 9, 12, 13, 14, 16, 17, 20, 21, 22 => true,
         23, 24, 25 => max_version_major > VERSION_MAJOR_V7,
-        7, 8, 10, 18 => max_version_major >= VERSION_MAJOR_V9,
+        7, 8, 10, 11, 15, 18 => max_version_major >= VERSION_MAJOR_V9,
         else => false,
     };
 }
@@ -575,8 +587,12 @@ pub fn codebookIsValid(codebook: u32) bool {
     return codebook == @intFromEnum(Codebook.none) or codebookIsTrellis(codebook);
 }
 
+pub fn actModeIsValid(act_mode: u32) bool {
+    return act_mode <= @intFromEnum(ActMode.i8_blk128);
+}
+
 pub fn scaleModeIsValid(scale_mode: u32) bool {
-    return scale_mode <= @intFromEnum(ScaleMode.hi4_row_u4);
+    return scale_mode <= @intFromEnum(ScaleMode.trellis_row_u4_g128);
 }
 
 pub const KV_PROFILE_FLAG_DAMP_STATE: u8 = 1 << 4;
@@ -771,6 +787,7 @@ pub const SioqLoader = struct {
 
         const hdr0 = try validateShardHeader(loader.shards[0].?.mem, 0);
         if (hdr0.version_major > max_version_major) return error.Unsupported;
+        if ((hdr0.abi_flags & ~AbiFlags.KNOWN_MASK) != 0) return error.Unsupported;
         if (max_version_major <= VERSION_MAJOR_V8) {
             if (hdr0.layout_abi > @intFromEnum(LayoutAbi.nv_sm100) or
                 (hdr0.flags & HdrFlags.CANONICAL) != 0)
@@ -821,8 +838,11 @@ pub const SioqLoader = struct {
             {
                 return error.Unsupported;
             }
-            if (!codebookIsValid(d.codebook) or !scaleModeIsValid(d.scale_mode)) {
+            if (!actModeIsValid(d.act_mode) or !codebookIsValid(d.codebook) or !scaleModeIsValid(d.scale_mode)) {
                 return error.Unsupported;
+            }
+            if (d.act_mode == @intFromEnum(ActMode.i8_blk128) and (d.cols == 0 or (d.cols & 127) != 0)) {
+                return error.InvalidArg;
             }
             if (d.tier == @intFromEnum(Tier.trellis_i8) and
                 !codebookIsTrellis(d.codebook))
@@ -830,11 +850,14 @@ pub const SioqLoader = struct {
                 return error.Unsupported;
             }
             if (max_version_major <= VERSION_MAJOR_V8 and
-                (codebookIsTrellis(d.codebook) or
+                (d.act_mode == @intFromEnum(ActMode.i8_blk128) or
+                    codebookIsTrellis(d.codebook) or
                     d.scale_mode == @intFromEnum(ScaleMode.hi4_row_u4) or
                     d.scale_mode == @intFromEnum(ScaleMode.hsq4_row_u2_g8) or
                     d.scale_mode == @intFromEnum(ScaleMode.hsq4_row_u4_g16) or
-                    d.scale_mode == @intFromEnum(ScaleMode.l0_top3_exp)))
+                    d.scale_mode == @intFromEnum(ScaleMode.l0_top3_exp) or
+                    d.scale_mode == @intFromEnum(ScaleMode.trellis_g128_f16) or
+                    d.scale_mode == @intFromEnum(ScaleMode.trellis_row_u4_g128)))
             {
                 return error.Unsupported;
             }
@@ -1178,20 +1201,24 @@ test "sioq_loader wire sizes, crc32c, hot-fast tiers, pop25, and memory policy" 
     try std.testing.expectEqual(MemoryPolicy.hip_host_register_mapped_4k, selectMemoryPolicy(.amd_gfx115x, false));
     try std.testing.expectEqual(MemoryPolicy.hip_host_register_mapped_4k, selectMemoryPolicy(.amd_rdna4, false));
     try std.testing.expectEqual(MemoryPolicy.cuda_chunked_64m_dmem, selectMemoryPolicy(.nv_sm12x, false));
+    try std.testing.expectEqual(MemoryPolicy.cuda_chunked_64m_dmem, selectMemoryPolicy(.nv_sm89, false));
     try std.testing.expectEqual(MemoryPolicy.cuda_chunked_64m_dmem, selectMemoryPolicy(.nv_sm90, false));
     try std.testing.expectEqual(MemoryPolicy.cuda_host_register_mapped_4k, selectMemoryPolicy(.nv_sm12x, true));
+    try std.testing.expectEqual(MemoryPolicy.cuda_host_register_mapped_4k, selectMemoryPolicy(.nv_sm89, true));
     try std.testing.expectEqual(MemoryPolicy.discrete_chunked_64m_dmem, selectMemoryPolicy(.intel_xe2, false));
     try std.testing.expectEqual(MemoryPolicy.discrete_chunked_64m_dmem, selectMemoryPolicy(.amd_cdna3, false));
     try std.testing.expectEqual(MemoryPolicy.canonical_host_mmap_4k, selectMemoryPolicy(.canonical, false));
 
     try std.testing.expect(tierSupportedByVersion(@intFromEnum(Tier.affine_q6_g64), VERSION_MAJOR_V7));
     try std.testing.expect(!tierSupportedByVersion(@intFromEnum(Tier.hi6), VERSION_MAJOR_V7));
+    try std.testing.expect(tierSupportedByVersion(@intFromEnum(Tier.fp6_e3m2), VERSION_MAJOR_V9));
+    try std.testing.expect(tierSupportedByVersion(@intFromEnum(Tier.affine_q8_g64), VERSION_MAJOR_V9));
+    try std.testing.expect(!tierSupportedByVersion(@intFromEnum(Tier.fp6_e3m2), VERSION_MAJOR_V8));
+    try std.testing.expect(!tierSupportedByVersion(@intFromEnum(Tier.affine_q8_g64), VERSION_MAJOR_V8));
     try std.testing.expect(tierSupportedByVersion(@intFromEnum(Tier.aux_blob), VERSION_MAJOR_V9));
     try std.testing.expect(!tierSupportedByVersion(26, VERSION_MAJOR_V9));
-    // Unassigned / freed wire IDs must fail closed
-    for ([_]u32{ 11, 15, 19 }) |t| {
-        try std.testing.expect(!tierSupportedByVersion(t, VERSION_MAJOR_V9));
-    }
+    // Unassigned / freed wire ID must fail closed
+    try std.testing.expect(!tierSupportedByVersion(19, VERSION_MAJOR_V9));
     try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.none)));
     try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.cpt_i8)));
     try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.cpt_fp8)));
@@ -1199,9 +1226,13 @@ test "sioq_loader wire sizes, crc32c, hot-fast tiers, pop25, and memory policy" 
     for ([_]u32{ 3, 4, 5, 6, 7, 9 }) |cb| {
         try std.testing.expect(!codebookIsValid(cb));
     }
-    for ([_]u32{ 16, 17, 255 }) |sm| {
+    for ([_]u32{ 18, 19, 255 }) |sm| {
         try std.testing.expect(!scaleModeIsValid(sm));
     }
+    try std.testing.expect(scaleModeIsValid(@intFromEnum(ScaleMode.trellis_g128_f16)));
+    try std.testing.expect(scaleModeIsValid(@intFromEnum(ScaleMode.trellis_row_u4_g128)));
+    try std.testing.expect(actModeIsValid(@intFromEnum(ActMode.i8_blk128)));
+    try std.testing.expect(!actModeIsValid(4));
 
     // Verify POP25 matches C formula exactly over all 65536 states
     var min_v: i8 = 127;
@@ -1377,8 +1408,8 @@ test "sioq_loader v0.9.2 SIOQHI01 companion validation" {
     const parsed = try validateHiCompanion(buf, sha);
     try std.testing.expectEqual(@as(u16, @intFromEnum(HiCompanionKind.refinement_plane)), parsed.companion_kind);
 
-    // Reject unassigned legacy tier ID (e.g., 11) fail-closed
-    hdr.hot_tier = 11;
+    // Reject unassigned legacy tier ID (19) fail-closed
+    hdr.hot_tier = 19;
     hdr.header_crc32 = 0;
     hdr.header_crc32 = crc32c(std.mem.asBytes(&hdr), 0);
     @memcpy(buf[0..@sizeOf(HiCompanionHeader)], std.mem.asBytes(&hdr));

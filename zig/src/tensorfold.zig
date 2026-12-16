@@ -9,6 +9,7 @@ pub const tokenizer = struct {
 pub const benchmark_group = @import("core/benchmark_group.zig");
 pub const chunked_write = @import("core/chunked_write.zig");
 pub const safetensors = @import("core/safetensors.zig");
+pub const sioq_dynamoe_proto = @import("core/sioq_dynamoe_proto.zig");
 /// torch.save archives and WAV files: Drama 3's codec and clips, through its `core` shim.
 pub const torch_pth = @import("core/torch_pth.zig");
 pub const wav = @import("core/wav.zig");
