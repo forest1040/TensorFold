@@ -364,6 +364,7 @@ pub const Batch = struct {
         st.pos = p.start + accepted + 1;
         st.pending = null;
         b.pend[slot] = null;
+        if (f.sioq_moe) |dm| dm.stepAndCommit(r.stream, false);
     }
 
     /// [op, n, (slot, start, rows, ids...) an ask]: the Engram warm (TF_DSV41_ENGRAM_WARM), every rank's own columns

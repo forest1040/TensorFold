@@ -56,6 +56,17 @@ pub const SoftLruConfig = struct {
     tau_sec: f32 = 180.0,
     stale_steps: u64 = 512,
     stale_sec: f64 = 300.0,
+    step_clock_only: bool = false,
+
+    pub fn stepOnly() SoftLruConfig {
+        return .{
+            .tau_steps = 256.0,
+            .tau_sec = 0.0,
+            .stale_steps = 512,
+            .stale_sec = 0.0,
+            .step_clock_only = true,
+        };
+    }
 };
 
 /// Current monotonic wall-clock timestamp in nanoseconds.
@@ -66,12 +77,13 @@ pub fn monotonicNs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(@max(0, ts.nsec)));
 }
 
-/// Dual-clock soft-LRU staleness attenuation multiplier in `(0, 1]`.
+/// Dual-clock (or pure logical step-clock when `cfg.step_clock_only`) soft-LRU attenuation in `(0, 1]`.
 pub inline fn staleMult(idle_steps: u64, idle_ns: u64, cfg: SoftLruConfig) f32 {
     const step_decay: f32 = if (cfg.tau_steps > 0.0 and idle_steps > 0)
         @exp(-@as(f32, @floatFromInt(idle_steps)) / cfg.tau_steps)
     else
         1.0;
+    if (cfg.step_clock_only) return @max(1e-4, step_decay);
     const idle_s: f64 = @as(f64, @floatFromInt(idle_ns)) * 1e-9;
     const time_decay: f32 = if (cfg.tau_sec > 0.0 and idle_s > 0.0)
         @floatCast(@exp(-idle_s / @as(f64, cfg.tau_sec)))
@@ -84,11 +96,235 @@ pub inline fn staleMult(idle_steps: u64, idle_ns: u64, cfg: SoftLruConfig) f32 {
 /// (eligible for zero-resistance `1.0x` hysteresis eviction if unleased and not backbone-pinned).
 pub inline fn isStale(idle_steps: u64, idle_ns: u64, cfg: SoftLruConfig) bool {
     if (cfg.stale_steps > 0 and idle_steps >= cfg.stale_steps) return true;
-    if (cfg.stale_sec > 0.0) {
+    if (!cfg.step_clock_only and cfg.stale_sec > 0.0) {
         const idle_s: f64 = @as(f64, @floatFromInt(idle_ns)) * 1e-9;
         if (idle_s >= cfg.stale_sec) return true;
     }
     return false;
+}
+
+pub const SLAB_BYTES: usize = 6_275_072; // 383 * 16 KiB (exact Apple Silicon 16 KiB page align & <= SLOT_BYTES - OFF_W2P)
+pub const TRIPLE_SLAB_BYTES: usize = 3 * SLAB_BYTES; // 18,825,216 B (>= SLOT_BYTES = 18,808,832 B)
+
+pub const HotSplit = enum {
+    triple, // 100% 3-slab full triples (exact v1 DynaMoE)
+    hybrid21, // ~50% VRAM 3-slab ultra-hot triples + ~50% VRAM 1-slab down_proj-only (2x total w2 coverage)
+    down, // 100% 1-slab down_proj-only (3x total w2 coverage, 3x faster NVMe/H2D)
+};
+
+pub const SlotKind = enum(u8) {
+    triple = 0,
+    down = 1,
+};
+
+pub const SlabLayout = struct {
+    triple_active: u32 = 0,
+    down_active: u32 = 0,
+    staging: u32 = 0,
+    staging_kind: SlotKind = .triple,
+    active_slots: u32 = 0,
+    total_slots: u32 = 0,
+    pool_bytes: usize = 0,
+
+    pub inline fn slotKind(l: SlabLayout, slot: u32) SlotKind {
+        if (slot < l.triple_active) return .triple;
+        if (slot < l.active_slots) return .down;
+        return l.staging_kind;
+    }
+
+    pub inline fn slotByteOffset(l: SlabLayout, slot: u32) usize {
+        if (slot < l.triple_active) {
+            return @as(usize, slot) * TRIPLE_SLAB_BYTES;
+        }
+        const triple_bytes = @as(usize, l.triple_active) * TRIPLE_SLAB_BYTES;
+        if (slot < l.active_slots) {
+            return triple_bytes + @as(usize, slot - l.triple_active) * SLAB_BYTES;
+        }
+        const down_bytes = @as(usize, l.down_active) * SLAB_BYTES;
+        const st_stride: usize = if (l.staging_kind == .triple) TRIPLE_SLAB_BYTES else SLAB_BYTES;
+        return triple_bytes + down_bytes + @as(usize, slot - l.active_slots) * st_stride;
+    }
+};
+
+/// Compute exact 16 KiB-aligned zero-fragmentation slab layout for `triple`, `hybrid21`, or `down` within `hot_gib`.
+pub fn computeSlabLayout(
+    hot_gib: u64,
+    n_total: usize,
+    num_layers: u32,
+    min_layer_floor: u32,
+    split: HotSplit,
+    adaptive: bool,
+    staging_cap: u32,
+) SlabLayout {
+    const budget: u64 = hot_gib * (1024 * 1024 * 1024);
+    const min_active: usize = @as(usize, num_layers) * min_layer_floor;
+    switch (split) {
+        .triple => {
+            const max_t: u32 = @intCast(@min(budget / TRIPLE_SLAB_BYTES, n_total));
+            if (max_t < num_layers) return .{};
+            const st: u32 = if (adaptive and max_t > staging_cap + min_active) staging_cap else 0;
+            const act = max_t - st;
+            return .{
+                .triple_active = act,
+                .down_active = 0,
+                .staging = st,
+                .staging_kind = .triple,
+                .active_slots = act,
+                .total_slots = max_t,
+                .pool_bytes = @as(usize, max_t) * TRIPLE_SLAB_BYTES,
+            };
+        },
+        .down => {
+            const max_d: u32 = @intCast(@min(budget / SLAB_BYTES, n_total));
+            if (max_d < num_layers) return .{};
+            const st: u32 = if (adaptive and max_d > staging_cap + min_active) staging_cap else 0;
+            const act = max_d - st;
+            return .{
+                .triple_active = 0,
+                .down_active = act,
+                .staging = st,
+                .staging_kind = .down,
+                .active_slots = act,
+                .total_slots = max_d,
+                .pool_bytes = @as(usize, max_d) * SLAB_BYTES,
+            };
+        },
+        .hybrid21 => {
+            const st_want: u32 = if (adaptive) staging_cap else 0;
+            const st_bytes: u64 = @as(u64, st_want) * SLAB_BYTES;
+            const usable: u64 = if (budget > st_bytes + @as(u64, num_layers) * SLAB_BYTES) budget - st_bytes else budget;
+            const st: u32 = if (usable + st_bytes == budget) st_want else 0;
+            // ~50% VRAM to ultra-hot 3-slab triples, ~50% VRAM to 1-slab down_proj-only (3x as many slots!)
+            var t_act: u32 = @intCast(@min((usable / 2) / TRIPLE_SLAB_BYTES, n_total / 4));
+            const rem_bytes: u64 = usable - @as(u64, t_act) * TRIPLE_SLAB_BYTES;
+            var d_act: u32 = @intCast(@min(rem_bytes / SLAB_BYTES, n_total - t_act));
+            // If all experts already have w2 covered, upgrade spare budget into more full triples!
+            if (@as(usize, t_act) + d_act == n_total) {
+                const leftover = usable - @as(u64, t_act) * TRIPLE_SLAB_BYTES - @as(u64, d_act) * SLAB_BYTES;
+                const extra_t: u32 = @intCast(@min(leftover / (2 * SLAB_BYTES), d_act));
+                t_act += extra_t;
+                d_act -= extra_t;
+            }
+            const act = t_act + d_act;
+            if (act < num_layers) return .{};
+            const final_st: u32 = if (st > 0 and d_act > 0) st else 0;
+            const pool_b: usize = @as(usize, t_act) * TRIPLE_SLAB_BYTES + @as(usize, d_act + final_st) * SLAB_BYTES;
+            return .{
+                .triple_active = t_act,
+                .down_active = d_act,
+                .staging = final_st,
+                .staging_kind = .down,
+                .active_slots = act,
+                .total_slots = act + final_st,
+                .pool_bytes = pool_b,
+            };
+        },
+    }
+}
+
+pub const PrewarmPick = struct {
+    layer: u16,
+    local_slot: u16,
+    score: f32,
+    pinned: bool = false,
+};
+
+/// Select exactly `min(active_slots, num_layers * ep_len)` experts globally across all layers:
+///   1. Guarantee `min(min_layer_floor, ep_len, active_slots / num_layers)` top-sensitivity experts per layer.
+///   2. Fill ALL remaining slots globally by `layer_psi[L] * sens_score[L * ep_len + e]` (0 leaked slots!).
+///   3. Mark the top `(chosen * pin_pct) / 100` highest-scoring slots as `pinned = true` (eviction-immune core).
+pub fn selectGlobalPrewarm(
+    gpa: std.mem.Allocator,
+    num_layers: u32,
+    ep_len: u32,
+    active_slots: u32,
+    min_layer_floor: u32,
+    layer_psi: []const f32,
+    sens_score: []const f32,
+    pin_pct: u32,
+) ![]PrewarmPick {
+    if (num_layers == 0 or ep_len == 0 or active_slots == 0) {
+        return try gpa.alloc(PrewarmPick, 0);
+    }
+    const n_total: usize = @as(usize, num_layers) * ep_len;
+    const want: usize = @min(@as(usize, active_slots), n_total);
+    const floor_per: usize = @min(@as(usize, min_layer_floor), @min(@as(usize, ep_len), want / num_layers));
+
+    const taken = try gpa.alloc(bool, n_total);
+    defer gpa.free(taken);
+    @memset(taken, false);
+
+    var picks = try gpa.alloc(PrewarmPick, want);
+    errdefer gpa.free(picks);
+    var n_picked: usize = 0;
+
+    const cmpDesc = struct {
+        fn gt(_: void, a: PrewarmPick, b: PrewarmPick) bool {
+            if (a.score != b.score) return a.score > b.score;
+            if (a.local_slot != b.local_slot) return a.local_slot < b.local_slot;
+            return a.layer < b.layer;
+        }
+    }.gt;
+
+    // 1. Per-layer floor picks
+    if (floor_per > 0) {
+        const row_buf = try gpa.alloc(PrewarmPick, ep_len);
+        defer gpa.free(row_buf);
+        for (0..num_layers) |li| {
+            const psi = if (li < layer_psi.len) layer_psi[li] else 1.0;
+            const base = li * ep_len;
+            for (0..ep_len) |loc| {
+                row_buf[loc] = .{
+                    .layer = @intCast(li),
+                    .local_slot = @intCast(loc),
+                    .score = psi * sens_score[base + loc],
+                };
+            }
+            std.mem.sort(PrewarmPick, row_buf, {}, cmpDesc);
+            for (0..floor_per) |k| {
+                const p = row_buf[k];
+                taken[base + p.local_slot] = true;
+                picks[n_picked] = p;
+                n_picked += 1;
+            }
+        }
+    }
+
+    // 2. Global cross-layer top-K for all remaining slots (zero active_slots % num_layers leak!)
+    if (n_picked < want) {
+        const rem_cap = n_total - n_picked;
+        const cands = try gpa.alloc(PrewarmPick, rem_cap);
+        defer gpa.free(cands);
+        var nc: usize = 0;
+        for (0..num_layers) |li| {
+            const psi = if (li < layer_psi.len) layer_psi[li] else 1.0;
+            const base = li * ep_len;
+            for (0..ep_len) |loc| {
+                if (taken[base + loc]) continue;
+                cands[nc] = .{
+                    .layer = @intCast(li),
+                    .local_slot = @intCast(loc),
+                    .score = psi * sens_score[base + loc],
+                };
+                nc += 1;
+            }
+        }
+        std.mem.sort(PrewarmPick, cands[0..nc], {}, cmpDesc);
+        const need = want - n_picked;
+        for (0..need) |k| {
+            picks[n_picked] = cands[k];
+            n_picked += 1;
+        }
+    }
+
+    // 3. Deterministic global rank order and top pin_pct% pinned core assignment
+    std.mem.sort(PrewarmPick, picks[0..n_picked], {}, cmpDesc);
+    const clamped_pct: usize = @min(pin_pct, 100);
+    const pin_count: usize = (n_picked * clamped_pct) / 100;
+    for (picks[0..n_picked], 0..) |*p, i| {
+        p.pinned = (i < pin_count);
+    }
+    return picks;
 }
 
 /// `<10 us` 64-dim L2-normalized token-ID 2-gram + 3-gram + frequency-band sketch.
@@ -588,4 +824,66 @@ test "sioq_dynamoe_proto: decodeSketchHeader round-trips int8 base64 sketch and 
     try std.testing.expect(decodeSketchHeader("not-valid-base64!!!") == null);
     try std.testing.expectEqual(@as(u32, 0xdeadbeef), parseDomainIdHeader("deadbeef"));
     try std.testing.expectEqual(@as(u32, 0), parseDomainIdHeader("zzzz"));
+}
+
+test "sioq_dynamoe_proto: stepOnly SoftLruConfig ignores wall-clock ns for T=0 determinism" {
+    const cfg = SoftLruConfig.stepOnly();
+    try std.testing.expectEqual(staleMult(128, 0, cfg), staleMult(128, 999_000_000_000, cfg));
+    try std.testing.expect(!isStale(100, 999_000_000_000, cfg));
+    try std.testing.expect(isStale(512, 0, cfg));
+}
+
+test "sioq_dynamoe_proto: selectGlobalPrewarm eliminates slot leak, honors floor, and partitions 70/30 pinned" {
+    const gpa = std.testing.allocator;
+    const n_layers: u32 = 40;
+    const ep_len: u32 = 16;
+    const active_slots: u32 = 438; // 438 % 40 = 38 previously leaked slots!
+    var layer_psi: [n_layers]f32 = undefined;
+    var sens: [n_layers * ep_len]f32 = undefined;
+    for (0..n_layers) |li| {
+        layer_psi[li] = if (li < 4) 4.0 else 1.0;
+        for (0..ep_len) |e| {
+            sens[li * ep_len + e] = 1.0 + @as(f32, @floatFromInt(e)) * 0.1;
+        }
+    }
+    const picks = try selectGlobalPrewarm(gpa, n_layers, ep_len, active_slots, 4, &layer_psi, &sens, 70);
+    defer gpa.free(picks);
+    // Zero leaked slots!
+    try std.testing.expectEqual(@as(usize, active_slots), picks.len);
+    var per_layer: [n_layers]u32 = @splat(0);
+    var pinned_cnt: usize = 0;
+    for (picks) |p| {
+        per_layer[p.layer] += 1;
+        if (p.pinned) pinned_cnt += 1;
+    }
+    // Every layer meets MIN_LAYER_FLOOR >= 4, and high-psi layers (0..3) get all 16 experts
+    for (0..n_layers) |li| {
+        try std.testing.expect(per_layer[li] >= 4);
+    }
+    for (0..4) |li| {
+        try std.testing.expectEqual(@as(u32, ep_len), per_layer[li]);
+    }
+    try std.testing.expectEqual(@as(usize, (active_slots * 70) / 100), pinned_cnt);
+}
+
+test "sioq_dynamoe_proto: computeSlabLayout 16KiB alignment and 2:1 / down / triple budgets" {
+    try std.testing.expectEqual(@as(usize, 0), SLAB_BYTES % 16384);
+    try std.testing.expectEqual(@as(usize, 0), TRIPLE_SLAB_BYTES % 16384);
+    try std.testing.expect(TRIPLE_SLAB_BYTES >= 18_808_832);
+    // M5 Ultra 256 (64 GiB, pinned, 15,360 experts)
+    const m5_h21 = computeSlabLayout(64, 15360, 40, 8, .hybrid21, false, 32);
+    try std.testing.expect(m5_h21.pool_bytes <= 64 * (1024 * 1024 * 1024));
+    try std.testing.expect(m5_h21.triple_active >= 1800 and m5_h21.down_active >= 5400);
+    try std.testing.expectEqual(m5_h21.triple_active + m5_h21.down_active, m5_h21.active_slots);
+    try std.testing.expectEqual(@as(usize, 0), m5_h21.slotByteOffset(m5_h21.triple_active) % 16384);
+    // DGX Spark (16 GiB/rank, adaptive, 7,680 local experts)
+    const sp_down = computeSlabLayout(16, 7680, 40, 4, .down, true, 64);
+    try std.testing.expect(sp_down.pool_bytes <= 16 * (1024 * 1024 * 1024));
+    try std.testing.expectEqual(@as(u32, 0), sp_down.triple_active);
+    try std.testing.expect(sp_down.down_active >= 2600);
+    try std.testing.expectEqual(SlotKind.down, sp_down.staging_kind);
+    const sp_h21 = computeSlabLayout(16, 7680, 40, 4, .hybrid21, true, 64);
+    try std.testing.expect(sp_h21.pool_bytes <= 16 * (1024 * 1024 * 1024));
+    try std.testing.expect(sp_h21.triple_active >= 400 and sp_h21.down_active >= 1300);
+    try std.testing.expectEqual(SlotKind.down, sp_h21.staging_kind);
 }

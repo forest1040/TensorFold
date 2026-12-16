@@ -78,7 +78,7 @@ pub fn encodeWithXq(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Laye
         if (w.has_pop25_moe) if (x.dynamoe) |dm| {
             if (!x.resident) dm.useColdResources(e, w.layer);
             dm.encodeTally(e, w.layer, route.slots, route.nslots);
-            dm.encodeUp(e, w.layer, w.table, route, cv(ex.Ref, s.hn2), R, false);
+            dm.encodeUp(e, w.layer, w.table, route, cv(ex.Ref, s.hn2), cv(ex.Ref, s.act), R, false);
         };
         if (run_hot) {
             if (use_indirect) {
@@ -132,7 +132,7 @@ pub fn encodeWithXq(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Laye
     if (w.has_pop25_moe) if (x.dynamoe) |dm| {
         if (!x.resident) dm.useColdResources(e, w.layer);
         dm.encodeTally(e, w.layer, route.slots, route.nslots);
-        dm.encodeUp(e, w.layer, w.table, route, cv(ex.Ref, s.hn2), R, false);
+        dm.encodeUp(e, w.layer, w.table, route, cv(ex.Ref, s.hn2), cv(ex.Ref, s.act), R, false);
     };
     if (run_hot) ex.upCoded(&x.p.experts, e, cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), table, route, cv(ex.Ref, s.act), call);
     e.barrier();

@@ -40,6 +40,8 @@ pub const CptUp = extern struct {
     cb_w3: u32,
     limit: f32,
     scale_modes_packed: u32 = 0,
+    hq_codes: u64 = 0,
+    hq_scales: u64 = 0,
 };
 
 pub const CptDown = extern struct {
@@ -106,7 +108,7 @@ pub const Tally = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(HotExpertPtrs) == 48);
-    std.debug.assert(@sizeOf(CptUp) == 168);
+    std.debug.assert(@sizeOf(CptUp) == 184);
     std.debug.assert(@sizeOf(CptDown) == 104);
     std.debug.assert(@sizeOf(HotGateUp) == 112);
     std.debug.assert(@sizeOf(HotDown) == 72);

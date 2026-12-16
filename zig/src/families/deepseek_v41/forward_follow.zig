@@ -73,7 +73,8 @@ pub fn prefillMulti(f: *Forward, segs: []const ft.MultiSeg) !void {
     const prev_phase = f.hash_phase;
     f.hash_phase = .prefill;
     defer f.hash_phase = prev_phase;
-    return (try hooks.prefill()).promptMulti(f, segs);
+    try (try hooks.prefill()).promptMulti(f, segs);
+    if (f.sioq_moe) |dm| dm.stepAndCommit(f.runner.stream, true);
 }
 
 /// CED (TF_DSV41_PREFILL=replay): the decoder replay over the prompt's prefilled tail, every rank; full: nothing.

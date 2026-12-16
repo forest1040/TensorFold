@@ -65,6 +65,8 @@ struct SioqCptUp {
     uint32_t                 cb_w3;
     float                    limit;
     uint32_t                 scale_modes_packed; // lo16=scale_mode_w1, hi16=scale_mode_w3 (0 or 1=tile128_fp16, 17=row_u4_g128)
+    uint8_t*                 hq_codes;           // [pairs, inter] E4M3 codes for cold-up -> hot-down bridge (null if unused)
+    uint8_t*                 hq_scales;          // [pairs, inter/32] UE8M0 scales for cold-up -> hot-down bridge
 };
 
 struct SioqCptDown {
@@ -203,7 +205,10 @@ __device__ __forceinline__ uint16_t i8_to_bf16_bits(int8_t v) {
 }
 
 __device__ __forceinline__ void rate_pat(uint32_t rq4, uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3) {
+    // Bit-exact match with sioq/src/encoder/sioq_trellis.c:sioq_rate_pattern()
     switch (rq4) {
+        case  4u: p0=1; p1=1; p2=1; p3=1; break;
+        case  5u: p0=1; p1=1; p2=1; p3=2; break;
         case  6u: p0=1; p1=2; p2=1; p3=2; break;
         case  7u: p0=1; p1=2; p2=2; p3=2; break;
         case  8u: p0=2; p1=2; p2=2; p3=2; break;
@@ -214,7 +219,7 @@ __device__ __forceinline__ void rate_pat(uint32_t rq4, uint32_t& p0, uint32_t& p
         case 13u: p0=3; p1=3; p2=3; p3=4; break;
         case 14u: p0=3; p1=4; p2=3; p3=4; break;
         case 16u: p0=4; p1=4; p2=4; p3=4; break;
-        default:  p0=2; p1=3; p2=2; p3=3; break;
+        default:  __trap();
     }
 }
 
@@ -511,6 +516,10 @@ __device__ __forceinline__ float4 trellis_ring128_dot_tile_rn(
 {
     if (cb == 1u && s_bits == 12u) {
         switch (nw) {
+            case  4u: return cpt12_ring128_dot_fast_rn< 4u, 1u, 1u, 1u, 1u, RN>(sg_ptr, sh_x, sh_lut12, lane);
+            case  5u: return cpt12_ring128_dot_fast_rn< 5u, 1u, 1u, 1u, 2u, RN>(sg_ptr, sh_x, sh_lut12, lane);
+            case  6u: return cpt12_ring128_dot_fast_rn< 6u, 1u, 2u, 1u, 2u, RN>(sg_ptr, sh_x, sh_lut12, lane);
+            case  7u: return cpt12_ring128_dot_fast_rn< 7u, 1u, 2u, 2u, 2u, RN>(sg_ptr, sh_x, sh_lut12, lane);
             case  8u: return cpt12_ring128_dot_fast_rn< 8u, 2u, 2u, 2u, 2u, RN>(sg_ptr, sh_x, sh_lut12, lane);
             case  9u: return cpt12_ring128_dot_fast_rn< 9u, 2u, 2u, 2u, 3u, RN>(sg_ptr, sh_x, sh_lut12, lane);
             case 10u: return cpt12_ring128_dot_fast_rn<10u, 2u, 3u, 2u, 3u, RN>(sg_ptr, sh_x, sh_lut12, lane);
@@ -524,6 +533,10 @@ __device__ __forceinline__ float4 trellis_ring128_dot_tile_rn(
     } else if (cb == 2u && s_bits == 12u) {
         const uint8_t* lut_fp8 = reinterpret_cast<const uint8_t*>(sh_lut12);
         switch (nw) {
+            case  4u: return cpt12_fp8_ring128_dot_fast_rn< 4u, 1u, 1u, 1u, 1u, RN>(sg_ptr, sh_x, lut_fp8, lane);
+            case  5u: return cpt12_fp8_ring128_dot_fast_rn< 5u, 1u, 1u, 1u, 2u, RN>(sg_ptr, sh_x, lut_fp8, lane);
+            case  6u: return cpt12_fp8_ring128_dot_fast_rn< 6u, 1u, 2u, 1u, 2u, RN>(sg_ptr, sh_x, lut_fp8, lane);
+            case  7u: return cpt12_fp8_ring128_dot_fast_rn< 7u, 1u, 2u, 2u, 2u, RN>(sg_ptr, sh_x, lut_fp8, lane);
             case  8u: return cpt12_fp8_ring128_dot_fast_rn< 8u, 2u, 2u, 2u, 2u, RN>(sg_ptr, sh_x, lut_fp8, lane);
             case  9u: return cpt12_fp8_ring128_dot_fast_rn< 9u, 2u, 2u, 2u, 3u, RN>(sg_ptr, sh_x, lut_fp8, lane);
             case 10u: return cpt12_fp8_ring128_dot_fast_rn<10u, 2u, 3u, 2u, 3u, RN>(sg_ptr, sh_x, lut_fp8, lane);
@@ -681,6 +694,10 @@ __device__ __forceinline__ void dequant_tile_to_shw(
 {
     if (cb == 1u && s_bits == 12u) {
         switch (nw) {
+            case  4u: dequant_k32_dispatch_q< 4u, 1u, 1u, 1u, 1u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
+            case  5u: dequant_k32_dispatch_q< 5u, 1u, 1u, 1u, 2u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
+            case  6u: dequant_k32_dispatch_q< 6u, 1u, 2u, 1u, 2u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
+            case  7u: dequant_k32_dispatch_q< 7u, 1u, 2u, 2u, 2u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
             case  8u: dequant_k32_dispatch_q< 8u, 2u, 2u, 2u, 2u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
             case  9u: dequant_k32_dispatch_q< 9u, 2u, 2u, 2u, 3u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
             case 10u: dequant_k32_dispatch_q<10u, 2u, 3u, 2u, 3u>(sg_ptr, sh_lut12_bf16, sh_w, warp_m, r_sg, lane); return;
@@ -845,7 +862,7 @@ __device__ __forceinline__ void mma_full_k128_and_scale_row(
     uint32_t scale_mode,
     float (&acc)[4][4])
 {
-    if (scale_mode != 17u && scale_mode != 18u) {
+    if (scale_mode != 16u && scale_mode != 17u && scale_mode != 18u) {
         const float sc = __half2float(__ldg(s_base + (uint64_t)tr * tc_cnt + tc));
         mma_full_k128_and_scale(sh_x, sh_w, warp_m, r_sg, lane, rn, sc, acc);
         return;
@@ -959,6 +976,10 @@ __device__ __forceinline__ void dequant_tile_to_shw_fp8(
     uint32_t lane)
 {
     switch (nw) {
+        case  4u: dequant_k32_fp8_dispatch_q< 4u, 1u, 1u, 1u, 1u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
+        case  5u: dequant_k32_fp8_dispatch_q< 5u, 1u, 1u, 1u, 2u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
+        case  6u: dequant_k32_fp8_dispatch_q< 6u, 1u, 2u, 1u, 2u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
+        case  7u: dequant_k32_fp8_dispatch_q< 7u, 1u, 2u, 2u, 2u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
         case  8u: dequant_k32_fp8_dispatch_q< 8u, 2u, 2u, 2u, 2u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
         case  9u: dequant_k32_fp8_dispatch_q< 9u, 2u, 2u, 2u, 3u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
         case 10u: dequant_k32_fp8_dispatch_q<10u, 2u, 3u, 2u, 3u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
@@ -967,7 +988,7 @@ __device__ __forceinline__ void dequant_tile_to_shw_fp8(
         case 13u: dequant_k32_fp8_dispatch_q<13u, 3u, 3u, 3u, 4u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
         case 14u: dequant_k32_fp8_dispatch_q<14u, 3u, 4u, 3u, 4u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
         case 16u: dequant_k32_fp8_dispatch_q<16u, 4u, 4u, 4u, 4u>(sg_ptr, sh_lut12_fp8, sh_w_fp8, warp_m, r_sg, lane); return;
-        default: break;
+        default: __trap();
     }
 }
 
@@ -1086,6 +1107,69 @@ __device__ __forceinline__ void warp_load_bf16_128(
     dst[lane * 4u + 3u] = fhi.y;
 }
 
+// Bit-exact 0-ULP warp-wide actq32 for 32 lanes holding 1 SwiGLU float each (sg_row*32 .. sg_row*32+31).
+// Matches rel::actq_quad (release_moe.cuh:66) identically using the same fp8_exponent / e4m3_code / pow2 primitives.
+__device__ __forceinline__ void warp_actq32_store(
+    float v,
+    uint8_t* __restrict__ codes_row,
+    uint8_t* __restrict__ scales_row,
+    uint32_t sg_row,
+    uint32_t lane)
+{
+    int bad = isfinite(v) ? 0 : 1;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        bad |= __shfl_xor_sync(0xffffffffu, bad, o);
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    }
+    if (bad) {
+        codes_row[sg_row * 32u + lane] = 0x7fu;
+        if (lane == 0u) scales_row[sg_row] = 0xffu;
+        return;
+    }
+    const int e = rel::fp8_exponent(amax);
+    const uint32_t c = rel::e4m3_code(fminf(fabsf(v) * rel::pow2(-e), 448.0f));
+    codes_row[sg_row * 32u + lane] = (uint8_t)(c | (signbit(v) ? 0x80u : 0u));
+    if (lane == 0u) scales_row[sg_row] = (uint8_t)(e + 127);
+}
+
+// Bit-exact 0-ULP quad actq32 epilogue for MMA warps (4 lanes per row holding 8 floats = exact 32-channel group).
+__device__ __forceinline__ void mma_quad_actq32_store(
+    const float (&acc_g)[4][4],
+    const float (&acc_u)[4][4],
+    int h,
+    bool valid,
+    uint32_t pair_idx,
+    float wt,
+    float limit,
+    uint8_t* __restrict__ hq_codes,
+    uint8_t* __restrict__ hq_scales,
+    uint32_t inter,
+    uint32_t sg_row,
+    uint32_t t_lane)
+{
+    float v[8];
+#pragma unroll
+    for (uint32_t ni = 0u; ni < 4u; ++ni) {
+        v[2u * ni + 0u] = valid ? ds_swiglu_weighted(acc_g[ni][2 * h + 0], acc_u[ni][2 * h + 0], limit, wt) : 0.0f;
+        v[2u * ni + 1u] = valid ? ds_swiglu_weighted(acc_g[ni][2 * h + 1], acc_u[ni][2 * h + 1], limit, wt) : 0.0f;
+    }
+    uint8_t code[8];
+    uint32_t scale;
+    rel::actq_quad(v, code, scale);
+    if (!valid) return;
+    uint8_t* cdst = hq_codes + (uint64_t)pair_idx * inter + sg_row * 32u;
+#pragma unroll
+    for (uint32_t ni = 0u; ni < 4u; ++ni) {
+        cdst[ni * 8u + t_lane * 2u + 0u] = code[2u * ni + 0u];
+        cdst[ni * 8u + t_lane * 2u + 1u] = code[2u * ni + 1u];
+    }
+    if (t_lane == 0u) {
+        hq_scales[(uint64_t)pair_idx * (inter >> 5u) + sg_row] = (uint8_t)scale;
+    }
+}
+
 }  // namespace sioq_cpt
 
 // =========================================================================
@@ -1183,8 +1267,17 @@ extern "C" __global__ void __launch_bounds__(128, 7) tf_dsv41_sioq_cpt_gateup_de
             const float wt = p.wts[p.pair_tok[pair_idx]];
             const float gv = (sm.epi.g[0][lane] + sm.epi.g[1][lane]) + (sm.epi.g[2][lane] + sm.epi.g[3][lane]);
             const float uv = (sm.epi.u[0][lane] + sm.epi.u[1][lane]) + (sm.epi.u[2][lane] + sm.epi.u[3][lane]);
-            p.act_out[(uint64_t)pair_idx * p.inter + col] =
-                __float2bfloat16_rn(sioq_cpt::ds_swiglu_weighted(gv, uv, p.limit, wt));
+            const float val = sioq_cpt::ds_swiglu_weighted(gv, uv, p.limit, wt);
+            if (p.hot_table != nullptr && p.hot_table[slot].w2p != nullptr && p.hq_codes != nullptr && p.hq_scales != nullptr) {
+                sioq_cpt::warp_actq32_store(
+                    val,
+                    p.hq_codes + (uint64_t)pair_idx * p.inter,
+                    p.hq_scales + (uint64_t)pair_idx * (p.inter >> 5u),
+                    sg_row,
+                    lane);
+            } else {
+                p.act_out[(uint64_t)pair_idx * p.inter + col] = __float2bfloat16_rn(val);
+            }
         }
         if (r0 + 1 < count) __syncthreads();
     }
@@ -1298,13 +1391,23 @@ extern "C" __global__ void __launch_bounds__(64, 10) tf_dsv41_sioq_cpt_gateup_de
 
         if (k_half == 0u) {
             const uint32_t col = sg_row * 32u + lane;
+            const bool hot_w2 = (p.hot_table != nullptr && p.hot_table[slot].w2p != nullptr && p.hq_codes != nullptr && p.hq_scales != nullptr);
             for (uint32_t r = 0u; r < rn; ++r) {
                 const uint32_t pair_idx = (uint32_t)(first + r0 + (int)r);
                 const float wt = p.wts[p.pair_tok[pair_idx]];
                 const float gv = sm.epi.g[0][r][lane] + sm.epi.g[1][r][lane];
                 const float uv = sm.epi.u[0][r][lane] + sm.epi.u[1][r][lane];
-                p.act_out[(uint64_t)pair_idx * p.inter + col] =
-                    __float2bfloat16_rn(sioq_cpt::ds_swiglu_weighted(gv, uv, p.limit, wt));
+                const float val = sioq_cpt::ds_swiglu_weighted(gv, uv, p.limit, wt);
+                if (hot_w2) {
+                    sioq_cpt::warp_actq32_store(
+                        val,
+                        p.hq_codes + (uint64_t)pair_idx * p.inter,
+                        p.hq_scales + (uint64_t)pair_idx * (p.inter >> 5u),
+                        sg_row,
+                        lane);
+                } else {
+                    p.act_out[(uint64_t)pair_idx * p.inter + col] = __float2bfloat16_rn(val);
+                }
             }
         }
         if (r0 + 4 < count) __syncthreads();
@@ -1502,27 +1605,40 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_dsv41_sioq_cpt_gateup(Si
         const uint32_t row_lo = warp_m * 16u + g_lane;
         const uint32_t row_hi = row_lo + 8u;
         const uint32_t col_base = sg_row * 32u + t_lane * 2u;
+        const bool hot_w2 = (p.hot_table != nullptr && p.hot_table[slot].w2p != nullptr && p.hq_codes != nullptr && p.hq_scales != nullptr);
 
-        if (row_lo < rn) {
-            const uint32_t pair_lo = (uint32_t)(first + r0 + (int)row_lo);
-            const float wt_lo = p.wts[p.pair_tok[pair_lo]];
-            __nv_bfloat16* dst_lo = p.act_out + (uint64_t)pair_lo * p.inter + col_base;
+        if (hot_w2) {
+            const bool v_lo = row_lo < rn;
+            const uint32_t pair_lo = v_lo ? (uint32_t)(first + r0 + (int)row_lo) : 0u;
+            const float wt_lo = v_lo ? p.wts[p.pair_tok[pair_lo]] : 0.0f;
+            sioq_cpt::mma_quad_actq32_store(acc_g, acc_u, 0, v_lo, pair_lo, wt_lo, p.limit, p.hq_codes, p.hq_scales, p.inter, sg_row, t_lane);
+
+            const bool v_hi = row_hi < rn;
+            const uint32_t pair_hi = v_hi ? (uint32_t)(first + r0 + (int)row_hi) : 0u;
+            const float wt_hi = v_hi ? p.wts[p.pair_tok[pair_hi]] : 0.0f;
+            sioq_cpt::mma_quad_actq32_store(acc_g, acc_u, 1, v_hi, pair_hi, wt_hi, p.limit, p.hq_codes, p.hq_scales, p.inter, sg_row, t_lane);
+        } else {
+            if (row_lo < rn) {
+                const uint32_t pair_lo = (uint32_t)(first + r0 + (int)row_lo);
+                const float wt_lo = p.wts[p.pair_tok[pair_lo]];
+                __nv_bfloat16* dst_lo = p.act_out + (uint64_t)pair_lo * p.inter + col_base;
 #pragma unroll
-            for (uint32_t ni = 0u; ni < 4u; ++ni) {
-                const float v0 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][0], acc_u[ni][0], p.limit, wt_lo);
-                const float v1 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][1], acc_u[ni][1], p.limit, wt_lo);
-                *reinterpret_cast<__nv_bfloat162*>(dst_lo + ni * 8u) = __floats2bfloat162_rn(v0, v1);
+                for (uint32_t ni = 0u; ni < 4u; ++ni) {
+                    const float v0 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][0], acc_u[ni][0], p.limit, wt_lo);
+                    const float v1 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][1], acc_u[ni][1], p.limit, wt_lo);
+                    *reinterpret_cast<__nv_bfloat162*>(dst_lo + ni * 8u) = __floats2bfloat162_rn(v0, v1);
+                }
             }
-        }
-        if (row_hi < rn) {
-            const uint32_t pair_hi = (uint32_t)(first + r0 + (int)row_hi);
-            const float wt_hi = p.wts[p.pair_tok[pair_hi]];
-            __nv_bfloat16* dst_hi = p.act_out + (uint64_t)pair_hi * p.inter + col_base;
+            if (row_hi < rn) {
+                const uint32_t pair_hi = (uint32_t)(first + r0 + (int)row_hi);
+                const float wt_hi = p.wts[p.pair_tok[pair_hi]];
+                __nv_bfloat16* dst_hi = p.act_out + (uint64_t)pair_hi * p.inter + col_base;
 #pragma unroll
-            for (uint32_t ni = 0u; ni < 4u; ++ni) {
-                const float v2 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][2], acc_u[ni][2], p.limit, wt_hi);
-                const float v3 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][3], acc_u[ni][3], p.limit, wt_hi);
-                *reinterpret_cast<__nv_bfloat162*>(dst_hi + ni * 8u) = __floats2bfloat162_rn(v2, v3);
+                for (uint32_t ni = 0u; ni < 4u; ++ni) {
+                    const float v2 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][2], acc_u[ni][2], p.limit, wt_hi);
+                    const float v3 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][3], acc_u[ni][3], p.limit, wt_hi);
+                    *reinterpret_cast<__nv_bfloat162*>(dst_hi + ni * 8u) = __floats2bfloat162_rn(v2, v3);
+                }
             }
         }
     }
@@ -1720,27 +1836,40 @@ extern "C" __global__ void __launch_bounds__(256, 3) tf_dsv41_sioq_cpt_gateup_fp
         const uint32_t row_lo = warp_m * 16u + g_lane;
         const uint32_t row_hi = row_lo + 8u;
         const uint32_t col_base = sg_row * 32u + t_lane * 2u;
+        const bool hot_w2 = (p.hot_table != nullptr && p.hot_table[slot].w2p != nullptr && p.hq_codes != nullptr && p.hq_scales != nullptr);
 
-        if (row_lo < rn) {
-            const uint32_t pair_lo = (uint32_t)(first + r0 + (int)row_lo);
-            const float wt_lo = p.wts[p.pair_tok[pair_lo]];
-            __nv_bfloat16* dst_lo = p.act_out + (uint64_t)pair_lo * p.inter + col_base;
+        if (hot_w2) {
+            const bool v_lo = row_lo < rn;
+            const uint32_t pair_lo = v_lo ? (uint32_t)(first + r0 + (int)row_lo) : 0u;
+            const float wt_lo = v_lo ? p.wts[p.pair_tok[pair_lo]] : 0.0f;
+            sioq_cpt::mma_quad_actq32_store(acc_g, acc_u, 0, v_lo, pair_lo, wt_lo, p.limit, p.hq_codes, p.hq_scales, p.inter, sg_row, t_lane);
+
+            const bool v_hi = row_hi < rn;
+            const uint32_t pair_hi = v_hi ? (uint32_t)(first + r0 + (int)row_hi) : 0u;
+            const float wt_hi = v_hi ? p.wts[p.pair_tok[pair_hi]] : 0.0f;
+            sioq_cpt::mma_quad_actq32_store(acc_g, acc_u, 1, v_hi, pair_hi, wt_hi, p.limit, p.hq_codes, p.hq_scales, p.inter, sg_row, t_lane);
+        } else {
+            if (row_lo < rn) {
+                const uint32_t pair_lo = (uint32_t)(first + r0 + (int)row_lo);
+                const float wt_lo = p.wts[p.pair_tok[pair_lo]];
+                __nv_bfloat16* dst_lo = p.act_out + (uint64_t)pair_lo * p.inter + col_base;
 #pragma unroll
-            for (uint32_t ni = 0u; ni < 4u; ++ni) {
-                const float v0 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][0], acc_u[ni][0], p.limit, wt_lo);
-                const float v1 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][1], acc_u[ni][1], p.limit, wt_lo);
-                *reinterpret_cast<__nv_bfloat162*>(dst_lo + ni * 8u) = __floats2bfloat162_rn(v0, v1);
+                for (uint32_t ni = 0u; ni < 4u; ++ni) {
+                    const float v0 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][0], acc_u[ni][0], p.limit, wt_lo);
+                    const float v1 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][1], acc_u[ni][1], p.limit, wt_lo);
+                    *reinterpret_cast<__nv_bfloat162*>(dst_lo + ni * 8u) = __floats2bfloat162_rn(v0, v1);
+                }
             }
-        }
-        if (row_hi < rn) {
-            const uint32_t pair_hi = (uint32_t)(first + r0 + (int)row_hi);
-            const float wt_hi = p.wts[p.pair_tok[pair_hi]];
-            __nv_bfloat16* dst_hi = p.act_out + (uint64_t)pair_hi * p.inter + col_base;
+            if (row_hi < rn) {
+                const uint32_t pair_hi = (uint32_t)(first + r0 + (int)row_hi);
+                const float wt_hi = p.wts[p.pair_tok[pair_hi]];
+                __nv_bfloat16* dst_hi = p.act_out + (uint64_t)pair_hi * p.inter + col_base;
 #pragma unroll
-            for (uint32_t ni = 0u; ni < 4u; ++ni) {
-                const float v2 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][2], acc_u[ni][2], p.limit, wt_hi);
-                const float v3 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][3], acc_u[ni][3], p.limit, wt_hi);
-                *reinterpret_cast<__nv_bfloat162*>(dst_hi + ni * 8u) = __floats2bfloat162_rn(v2, v3);
+                for (uint32_t ni = 0u; ni < 4u; ++ni) {
+                    const float v2 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][2], acc_u[ni][2], p.limit, wt_hi);
+                    const float v3 = sioq_cpt::ds_swiglu_weighted(acc_g[ni][3], acc_u[ni][3], p.limit, wt_hi);
+                    *reinterpret_cast<__nv_bfloat162*>(dst_hi + ni * 8u) = __floats2bfloat162_rn(v2, v3);
+                }
             }
         }
     }

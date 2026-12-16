@@ -39,6 +39,7 @@ const posix_c = struct {
     extern "c" fn open(path: [*:0]const u8, oflag: c_int, ...) c_int;
     extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
     extern "c" fn pread(fd: c_int, buf: [*]u8, count: usize, offset: i64) isize;
+    extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
     extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
     extern "c" fn close(fd: c_int) c_int;
     extern "c" fn usleep(usec: u32) c_int;
@@ -46,6 +47,7 @@ const posix_c = struct {
 };
 
 const O_RDONLY: c_int = 0x0000;
+const O_WRONLY_CREAT_TRUNC: c_int = 0x0001 | 0x0200 | 0x0400; // macOS O_WRONLY|O_CREAT|O_TRUNC
 const F_NOCACHE: c_int = 48;
 const SEEK_END: c_int = 2;
 const SIOQ_ROT_NONE: u32 = 0;
@@ -117,12 +119,19 @@ pub const OFF_W3P: usize = 6_266_880;
 pub const OFF_W3S: usize = 12_165_120;
 pub const OFF_W2P: usize = 12_533_760;
 pub const OFF_W2S: usize = 18_432_000;
+pub const OFF_W2S_REL: usize = OFF_W2S - OFF_W2P; // 5,898,240 B
 pub const SLOT_BYTES: usize = 18_808_832;
 
 pub const Mode = enum {
     off, // Pure cold POP25 (0 hot slots)
     static, // Pre-warmed static SIQSENS1 hot pool (no live swaps)
-    adaptive, // Live async F_NOCACHE pread promotion/eviction
+    pinned, // 100% global top-K pinned at boot (Class A T=0 deterministic, 0 runtime swaps)
+    adaptive, // Partitioned 70/30 pinned core + live async F_NOCACHE pread adaptive ring
+};
+
+pub const CommitMode = enum {
+    @"async",
+    prefill_sync,
 };
 
 pub const TensorView = struct {
@@ -807,6 +816,7 @@ const metal_source =
     \\    device half*             act_rot   [[buffer(13)]],
     \\    constant UpArgs&         a         [[buffer(14)]],
     \\    const device half*       cpt_lut12 [[buffer(15)]],
+    \\    device bfloat*           hot_act   [[buffer(16)]],
     \\    uint2                    gid       [[threadgroup_position_in_grid]],
     \\    ushort                   sg        [[simdgroup_index_in_threadgroup]],
     \\    ushort                   lane      [[thread_index_in_simdgroup]])
@@ -816,6 +826,7 @@ const metal_source =
     \\  const uint first = slots[3u * gid.y + 1u];
     \\  const uint count = slots[3u * gid.y + 2u];
     \\  if (eid >= a.experts || count == 0u || count > a.max_count || table[eid].w1p != nullptr) return;
+    \\  const bool w2_hot = (table[eid].w2p != nullptr);
     \\
     \\  const uint tr = gid.x;
     \\  const uint tc_cnt = a.hidden >> 7u;
@@ -991,18 +1002,26 @@ const metal_source =
     \\      z.y = ds_swiglu_weighted(gv.y, uv.y, a.limit, wt);
     \\      z.z = ds_swiglu_weighted(gv.z, uv.z, a.limit, wt);
     \\      z.w = ds_swiglu_weighted(gv.w, uv.w, a.limit, wt);
-    \\      if (a.rot_r_w2 != 0u) {
-    \\        z.x *= signs_r2[r_out0 + lane +  0u];
-    \\        z.y *= signs_r2[r_out0 + lane + 32u];
-    \\        z.z *= signs_r2[r_out0 + lane + 64u];
-    \\        z.w *= signs_r2[r_out0 + lane + 96u];
-    \\        fwht128_simd4(z, lane);
+    \\      if (w2_hot) {
+    \\        device bfloat* hdst = hot_act + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
+    \\        hdst[lane +  0u] = bfloat(z.x);
+    \\        hdst[lane + 32u] = bfloat(z.y);
+    \\        hdst[lane + 64u] = bfloat(z.z);
+    \\        hdst[lane + 96u] = bfloat(z.w);
+    \\      } else {
+    \\        if (a.rot_r_w2 != 0u) {
+    \\          z.x *= signs_r2[r_out0 + lane +  0u];
+    \\          z.y *= signs_r2[r_out0 + lane + 32u];
+    \\          z.z *= signs_r2[r_out0 + lane + 64u];
+    \\          z.w *= signs_r2[r_out0 + lane + 96u];
+    \\          fwht128_simd4(z, lane);
+    \\        }
+    \\        device half* dst = act_rot + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
+    \\        dst[lane +  0u] = half(z.x);
+    \\        dst[lane + 32u] = half(z.y);
+    \\        dst[lane + 64u] = half(z.z);
+    \\        dst[lane + 96u] = half(z.w);
     \\      }
-    \\      device half* dst = act_rot + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
-    \\      dst[lane +  0u] = half(z.x);
-    \\      dst[lane + 32u] = half(z.y);
-    \\      dst[lane + 64u] = half(z.z);
-    \\      dst[lane + 96u] = half(z.w);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
@@ -1158,6 +1177,7 @@ const metal_source =
     \\    device half*             act_rot   [[buffer(13)]],
     \\    constant UpArgs&         a         [[buffer(14)]],
     \\    const device half*       cpt_lut12 [[buffer(15)]],
+    \\    device bfloat*           hot_act   [[buffer(16)]],
     \\    uint2                    gid       [[threadgroup_position_in_grid]],
     \\    ushort                   sg        [[simdgroup_index_in_threadgroup]],
     \\    ushort                   lane      [[thread_index_in_simdgroup]])
@@ -1167,6 +1187,7 @@ const metal_source =
     \\  const uint first = slots[3u * gid.y + 1u];
     \\  const uint count = slots[3u * gid.y + 2u];
     \\  if (eid >= a.experts || count < 8u || table[eid].w1p != nullptr) return;
+    \\  const bool w2_hot = (table[eid].w2p != nullptr);
     \\
     \\  const uint tr = gid.x;
     \\  const uint tc_cnt = a.hidden >> 7u;
@@ -1275,18 +1296,26 @@ const metal_source =
     \\        z.y = ds_swiglu_weighted(gv.y, uv.y, a.limit, wt);
     \\        z.z = ds_swiglu_weighted(gv.z, uv.z, a.limit, wt);
     \\        z.w = ds_swiglu_weighted(gv.w, uv.w, a.limit, wt);
-    \\        if (a.rot_r_w2 != 0u) {
-    \\          z.x *= signs_r2[r_out0 + lane +  0u];
-    \\          z.y *= signs_r2[r_out0 + lane + 32u];
-    \\          z.z *= signs_r2[r_out0 + lane + 64u];
-    \\          z.w *= signs_r2[r_out0 + lane + 96u];
-    \\          fwht128_simd4(z, lane);
+    \\        if (w2_hot) {
+    \\          device bfloat* hdst = hot_act + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
+    \\          hdst[lane +  0u] = bfloat(z.x);
+    \\          hdst[lane + 32u] = bfloat(z.y);
+    \\          hdst[lane + 64u] = bfloat(z.z);
+    \\          hdst[lane + 96u] = bfloat(z.w);
+    \\        } else {
+    \\          if (a.rot_r_w2 != 0u) {
+    \\            z.x *= signs_r2[r_out0 + lane +  0u];
+    \\            z.y *= signs_r2[r_out0 + lane + 32u];
+    \\            z.z *= signs_r2[r_out0 + lane + 64u];
+    \\            z.w *= signs_r2[r_out0 + lane + 96u];
+    \\            fwht128_simd4(z, lane);
+    \\          }
+    \\          device half* dst = act_rot + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
+    \\          dst[lane +  0u] = half(z.x);
+    \\          dst[lane + 32u] = half(z.y);
+    \\          dst[lane + 64u] = half(z.z);
+    \\          dst[lane + 96u] = half(z.w);
     \\        }
-    \\        device half* dst = act_rot + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
-    \\        dst[lane +  0u] = half(z.x);
-    \\        dst[lane + 32u] = half(z.y);
-    \\        dst[lane + 64u] = half(z.z);
-    \\        dst[lane + 96u] = half(z.w);
     \\      }
     \\      threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
@@ -1556,6 +1585,7 @@ const metal_source =
     \\    device half*             act_rot   [[buffer(13)]],
     \\    constant UpArgs&         a         [[buffer(14)]],
     \\    const device half*       cpt_lut12 [[buffer(15)]],
+    \\    device bfloat*           hot_act   [[buffer(16)]],
     \\    uint2                    gid       [[threadgroup_position_in_grid]],
     \\    ushort                   sg        [[simdgroup_index_in_threadgroup]],
     \\    ushort                   lane      [[thread_index_in_simdgroup]])
@@ -1566,6 +1596,7 @@ const metal_source =
     \\  const uint first = slots[3u * gid.y + 1u];
     \\  const uint count = slots[3u * gid.y + 2u];
     \\  if (eid >= a.experts || count < 8u || table[eid].w1p != nullptr) return;
+    \\  const bool w2_hot = (table[eid].w2p != nullptr);
     \\
     \\  const uint tr = gid.x;
     \\  const uint tc_cnt = a.hidden >> 7u;
@@ -1690,9 +1721,15 @@ const metal_source =
     \\          const float wt = tg_wts[r];
     \\          const float z0 = ds_swiglu_weighted(acc_g0[i], acc_u0[i], a.limit, wt);
     \\          const float z1 = ds_swiglu_weighted(acc_g1[i], acc_u1[i], a.limit, wt);
-    \\          device half* dst = act_rot + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
-    \\          dst[c] = half(z0);
-    \\          dst[c + 64u] = half(z1);
+    \\          if (w2_hot) {
+    \\            device bfloat* hdst = hot_act + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
+    \\            hdst[c] = bfloat(z0);
+    \\            hdst[c + 64u] = bfloat(z1);
+    \\          } else {
+    \\            device half* dst = act_rot + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
+    \\            dst[c] = half(z0);
+    \\            dst[c + 64u] = half(z1);
+    \\          }
     \\        }
     \\      }
     \\      threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1748,18 +1785,26 @@ const metal_source =
     \\              ds_swiglu_weighted(gv.y, uv.y, a.limit, wt),
     \\              ds_swiglu_weighted(gv.z, uv.z, a.limit, wt),
     \\              ds_swiglu_weighted(gv.w, uv.w, a.limit, wt));
-    \\          if (a.rot_r_w2 != 0u) {
-    \\            z.x *= signs_r2[r_out0 + lane +  0u];
-    \\            z.y *= signs_r2[r_out0 + lane + 32u];
-    \\            z.z *= signs_r2[r_out0 + lane + 64u];
-    \\            z.w *= signs_r2[r_out0 + lane + 96u];
-    \\            fwht128_simd4(z, lane);
+    \\          if (w2_hot) {
+    \\            device bfloat* hdst = hot_act + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
+    \\            hdst[lane +  0u] = bfloat(z.x);
+    \\            hdst[lane + 32u] = bfloat(z.y);
+    \\            hdst[lane + 64u] = bfloat(z.z);
+    \\            hdst[lane + 96u] = bfloat(z.w);
+    \\          } else {
+    \\            if (a.rot_r_w2 != 0u) {
+    \\              z.x *= signs_r2[r_out0 + lane +  0u];
+    \\              z.y *= signs_r2[r_out0 + lane + 32u];
+    \\              z.z *= signs_r2[r_out0 + lane + 64u];
+    \\              z.w *= signs_r2[r_out0 + lane + 96u];
+    \\              fwht128_simd4(z, lane);
+    \\            }
+    \\            device half* dst = act_rot + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
+    \\            dst[lane +  0u] = half(z.x);
+    \\            dst[lane + 32u] = half(z.y);
+    \\            dst[lane + 64u] = half(z.z);
+    \\            dst[lane + 96u] = half(z.w);
     \\          }
-    \\          device half* dst = act_rot + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
-    \\          dst[lane +  0u] = half(z.x);
-    \\          dst[lane + 32u] = half(z.y);
-    \\          dst[lane + 64u] = half(z.z);
-    \\          dst[lane + 96u] = half(z.w);
     \\        }
     \\      }
     \\      threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1917,6 +1962,7 @@ const metal_source =
     \\    device half*             act_rot   [[buffer(13)]],
     \\    constant UpArgs&         a         [[buffer(14)]],
     \\    const device half*       cpt_lut12 [[buffer(15)]],
+    \\    device bfloat*           hot_act   [[buffer(16)]],
     \\    uint2                    gid       [[threadgroup_position_in_grid]],
     \\    ushort                   sg        [[simdgroup_index_in_threadgroup]],
     \\    ushort                   lane      [[thread_index_in_simdgroup]])
@@ -1928,6 +1974,7 @@ const metal_source =
     \\  const uint first = slots[3u * gid.y + 1u];
     \\  const uint count = slots[3u * gid.y + 2u];
     \\  if (eid >= a.experts || count < 8u || table[eid].w1p != nullptr) return;
+    \\  const bool w2_hot = (table[eid].w2p != nullptr);
     \\
     \\  const uint tr = gid.x; // 128-row block (grid.x = inter / 128)
     \\  const uint tc_cnt = a.hidden >> 7u;
@@ -2032,9 +2079,15 @@ const metal_source =
     \\        const float wt = tg_wts[r];
     \\        const float z0 = ds_swiglu_weighted(acc_g0[i], acc_u0[i], a.limit, wt);
     \\        const float z1 = ds_swiglu_weighted(acc_g1[i], acc_u1[i], a.limit, wt);
-    \\        device half* dst = act_rot + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
-    \\        dst[c] = half(z0);
-    \\        dst[c + 64u] = half(z1);
+    \\        if (w2_hot) {
+    \\          device bfloat* hdst = hot_act + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
+    \\          hdst[c] = bfloat(z0);
+    \\          hdst[c + 64u] = bfloat(z1);
+    \\        } else {
+    \\          device half* dst = act_rot + ulong(first + r0 + r) * ulong(a.inter) + r_out0;
+    \\          dst[c] = half(z0);
+    \\          dst[c + 64u] = half(z1);
+    \\        }
     \\      }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2274,6 +2327,7 @@ const metal_source =
     \\    device half*             act_rot     [[buffer(13)]],
     \\    constant UpArgs&         a           [[buffer(14)]],
     \\    const device char*       cpt_lut12_i8[[buffer(15)]],
+    \\    device bfloat*           hot_act     [[buffer(16)]],
     \\    uint2                    gid         [[threadgroup_position_in_grid]],
     \\    ushort                   sg          [[simdgroup_index_in_threadgroup]],
     \\    ushort                   lane        [[thread_index_in_simdgroup]])
@@ -2285,6 +2339,7 @@ const metal_source =
     \\  const uint first = slots[3u * gid.y + 1u];
     \\  const uint count = slots[3u * gid.y + 2u];
     \\  if (eid >= a.experts || count < 8u || table[eid].w1p != nullptr) return;
+    \\  const bool w2_hot = (table[eid].w2p != nullptr);
     \\
     \\  const uint tid = uint(sg) * 32u + uint(lane);
     \\  threadgroup char   tg_lut[4096];     //  4,096 B
@@ -2404,7 +2459,9 @@ const metal_source =
     \\        const uint r = uint(rr_loc[e]);
     \\        if (r < rn) {
     \\          const float z = ds_swiglu_weighted(f_acc_g[e], f_acc_u[e], a.limit, tg_wts[r]);
-    \\          act_rot[ulong(first + r0 + r) * ulong(a.inter) + r_out0 + uint(cc_loc[e])] = half(z);
+    \\          const ulong off_a = ulong(first + r0 + r) * ulong(a.inter) + r_out0 + uint(cc_loc[e]);
+    \\          if (w2_hot) hot_act[off_a] = bfloat(z);
+    \\          else        act_rot[off_a] = half(z);
     \\        }
     \\      }
     \\    }
@@ -2537,6 +2594,8 @@ const metal_source =
     \\struct CptTileArgs {
     \\  uint experts;
     \\  uint max_tiles;
+    \\  uint check_down;
+    \\  uint pad0;
     \\};
     \\[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_cpt_tiles(
     \\    const device uint*       slots  [[buffer(0)]],
@@ -2553,7 +2612,8 @@ const metal_source =
     \\    const uint eid   = slots[3u * i + 0u];
     \\    const uint first = slots[3u * i + 1u];
     \\    const uint count = slots[3u * i + 2u];
-    \\    if (eid >= a.experts || count < 8u || table[eid].w1p != nullptr) continue;
+    \\    const bool is_hot = (a.check_down != 0u) ? (table[eid].w2p != nullptr) : (table[eid].w1p != nullptr);
+    \\    if (eid >= a.experts || count < 8u || is_hot) continue;
     \\    for (uint r0 = 0u; r0 < count; r0 += 64u) {
     \\      if (out_n < a.max_tiles) {
     \\        tiles[1u + out_n] = uint4(eid, first + r0, min(64u, count - r0), 0u);
@@ -2663,6 +2723,45 @@ const metal_source =
     \\  }
     \\}
     \\
+    \\template <uint NW, uint P0, uint P1, uint P2, uint P3, uint G_START>
+    \\inline void cpt_dec16_h_unscaled(CptWords w, constant half* lut, threadgroup half* dst16) {
+    \\  constexpr uint S4 = P0 + P1 + P2 + P3;
+    \\  #define DEC4_HU(GD) do { \
+    \\    constexpr uint E0 = (G_START + (GD)) * S4 + P0; \
+    \\    constexpr uint E1 = E0 + P1; \
+    \\    constexpr uint E2 = E1 + P2; \
+    \\    constexpr uint E3 = E2 + P3; \
+    \\    *(threadgroup half4*)(dst16 + (GD) * 4u) = half4( \
+    \\      lut[cpt_extract12_c<NW, E0>(w)], \
+    \\      lut[cpt_extract12_c<NW, E1>(w)], \
+    \\      lut[cpt_extract12_c<NW, E2>(w)], \
+    \\      lut[cpt_extract12_c<NW, E3>(w)]); \
+    \\  } while (0)
+    \\  DEC4_HU(0u); DEC4_HU(1u); DEC4_HU(2u); DEC4_HU(3u);
+    \\  #undef DEC4_HU
+    \\}
+    \\
+    \\template <uint NW, uint P0, uint P1, uint P2, uint P3, uint KB>
+    \\inline void cpt_dec16_hu_sub(CptWords w, constant half* lut, uint sub_k, threadgroup half* dst16) {
+    \\  if (sub_k == 0u) cpt_dec16_h_unscaled<NW, P0, P1, P2, P3, KB * 8u + 0u>(w, lut, dst16);
+    \\  else             cpt_dec16_h_unscaled<NW, P0, P1, P2, P3, KB * 8u + 4u>(w, lut, dst16);
+    \\}
+    \\
+    \\template <uint KB>
+    \\inline void cpt_dec16_hu_rt(CptWords w, uint nw, constant half* lut, uint sub_k, threadgroup half* dst16) {
+    \\  switch (nw) {
+    \\    case  8u: cpt_dec16_hu_sub< 8u, 2u, 2u, 2u, 2u, KB>(w, lut, sub_k, dst16); return;
+    \\    case  9u: cpt_dec16_hu_sub< 9u, 2u, 2u, 2u, 3u, KB>(w, lut, sub_k, dst16); return;
+    \\    case 10u: cpt_dec16_hu_sub<10u, 2u, 3u, 2u, 3u, KB>(w, lut, sub_k, dst16); return;
+    \\    case 11u: cpt_dec16_hu_sub<11u, 2u, 3u, 3u, 3u, KB>(w, lut, sub_k, dst16); return;
+    \\    case 12u: cpt_dec16_hu_sub<12u, 3u, 3u, 3u, 3u, KB>(w, lut, sub_k, dst16); return;
+    \\    case 13u: cpt_dec16_hu_sub<13u, 3u, 3u, 3u, 4u, KB>(w, lut, sub_k, dst16); return;
+    \\    case 14u: cpt_dec16_hu_sub<14u, 3u, 4u, 3u, 4u, KB>(w, lut, sub_k, dst16); return;
+    \\    case 16u: cpt_dec16_hu_sub<16u, 4u, 4u, 4u, 4u, KB>(w, lut, sub_k, dst16); return;
+    \\    default: return;
+    \\  }
+    \\}
+    \\
     \\inline CptWords cpt_load_words_rt(const device uint* sg_ptr, uint nw, ushort lane) {
     \\  switch (nw) {
     \\    case  8u: return cpt_load_words< 8u>(sg_ptr, lane);
@@ -2690,6 +2789,8 @@ const metal_source =
     \\    device half*             act_rot   [[buffer(8)]],
     \\    constant UpArgs&         a         [[buffer(9)]],
     \\    constant half*           cpt_lut12 [[buffer(10)]],
+    \\    const device ExpertPtrs* table     [[buffer(11)]],
+    \\    device bfloat*           hot_act   [[buffer(12)]],
     \\    uint2                    gid       [[threadgroup_position_in_grid]],
     \\    ushort                   sg        [[simdgroup_index_in_threadgroup]],
     \\    ushort                   lane      [[thread_index_in_simdgroup]])
@@ -2700,6 +2801,7 @@ const metal_source =
     \\  const uint eid      = tile.x;
     \\  const uint first_r0 = tile.y;
     \\  const uint rn       = tile.z;
+    \\  const bool w2_hot   = (table[eid].w2p != nullptr);
     \\
     \\  const uint tid     = uint(sg) * 32u + uint(lane);
     \\  const uint sg_row  = gid.x;          // 32-row stripe (grid.x = inter / 32)
@@ -2723,8 +2825,9 @@ const metal_source =
     \\
     \\  threadgroup half  tg_a[64][32];     // 4,096 B
     \\  threadgroup half  tg_w[2][32][32];  // 4,096 B
+    \\  threadgroup float tg_sc[2][32];     //   256 B (exact FP32 scale per K=128 tile, matching s32 decode!)
     \\  threadgroup uint  tg_rows[64];      //   256 B
-    \\  threadgroup float tg_wts[64];       //   256 B -> 8,704 B (8.5 KB -> 3-4 TGs/core!)
+    \\  threadgroup float tg_wts[64];       //   256 B -> 8,960 B (8.75 KB -> 3-4 TGs/core!)
     \\
     \\  if (tid < rn) {
     \\    const uint p = pairs[first_r0 + tid];
@@ -2743,12 +2846,14 @@ const metal_source =
     \\  TgH tw1(&tg_w[1][0][0], dextents<int32_t, 2>(32, 32));
     \\  auto acc_g = op_mac.template get_destination_cooperative_tensor<TgH, TgH, float>();
     \\  auto acc_u = op_mac.template get_destination_cooperative_tensor<TgH, TgH, float>();
+    \\  auto tile_g = op_mac.template get_destination_cooperative_tensor<TgH, TgH, float>();
+    \\  auto tile_u = op_mac.template get_destination_cooperative_tensor<TgH, TgH, float>();
     \\
     \\  const ulong x_row_base = (x_r < rn) ? (ulong(tg_rows[x_r]) * ulong(a.hidden) + ulong(x_c)) : 0ul;
     \\  for (uint tc = 0u; tc < tc_cnt; ++tc) {
     \\    const ulong sg_idx = ulong(sg_row) * ulong(tc_cnt) + ulong(tc);
     \\    const CptWords w_cur = cpt_load_words_rt(w_e + sg_idx * sg_words, nw, lane);
-    \\    const half sc_h = half(sioq_trellis_scale(s_base, out_r_lane, a.inter, tr128, tc, tc_cnt, sm_cur));
+    \\    if (sub_k == 0u) tg_sc[mat][lane] = sioq_trellis_scale(s_base, out_r_lane, a.inter, tr128, tc, tc_cnt, sm_cur);
     \\    #define DO_UP_KB(KB) do { \
     \\      threadgroup half4* xdst = (threadgroup half4*)(&tg_a[x_r][x_c]); \
     \\      if (x_r < rn) { \
@@ -2761,17 +2866,30 @@ const metal_source =
     \\      } else { \
     \\        xdst[0] = half4(0.0h); xdst[1] = half4(0.0h); xdst[2] = half4(0.0h); xdst[3] = half4(0.0h); \
     \\      } \
-    \\      cpt_dec16_h_rt<(KB)>(w_cur, nw, cpt_lut12, sc_h, sub_k, &tg_w[mat][lane][sub_k * 16u]); \
+    \\      cpt_dec16_hu_rt<(KB)>(w_cur, nw, cpt_lut12, sub_k, &tg_w[mat][lane][sub_k * 16u]); \
     \\      threadgroup_barrier(mem_flags::mem_threadgroup); \
-    \\      if (tc == 0u && (KB) == 0u) { op_mul.run(ta, tw0, acc_g); op_mul.run(ta, tw1, acc_u); } \
-    \\      else { op_mac.run(ta, tw0, acc_g); op_mac.run(ta, tw1, acc_u); } \
-    \\      if (!((KB) == 3u && tc + 1u == tc_cnt)) threadgroup_barrier(mem_flags::mem_threadgroup); \
+    \\      if ((KB) == 0u) { op_mul.run(ta, tw0, tile_g); op_mul.run(ta, tw1, tile_u); } \
+    \\      else            { op_mac.run(ta, tw0, tile_g); op_mac.run(ta, tw1, tile_u); } \
+    \\      if ((KB) < 3u) threadgroup_barrier(mem_flags::mem_threadgroup); \
     \\    } while (0)
     \\    DO_UP_KB(0u);
     \\    DO_UP_KB(1u);
     \\    DO_UP_KB(2u);
     \\    DO_UP_KB(3u);
     \\    #undef DO_UP_KB
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 16; ++i) {
+    \\      const auto idx = tile_g.get_multidimensional_index(i);
+    \\      const uint c = uint(idx[0]);
+    \\      if (tc == 0u) {
+    \\        acc_g[i] = tile_g[i] * tg_sc[0][c];
+    \\        acc_u[i] = tile_u[i] * tg_sc[1][c];
+    \\      } else {
+    \\        acc_g[i] = fma(tile_g[i], tg_sc[0][c], acc_g[i]);
+    \\        acc_u[i] = fma(tile_u[i], tg_sc[1][c], acc_u[i]);
+    \\      }
+    \\    }
+    \\    if (tc + 1u < tc_cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
     \\
     \\  #pragma clang loop unroll(full)
@@ -2780,7 +2898,9 @@ const metal_source =
     \\    const uint r = uint(idx[1]), c = uint(idx[0]);
     \\    if (r < rn) {
     \\      const float z = ds_swiglu_weighted(acc_g[i], acc_u[i], a.limit, tg_wts[r]);
-    \\      act_rot[ulong(first_r0 + r) * ulong(a.inter) + r_out0 + c] = half(z);
+    \\      const ulong off_a = ulong(first_r0 + r) * ulong(a.inter) + r_out0 + c;
+    \\      if (w2_hot) hot_act[off_a] = bfloat(z);
+    \\      else        act_rot[off_a] = half(z);
     \\    }
     \\  }
     \\}
@@ -2823,8 +2943,9 @@ const metal_source =
     \\  const uint x_r = tid >> 1u;
     \\  const uint x_c = (tid & 1u) * 16u;
     \\
-    \\  threadgroup half tg_a[64][32]; // 4,096 B
-    \\  threadgroup half tg_w[64][32]; // 4,096 B -> 8,192 B (8.0 KB -> 3-4 TGs/core!)
+    \\  threadgroup half  tg_a[64][32]; // 4,096 B
+    \\  threadgroup half  tg_w[64][32]; // 4,096 B
+    \\  threadgroup float tg_sc[64];    //   256 B -> 8,448 B (8.25 KB -> 3-4 TGs/core! Exact FP32 scale per K=128 tile)
     \\
     \\  constexpr auto d_mul = matmul2d_descriptor(64, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply);
     \\  constexpr auto d_mac = matmul2d_descriptor(64, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -2834,12 +2955,13 @@ const metal_source =
     \\  TgH ta(&tg_a[0][0], dextents<int32_t, 2>(32, 64));
     \\  TgH tw(&tg_w[0][0], dextents<int32_t, 2>(32, 64));
     \\  auto acc = op_mac.template get_destination_cooperative_tensor<TgH, TgH, float>();
+    \\  auto tile_acc = op_mac.template get_destination_cooperative_tensor<TgH, TgH, float>();
     \\
     \\  const ulong a_row_base = (x_r < rn) ? (ulong(first_r0 + x_r) * ulong(a.inter) + ulong(x_c)) : 0ul;
     \\  for (uint tc = 0u; tc < tc_cnt; ++tc) {
     \\    const ulong sg_idx = ulong(sg_row) * ulong(tc_cnt) + ulong(tc);
     \\    const CptWords w2 = cpt_load_words_rt(w2_e + sg_idx * sg_words, nw, lane);
-    \\    const half sc2_h = half(sioq_trellis_scale(s2_base, out_r_lane, a.hidden, tr128, tc, tc_cnt, a.scale_mode));
+    \\    if (sub_k == 0u) tg_sc[loc_row] = sioq_trellis_scale(s2_base, out_r_lane, a.hidden, tr128, tc, tc_cnt, a.scale_mode);
     \\    #define DO_DN_KB(KB) do { \
     \\      threadgroup uint4* xdst = (threadgroup uint4*)(&tg_a[x_r][x_c]); \
     \\      if (x_r < rn) { \
@@ -2848,17 +2970,25 @@ const metal_source =
     \\      } else { \
     \\        xdst[0] = uint4(0u); xdst[1] = uint4(0u); \
     \\      } \
-    \\      cpt_dec16_h_rt<(KB)>(w2, nw, cpt_lut12, sc2_h, sub_k, &tg_w[loc_row][sub_k * 16u]); \
+    \\      cpt_dec16_hu_rt<(KB)>(w2, nw, cpt_lut12, sub_k, &tg_w[loc_row][sub_k * 16u]); \
     \\      threadgroup_barrier(mem_flags::mem_threadgroup); \
-    \\      if (tc == 0u && (KB) == 0u) op_mul.run(ta, tw, acc); \
-    \\      else op_mac.run(ta, tw, acc); \
-    \\      if (!((KB) == 3u && tc + 1u == tc_cnt)) threadgroup_barrier(mem_flags::mem_threadgroup); \
+    \\      if ((KB) == 0u) op_mul.run(ta, tw, tile_acc); \
+    \\      else            op_mac.run(ta, tw, tile_acc); \
+    \\      if ((KB) < 3u) threadgroup_barrier(mem_flags::mem_threadgroup); \
     \\    } while (0)
     \\    DO_DN_KB(0u);
     \\    DO_DN_KB(1u);
     \\    DO_DN_KB(2u);
     \\    DO_DN_KB(3u);
     \\    #undef DO_DN_KB
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 32; ++i) {
+    \\      const auto idx = tile_acc.get_multidimensional_index(i);
+    \\      const uint c = uint(idx[0]);
+    \\      if (tc == 0u) acc[i] = tile_acc[i] * tg_sc[c];
+    \\      else          acc[i] = fma(tile_acc[i], tg_sc[c], acc[i]);
+    \\    }
+    \\    if (tc + 1u < tc_cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
     \\
     \\  #pragma clang loop unroll(full)
@@ -2963,6 +3093,7 @@ const metal_source =
     \\    device half*             act_rot     [[buffer(13)]],
     \\    constant UpArgs&         a           [[buffer(14)]],
     \\    constant char*           cpt_lut12_i8[[buffer(15)]],
+    \\    device bfloat*           hot_act     [[buffer(16)]],
     \\    uint2                    gid         [[threadgroup_position_in_grid]],
     \\    ushort                   sg          [[simdgroup_index_in_threadgroup]],
     \\    ushort                   lane        [[thread_index_in_simdgroup]])
@@ -2973,6 +3104,7 @@ const metal_source =
     \\  const uint first = slots[3u * gid.y + 1u];
     \\  const uint count = slots[3u * gid.y + 2u];
     \\  if (eid >= a.experts || count == 0u || count > a.max_count || table[eid].w1p != nullptr) return;
+    \\  const bool w2_hot = (table[eid].w2p != nullptr);
     \\
     \\  const uint tid = uint(sg) * 32u + uint(lane);
     \\  const uint sg_row = gid.x;
@@ -3055,7 +3187,10 @@ const metal_source =
     \\      const float gv = (tg.red.g[0][r][lane] + tg.red.g[1][r][lane]) + (tg.red.g[2][r][lane] + tg.red.g[3][r][lane]);
     \\      const float uv = (tg.red.u[0][r][lane] + tg.red.u[1][r][lane]) + (tg.red.u[2][r][lane] + tg.red.u[3][r][lane]);
     \\      const float wt = wts[pairs[first + r0 + r]];
-    \\      act_rot[ulong(first + r0 + r) * ulong(a.inter) + out_r] = half(ds_swiglu_weighted(gv, uv, a.limit, wt));
+    \\      const float z = ds_swiglu_weighted(gv, uv, a.limit, wt);
+    \\      const ulong off_a = ulong(first + r0 + r) * ulong(a.inter) + out_r;
+    \\      if (w2_hot) hot_act[off_a] = bfloat(z);
+    \\      else        act_rot[off_a] = half(z);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
@@ -3245,6 +3380,8 @@ const HiLayerFile = struct {
 
 const PoolSlot = struct {
     in_use: bool = false,
+    pinned: bool = false,
+    kind: proto.SlotKind = .triple,
     layer: u16 = 0,
     expert: u16 = 0,
     last_touch_step: u64 = 0,
@@ -3257,6 +3394,7 @@ const SwapJob = struct {
     expert: u16,
     staging_slot: u32,
     victim_slot: u32, // invalid if filling a free active slot
+    kind: proto.SlotKind = .triple,
     ok: bool = false,
 };
 
@@ -3319,8 +3457,18 @@ fn parseLayerAndProj(name: []const u8) ?struct { layer: u32, proj: u8 } {
     return null;
 }
 
-fn slotPtrs(pool_gpu_addr: u64, slot: u32) ExpertPtrs {
-    const base = pool_gpu_addr + @as(u64, slot) * @as(u64, SLOT_BYTES);
+fn slotPtrsFor(pool_gpu_addr: u64, layout: proto.SlabLayout, slot: u32, kind: proto.SlotKind) ExpertPtrs {
+    const base = pool_gpu_addr + @as(u64, layout.slotByteOffset(slot));
+    if (kind == .down) {
+        return .{
+            .w1p = 0,
+            .w1s = 0,
+            .w3p = 0,
+            .w3s = 0,
+            .w2p = base,
+            .w2s = base + OFF_W2S_REL,
+        };
+    }
     return .{
         .w1p = base + OFF_W1P,
         .w1s = base + OFF_W1S,
@@ -3331,22 +3479,69 @@ fn slotPtrs(pool_gpu_addr: u64, slot: u32) ExpertPtrs {
     };
 }
 
+pub fn parseHotSplitEnv() proto.HotSplit {
+    const raw = std.c.getenv("TF_DSV41_DYNAMOE_HOT_SPLIT") orelse return .hybrid21;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(s, "triple") or std.ascii.eqlIgnoreCase(s, "full")) return .triple;
+    if (std.ascii.eqlIgnoreCase(s, "down") or std.ascii.eqlIgnoreCase(s, "w2")) return .down;
+    return .hybrid21;
+}
+
 fn parseModeEnv() Mode {
     const raw = std.c.getenv("TF_DSV41_DYNAMOE_MODE") orelse return .adaptive;
-    const s = std.mem.span(raw);
-    if (std.ascii.eqlIgnoreCase(s, "off") or std.mem.eql(u8, s, "0")) return .off;
-    if (std.ascii.eqlIgnoreCase(s, "static")) return .static;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "cold") or std.mem.eql(u8, s, "0")) return .off;
+    if (std.ascii.eqlIgnoreCase(s, "pinned")) return .pinned;
+    if (std.ascii.eqlIgnoreCase(s, "static") or std.ascii.eqlIgnoreCase(s, "hot")) return .static;
     return .adaptive;
 }
 
-fn parseHotGibEnv(device: mtl.Device) u64 {
-    if (std.c.getenv("TF_DSV41_DYNAMOE_HOT_GIB")) |raw| {
-        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.fmt.parseInt(u64, s, 10)) |v| return v else |_| {}
+fn parseCommitModeEnv() CommitMode {
+    const raw = std.c.getenv("TF_DSV41_DYNAMOE_COMMIT") orelse return .@"async";
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(s, "prefill_sync")) return .prefill_sync;
+    return .@"async";
+}
+
+fn parseBoolEnv(name: [*:0]const u8, default_val: bool) bool {
+    const raw = std.c.getenv(name) orelse return default_val;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "yes") or std.ascii.eqlIgnoreCase(s, "on")) return true;
+    if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "no") or std.ascii.eqlIgnoreCase(s, "off")) return false;
+    return default_val;
+}
+
+fn parsePinPctEnv(mode: Mode) u32 {
+    if (mode == .pinned or mode == .static) return 100;
+    const raw = std.c.getenv("TF_DSV41_DYNAMOE_PIN_PCT") orelse return 70;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    const v = std.fmt.parseInt(u32, s, 10) catch return 70;
+    return @min(v, 100);
+}
+
+pub fn parseHotGibStr(raw_opt: ?[]const u8, ws_gib: u64) !u64 {
+    if (raw_opt) |raw| {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len > 0 and !std.ascii.eqlIgnoreCase(s, "auto")) {
+            return std.fmt.parseInt(u64, s, 10) catch {
+                if (!@import("builtin").is_test) std.log.err("dsv41 metal sioq-dynamoe: invalid TF_DSV41_DYNAMOE_HOT_GIB='{s}' (expected whole integer GiB or 'auto')", .{s});
+                return error.InvalidHotGib;
+            };
+        }
     }
     // Default: 32 GiB on <=256 GB Macs, 64 GiB on 512 GB Macs.
-    const ws_gib = device.maxWorkingSet() >> 30;
     return if (ws_gib > 300) 64 else 32;
+}
+
+fn parseHotGibEnv(device: mtl.Device, ws_gib_out: ?*u64) !u64 {
+    const ws_gib = device.maxWorkingSet() >> 30;
+    if (ws_gib_out) |p| p.* = ws_gib;
+    const raw_opt: ?[]const u8 = if (std.c.getenv("TF_DSV41_DYNAMOE_HOT_GIB")) |raw| std.mem.span(raw) else null;
+    return parseHotGibStr(raw_opt, ws_gib);
+}
+
+pub fn isSupportedRateQ4(rate_q4: u32) bool {
+    return rate_q4 >= 8 and rate_q4 <= 16 and rate_q4 != 15;
 }
 
 pub const DynaMoE = struct {
@@ -3359,6 +3554,16 @@ pub const DynaMoE = struct {
     topk: u32,
     swiglu_limit: f32,
     mode: Mode,
+    hot_split: proto.HotSplit = .hybrid21,
+    slab_layout: proto.SlabLayout = .{},
+    commit_mode: CommitMode = .@"async",
+    freeze: bool = false,
+    pin_pct: u32 = 70,
+    pinned_slots: u32 = 0,
+    has_sensitivity: bool = false,
+    layer_psi: [MAX_LAYERS]f32 = @splat(1.0),
+    dump_tally_path: ?[:0]u8 = null,
+    expert_routed_total: []u64 = &.{},
 
     // Cold POP25 SIOQ0001 shards (zero-copy mmap -> MTLBuffer)
     cold_shards: []ColdShard,
@@ -3436,13 +3641,23 @@ pub const DynaMoE = struct {
     free_staging_len: u32 = 0,
 
     // Stats & Soft-LRU / SIQPROF2 state
-    lru_cfg: proto.SoftLruConfig = .{},
+    lru_cfg: proto.SoftLruConfig = proto.SoftLruConfig.stepOnly(),
     proto_bank: ?proto.ProtoBank = null,
     last_prompt_sketch: [proto.SKETCH_DIM]f32 = @splat(0.0),
     has_prompt_sketch: bool = false,
+    chosen_hot_gib: u64 = 0,
+    ws_gib_at_boot: u64 = 0,
+    stats_verbose: bool = false,
+    logged_step64: bool = false,
     step: u64 = 0,
     total_routed: u64 = 0,
     total_hits: u64 = 0,
+    first64_routed: u64 = 0,
+    first64_hits: u64 = 0,
+    layer_routed: [MAX_LAYERS]u64 = @splat(0),
+    layer_hits: [MAX_LAYERS]u64 = @splat(0),
+    first64_layer_routed: [MAX_LAYERS]u64 = @splat(0),
+    first64_layer_hits: [MAX_LAYERS]u64 = @splat(0),
     promotions: u64 = 0,
     evictions: u64 = 0,
     soft_lru_evictions: u64 = 0,
@@ -3545,6 +3760,10 @@ pub const DynaMoE = struct {
                     d.scale_mode != @intFromEnum(sioq.ScaleMode.trellis_row_u4_g128))
                     return error.Unsupported;
                 if (d.state_bits != 12 and d.state_bits != 16) return error.Unsupported;
+                if (!isSupportedRateQ4(d.rate_q4)) {
+                    std.log.err("dsv41 metal sioq-dynamoe: unsupported cold rate_q4={d} on layer {d} proj {d} (supported: 8..14, 16)", .{ d.rate_q4, lp.layer, lp.proj });
+                    return error.Unsupported;
+                }
             } else {
                 if (d.scale_mode != @intFromEnum(sioq.ScaleMode.hi_row_f16)) return error.Unsupported;
             }
@@ -3740,6 +3959,7 @@ pub const DynaMoE = struct {
             .topk = c.topk,
             .swiglu_limit = c.swiglu_limit,
             .mode = parseModeEnv(),
+            .hot_split = parseHotSplitEnv(),
             .cold_shards = cold_shards,
             .cold_weights_sha256 = hdr0.weights_sha256,
             .cold_total_bytes = total_cold,
@@ -3777,12 +3997,43 @@ pub const DynaMoE = struct {
             .use_cpt_s32 = use_cpt_s32,
             .use_w2_amort = w2_amort_env,
             .p_tally = p_tally,
+            .commit_mode = parseCommitModeEnv(),
+            .freeze = parseBoolEnv("TF_DSV41_DYNAMOE_FREEZE", false),
+            .pin_pct = parsePinPctEnv(parseModeEnv()),
+            .dump_tally_path = if (std.c.getenv("TF_DSV41_DYNAMOE_DUMP_TALLY")) |raw| blk: {
+                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                break :blk if (s.len > 0) try a.dupeSentinel(u8, s, 0) else null;
+            } else null,
+            .ws_gib_at_boot = device.maxWorkingSet() >> 30,
+            .stats_verbose = parseBoolEnv("TF_DSV41_DYNAMOE_STATS", false),
         };
+        if (dm.dump_tally_path != null) {
+            dm.expert_routed_total = try a.alloc(u64, @as(usize, c.layers) * c.experts);
+            @memset(dm.expert_routed_total, 0);
+        }
 
         // 6. Optional SIOQHI01 hot lossless MXFP4 companion + fixed wired MTLBuffer pool
         if (dm.mode != .off) {
             try dm.initHotCompanion(dir, model_layers);
         }
+
+        var sum_rq4: u64 = 0;
+        var min_w1: u32 = std.math.maxInt(u32);
+        var max_w1: u32 = 0;
+        var min_w3: u32 = std.math.maxInt(u32);
+        var max_w3: u32 = 0;
+        var min_w2: u32 = std.math.maxInt(u32);
+        var max_w2: u32 = 0;
+        for (dm.layers) |lv| {
+            sum_rq4 += lv.w1.rate_q4 + lv.w3.rate_q4 + lv.w2.rate_q4;
+            min_w1 = @min(min_w1, lv.w1.rate_q4);
+            max_w1 = @max(max_w1, lv.w1.rate_q4);
+            min_w3 = @min(min_w3, lv.w3.rate_q4);
+            max_w3 = @max(max_w3, lv.w3.rate_q4);
+            min_w2 = @min(min_w2, lv.w2.rate_q4);
+            max_w2 = @max(max_w2, lv.w2.rate_q4);
+        }
+        const mean_bpw: f64 = @as(f64, @floatFromInt(sum_rq4)) / (12.0 * @as(f64, @floatFromInt(dm.layers.len)));
 
         const cold_codec: []const u8 = if (dm.layers[0].w1.tier == @intFromEnum(sioq.Tier.prq_i8))
             "PRQ-I8"
@@ -3793,25 +4044,36 @@ pub const DynaMoE = struct {
         else
             "POP25";
         std.log.info(
-            "dsv41 sioq-dynamoe: cold {s} ({d} shards, {d} MiB zero-copy, rate_q4={d}, state={d}b, prefill={s}) | hot MXFP4 mode={s} ({d} active + {d} staging slots, {d} MiB fixed pool)",
+            "dsv41 sioq-dynamoe: cold {s} ({d} shards, {d} MiB zero-copy, mean_bpw={d:.2}, rate_q4 w1={d}..{d} w3={d}..{d} w2={d}..{d}, state={d}b, prefill={s}) | ws={d} GiB -> hot_gib={d} GiB mode={s} split={s} ({d} triple + {d} down + {d} staging, {d} MiB fixed pool)",
             .{
                 cold_codec,
                 dm.cold_shards.len,
                 dm.cold_total_bytes >> 20,
-                dm.layers[0].w1.rate_q4,
+                mean_bpw,
+                min_w1,
+                max_w1,
+                min_w3,
+                max_w3,
+                min_w2,
+                max_w2,
                 dm.layers[0].w1.state_bits,
                 if (dm.use_cpt_nax_bf64 and !hasRotation(dm.layers[0].w1)) "NAX-BF64-TILES" else if (dm.use_cpt_nax_i8 and !hasRotation(dm.layers[0].w1)) "NAX-BK128-I8" else if (dm.use_cpt_nax) (if (dm.p_up_nax64 != null and !hasRotation(dm.layers[0].w1)) "NAX-64x64x32" else "NAX-32x64x32") else "SIMD-16x32",
+                dm.ws_gib_at_boot,
+                dm.chosen_hot_gib,
                 @tagName(dm.mode),
-                dm.active_slots,
-                if (dm.total_slots > dm.active_slots) dm.total_slots - dm.active_slots else 0,
-                (@as(u64, dm.total_slots) * SLOT_BYTES) >> 20,
+                @tagName(dm.hot_split),
+                dm.slab_layout.triple_active,
+                dm.slab_layout.down_active,
+                dm.slab_layout.staging,
+                dm.slab_layout.pool_bytes >> 20,
             },
         );
         return dm;
     }
 
     fn initHotCompanion(dm: *DynaMoE, dir: []const u8, model_layers: []weights_mod.Layer) !void {
-        const hot_gib = parseHotGibEnv(dm.device);
+        const hot_gib = try parseHotGibEnv(dm.device, &dm.ws_gib_at_boot);
+        dm.chosen_hot_gib = hot_gib;
         if (hot_gib == 0) {
             dm.mode = .off;
             return;
@@ -3869,26 +4131,29 @@ pub const DynaMoE = struct {
         // Optional SIQSENS1 sensitivity table for initial pre-warm ordering
         dm.loadSensitivity(dir);
 
-        // Allocate ONE fixed wired MTLBuffer hot pool
-        const max_possible: u32 = @intCast(@min(
-            (hot_gib * (1024 * 1024 * 1024)) / SLOT_BYTES,
+        // Allocate ONE fixed wired MTLBuffer hot pool (16 KiB-aligned zero-fragmentation slabs)
+        const layout = proto.computeSlabLayout(
+            hot_gib,
             n_total,
-        ));
-        if (max_possible < dm.num_layers) {
+            dm.num_layers,
+            MIN_LAYER_FLOOR,
+            dm.hot_split,
+            dm.mode == .adaptive,
+            STAGING_SLOTS,
+        );
+        if (layout.active_slots < dm.num_layers) {
             dm.mode = .off;
+            dm.has_hi = false;
             return;
         }
-        const staging: u32 = if (dm.mode == .adaptive and max_possible > STAGING_SLOTS + dm.num_layers * MIN_LAYER_FLOOR)
-            STAGING_SLOTS
-        else
-            0;
-        dm.total_slots = max_possible;
-        dm.active_slots = max_possible - staging;
+        dm.slab_layout = layout;
+        const staging: u32 = layout.staging;
+        dm.total_slots = layout.total_slots;
+        dm.active_slots = layout.active_slots;
         dm.slots = try dm.a.alloc(PoolSlot, dm.total_slots);
         @memset(dm.slots, .{});
 
-        const pool_bytes: usize = @as(usize, dm.total_slots) * SLOT_BYTES;
-        const pool_buf = try dm.device.buffer(pool_bytes, mtl.ResourceOptions.shared);
+        const pool_buf = try dm.device.buffer(layout.pool_bytes, mtl.ResourceOptions.shared);
         dm.hot_pool = pool_buf;
         dm.hot_pool_gpu_addr = pool_buf.gpuAddress();
 
@@ -3924,63 +4189,106 @@ pub const DynaMoE = struct {
         const sp = std.fmt.allocPrintSentinel(dm.a, "{s}/sensitivity.siqsens", .{dir}, 0) catch return;
         defer dm.a.free(sp);
         const fd = posix_c.open(sp, O_RDONLY);
-        if (fd < 0) return;
+        if (fd < 0) {
+            if (!@import("builtin").is_test) std.log.warn("dsv41 metal sioq-dynamoe: sensitivity.siqsens missing in {s}; falling back to uniform 1.0 sensitivity (Turn-1 hot-hit share will be suboptimal)", .{dir});
+            return;
+        }
         defer _ = posix_c.close(fd);
         var hdr_buf: [64]u8 = undefined;
-        if (posix_c.pread(fd, &hdr_buf, hdr_buf.len, 0) != hdr_buf.len) return;
-        const hdr = validateSensHeader(&hdr_buf) catch return;
-        if (hdr.num_model_layers != dm.num_layers or hdr.num_experts != dm.num_experts) return;
+        if (posix_c.pread(fd, &hdr_buf, hdr_buf.len, 0) != hdr_buf.len) {
+            if (!@import("builtin").is_test) std.log.warn("dsv41 metal sioq-dynamoe: failed reading sensitivity.siqsens header in {s}; falling back to uniform 1.0", .{dir});
+            return;
+        }
+        const hdr = validateSensHeader(&hdr_buf) catch |e| {
+            if (!@import("builtin").is_test) std.log.warn("dsv41 metal sioq-dynamoe: invalid sensitivity.siqsens ({t}) in {s}; falling back to uniform 1.0", .{ e, dir });
+            return;
+        };
+        if (hdr.num_model_layers != dm.num_layers or hdr.num_experts != dm.num_experts) {
+            if (!@import("builtin").is_test) std.log.warn("dsv41 metal sioq-dynamoe: sensitivity.siqsens shape mismatch ({d}x{d} vs {d}x{d}); falling back to uniform 1.0", .{ hdr.num_model_layers, hdr.num_experts, dm.num_layers, dm.num_experts });
+            return;
+        }
+        var psi_tmp: [MAX_LAYERS]f32 = @splat(1.0);
+        const psi_bytes = std.mem.sliceAsBytes(psi_tmp[0..dm.num_layers]);
+        if (posix_c.pread(fd, psi_bytes.ptr, psi_bytes.len, @intCast(hdr.data_offset)) != @as(isize, @intCast(psi_bytes.len))) {
+            if (!@import("builtin").is_test) std.log.warn("dsv41 metal sioq-dynamoe: failed reading layer_psi from sensitivity.siqsens; falling back to uniform 1.0", .{});
+            return;
+        }
         const bytes = std.mem.sliceAsBytes(dm.sens_score);
         // SPEC.md §7.3: data_offset holds [L] FP32 layer_psi followed by [L][E] FP32 expert sensitivities.
         const exp_off: i64 = @intCast(hdr.data_offset + @as(u64, dm.num_layers) * @sizeOf(f32));
         if (posix_c.pread(fd, bytes.ptr, bytes.len, exp_off) != @as(isize, @intCast(bytes.len))) {
             @memset(dm.sens_score, 1.0);
+            if (!@import("builtin").is_test) std.log.warn("dsv41 metal sioq-dynamoe: failed reading expert_sens from sensitivity.siqsens; falling back to uniform 1.0", .{});
+            return;
         }
+        for (0..dm.num_layers) |li| {
+            dm.layer_psi[li] = if (std.math.isFinite(psi_tmp[li]) and psi_tmp[li] > 0.0) psi_tmp[li] else 1.0;
+        }
+        dm.has_sensitivity = true;
     }
 
     fn prewarmPool(dm: *DynaMoE, model_layers: []weights_mod.Layer) !void {
         const pool_ptr = dm.hot_pool.?.contents();
-        const per_layer: u32 = dm.active_slots / dm.num_layers;
+        const picks = try proto.selectGlobalPrewarm(
+            dm.a,
+            dm.num_layers,
+            dm.num_experts,
+            dm.active_slots,
+            MIN_LAYER_FLOOR,
+            dm.layer_psi[0..dm.num_layers],
+            dm.sens_score,
+            dm.pin_pct,
+        );
+        defer dm.a.free(picks);
+
         var next_slot: u32 = 0;
-
-        const Pair = struct { e: u32, s: f32 };
-        const order = try dm.a.alloc(Pair, dm.num_experts);
-        defer dm.a.free(order);
-
-        for (0..dm.num_layers) |li| {
-            for (0..dm.num_experts) |ei| {
-                order[ei] = .{ .e = @intCast(ei), .s = dm.sens_score[li * dm.num_experts + ei] };
-            }
-            std.mem.sort(Pair, order, {}, struct {
-                fn gt(_: void, a: Pair, b: Pair) bool {
-                    return a.s > b.s;
-                }
-            }.gt);
-
-            const want = @min(per_layer, dm.num_experts);
+        var n_pinned: u32 = 0;
+        for (picks) |pk| {
+            if (next_slot >= dm.active_slots) break;
+            const kind = dm.slab_layout.slotKind(next_slot);
+            const li: usize = pk.layer;
+            const ei: usize = pk.local_slot;
             const tbl = model_layers[li].table.slice(ExpertPtrs, dm.num_experts);
             const hf = dm.hi_files[li];
-            for (0..want) |k| {
-                if (next_slot >= dm.active_slots) break;
-                const ei = order[k].e;
-                const dst = pool_ptr + @as(usize, next_slot) * SLOT_BYTES;
-                const foff: i64 = @intCast(hf.payload_offset + @as(u64, ei) * hf.expert_stride);
-                if (posix_c.pread(hf.fd, dst, SLOT_BYTES, foff) != @as(isize, @intCast(SLOT_BYTES))) {
-                    dm.pread_errors += 1;
-                    continue;
-                }
-                dm.slots[next_slot] = .{
-                    .in_use = true,
-                    .layer = @intCast(li),
-                    .expert = @intCast(ei),
-                    .last_touch_step = 0,
-                    .pin_until_step = GRACE_STEPS,
-                };
-                dm.expert_to_slot[li * dm.num_experts + ei] = next_slot;
-                dm.layer_hot_count[li] += 1;
-                tbl[ei] = slotPtrs(dm.hot_pool_gpu_addr, next_slot);
-                next_slot += 1;
+            const dst = pool_ptr + dm.slab_layout.slotByteOffset(next_slot);
+            const copy_bytes: usize = if (kind == .down) proto.SLAB_BYTES else SLOT_BYTES;
+            const foff: i64 = @intCast(hf.payload_offset + @as(u64, ei) * hf.expert_stride +
+                (if (kind == .down) @as(u64, OFF_W2P) else 0));
+            if (posix_c.pread(hf.fd, dst, copy_bytes, foff) != @as(isize, @intCast(copy_bytes))) {
+                dm.pread_errors += 1;
+                continue;
             }
+            const is_pinned = pk.pinned or (kind != dm.slab_layout.staging_kind);
+            dm.slots[next_slot] = .{
+                .in_use = true,
+                .pinned = is_pinned,
+                .kind = kind,
+                .layer = pk.layer,
+                .expert = pk.local_slot,
+                .last_touch_step = 0,
+                .pin_until_step = GRACE_STEPS,
+            };
+            dm.expert_to_slot[li * dm.num_experts + ei] = next_slot;
+            dm.layer_hot_count[li] += 1;
+            if (is_pinned) n_pinned += 1;
+            tbl[ei] = slotPtrsFor(dm.hot_pool_gpu_addr, dm.slab_layout, next_slot, kind);
+            next_slot += 1;
+        }
+        dm.pinned_slots = n_pinned;
+        if (!@import("builtin").is_test) {
+            var min_c: u32 = std.math.maxInt(u32);
+            var max_c: u32 = 0;
+            var sum_c: u32 = 0;
+            for (0..dm.num_layers) |li| {
+                const c = dm.layer_hot_count[li];
+                min_c = @min(min_c, c);
+                max_c = @max(max_c, c);
+                sum_c += c;
+            }
+            std.log.info(
+                "dsv41 metal sioq-dynamoe prewarm: {d}/{d} active slots filled ({d} pinned {d}%, {d} adaptive, per_layer={d}..{d}, siqsens={s})",
+                .{ sum_c, dm.active_slots, n_pinned, dm.pin_pct, sum_c -| n_pinned, min_c, max_c, if (dm.has_sensitivity) "loaded" else "uniform" },
+            );
         }
     }
 
@@ -4015,11 +4323,14 @@ pub const DynaMoE = struct {
             }
 
             const hf = dm.hi_files[job.layer];
-            const dst = pool_ptr + @as(usize, job.staging_slot) * SLOT_BYTES;
-            const foff: i64 = @intCast(hf.payload_offset + @as(u64, job.expert) * hf.expert_stride);
+            const is_down = (job.kind == .down);
+            const copy_bytes: usize = if (is_down) proto.SLAB_BYTES else SLOT_BYTES;
+            const dst = pool_ptr + dm.slab_layout.slotByteOffset(job.staging_slot);
+            const foff: i64 = @intCast(hf.payload_offset + @as(u64, job.expert) * hf.expert_stride +
+                (if (is_down) @as(u64, OFF_W2P) else 0));
             var off: usize = 0;
             var ok = true;
-            while (off < SLOT_BYTES) {
+            while (off < copy_bytes) {
                 while (dm.engram_busy.load(.acquire) and !dm.stop_flag.load(.acquire)) {
                     _ = posix_c.usleep(100);
                 }
@@ -4027,7 +4338,7 @@ pub const DynaMoE = struct {
                     ok = false;
                     break;
                 }
-                const want = @min(chunk_bytes, SLOT_BYTES - off);
+                const want = @min(chunk_bytes, copy_bytes - off);
                 const nr = posix_c.pread(hf.fd, dst + off, want, foff + @as(i64, @intCast(off)));
                 if (nr != @as(isize, @intCast(want))) {
                     ok = false;
@@ -4111,7 +4422,8 @@ pub const DynaMoE = struct {
     }
 
     pub fn encodeTally(dm: *const DynaMoE, e: mtl.ComputeEncoder, layer: u32, slots: experts_mod.Ref, nslots: experts_mod.Ref) void {
-        if (!dm.has_hi or dm.mode != .adaptive or layer >= dm.num_layers) return;
+        const want_tally = (dm.has_hi and (dm.mode == .adaptive or dm.stats_verbose)) or dm.dump_tally_path != null;
+        if (!want_tally or layer >= dm.num_layers) return;
         e.setPipeline(dm.p_tally);
         e.setBuffer(slots.buf, slots.off, 0);
         e.setBuffer(nslots.buf, nslots.off, 1);
@@ -4190,6 +4502,7 @@ pub const DynaMoE = struct {
         table: mtl.Buffer,
         route: experts_mod.Route,
         hn2: experts_mod.Ref,
+        hot_act: experts_mod.Ref,
         rows: u32,
         allow_mma: bool,
     ) void {
@@ -4247,6 +4560,7 @@ pub const DynaMoE = struct {
         e.setBuffer(dm.signs_buf, lv.signs_r_w2_off, 12);
         e.setBuffer(dm.act_rot, 0, 13);
         e.setBuffer(dm.cpt_lut12, 0, 15);
+        e.setBuffer(hot_act.buf, hot_act.off, 16);
         const can_s32_up = dm.use_cpt_s32 and !w1_rot and !w3_rot and !w2_rot and
             lv.w1.tier == @intFromEnum(sioq.Tier.trellis_i8) and lv.w3.tier == @intFromEnum(sioq.Tier.trellis_i8) and
             lv.w1.codebook == @intFromEnum(sioq.Codebook.cpt_i8) and lv.w3.codebook == @intFromEnum(sioq.Codebook.cpt_i8) and
@@ -4257,13 +4571,13 @@ pub const DynaMoE = struct {
                 const can_bf64_up = dm.use_cpt_nax_bf64 and can_s32_up and use_bf16_x;
                 if (can_bf64_up) {
                     const max_tiles: u32 = (rows * dm.topk) / 64 + @min(dm.num_experts, rows * dm.topk);
-                    const CptTileArgs = extern struct { experts: u32, max_tiles: u32 };
+                    const CptTileArgs = extern struct { experts: u32, max_tiles: u32, check_down: u32, pad0: u32 = 0 };
                     e.setPipeline(dm.p_cpt_tiles.?);
                     e.setBuffer(route.slots.buf, route.slots.off, 0);
                     e.setBuffer(route.nslots.buf, route.nslots.off, 1);
                     e.setBuffer(table, 0, 2);
                     e.setBuffer(dm.cpt_tiles, 0, 3);
-                    e.setValue(CptTileArgs{ .experts = dm.num_experts, .max_tiles = max_tiles }, 4);
+                    e.setValue(CptTileArgs{ .experts = dm.num_experts, .max_tiles = max_tiles, .check_down = 0 }, 4);
                     e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(32, 1, 1));
 
                     e.setPipeline(dm.p_up_nax_bf64.?);
@@ -4278,6 +4592,8 @@ pub const DynaMoE = struct {
                     e.setBuffer(dm.act_rot, 0, 8);
                     e.setValue(base_args, 9);
                     e.setBuffer(dm.cpt_lut12, 0, 10);
+                    e.setBuffer(table, 0, 11);
+                    e.setBuffer(hot_act.buf, hot_act.off, 12);
                     e.dispatchGroups(mtl.Size.of(dm.inter / 32, max_tiles, 1), mtl.Size.of(128, 1, 1));
 
                     // Rebind buffers for tail s32 dispatch below
@@ -4295,6 +4611,7 @@ pub const DynaMoE = struct {
                     e.setBuffer(dm.signs_buf, lv.signs_l_w3_off, 11);
                     e.setBuffer(dm.signs_buf, lv.signs_r_w2_off, 12);
                     e.setBuffer(dm.act_rot, 0, 13);
+                    e.setBuffer(hot_act.buf, hot_act.off, 16);
                 } else if (dm.use_cpt_nax_i8 and !w1_rot and !w3_rot and !w2_rot) {
                     e.setBuffer(dm.cpt_lut12_i8, 0, 15);
                     e.setPipeline(dm.p_up_nax128_i8.?);
@@ -4387,16 +4704,15 @@ pub const DynaMoE = struct {
                 const can_h64_dn = dm.use_cpt_nax_bf64 and can_s32_dn;
                 if (can_h64_dn) {
                     const max_tiles: u32 = (rows * dm.topk) / 64 + @min(dm.num_experts, rows * dm.topk);
-                    if (dm.needsFwhtX(layer)) {
-                        const CptTileArgs = extern struct { experts: u32, max_tiles: u32 };
-                        e.setPipeline(dm.p_cpt_tiles.?);
-                        e.setBuffer(route.slots.buf, route.slots.off, 0);
-                        e.setBuffer(route.nslots.buf, route.nslots.off, 1);
-                        e.setBuffer(table, 0, 2);
-                        e.setBuffer(dm.cpt_tiles, 0, 3);
-                        e.setValue(CptTileArgs{ .experts = dm.num_experts, .max_tiles = max_tiles }, 4);
-                        e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(32, 1, 1));
-                    }
+                    // Always rebuild cold down tiles checking w2p != nullptr (handles down-only & hybrid21 slots!)
+                    const CptTileArgs = extern struct { experts: u32, max_tiles: u32, check_down: u32, pad0: u32 = 0 };
+                    e.setPipeline(dm.p_cpt_tiles.?);
+                    e.setBuffer(route.slots.buf, route.slots.off, 0);
+                    e.setBuffer(route.nslots.buf, route.nslots.off, 1);
+                    e.setBuffer(table, 0, 2);
+                    e.setBuffer(dm.cpt_tiles, 0, 3);
+                    e.setValue(CptTileArgs{ .experts = dm.num_experts, .max_tiles = max_tiles, .check_down = 1 }, 4);
+                    e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(32, 1, 1));
                     e.setPipeline(dm.p_down_nax_h64.?);
                     e.setBuffer(dm.cold_shards[lv.w2.shard_idx].buf, lv.w2.data_off, 0);
                     e.setBuffer(dm.cold_shards[lv.w2.shard_idx].buf, lv.w2.scale_off, 1);
@@ -4460,13 +4776,7 @@ pub const DynaMoE = struct {
         }
     }
 
-    /// Called strictly AFTER `cb.wait()` (zero GPU in-flight access to `model_layers[L].table`).
-    /// Commits completed async F_NOCACHE staging swaps atomically and schedules new promotions.
-    pub fn stepAndCommit(dm: *DynaMoE, model_layers: []const weights_mod.Layer, is_prefill: bool) void {
-        if (!dm.has_hi or dm.mode != .adaptive or dm.hot_pool == null) return;
-        dm.step += 1;
-
-        // 1. Commit completed background pread jobs into live GPU ExpertPtrs tables
+    fn commitDoneJobs(dm: *DynaMoE, model_layers: []const weights_mod.Layer) void {
         while (true) {
             var job: SwapJob = undefined;
             var has = false;
@@ -4484,6 +4794,18 @@ pub const DynaMoE = struct {
 
             if (!job.ok) {
                 dm.pread_errors += 1;
+                if (dm.free_staging_len < STAGING_SLOTS) {
+                    dm.free_staging[dm.free_staging_len] = job.staging_slot;
+                    dm.free_staging_len += 1;
+                }
+                continue;
+            }
+
+            // Check INVALID_SLOT BEFORE evicting victim_slot so duplicate completions never leak a slot.
+            if (dm.expert_to_slot[idx] != INVALID_SLOT) {
+                if (job.victim_slot != INVALID_SLOT and dm.slots[job.victim_slot].in_use) {
+                    dm.slots[job.victim_slot].pin_until_step = dm.step;
+                }
                 if (dm.free_staging_len < STAGING_SLOTS) {
                     dm.free_staging[dm.free_staging_len] = job.staging_slot;
                     dm.free_staging_len += 1;
@@ -4510,64 +4832,97 @@ pub const DynaMoE = struct {
             }
 
             // Promote new expert in `job.staging_slot` -> live active hot slot
-            if (dm.expert_to_slot[idx] == INVALID_SLOT) {
-                dm.slots[job.staging_slot] = .{
-                    .in_use = true,
-                    .layer = job.layer,
-                    .expert = job.expert,
-                    .last_touch_step = dm.step,
-                    .last_touch_ns = proto.monotonicNs(),
-                    .pin_until_step = dm.step + GRACE_STEPS,
-                };
-                dm.expert_to_slot[idx] = job.staging_slot;
-                dm.layer_hot_count[job.layer] += 1;
-                const ntbl = model_layers[job.layer].table.slice(ExpertPtrs, dm.num_experts);
-                ntbl[job.expert] = slotPtrs(dm.hot_pool_gpu_addr, job.staging_slot);
-                dm.promotions += 1;
-            } else if (dm.free_staging_len < STAGING_SLOTS) {
-                dm.free_staging[dm.free_staging_len] = job.staging_slot;
-                dm.free_staging_len += 1;
-            }
+            dm.slots[job.staging_slot] = .{
+                .in_use = true,
+                .pinned = false,
+                .kind = job.kind,
+                .layer = job.layer,
+                .expert = job.expert,
+                .last_touch_step = dm.step,
+                .last_touch_ns = if (dm.lru_cfg.step_clock_only) 0 else proto.monotonicNs(),
+                .pin_until_step = dm.step + GRACE_STEPS,
+            };
+            dm.expert_to_slot[idx] = job.staging_slot;
+            dm.layer_hot_count[job.layer] += 1;
+            const ntbl = model_layers[job.layer].table.slice(ExpertPtrs, dm.num_experts);
+            ntbl[job.expert] = slotPtrsFor(dm.hot_pool_gpu_addr, dm.slab_layout, job.staging_slot, job.kind);
+            dm.promotions += 1;
+        }
+    }
+
+    /// Called strictly AFTER `cb.wait()` (zero GPU in-flight access to `model_layers[L].table`).
+    /// Commits completed async F_NOCACHE staging swaps atomically and schedules new promotions.
+    pub fn stepAndCommit(dm: *DynaMoE, model_layers: []const weights_mod.Layer, is_prefill: bool) void {
+        const can_adapt = (dm.has_hi and dm.mode == .adaptive and dm.hot_pool != null and !dm.freeze);
+        const want_stats = (dm.has_hi and dm.stats_verbose) or dm.dump_tally_path != null;
+        if (!can_adapt and !want_stats) return;
+        dm.step += 1;
+
+        // 1. Commit completed background pread jobs into live GPU ExpertPtrs tables
+        if (dm.has_hi and dm.mode == .adaptive and dm.hot_pool != null) {
+            dm.commitDoneJobs(model_layers);
         }
 
-        // 2. Read & reset GPU routing tally, update EWMA + dual-clock Soft-LRU touch, pick cold candidates
-        const now_ns = proto.monotonicNs();
+        // 2. Read & reset GPU routing tally, update EWMA + step-clock Soft-LRU touch, pick cold candidates
+        const now_ns: u64 = if (dm.lru_cfg.step_clock_only) 0 else proto.monotonicNs();
         const n_total: usize = @as(usize, dm.num_layers) * dm.num_experts;
         const tally: []u32 = @alignCast(std.mem.bytesAsSlice(u32, dm.tally_buf.contents()[0 .. n_total * 4]));
         const decay: f32 = 0.96;
 
+        var step_routed: u64 = 0;
+        for (tally) |cnt| step_routed += cnt;
+        const denom_tok: u64 = @max(@as(u64, 1), @as(u64, dm.num_layers) * dm.topk);
+        const est_chunk_tokens: u64 = step_routed / denom_tok;
+        const burst_thresh: u32 = @intCast(@max(@as(u64, 8), est_chunk_tokens / 64));
+
         const Cand = struct { layer: u16, expert: u16, score: f32 };
-        var top_cands: [8]Cand = undefined;
-        const max_cands = @min(top_cands.len, dm.max_prom_per_step);
+        var top_cands: [64]Cand = undefined;
+        const step_prom_cap: usize = if (is_prefill) @min(dm.max_prom_per_step, 8) else dm.max_prom_per_step;
+        const max_cands = @min(top_cands.len, step_prom_cap);
         var n_cands: usize = 0;
 
         for (0..dm.num_layers) |li| {
             const base = li * dm.num_experts;
+            const psi = dm.layer_psi[li];
             for (0..dm.num_experts) |ei| {
                 const idx = base + ei;
                 const cnt = tally[idx];
                 tally[idx] = 0;
-                const damped: f32 = if (cnt == 0)
-                    0.0
-                else if (is_prefill and cnt > 4)
-                    2.0 + @sqrt(@as(f32, @floatFromInt(cnt)))
-                else
-                    @as(f32, @floatFromInt(cnt));
-                dm.ewma[idx] = dm.ewma[idx] * decay + damped;
+                if (dm.expert_routed_total.len > 0) dm.expert_routed_total[idx] += cnt;
+                if (dm.ewma.len > 0) {
+                    const damped: f32 = if (cnt == 0)
+                        0.0
+                    else if (is_prefill and cnt > 4)
+                        2.0 + @sqrt(@as(f32, @floatFromInt(cnt)))
+                    else
+                        @as(f32, @floatFromInt(cnt));
+                    dm.ewma[idx] = dm.ewma[idx] * decay + damped;
+                }
 
                 if (cnt > 0) {
                     dm.total_routed += cnt;
-                    const slot = dm.expert_to_slot[idx];
+                    dm.layer_routed[li] += cnt;
+                    if (dm.step <= 64) {
+                        dm.first64_routed += cnt;
+                        dm.first64_layer_routed[li] += cnt;
+                    }
+                    const slot = if (dm.expert_to_slot.len > 0) dm.expert_to_slot[idx] else INVALID_SLOT;
                     if (slot != INVALID_SLOT) {
                         dm.total_hits += cnt;
+                        dm.layer_hits[li] += cnt;
+                        if (dm.step <= 64) {
+                            dm.first64_hits += cnt;
+                            dm.first64_layer_hits[li] += cnt;
+                        }
                         dm.slots[slot].last_touch_step = dm.step;
                         dm.slots[slot].last_touch_ns = now_ns;
                         dm.hit_streak[idx] = 0;
-                    } else if (!dm.inflight[idx]) {
+                    } else if (can_adapt and !dm.inflight[idx]) {
                         dm.hit_streak[idx] +|= 1;
-                        // 2-hit filter suppresses 1-off noise
-                        if (dm.hit_streak[idx] >= 2) {
-                            const sc = dm.ewma[idx] * dm.sens_score[idx];
+                        const prefill_burst = is_prefill and cnt >= burst_thresh;
+                        // 2-hit filter suppresses 1-off decode noise; prefill burst bypasses only for high-tally experts
+                        if (dm.hit_streak[idx] >= 2 or prefill_burst) {
+                            const sc = dm.ewma[idx] * psi * dm.sens_score[idx];
                             if (n_cands < max_cands) {
                                 top_cands[n_cands] = .{ .layer = @intCast(li), .expert = @intCast(ei), .score = sc };
                                 n_cands += 1;
@@ -4586,6 +4941,15 @@ pub const DynaMoE = struct {
             }
         }
 
+        if (!dm.logged_step64 and dm.step >= 64 and dm.first64_routed > 0) {
+            dm.logged_step64 = true;
+            dm.logHitStats("first64", dm.first64_hits, dm.first64_routed, &dm.first64_layer_hits, &dm.first64_layer_routed);
+        } else if (dm.stats_verbose and (dm.step & 255) == 0 and dm.total_routed > 0) {
+            dm.logHitStats("steady", dm.total_hits, dm.total_routed, &dm.layer_hits, &dm.layer_routed);
+        }
+
+        if (!can_adapt) return;
+
         // Update SIQPROF2 domain prototype bank with live EWMA distribution
         if (dm.proto_bank) |*pb| {
             if (dm.has_prompt_sketch and (is_prefill or (dm.step & 31) == 0)) {
@@ -4593,23 +4957,23 @@ pub const DynaMoE = struct {
             }
         }
 
-        // 3. Schedule up to `free_staging_len` promotions with Soft-LRU staleness decay, 1.5x hysteresis & MIN_LAYER_FLOOR
+        // 3. Schedule promotions strictly inside non-pinned adaptive ring (30% by default) with 1.5x hysteresis & MIN_LAYER_FLOOR
+        var scheduled: usize = 0;
         for (top_cands[0..n_cands]) |cand| {
-            if (dm.free_staging_len == 0) break;
+            if (scheduled >= step_prom_cap or dm.free_staging_len == 0) break;
             var best_victim: u32 = INVALID_SLOT;
             var best_vscore: f32 = std.math.inf(f32);
             var best_stale: bool = false;
             for (0..dm.total_slots) |si| {
                 const s = dm.slots[si];
-                if (!s.in_use) continue;
-                if (dm.step < s.pin_until_step) continue;
+                if (!s.in_use or s.pinned or s.kind != dm.slab_layout.staging_kind or dm.step < s.pin_until_step or s.last_touch_step == dm.step) continue;
                 if (dm.layer_hot_count[s.layer] <= MIN_LAYER_FLOOR) continue;
                 const vidx = @as(usize, s.layer) * dm.num_experts + s.expert;
                 const idle_steps = dm.step -| s.last_touch_step;
                 const idle_ns = now_ns -| s.last_touch_ns;
                 const stale = proto.isStale(idle_steps, idle_ns, dm.lru_cfg);
                 const mult = proto.staleMult(idle_steps, idle_ns, dm.lru_cfg);
-                const vsc = dm.ewma[vidx] * dm.sens_score[vidx] * mult;
+                const vsc = dm.ewma[vidx] * dm.layer_psi[s.layer] * dm.sens_score[vidx] * mult;
                 if (vsc < best_vscore) {
                     best_vscore = vsc;
                     best_victim = @intCast(si);
@@ -4633,8 +4997,10 @@ pub const DynaMoE = struct {
                     .expert = cand.expert,
                     .staging_slot = st_slot,
                     .victim_slot = best_victim,
+                    .kind = dm.slab_layout.staging_kind,
                 };
                 dm.req_tail += 1;
+                scheduled += 1;
             } else {
                 dm.inflight[cidx] = false;
                 dm.free_staging[dm.free_staging_len] = st_slot;
@@ -4642,6 +5008,59 @@ pub const DynaMoE = struct {
             }
             dm.q_lock.unlock();
         }
+
+        // COMMIT=prefill_sync: drain prefill burst synchronously before decode token 0
+        if (is_prefill and dm.commit_mode == .prefill_sync and scheduled > 0) {
+            var waited: usize = 0;
+            while (waited < 4000) : (waited += 1) {
+                dm.commitDoneJobs(model_layers);
+                dm.q_lock.lock();
+                const empty = (dm.req_head == dm.req_tail) and (dm.done_head == dm.done_tail);
+                dm.q_lock.unlock();
+                if (empty) {
+                    var any_inflight = false;
+                    for (dm.inflight) |inf| if (inf) {
+                        any_inflight = true;
+                        break;
+                    };
+                    if (!any_inflight) break;
+                }
+                _ = posix_c.usleep(250);
+            }
+            dm.commitDoneJobs(model_layers);
+        }
+    }
+
+    fn logHitStats(
+        dm: *const DynaMoE,
+        tag: []const u8,
+        hits: u64,
+        routed: u64,
+        l_hits: *const [MAX_LAYERS]u64,
+        l_routed: *const [MAX_LAYERS]u64,
+    ) void {
+        if (routed == 0) return;
+        const pct = 100.0 * @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(routed));
+        var min_p: f64 = 100.0;
+        var max_p: f64 = 0.0;
+        var min_l: u32 = 0;
+        var max_l: u32 = 0;
+        for (0..dm.num_layers) |li| {
+            if (l_routed[li] == 0) continue;
+            const lp = 100.0 * @as(f64, @floatFromInt(l_hits[li])) / @as(f64, @floatFromInt(l_routed[li]));
+            if (lp < min_p) {
+                min_p = lp;
+                min_l = @intCast(li);
+            }
+            if (lp > max_p) {
+                max_p = lp;
+                max_l = @intCast(li);
+            }
+        }
+        std.log.info(
+            "dsv41 metal sioq-dynamoe [{s}] step={d} hot_hit={d:.1}% ({d}/{d}) per_layer=[L{d}:{d:.1}%..L{d}:{d:.1}%] prom={d} evict={d} soft_lru={d} proto_hits={d} proto_preloads={d} err={d}",
+            .{ tag, dm.step, pct, hits, routed, min_l, min_p, max_l, max_p, dm.promotions, dm.evictions, dm.soft_lru_evictions, dm.proto_switch_hits, dm.proto_preloads, dm.pread_errors },
+        );
     }
 
     pub fn deinit(dm: *DynaMoE) void {
@@ -4652,13 +5071,31 @@ pub const DynaMoE = struct {
                 w.* = null;
             }
         }
-        if (dm.total_routed > 0) {
-            const hit_pct = 100.0 * @as(f64, @floatFromInt(dm.total_hits)) / @as(f64, @floatFromInt(dm.total_routed));
-            std.log.info(
-                "dsv41 sioq-dynamoe summary: steps={d} hit={d:.1}% ({d}/{d}) prom={d} evict={d} soft_lru={d} proto_hits={d} proto_preloads={d} err={d}",
-                .{ dm.step, hit_pct, dm.total_hits, dm.total_routed, dm.promotions, dm.evictions, dm.soft_lru_evictions, dm.proto_switch_hits, dm.proto_preloads, dm.pread_errors },
-            );
+        if (dm.first64_routed > 0 and !dm.logged_step64) {
+            dm.logHitStats("first64", dm.first64_hits, dm.first64_routed, &dm.first64_layer_hits, &dm.first64_layer_routed);
         }
+        if (dm.total_routed > 0) {
+            dm.logHitStats("summary", dm.total_hits, dm.total_routed, &dm.layer_hits, &dm.layer_routed);
+        }
+        if (dm.dump_tally_path) |dp| {
+            if (dm.expert_routed_total.len > 0) {
+                const fd = posix_c.open(dp.ptr, O_WRONLY_CREAT_TRUNC, @as(c_uint, 0o644));
+                if (fd >= 0) {
+                    const raw = std.mem.sliceAsBytes(dm.expert_routed_total);
+                    var off: usize = 0;
+                    while (off < raw.len) {
+                        const nw = posix_c.write(fd, raw.ptr + off, raw.len - off);
+                        if (nw <= 0) break;
+                        off += @intCast(nw);
+                    }
+                    _ = posix_c.close(fd);
+                    std.log.info("dsv41 metal sioq-dynamoe: dumped {d} bytes router tallies to {s}", .{ off, dp });
+                }
+            }
+            dm.a.free(dp);
+            dm.dump_tally_path = null;
+        }
+        if (dm.expert_routed_total.len > 0) dm.a.free(dm.expert_routed_total);
         if (dm.proto_bank) |*pb| pb.deinit();
         for (&dm.hi_files) |*hf| {
             if (hf.fd >= 0) {
@@ -4714,6 +5151,14 @@ test "dsv41 sioq_dynamoe slot layout and layer parser" {
     try std.testing.expectEqual(@as(usize, 0), SLOT_BYTES % sioq.HI_ALIGN_UNIVERSAL);
     try std.testing.expectEqual(@as(usize, 0), SLOT_BYTES % 16384);
     try std.testing.expectEqual(@as(usize, 18_800_640), OFF_W2S + 368_640);
+    try std.testing.expectEqual(@as(u64, 32), try parseHotGibStr(null, 200));
+    try std.testing.expectEqual(@as(u64, 64), try parseHotGibStr("auto", 400));
+    try std.testing.expectEqual(@as(u64, 72), try parseHotGibStr("72", 200));
+    try std.testing.expectError(error.InvalidHotGib, parseHotGibStr("16G", 200));
+    try std.testing.expect(!isSupportedRateQ4(7));
+    try std.testing.expect(!isSupportedRateQ4(15));
+    try std.testing.expect(isSupportedRateQ4(8));
+    try std.testing.expect(isSupportedRateQ4(16));
     const p1 = parseLayerAndProj("layers.17.ffn.experts.w1").?;
     try std.testing.expectEqual(@as(u32, 17), p1.layer);
     try std.testing.expectEqual(@as(u8, 0), p1.proj);
@@ -4952,6 +5397,7 @@ test "dsv41 sioq_dynamoe GPU parity: cold POP25 16-bit rn=1/2/5 + hot skip" {
     };
     enc.setBytes(std.mem.asBytes(&ua), 14);
     enc.setBuffer(cpt_lut12, 0, 15);
+    enc.setBuffer(act_rot, 0, 16);
     enc.dispatchGroups(mtl.Size.of(N / 128, 2, 1), mtl.Size.of(256, 1, 1));
     // 3. DOWN
     enc.setPipeline(p_dn);
@@ -5219,6 +5665,7 @@ test "dsv41 sioq_dynamoe v0.9.3 GPU parity: CPT-I8 + CurveTQ and PRQ-I8" {
         };
         enc.setBytes(std.mem.asBytes(&ua), 14);
         enc.setBuffer(cpt_lut12, 0, 15);
+        enc.setBuffer(act_rot, 0, 16);
         enc.dispatchGroups(mtl.Size.of(N / 128, 1, 1), mtl.Size.of(256, 1, 1));
 
         enc.setPipeline(p_dn);
@@ -5370,6 +5817,7 @@ test "dsv41 sioq_dynamoe v0.9.3 GPU parity: CPT-I8 + CurveTQ and PRQ-I8" {
         };
         enc.setBytes(std.mem.asBytes(&ua), 14);
         enc.setBuffer(cpt_lut12, 0, 15);
+        enc.setBuffer(act_rot, 0, 16);
         enc.dispatchGroups(mtl.Size.of(N / 128, 1, 1), mtl.Size.of(256, 1, 1));
 
         enc.setPipeline(p_dn);
@@ -5622,6 +6070,7 @@ test "dsv41 sioq_dynamoe GPU parity: CPT_LUT12, direct BF16 ROT_NONE, and simdgr
         enc.setBuffer(act_scalar, 0, 13);
         enc.setBytes(std.mem.asBytes(&ua_ref), 14);
         enc.setBuffer(cpt_lut12, 0, 15);
+        enc.setBuffer(act_scalar, 0, 16);
         enc.dispatchGroups(mtl.Size.of(N / 128, 3, 1), mtl.Size.of(256, 1, 1));
 
         var da_ref = DownArgs{
@@ -5662,6 +6111,7 @@ test "dsv41 sioq_dynamoe GPU parity: CPT_LUT12, direct BF16 ROT_NONE, and simdgr
         enc.setBuffer(signs_r2, 0, 12);
         enc.setBuffer(act_mma, 0, 13);
         enc.setBuffer(cpt_lut12, 0, 15);
+        enc.setBuffer(act_mma, 0, 16);
         enc.setPipeline(p_up_mma);
         enc.setBytes(std.mem.asBytes(&ua_mma), 14);
         enc.dispatchGroups(mtl.Size.of(N / 128, 3, 1), mtl.Size.of(256, 1, 1));
@@ -5770,6 +6220,7 @@ test "dsv41 sioq_dynamoe GPU parity: CPT_LUT12, direct BF16 ROT_NONE, and simdgr
         enc.setBuffer(act_scalar, 0, 13);
         enc.setBytes(std.mem.asBytes(&ua), 14);
         enc.setBuffer(cpt_lut12, 0, 15);
+        enc.setBuffer(act_scalar, 0, 16);
         enc.dispatchGroups(mtl.Size.of(N / 128, 1, 1), mtl.Size.of(256, 1, 1));
 
         enc.setPipeline(p_dn);
@@ -5803,6 +6254,7 @@ test "dsv41 sioq_dynamoe GPU parity: CPT_LUT12, direct BF16 ROT_NONE, and simdgr
         enc.setBuffer(act_mma, 0, 13);
         enc.setBytes(std.mem.asBytes(&ua), 14);
         enc.setBuffer(cpt_lut12, 0, 15);
+        enc.setBuffer(act_mma, 0, 16);
         enc.dispatchGroups(mtl.Size.of(N / 128, 1, 1), mtl.Size.of(256, 1, 1));
 
         enc.setPipeline(p_dn_mma);
@@ -6019,6 +6471,289 @@ test "dsv41 sioq_dynamoe GPU parity: W2 amortized inv-FWHT + W3 rates 14/16 + G1
     }
 }
 
+test "dsv41 sioq_dynamoe Phase2 GPU parity: NAX bf64/h64 vs s32 (ROW_U4_G128 + w2_hot s.act bridge)" {
+    const dev = mtl.Device.init() catch return;
+    defer dev.deinit();
+    const q = try dev.queue();
+    defer q.deinit();
+
+    const lib = try mtl.Library.fromSource(dev, metal_source, mtl.CompileOptions.mlx());
+    defer lib.deinit();
+    const p_tiles = mtl.Pipeline.init(dev, lib, "tf_dsv41_cpt_tiles", false) catch return;
+    defer p_tiles.deinit();
+    const p_up_bf64 = mtl.Pipeline.init(dev, lib, "tf_dsv41_cpt_up_nax_bf64", false) catch return;
+    defer p_up_bf64.deinit();
+    const p_dn_h64 = mtl.Pipeline.init(dev, lib, "tf_dsv41_cpt_down_nax_h64", false) catch return;
+    defer p_dn_h64.deinit();
+    const p_up_s32 = try mtl.Pipeline.init(dev, lib, "tf_dsv41_cpt_up_dec_s32", false);
+    defer p_up_s32.deinit();
+    const p_dn_s32 = try mtl.Pipeline.init(dev, lib, "tf_dsv41_cpt_down_dec_s32", false);
+    defer p_dn_s32.deinit();
+
+    const H: u32 = 256;
+    const N: u32 = 256;
+    const E: u32 = 2; // E=0 cold triple, E=1 cold up + w2_hot=true
+    const TOPK: u32 = 2;
+    const ROWS: u32 = 12; // >= 8 so NAX bf64/h64 triggers!
+    const opts = mtl.ResourceOptions.shared;
+    const nw: u32 = 8;
+
+    const cpt_lut12 = try dev.buffer(4096 * @sizeOf(f16), opts);
+    defer cpt_lut12.deinit();
+    fillCptLut12(cpt_lut12.slice(f16, 4096));
+    const cpt_lut12_i8 = try dev.buffer(4096, opts);
+    defer cpt_lut12_i8.deinit();
+    fillCptLut12I8(cpt_lut12_i8.slice(i8, 4096));
+
+    const sg_words: usize = @as(usize, nw) * 32;
+    const w_up_exp_words: usize = (N / 32) * (H / 128) * sg_words;
+    const w_dn_exp_words: usize = (H / 32) * (N / 128) * sg_words;
+    // ROW_U4_G128 (scale_mode=17): rows * 2 B (f16 super-scale) + rows * ((tc_cnt+1)/2) B (u4 nibbles)
+    const tc_up: usize = H / 128;
+    const tc_dn: usize = N / 128;
+    const s_up_exp_bytes: usize = N * 2 + N * ((tc_up + 1) / 2);
+    const s_dn_exp_bytes: usize = H * 2 + H * ((tc_dn + 1) / 2);
+
+    const w1_buf = try dev.buffer(E * w_up_exp_words * 4, opts);
+    defer w1_buf.deinit();
+    const w3_buf = try dev.buffer(E * w_up_exp_words * 4, opts);
+    defer w3_buf.deinit();
+    const w2_buf = try dev.buffer(E * w_dn_exp_words * 4, opts);
+    defer w2_buf.deinit();
+    const s1_buf = try dev.buffer(E * s_up_exp_bytes, opts);
+    defer s1_buf.deinit();
+    const s3_buf = try dev.buffer(E * s_up_exp_bytes, opts);
+    defer s3_buf.deinit();
+    const s2_buf = try dev.buffer(E * s_dn_exp_bytes, opts);
+    defer s2_buf.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0xD2A0_1216);
+    const rand = prng.random();
+    for (w1_buf.slice(u32, E * w_up_exp_words)) |*x| x.* = rand.int(u32);
+    for (w3_buf.slice(u32, E * w_up_exp_words)) |*x| x.* = rand.int(u32);
+    for (w2_buf.slice(u32, E * w_dn_exp_words)) |*x| x.* = rand.int(u32);
+
+    // Fill realistic ROW_U4_G128 scales (varying per row and per tc!)
+    inline for (.{ .{ s1_buf, N, tc_up, s_up_exp_bytes }, .{ s3_buf, N, tc_up, s_up_exp_bytes }, .{ s2_buf, H, tc_dn, s_dn_exp_bytes } }) |spec| {
+        const sb = spec[0];
+        const rows_m = spec[1];
+        const tcc = spec[2];
+        const exp_b = spec[3];
+        const u4_rb = (tcc + 1) / 2;
+        const raw = sb.contents();
+        for (0..E) |ei| {
+            const base = ei * exp_b;
+            const sup_slice: []f16 = @alignCast(std.mem.bytesAsSlice(f16, raw[base .. base + rows_m * 2]));
+            for (sup_slice) |*sv| sv.* = @floatCast(0.001 + 0.004 * rand.float(f32));
+            for (0..rows_m * u4_rb) |bi| {
+                raw[base + rows_m * 2 + bi] = rand.int(u8);
+            }
+        }
+    }
+
+    // Input X_bf (BF16) with realistic magnitudes including outliers up to 8.0
+    const x_bf = try dev.buffer(ROWS * H * 2, opts);
+    defer x_bf.deinit();
+    for (x_bf.slice(u16, ROWS * H)) |*v| {
+        const f: f32 = (rand.float(f32) - 0.5) * 6.0;
+        const bits: u32 = @bitCast(f);
+        v.* = @truncate(bits >> 16);
+    }
+
+    const pairs = try dev.buffer(ROWS * TOPK * 4, opts);
+    defer pairs.deinit();
+    const wts = try dev.buffer(ROWS * TOPK * 4, opts);
+    defer wts.deinit();
+    for (0..ROWS) |r| {
+        for (0..TOPK) |k| {
+            pairs.slice(u32, ROWS * TOPK)[k * ROWS + r] = @intCast(r * TOPK + k);
+            wts.slice(f32, ROWS * TOPK)[r * TOPK + k] = 0.25 + 0.5 * @as(f32, @floatFromInt(k));
+        }
+    }
+
+    const slots = try dev.buffer(E * 3 * 4, opts);
+    defer slots.deinit();
+    const sl = slots.slice(u32, E * 3);
+    for (0..E) |ei| {
+        sl[3 * ei + 0] = @intCast(ei);
+        sl[3 * ei + 1] = @intCast(ei * ROWS);
+        sl[3 * ei + 2] = ROWS;
+    }
+    const nslots = try dev.buffer(16, opts);
+    defer nslots.deinit();
+    nslots.slice(u32, 1)[0] = E;
+
+    const table = try dev.buffer(E * @sizeOf(ExpertPtrs), opts);
+    defer table.deinit();
+    const tbl = table.slice(ExpertPtrs, E);
+    tbl[0] = .{ .w1p = 0, .w1s = 0, .w3p = 0, .w3s = 0, .w2p = 0, .w2s = 0 }; // pure cold
+    tbl[1] = .{ .w1p = 0, .w1s = 0, .w3p = 0, .w3s = 0, .w2p = 0x1000, .w2s = 0x2000 }; // down-only hot!
+
+    const tiles = try dev.buffer(64 * 16, opts);
+    defer tiles.deinit();
+    const act_nax = try dev.buffer(ROWS * TOPK * N * 2, opts);
+    defer act_nax.deinit();
+    const hot_act_nax = try dev.buffer(ROWS * TOPK * N * 2, opts);
+    defer hot_act_nax.deinit();
+    const act_s32 = try dev.buffer(ROWS * TOPK * N * 2, opts);
+    defer act_s32.deinit();
+    const hot_act_s32 = try dev.buffer(ROWS * TOPK * N * 2, opts);
+    defer hot_act_s32.deinit();
+    const eout_nax = try dev.buffer(ROWS * TOPK * H * 2, opts);
+    defer eout_nax.deinit();
+    const eout_s32 = try dev.buffer(ROWS * TOPK * H * 2, opts);
+    defer eout_s32.deinit();
+    const dummy_signs = try dev.buffer(H * 4, opts);
+    defer dummy_signs.deinit();
+    @memset(act_nax.contents()[0 .. ROWS * TOPK * N * 2], 0);
+    @memset(hot_act_nax.contents()[0 .. ROWS * TOPK * N * 2], 0);
+    @memset(act_s32.contents()[0 .. ROWS * TOPK * N * 2], 0);
+    @memset(hot_act_s32.contents()[0 .. ROWS * TOPK * N * 2], 0);
+    @memset(eout_nax.contents()[0 .. ROWS * TOPK * H * 2], 0);
+    @memset(eout_s32.contents()[0 .. ROWS * TOPK * H * 2], 0);
+
+    const ua = UpArgs{
+        .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+        .rate_q4_w1 = nw, .rate_q4_w3 = nw, .state_bits = 12, .limit = 0.0,
+        .per_expert_data_w1 = w_up_exp_words * 4, .per_expert_data_w3 = w_up_exp_words * 4,
+        .per_expert_scale_w1 = @intCast(s_up_exp_bytes), .per_expert_scale_w3 = @intCast(s_up_exp_bytes),
+        .tier_w1 = @intFromEnum(sioq.Tier.trellis_i8), .tier_w3 = @intFromEnum(sioq.Tier.trellis_i8),
+        .cb_w1 = @intFromEnum(sioq.Codebook.cpt_i8), .cb_w3 = @intFromEnum(sioq.Codebook.cpt_i8),
+        .rot_l_w1 = 0, .rot_l_w3 = 0, .rot_r_w2 = 0, .state_bits_w3 = 12,
+        .x_is_bf16 = 1, .max_count = 0xFFFFFFFF,
+        .scale_mode_w1 = @intFromEnum(sioq.ScaleMode.trellis_row_u4_g128),
+        .scale_mode_w3 = @intFromEnum(sioq.ScaleMode.trellis_row_u4_g128),
+    };
+    const da = DownArgs{
+        .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+        .rate_q4 = nw, .state_bits = 12,
+        .per_expert_data = w_dn_exp_words * 4, .per_expert_scale = @intCast(s_dn_exp_bytes),
+        .tier = @intFromEnum(sioq.Tier.trellis_i8), .cb = @intFromEnum(sioq.Codebook.cpt_i8),
+        .rot_l = 0, .max_count = 0xFFFFFFFF,
+        .scale_mode = @intFromEnum(sioq.ScaleMode.trellis_row_u4_g128),
+    };
+    const CptTileArgs = extern struct { experts: u32, max_tiles: u32, check_down: u32, pad0: u32 = 0 };
+
+    const cb = q.commandBuffer();
+    const enc = cb.compute(.serial);
+    // 1. NAX bf64 up (both E=0 -> act_nax, E=1 -> hot_act_nax)
+    enc.setPipeline(p_tiles);
+    enc.setBuffer(slots, 0, 0);
+    enc.setBuffer(nslots, 0, 1);
+    enc.setBuffer(table, 0, 2);
+    enc.setBuffer(tiles, 0, 3);
+    enc.setValue(CptTileArgs{ .experts = E, .max_tiles = 32, .check_down = 0 }, 4);
+    enc.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(32, 1, 1));
+
+    enc.setPipeline(p_up_bf64);
+    enc.setBuffer(w1_buf, 0, 0);
+    enc.setBuffer(s1_buf, 0, 1);
+    enc.setBuffer(w3_buf, 0, 2);
+    enc.setBuffer(s3_buf, 0, 3);
+    enc.setBuffer(x_bf, 0, 4);
+    enc.setBuffer(tiles, 0, 5);
+    enc.setBuffer(pairs, 0, 6);
+    enc.setBuffer(wts, 0, 7);
+    enc.setBuffer(act_nax, 0, 8);
+    enc.setValue(ua, 9);
+    enc.setBuffer(cpt_lut12, 0, 10);
+    enc.setBuffer(table, 0, 11);
+    enc.setBuffer(hot_act_nax, 0, 12);
+    enc.dispatchGroups(mtl.Size.of(N / 32, 32, 1), mtl.Size.of(128, 1, 1));
+
+    // 2. NAX h64 down (check_down=1 -> ONLY E=0 should run, E=1 stays 0!)
+    enc.setPipeline(p_tiles);
+    enc.setBuffer(slots, 0, 0);
+    enc.setBuffer(nslots, 0, 1);
+    enc.setBuffer(table, 0, 2);
+    enc.setBuffer(tiles, 0, 3);
+    enc.setValue(CptTileArgs{ .experts = E, .max_tiles = 32, .check_down = 1 }, 4);
+    enc.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(32, 1, 1));
+
+    enc.setPipeline(p_dn_h64);
+    enc.setBuffer(w2_buf, 0, 0);
+    enc.setBuffer(s2_buf, 0, 1);
+    enc.setBuffer(act_nax, 0, 2);
+    enc.setBuffer(tiles, 0, 3);
+    enc.setBuffer(eout_nax, 0, 4);
+    enc.setValue(da, 5);
+    enc.setBuffer(cpt_lut12, 0, 6);
+    enc.dispatchGroups(mtl.Size.of(H / 64, 32, 1), mtl.Size.of(128, 1, 1));
+
+    // 3. Reference s32 up + down
+    enc.setPipeline(p_up_s32);
+    enc.setBuffer(w1_buf, 0, 0);
+    enc.setBuffer(s1_buf, 0, 1);
+    enc.setBuffer(w3_buf, 0, 2);
+    enc.setBuffer(s3_buf, 0, 3);
+    enc.setBuffer(x_bf, 0, 4);
+    enc.setBuffer(slots, 0, 5);
+    enc.setBuffer(nslots, 0, 6);
+    enc.setBuffer(pairs, 0, 7);
+    enc.setBuffer(wts, 0, 8);
+    enc.setBuffer(table, 0, 9);
+    enc.setBuffer(dummy_signs, 0, 10);
+    enc.setBuffer(dummy_signs, 0, 11);
+    enc.setBuffer(dummy_signs, 0, 12);
+    enc.setBuffer(act_s32, 0, 13);
+    enc.setValue(ua, 14);
+    enc.setBuffer(cpt_lut12_i8, 0, 15);
+    enc.setBuffer(hot_act_s32, 0, 16);
+    enc.dispatchGroups(mtl.Size.of(N / 32, E, 1), mtl.Size.of(32, 1, 1));
+
+    enc.setPipeline(p_dn_s32);
+    enc.setBuffer(w2_buf, 0, 0);
+    enc.setBuffer(s2_buf, 0, 1);
+    enc.setBuffer(act_s32, 0, 2);
+    enc.setBuffer(slots, 0, 3);
+    enc.setBuffer(nslots, 0, 4);
+    enc.setBuffer(table, 0, 5);
+    enc.setBuffer(dummy_signs, 0, 6);
+    enc.setBuffer(eout_s32, 0, 7);
+    enc.setValue(da, 8);
+    enc.setBuffer(cpt_lut12_i8, 0, 9);
+    enc.dispatchGroups(mtl.Size.of(H / 32, E, 1), mtl.Size.of(32, 1, 1));
+
+    enc.end();
+    cb.commit();
+    cb.wait();
+
+    // Check E=0 (cold up -> act_rot, cold down -> eout)
+    var max_up_cold: f32 = 0;
+    const an = act_nax.slice(f16, ROWS * TOPK * N);
+    const as = act_s32.slice(f16, ROWS * TOPK * N);
+    for (0..ROWS * N) |i| {
+        const d = @abs(@as(f32, an[i]) - @as(f32, as[i]));
+        if (d > max_up_cold) max_up_cold = d;
+    }
+    // Check E=1 (cold up -> hot_act BF16 bridge! And act_rot for E=1 must be 0!)
+    var max_up_hot: f32 = 0;
+    const hn = hot_act_nax.slice(u16, ROWS * TOPK * N);
+    const hs = hot_act_s32.slice(u16, ROWS * TOPK * N);
+    for (ROWS * N..2 * ROWS * N) |i| {
+        try std.testing.expectEqual(@as(f16, 0.0), an[i]);
+        try std.testing.expectEqual(@as(f16, 0.0), as[i]);
+        const d = @abs(bf16ToF32(hn[i]) - bf16ToF32(hs[i]));
+        if (d > max_up_hot) max_up_hot = d;
+    }
+    // Check E=0 eout parity & E=1 eout must stay 0 (skipped by check_down=1!)
+    var max_dn_cold: f32 = 0;
+    const en = eout_nax.slice(u16, ROWS * TOPK * H);
+    const es = eout_s32.slice(u16, ROWS * TOPK * H);
+    for (0..ROWS * H) |i| {
+        const d = @abs(bf16ToF32(en[i]) - bf16ToF32(es[i]));
+        if (d > max_dn_cold) max_dn_cold = d;
+    }
+    for (ROWS * H..2 * ROWS * H) |i| {
+        try std.testing.expectEqual(@as(u16, 0), en[i]);
+        try std.testing.expectEqual(@as(u16, 0), es[i]);
+    }
+    std.debug.print("NAX bf64/h64 vs s32 (ROW_U4_G128): max_up_cold={d:.6} max_up_hot={d:.6} max_dn_cold={d:.6}\n", .{ max_up_cold, max_up_hot, max_dn_cold });
+    try std.testing.expect(max_up_cold < 0.05);
+    try std.testing.expect(max_up_hot < 0.05);
+    try std.testing.expect(max_dn_cold < 0.05);
+}
+
 test "dsv41 sioq_dynamoe microbenchmark (opt-in via TF_DSV41_SIOQ_BENCH=1)" {
     if (std.c.getenv("TF_DSV41_SIOQ_BENCH") == null) return;
     const dev = mtl.Device.init() catch return;
@@ -6174,6 +6909,7 @@ test "dsv41 sioq_dynamoe microbenchmark (opt-in via TF_DSV41_SIOQ_BENCH=1)" {
                 enc.setBuffer(ar, 0, 13);
                 enc.setBytes(std.mem.asBytes(&ua), 14);
                 enc.setBuffer(lut, 0, 15);
+                enc.setBuffer(ar, 0, 16);
                 enc.dispatchGroups(mtl.Size.of(N / 128, E, 1), mtl.Size.of(tg_x, 1, 1));
 
                 enc.setPipeline(pd);

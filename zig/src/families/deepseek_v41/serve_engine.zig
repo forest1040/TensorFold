@@ -20,6 +20,36 @@ const Allocator = std.mem.Allocator;
 const sched_host = @import("sched_host.zig");
 const serve_line = @import("serve_line.zig");
 const round_graph = @import("round_graph.zig");
+const rowtab = @import("rowtab.zig");
+const depth_mod = @import("draft/depth.zig");
+
+const RowModeDepth = struct {
+    depth: depth_mod.Settings,
+    slot_cap: u32,
+    clamped: bool,
+};
+
+/// In multi-slot CUDA row mode (`m.rows != null`), `rowtab.seg_max` caps each slot's window at 16 rows.
+/// Clamp `dsettings.hybrid.max_rows`, `dsettings.cap`, and `slot_cap` to `rowtab.seg_max` (mirroring
+/// `calib_gpu.zig:51`) while preserving 32/64-row Hybrid Spark in single-slot mode (`row_mode == false`).
+pub fn clampRowModeDepth(dsettings: depth_mod.Settings, row_mode: bool) RowModeDepth {
+    var out = dsettings;
+    var clamped = false;
+    if (row_mode) {
+        const seg_max: usize = rowtab.seg_max;
+        if (out.hybrid.max_rows > seg_max) {
+            out.hybrid.max_rows = seg_max;
+            clamped = true;
+        }
+        if (out.cap >= seg_max) {
+            out.cap = seg_max - 1;
+            clamped = true;
+        }
+    }
+    const raw_cap: usize = if (out.hybrid.enabled) out.hybrid.max_rows else 16;
+    const slot_cap: u32 = @intCast(if (row_mode) @min(raw_cap, @as(usize, rowtab.seg_max)) else raw_cap);
+    return .{ .depth = out, .slot_cap = slot_cap, .clamped = clamped };
+}
 
 /// The accepted settings of this rank; logging does not change the model or session.
 pub fn logStartup(m: *model.Model, pieces_floor: bool) void {
@@ -147,7 +177,12 @@ pub const Served = struct {
         const trees = if (m.pass != null) try tree.Settings.fromEnv() else tree.Settings{};
         const gs = if (m.rows) |b| b.settings else try @import("graphs.zig").Settings.fromEnvOr(m.f.graphs_default);
         const forward_rows: usize = if (m.rows) |b| b.cap else m.f.planned_rows;
-        const dsettings = try calib_env.bootDepthSettings(&calib_env.env, forward_rows, @min(forward_rows, gs.rows_max), gs.on, trees.siblings);
+        const raw_dsettings = try calib_env.bootDepthSettings(&calib_env.env, forward_rows, @min(forward_rows, gs.rows_max), gs.on, trees.siblings);
+        const clamped_depth = clampRowModeDepth(raw_dsettings, m.rows != null);
+        const dsettings = clamped_depth.depth;
+        if (clamped_depth.clamped and !quiet) {
+            std.log.info("dsv41 hybrid: row mode clamps per-slot max_rows {d} -> {d}, cap {d} -> {d} (rowtab.seg_max)", .{ raw_dsettings.hybrid.max_rows, dsettings.hybrid.max_rows, raw_dsettings.cap, dsettings.cap });
+        }
         // Only rank 0 allocates; its explicit row plans keep every TP follower on the same windows.
         const lane_alloc = try @import("sys").environment.read(bool, "TF_DSV41_LANE_ALLOC", false);
         const ls = try lookup.Settings.fromEnv();
@@ -155,7 +190,7 @@ pub const Served = struct {
         const copy_first = copy_first_env and ls.plan and ls.lookup;
         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dsettings, .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
         s.arena = std.heap.ArenaAllocator.init(gpa);
-        const slot_cap: u32 = if (s.x.policy.depth.set.hybrid.enabled) @intCast(s.x.policy.depth.set.hybrid.max_rows) else 16;
+        const slot_cap: u32 = clamped_depth.slot_cap;
         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), slot_cap, slot_cap - 1);
         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
         // Table pricing keeps HTTP == CLI replay; lane allocation and TF_DSV41_DRAFT_TIMED enable live timing.
@@ -557,4 +592,34 @@ test "token recorder: a refused submission releases its prompt and live entry" {
     for ([_]api.Id{ 41, 42 }) |id| try std.testing.expectError(error.Closed, engine_.submit(id, &request, sink));
     try std.testing.expectEqual(@as(usize, 2), f.calls);
     try std.testing.expectEqual(@as(usize, 0), r.live.count());
+}
+
+test "serve_engine: row mode clamps HYBRID_SPARK=1 max_rows and slot_cap to rowtab.seg_max without breaking 1-slot 32-row mode" {
+    const t = std.testing;
+    const Env = struct {
+        fn get(name: [*:0]const u8) ?[]const u8 {
+            const s = std.mem.span(name);
+            if (std.mem.eql(u8, s, "TF_DSV41_HYBRID_SPARK")) return "1";
+            return null;
+        }
+    };
+    const raw = try calib_env.bootDepthSettings(&Env.get, 64, 64, true, 0);
+    try t.expect(raw.hybrid.enabled);
+    try t.expectEqual(@as(usize, 32), raw.hybrid.max_rows);
+    try t.expectEqual(@as(usize, 31), raw.cap);
+
+    // Multi-slot row mode (m.rows != null): clamped to rowtab.seg_max (16) and cap 15
+    const row_clamped = clampRowModeDepth(raw, true);
+    try t.expect(row_clamped.clamped);
+    try t.expectEqual(@as(usize, rowtab.seg_max), row_clamped.depth.hybrid.max_rows);
+    try t.expectEqual(@as(usize, rowtab.seg_max - 1), row_clamped.depth.cap);
+    try t.expectEqual(@as(u32, rowtab.seg_max), row_clamped.slot_cap);
+    try t.expect(row_clamped.depth.hybrid.enabled);
+
+    // Single-slot mode (m.rows == null): 32-row Hybrid Spark preserved intact
+    const single = clampRowModeDepth(raw, false);
+    try t.expect(!single.clamped);
+    try t.expectEqual(@as(usize, 32), single.depth.hybrid.max_rows);
+    try t.expectEqual(@as(usize, 31), single.depth.cap);
+    try t.expectEqual(@as(u32, 32), single.slot_cap);
 }

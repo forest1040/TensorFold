@@ -328,6 +328,7 @@ fn indexer(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, ratio:
         const keys = (t + rows) / ratio;
         if (keys > s.keys) return error.PastLimit;
         const vis = x.byRatio(s.rec.vis, ratio, t);
+        // Layer 20 writes every row's candidate mask; layers 24/28/32/36 read it, so cmask is not a ring.
         const cmask = x.at(s.cmask, t, s.blocks);
         if (keys > 0) {
             try ix.encode(&x.p.index, e.*, cv(ix.Ref, x.at(s.ixqc, t, IX / 2)), cv(ix.Ref, x.at(s.ixqs, t, IX / 32)), cv(ix.Ref, x.at(s.ixw, t, 2 * c.index_heads)), cv(ix.Ref, kv.keysRef(src)), cv(ix.Ref, s.scores), cv(ix.Ref, if (masked) cmask else s.scores), .{
@@ -426,7 +427,7 @@ fn moeExl3(x: *const Px, e: *mtl.ComputeEncoder, layer: u32, m: *const weights.X
         }
         pipelines.exl3.noteMoeFallback();
     }
-    if (p.fast) |*fp| {
+    if (!x.expert_loop) if (p.fast) |*fp| {
         const chunk_cap = pipelines.exl3.fastMaxRows(K);
         if (pipelines.exl3.canFastExperts(m.experts, H, W, K, @min(chunk_cap, R))) {
             try pipelines.exl3.gateUp(p, e.*, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
@@ -440,7 +441,7 @@ fn moeExl3(x: *const Px, e: *mtl.ComputeEncoder, layer: u32, m: *const weights.X
             try cut(x, e, .shared);
             return;
         }
-    }
+    };
     try exactExpertCalls(ExactExpert{ .x = x, .e = e.*, .m = m }, o, x.b, .{ .rows = 0, .k = H, .n = W, .experts = c.experts, .topk = K });
     try cut(x, e, .experts);
     try pipelines.exl3.gateUp(p, e.*, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
@@ -604,7 +605,7 @@ fn expertsPop25Mma(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer
             xm.up(xp, e.*, cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
         }
     }
-    dm.encodeUp(e.*, w.layer, w.table, route, hn2, R, true);
+    dm.encodeUp(e.*, w.layer, w.table, route, hn2, cv(ex.Ref, s.act), R, true);
     try cut(x, e, .xe_up);
     const amort_w2 = dm.canAmortizeDownRot(w.layer, run_hot);
     if (run_hot) {
