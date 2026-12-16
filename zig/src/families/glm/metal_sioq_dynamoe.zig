@@ -9,6 +9,7 @@ const std = @import("std");
 const posix = std.posix;
 const mtl = @import("metal");
 const sioq = @import("../../core/sioq_loader.zig");
+const proto = @import("../../core/sioq_dynamoe_proto.zig");
 
 extern "c" fn pread(fd: c_int, buf: [*]u8, count: usize, offset: i64) isize;
 extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
@@ -29,6 +30,7 @@ pub const MetalDynaMoe = struct {
     total_phys: usize,
     hot_row_scale: bool,
     hot_plus2b: bool,
+    hot_hsq4_p2b: bool = false,
     hot_rm13: bool = false,
     hot_hsq4: bool = false,
     hot_tier: u32 = @intFromEnum(sioq.Tier.hi8),
@@ -58,13 +60,27 @@ pub const MetalDynaMoe = struct {
     buf_hit_tot: mtl.Buffer, // [2] u32 [0]=hot_hits, [1]=total_routed
 
     // Layer buffer-handle -> layer index map (populated automatically on first decode pass)
-    layer_keys: [64]usize = @splat(0),
+    layer_keys: [80]usize = @splat(0),
     layer_count_seen: usize = 0,
 
-    // Host slot state & EWMA controller
+    // Host slot state & Soft-LRU / SIQPROF2 controller
     slot_owner: []i32, // [total_phys] expert_id or -1
     slot_layer: []i16, // [total_phys] layer_id or -1
     ewma: []f32, // [L][E]
+    last_touch_step: []u64, // [L][E]
+    last_touch_ns: []u64, // [L][E]
+    lru_cfg: proto.SoftLruConfig = .{},
+    proto_bank: proto.ProtoBank,
+    last_prompt_sketch: [proto.SKETCH_DIM]f32 = @splat(0.0),
+    has_last_prompt_sketch: bool = false,
+    recent_hit_rates: [8]f32 = @splat(0.0),
+    recent_hit_count: usize = 0,
+    recent_hit_pos: usize = 0,
+    shift_boost_waves: u32 = 0,
+    soft_lru_evictions: u64 = 0,
+    proto_switch_hits: u64 = 0,
+    proto_preloads: u64 = 0,
+    profile_path: ?[]u8 = null,
     stage_buf: []u8, // host pread staging buffer (1 expert)
 
     // Telemetry
@@ -78,13 +94,28 @@ pub const MetalDynaMoe = struct {
     stats_path: ?[]u8 = null,
 
     pub fn initFromEnv(gpa: std.mem.Allocator, device: mtl.Device) !?*MetalDynaMoe {
-        const mode_raw = std.c.getenv("TF_SIOQ_DYNAMOE_MODE") orelse return null;
-        const mode_str = std.mem.span(mode_raw);
-        if (std.mem.eql(u8, mode_str, "off") or std.mem.eql(u8, mode_str, "0")) return null;
+        return initAuto(gpa, device, null);
+    }
 
-        const comp_raw = std.c.getenv("TF_SIOQ_DYNAMOE_COMPANION") orelse return null;
-        const comp_path = std.mem.span(comp_raw);
-        const fd = try openRoNoCache(comp_path);
+    pub fn initAuto(gpa: std.mem.Allocator, device: mtl.Device, model_dir: ?[]const u8) !?*MetalDynaMoe {
+        var mode_str: []const u8 = "adaptive";
+        if (std.c.getenv("TF_SIOQ_DYNAMOE_MODE")) |mr| {
+            mode_str = std.mem.span(mr);
+            if (std.mem.eql(u8, mode_str, "off") or std.mem.eql(u8, mode_str, "0")) return null;
+        }
+
+        var auto_buf: [1024]u8 = undefined;
+        const comp_path: []const u8 = if (std.c.getenv("TF_SIOQ_DYNAMOE_COMPANION")) |cr|
+            std.mem.span(cr)
+        else blk: {
+            const dir = model_dir orelse return null;
+            const p = std.fmt.bufPrint(&auto_buf, "{s}/hot_plus2b.sioqhi", .{dir}) catch return null;
+            break :blk p;
+        };
+        const fd = openRoNoCache(comp_path) catch |err| {
+            if (std.c.getenv("TF_SIOQ_DYNAMOE_COMPANION") == null) return null;
+            return err;
+        };
         errdefer _ = std.c.close(fd);
 
         var hdr_buf: [256]u8 = undefined;
@@ -107,12 +138,15 @@ pub const MetalDynaMoe = struct {
         const hot_row_scale = (hdr.scale_mode == @intFromEnum(sioq.ScaleMode.hi_row_f16) or
             hdr.scale_mode == @intFromEnum(sioq.ScaleMode.hsq4_row_u2_g8) or
             hdr.scale_mode == @intFromEnum(sioq.ScaleMode.hsq4_row_u4_g16));
-        const hot_plus2b = (hdr.companion_kind == @intFromEnum(sioq.HiCompanionKind.refinement_plane)); // SIOQ_HI_KIND_REFINEMENT_PLANE (+2b nested HI4->HI6!)
+        const hot_plus2b = (hdr.companion_kind == @intFromEnum(sioq.HiCompanionKind.refinement_plane)); // SIOQ_HI_KIND_REFINEMENT_PLANE (+2b nested HI4/HSQ4->HI6!)
+        const hot_hsq4_p2b = hot_plus2b and (hdr.cold_tier == @intFromEnum(sioq.Tier.hsq4)); // v0.9.6 HSQ4-Gauss-G16 + 2b Lloyd-Max residual (+per-row f16 scale!)
 
         var slots: usize = if (std.mem.eql(u8, mode_str, "all_hot"))
             n_experts
         else if (hot_rm13)
             @min(n_experts, 64)
+        else if (hot_hsq4_p2b)
+            @min(n_experts, if (n_layers > 50) @as(usize, 32) else @as(usize, 48))
         else if (hot_plus2b or hot_hsq4)
             @as(usize, 32)
         else
@@ -134,7 +168,7 @@ pub const MetalDynaMoe = struct {
             (width * (dims / 2))
         else
             (width * dims);
-        const sg_bytes: usize = if (hot_rm13)
+        const sg_bytes: usize = if (hot_rm13 or hot_hsq4_p2b)
             (width * 2)
         else if (hot_plus2b)
             0
@@ -152,7 +186,7 @@ pub const MetalDynaMoe = struct {
             (dims * (width / 2))
         else
             (dims * width);
-        const sd_bytes: usize = if (hot_rm13)
+        const sd_bytes: usize = if (hot_rm13 or hot_hsq4_p2b)
             (dims * 2)
         else if (hot_plus2b)
             0
@@ -200,6 +234,21 @@ pub const MetalDynaMoe = struct {
         @memset(slot_layer, -1);
         const ewma = try gpa.alloc(f32, total_e);
         @memset(ewma, 0.0);
+        const init_ns = proto.monotonicNs();
+        const last_touch_step = try gpa.alloc(u64, total_e);
+        @memset(last_touch_step, 0);
+        const last_touch_ns = try gpa.alloc(u64, total_e);
+        @memset(last_touch_ns, init_ns);
+        var proto_bank = try proto.ProtoBank.init(gpa, n_layers, n_experts, proto.DEFAULT_PROTO_K);
+        var profile_path: ?[]u8 = null;
+        if (std.c.getenv("TF_SIOQ_DYNAMOE_PROFILE")) |pp| {
+            profile_path = gpa.dupe(u8, std.mem.span(pp)) catch null;
+        } else if (model_dir) |dir| {
+            profile_path = std.fmt.allocPrint(gpa, "{s}/warm.siqprof2", .{dir}) catch null;
+        }
+        if (profile_path) |pp| {
+            loadProfileFile(&proto_bank, gpa, pp);
+        }
         const stage_buf = try gpa.alloc(u8, expert_payload);
 
         var stats_path: ?[]u8 = null;
@@ -219,6 +268,7 @@ pub const MetalDynaMoe = struct {
             .total_phys = total_phys,
             .hot_row_scale = hot_row_scale,
             .hot_plus2b = hot_plus2b,
+            .hot_hsq4_p2b = hot_hsq4_p2b,
             .hot_rm13 = hot_rm13,
             .hot_hsq4 = hot_hsq4,
             .hot_tier = hdr.hot_tier,
@@ -245,6 +295,10 @@ pub const MetalDynaMoe = struct {
             .slot_owner = slot_owner,
             .slot_layer = slot_layer,
             .ewma = ewma,
+            .last_touch_step = last_touch_step,
+            .last_touch_ns = last_touch_ns,
+            .proto_bank = proto_bank,
+            .profile_path = profile_path,
             .stage_buf = stage_buf,
             .stats_path = stats_path,
         };
@@ -270,8 +324,15 @@ pub const MetalDynaMoe = struct {
 
     pub fn deinit(self: *MetalDynaMoe) void {
         self.writeStats() catch {};
+        if (self.profile_path) |pp| {
+            saveProfileFile(&self.proto_bank, self.gpa, pp);
+            self.gpa.free(pp);
+        }
         if (self.stats_path) |p| self.gpa.free(p);
         self.gpa.free(self.stage_buf);
+        self.proto_bank.deinit();
+        self.gpa.free(self.last_touch_ns);
+        self.gpa.free(self.last_touch_step);
         self.gpa.free(self.ewma);
         self.gpa.free(self.slot_layer);
         self.gpa.free(self.slot_owner);
@@ -344,6 +405,8 @@ pub const MetalDynaMoe = struct {
 
         self.slot_layer[gslot] = @intCast(layer);
         self.slot_owner[gslot] = @intCast(expert);
+        self.last_touch_step[layer * self.n_experts + expert] = self.updates;
+        self.last_touch_ns[layer * self.n_experts + expert] = proto.monotonicNs();
         hmap[layer * self.n_experts + expert] = @intCast(gslot);
         self.promotions += 1;
 
@@ -353,14 +416,61 @@ pub const MetalDynaMoe = struct {
         if (dt_ns > 0) self.pread_ns_total += @intCast(dt_ns);
     }
 
-    /// Periodic lightweight adaptive update (called at layer 0 every 16 decode steps on shared unified memory).
+    /// Pillar 2: `<10 us` SIQPROF2 domain sketch + bounded pre-L0 read-ahead into free/stale slots before Layer 0.
+    pub fn onPrePrefill(self: *MetalDynaMoe, prompt_tokens: []const u32) void {
+        if (prompt_tokens.len < 4) return;
+        self.last_prompt_sketch = proto.computeTokenSketch(prompt_tokens);
+        self.has_last_prompt_sketch = true;
+        if (self.staging_global == 0) return;
+        const m = self.proto_bank.match(&self.last_prompt_sketch) orelse return;
+        if (m.switched) {
+            self.proto_switch_hits += 1;
+            self.proto_bank.active_proto = @intCast(m.idx);
+            self.shift_boost_waves = 2;
+        }
+        const slot = &self.proto_bank.slots[m.idx];
+        const hmap = self.buf_hot_map.slice(i32, self.n_layers * self.n_experts);
+        const now_ns = proto.monotonicNs();
+        var loaded: usize = 0;
+        for (slot.top_experts[0..@min(slot.top_len, proto.PROTO_TOP_M)]) |ent| {
+            if (loaded >= 8) break;
+            const dl: usize = ent.layer;
+            const de: usize = ent.expert;
+            if (dl >= self.n_layers or de >= self.n_experts) continue;
+            if (hmap[dl * self.n_experts + de] >= 0) continue;
+            var vic_g: ?usize = null;
+            var vic_sc: f32 = std.math.inf(f32);
+            for (0..self.total_phys) |g| {
+                if (self.slot_owner[g] < 0) {
+                    vic_g = g;
+                    break;
+                }
+                if (self.slot_layer[g] == @as(i16, @intCast(dl))) {
+                    const vi = dl * self.n_experts + @as(usize, @intCast(self.slot_owner[g]));
+                    const sc = self.ewma[vi] * proto.staleMult(self.updates -| self.last_touch_step[vi], now_ns -| self.last_touch_ns[vi], self.lru_cfg);
+                    if (sc < vic_sc) {
+                        vic_sc = sc;
+                        vic_g = g;
+                    }
+                }
+            }
+            if (vic_g) |tg| {
+                self.loadSlotNoCache(dl, de, tg) catch break;
+                loaded += 1;
+                self.proto_preloads += 1;
+            }
+        }
+    }
+
+    /// Periodic lightweight adaptive update (Soft-LRU staleness + zero-hysteresis stale tier + Shift-Boost).
     pub fn maybeAdaptOnLayer0(self: *MetalDynaMoe) void {
         self.step_counter += 1;
         if ((self.step_counter & 15) != 0) return;
         const ht = self.buf_hit_tot.slice(u32, 2);
         const routed = ht[1];
         if (routed == 0) return;
-        self.total_hot_hits += ht[0];
+        const hot_hits = ht[0];
+        self.total_hot_hits += hot_hits;
         self.total_routed += routed;
         ht[0] = 0;
         ht[1] = 0;
@@ -372,16 +482,40 @@ pub const MetalDynaMoe = struct {
         const total_e = self.n_layers * self.n_experts;
         const hist = self.buf_hist.slice(u32, total_e);
         const hmap = self.buf_hot_map.slice(i32, total_e);
+        const now_ns = proto.monotonicNs();
+        self.updates += 1;
         for (0..total_e) |i| {
             const c = hist[i];
             hist[i] = 0;
             self.ewma[i] = 0.65 * self.ewma[i] + @as(f32, @floatFromInt(c));
+            if (c > 0) {
+                self.last_touch_step[i] = self.updates;
+                self.last_touch_ns[i] = now_ns;
+            }
         }
-        self.updates += 1;
+        if (self.has_last_prompt_sketch) {
+            _ = self.proto_bank.updateFromScores(&self.last_prompt_sketch, self.ewma, self.ewma, null, now_ns);
+        }
 
-        // Promote up to 8 highest-scoring cold experts per wave into cold victims via F_NOCACHE pread
+        const cur_hr: f32 = @as(f32, @floatFromInt(hot_hits)) / @as(f32, @floatFromInt(routed));
+        if (self.recent_hit_count >= 3) {
+            var s_hr: f32 = 0.0;
+            for (0..self.recent_hit_count) |i| s_hr += self.recent_hit_rates[i];
+            const mean_hr = s_hr / @as(f32, @floatFromInt(self.recent_hit_count));
+            if (mean_hr > 0.20 and cur_hr < 0.50 * mean_hr) self.shift_boost_waves = 2;
+        }
+        self.recent_hit_rates[self.recent_hit_pos] = cur_hr;
+        self.recent_hit_pos = (self.recent_hit_pos + 1) % self.recent_hit_rates.len;
+        if (self.recent_hit_count < self.recent_hit_rates.len) self.recent_hit_count += 1;
+
+        const shift_active = self.shift_boost_waves > 0;
+        const max_swaps: usize = if (shift_active) 16 else 8;
+        const base_hyst: f32 = if (shift_active) 1.05 else 1.15;
+        if (shift_active) self.shift_boost_waves -= 1;
+
+        // Promote up to max_swaps highest-scoring cold experts per wave into soft-LRU cold victims via F_NOCACHE pread
         var done: usize = 0;
-        while (done < 8) : (done += 1) {
+        while (done < max_swaps) : (done += 1) {
             var best_i: ?usize = null;
             var best_sc: f32 = 0.0;
             for (0..total_e) |i| {
@@ -398,6 +532,7 @@ pub const MetalDynaMoe = struct {
 
             var vic_g: ?usize = null;
             var vic_sc: f32 = std.math.inf(f32);
+            var vic_stale = false;
             for (0..self.total_phys) |g| {
                 if (self.slot_owner[g] < 0) {
                     vic_g = g;
@@ -405,15 +540,21 @@ pub const MetalDynaMoe = struct {
                     break;
                 }
                 if (self.slot_layer[g] == @as(i16, @intCast(dl))) {
-                    const sc = self.ewma[dl * self.n_experts + @as(usize, @intCast(self.slot_owner[g]))];
+                    const vi = dl * self.n_experts + @as(usize, @intCast(self.slot_owner[g]));
+                    const idle_steps = self.updates -| self.last_touch_step[vi];
+                    const idle_ns = now_ns -| self.last_touch_ns[vi];
+                    const sc = self.ewma[vi] * proto.staleMult(idle_steps, idle_ns, self.lru_cfg);
                     if (sc < vic_sc) {
                         vic_sc = sc;
                         vic_g = g;
+                        vic_stale = proto.isStale(idle_steps, idle_ns, self.lru_cfg);
                     }
                 }
             }
             const tg = vic_g orelse break;
-            if (vic_sc >= 0.0 and best_sc <= vic_sc * 1.15) break;
+            const eff_hyst: f32 = if (vic_stale) 1.0 else base_hyst;
+            if (vic_sc >= 0.0 and best_sc <= vic_sc * eff_hyst) break;
+            if (vic_stale) self.soft_lru_evictions += 1;
             self.loadSlotNoCache(dl, de, tg) catch break;
         }
         self.writeStats() catch {};
@@ -426,6 +567,8 @@ pub const MetalDynaMoe = struct {
         const avg_ms = if (self.promotions > 0) (@as(f64, @floatFromInt(self.pread_ns_total)) / 1e6) / @as(f64, @floatFromInt(self.promotions)) else 0.0;
         const tier_name: []const u8 = if (self.hot_rm13)
             "rm13_halfbit"
+        else if (self.hot_hsq4_p2b)
+            "hsq4_plus2b_hi6"
         else if (self.hot_hsq4)
             "hsq4"
         else if (self.hot_plus2b)
@@ -435,8 +578,8 @@ pub const MetalDynaMoe = struct {
         var buf: [1024]u8 = undefined;
         const s = try std.fmt.bufPrint(
             &buf,
-            "{{\"backend\":\"metal_nax\",\"tier\":\"{s}\",\"hot_tier\":{d},\"companion_kind\":{d},\"layers\":{d},\"experts\":{d},\"slots_per_layer\":{d},\"pool_mib\":{d:.2},\"updates\":{d},\"total_routed\":{d},\"total_hot_hits\":{d},\"overall_hit_rate\":{d:.4},\"promotions\":{d},\"demotions\":{d},\"pread_ms_per_expert\":{d:.3}}}\n",
-            .{ tier_name, self.hot_tier, self.companion_kind, self.n_layers, self.n_experts, self.slots_per_layer, pool_mib, self.updates, self.total_routed, self.total_hot_hits, overall, self.promotions, self.demotions, avg_ms },
+            "{{\"backend\":\"metal_nax\",\"tier\":\"{s}\",\"hot_tier\":{d},\"companion_kind\":{d},\"layers\":{d},\"experts\":{d},\"slots_per_layer\":{d},\"pool_mib\":{d:.2},\"updates\":{d},\"total_routed\":{d},\"total_hot_hits\":{d},\"overall_hit_rate\":{d:.4},\"promotions\":{d},\"demotions\":{d},\"soft_lru_evictions\":{d},\"proto_switch_hits\":{d},\"proto_preloads\":{d},\"pread_ms_per_expert\":{d:.3}}}\n",
+            .{ tier_name, self.hot_tier, self.companion_kind, self.n_layers, self.n_experts, self.slots_per_layer, pool_mib, self.updates, self.total_routed, self.total_hot_hits, overall, self.promotions, self.demotions, self.soft_lru_evictions, self.proto_switch_hits, self.proto_preloads, avg_ms },
         );
         var zbuf: [1024]u8 = undefined;
         if (path.len >= zbuf.len) return;
@@ -458,4 +601,42 @@ fn openRoNoCache(path: []const u8) !posix.fd_t {
     if (fd < 0) return error.OpenFailed;
     _ = fcntl(fd, F_NOCACHE, @as(c_int, 1));
     return fd;
+}
+
+fn loadProfileFile(bank: *proto.ProtoBank, gpa: std.mem.Allocator, path: []const u8) void {
+    var zbuf: [1024]u8 = undefined;
+    if (path.len >= zbuf.len) return;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    const fd = std.c.open(zbuf[0..path.len :0].ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    const max_bytes: usize = 2 * 1024 * 1024;
+    const buf = gpa.alloc(u8, max_bytes) catch return;
+    defer gpa.free(buf);
+    var total: usize = 0;
+    while (total < max_bytes) {
+        const n = std.c.read(fd, buf[total..].ptr, max_bytes - total);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    if (total > 0) _ = bank.deserialize(buf[0..total]);
+}
+
+fn saveProfileFile(bank: *const proto.ProtoBank, gpa: std.mem.Allocator, path: []const u8) void {
+    const data = bank.serialize(gpa) catch return;
+    defer gpa.free(data);
+    var zbuf: [1024]u8 = undefined;
+    if (path.len >= zbuf.len) return;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    const fd = std.c.open(zbuf[0..path.len :0].ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = std.c.write(fd, data[off..].ptr, data.len - off);
+        if (n <= 0) break;
+        off += @intCast(n);
+    }
 }

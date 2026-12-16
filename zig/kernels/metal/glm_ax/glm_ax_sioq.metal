@@ -4708,3 +4708,422 @@ inline void gx_sioq_moe_hsq4_down_decode_impl(
 DEFINE_MOE_HSQ4_KERNELS(g8, 1u)
 DEFINE_MOE_HSQ4_KERNELS(g16, 2u)
 
+// ============================================================================
+// 10. SiOQ v0.9.6 DynaMoE HSQ4-Gauss-G16 + 2-bit Lloyd-Max Residual (6.25 bpw)
+//     Single-pass owner-deduplicated decode for GLM-5.3 (R = 1..16, MTP-safe!)
+// ============================================================================
+constant float GX_LM2_LUT[4] = { -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f };
+
+static inline void gx_lm2_unpack16_eo(uint r32, thread float4& e0, thread float4& o0, thread float4& e1, thread float4& o1) {
+  e0 = float4(GX_LM2_LUT[r32 & 3u], GX_LM2_LUT[(r32 >> 4u) & 3u],
+              GX_LM2_LUT[(r32 >> 8u) & 3u], GX_LM2_LUT[(r32 >> 12u) & 3u]);
+  o0 = float4(GX_LM2_LUT[(r32 >> 2u) & 3u], GX_LM2_LUT[(r32 >> 6u) & 3u],
+              GX_LM2_LUT[(r32 >> 10u) & 3u], GX_LM2_LUT[(r32 >> 14u) & 3u]);
+  e1 = float4(GX_LM2_LUT[(r32 >> 16u) & 3u], GX_LM2_LUT[(r32 >> 20u) & 3u],
+              GX_LM2_LUT[(r32 >> 24u) & 3u], GX_LM2_LUT[(r32 >> 28u) & 3u]);
+  o1 = float4(GX_LM2_LUT[(r32 >> 18u) & 3u], GX_LM2_LUT[(r32 >> 22u) & 3u],
+              GX_LM2_LUT[(r32 >> 26u) & 3u], GX_LM2_LUT[(r32 >> 30u) & 3u]);
+}
+
+template<uint M>
+inline void moe_hsq4_g16_p2b_glu_multi(
+    const device half* Xrot,
+    const thread uint8_t* mslots,
+    const thread uint8_t* mtoks,
+    const device uint4* wg0, const device uint4* wg1,
+    const device uchar* subg0, const device uchar* subg1,
+    const device uint4* wu0, const device uint4* wu1,
+    const device uchar* subu0, const device uchar* subu1,
+    float s_g0, float s_g1, float s_u0, float s_u1,
+    const device uint2* rg0, const device uint2* rg1,
+    const device uint2* ru0, const device uint2* ru1,
+    float rs_g0, float rs_g1, float rs_u0, float rs_u1,
+    device bfloat* Y, uint n0, uint n1, bool has1, uint N, uint K, uint lane) {
+  const uint n_sb2 = K >> 5u;
+  float ag0[M], ag1[M], au0[M], au1[M];
+  float rag0[M], rag1[M], rau0[M], rau1[M];
+  #pragma unroll
+  for (uint m = 0u; m < M; ++m) {
+    ag0[m] = 0.0f; ag1[m] = 0.0f; au0[m] = 0.0f; au1[m] = 0.0f;
+    rag0[m] = 0.0f; rag1[m] = 0.0f; rau0[m] = 0.0f; rau1[m] = 0.0f;
+  }
+
+  for (uint sb2 = lane; sb2 < n_sb2; sb2 += 32u) {
+    const uint base8 = sb2 << 3u;
+    {
+      const uint4 g0 = wg0[sb2];
+      const uchar sg0b = subg0[sb2];
+      const uint2 r0 = rg0[sb2];
+      float4 e0, o0, e1, o1, re0, ro0, re1, ro1;
+      unpack_hsq4_16_eo<2u>(g0.x, g0.y, sg0b & 0x0Fu, e0, o0, e1, o1);
+      gx_lm2_unpack16_eo(r0.x, re0, ro0, re1, ro1);
+      #pragma unroll
+      for (uint m = 0u; m < M; ++m) {
+        const device half4* xp = (const device half4*)(Xrot + size_t(mtoks[m]) * K) + base8;
+        const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+        const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+        const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+        ag0[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+        rag0[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+      }
+      unpack_hsq4_16_eo<2u>(g0.z, g0.w, sg0b >> 4u, e0, o0, e1, o1);
+      gx_lm2_unpack16_eo(r0.y, re0, ro0, re1, ro1);
+      #pragma unroll
+      for (uint m = 0u; m < M; ++m) {
+        const device half4* xp = (const device half4*)(Xrot + size_t(mtoks[m]) * K) + base8 + 4u;
+        const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+        const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+        const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+        ag0[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+        rag0[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+      }
+    }
+    {
+      const uint4 u0 = wu0[sb2];
+      const uchar su0b = subu0[sb2];
+      const uint2 r0 = ru0[sb2];
+      float4 e0, o0, e1, o1, re0, ro0, re1, ro1;
+      unpack_hsq4_16_eo<2u>(u0.x, u0.y, su0b & 0x0Fu, e0, o0, e1, o1);
+      gx_lm2_unpack16_eo(r0.x, re0, ro0, re1, ro1);
+      #pragma unroll
+      for (uint m = 0u; m < M; ++m) {
+        const device half4* xp = (const device half4*)(Xrot + size_t(mtoks[m]) * K) + base8;
+        const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+        const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+        const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+        au0[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+        rau0[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+      }
+      unpack_hsq4_16_eo<2u>(u0.z, u0.w, su0b >> 4u, e0, o0, e1, o1);
+      gx_lm2_unpack16_eo(r0.y, re0, ro0, re1, ro1);
+      #pragma unroll
+      for (uint m = 0u; m < M; ++m) {
+        const device half4* xp = (const device half4*)(Xrot + size_t(mtoks[m]) * K) + base8 + 4u;
+        const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+        const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+        const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+        au0[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+        rau0[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+      }
+    }
+    if (has1) {
+      {
+        const uint4 g1 = wg1[sb2];
+        const uchar sg1b = subg1[sb2];
+        const uint2 r1 = rg1[sb2];
+        float4 e0, o0, e1, o1, re0, ro0, re1, ro1;
+        unpack_hsq4_16_eo<2u>(g1.x, g1.y, sg1b & 0x0Fu, e0, o0, e1, o1);
+        gx_lm2_unpack16_eo(r1.x, re0, ro0, re1, ro1);
+        #pragma unroll
+        for (uint m = 0u; m < M; ++m) {
+          const device half4* xp = (const device half4*)(Xrot + size_t(mtoks[m]) * K) + base8;
+          const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+          const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+          const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+          ag1[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+          rag1[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+        }
+        unpack_hsq4_16_eo<2u>(g1.z, g1.w, sg1b >> 4u, e0, o0, e1, o1);
+        gx_lm2_unpack16_eo(r1.y, re0, ro0, re1, ro1);
+        #pragma unroll
+        for (uint m = 0u; m < M; ++m) {
+          const device half4* xp = (const device half4*)(Xrot + size_t(mtoks[m]) * K) + base8 + 4u;
+          const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+          const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+          const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+          ag1[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+          rag1[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+        }
+      }
+      {
+        const uint4 u1 = wu1[sb2];
+        const uchar su1b = subu1[sb2];
+        const uint2 r1 = ru1[sb2];
+        float4 e0, o0, e1, o1, re0, ro0, re1, ro1;
+        unpack_hsq4_16_eo<2u>(u1.x, u1.y, su1b & 0x0Fu, e0, o0, e1, o1);
+        gx_lm2_unpack16_eo(r1.x, re0, ro0, re1, ro1);
+        #pragma unroll
+        for (uint m = 0u; m < M; ++m) {
+          const device half4* xp = (const device half4*)(Xrot + size_t(mtoks[m]) * K) + base8;
+          const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+          const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+          const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+          au1[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+          rau1[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+        }
+        unpack_hsq4_16_eo<2u>(u1.z, u1.w, su1b >> 4u, e0, o0, e1, o1);
+        gx_lm2_unpack16_eo(r1.y, re0, ro0, re1, ro1);
+        #pragma unroll
+        for (uint m = 0u; m < M; ++m) {
+          const device half4* xp = (const device half4*)(Xrot + size_t(mtoks[m]) * K) + base8 + 4u;
+          const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+          const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+          const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+          au1[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+          rau1[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+        }
+      }
+    }
+  }
+
+  #pragma unroll
+  for (uint m = 0u; m < M; ++m) {
+    const float g0s = fma(simd_sum(rag0[m]), rs_g0, simd_sum(ag0[m]) * s_g0);
+    const float u0s = fma(simd_sum(rau0[m]), rs_u0, simd_sum(au0[m]) * s_u0);
+    const float g1s = has1 ? fma(simd_sum(rag1[m]), rs_g1, simd_sum(ag1[m]) * s_g1) : 0.0f;
+    const float u1s = has1 ? fma(simd_sum(rau1[m]), rs_u1, simd_sum(au1[m]) * s_u1) : 0.0f;
+    if (lane == 0u) {
+      const size_t yoff = size_t(mslots[m]) * N;
+      Y[yoff + n0] = bfloat((g0s / (1.0f + metal::exp(-g0s))) * u0s);
+      if (has1) Y[yoff + n1] = bfloat((g1s / (1.0f + metal::exp(-g1s))) * u1s);
+    }
+  }
+}
+
+template<uint M>
+inline void moe_hsq4_g16_p2b_down_multi(
+    const device half* Xrot,
+    const thread uint8_t* mslots,
+    const device uint4* wd0, const device uint4* wd1,
+    const device uchar* subd0, const device uchar* subd1,
+    float s_d0, float s_d1,
+    const device uint2* rd0, const device uint2* rd1,
+    float rs_d0, float rs_d1,
+    device bfloat* Y, uint n0, uint n1, bool has1, uint N, uint K, uint lane) {
+  const uint n_sb2 = K >> 5u;
+  float ad0[M], ad1[M], rad0[M], rad1[M];
+  #pragma unroll
+  for (uint m = 0u; m < M; ++m) { ad0[m] = 0.0f; ad1[m] = 0.0f; rad0[m] = 0.0f; rad1[m] = 0.0f; }
+
+  for (uint sb2 = lane; sb2 < n_sb2; sb2 += 32u) {
+    const uint4 d0 = wd0[sb2];
+    const uchar sd0b = subd0[sb2];
+    const uint2 r0 = rd0[sb2];
+    uint4 d1 = uint4(0u);
+    uchar sd1b = 0u;
+    uint2 r1 = uint2(0u);
+    if (has1) { d1 = wd1[sb2]; sd1b = subd1[sb2]; r1 = rd1[sb2]; }
+    const uint base8 = sb2 << 3u;
+    {
+      float4 e0, o0, e1, o1, re0, ro0, re1, ro1;
+      unpack_hsq4_16_eo<2u>(d0.x, d0.y, sd0b & 0x0Fu, e0, o0, e1, o1);
+      gx_lm2_unpack16_eo(r0.x, re0, ro0, re1, ro1);
+      #pragma unroll
+      for (uint m = 0u; m < M; ++m) {
+        const device half4* xp = (const device half4*)(Xrot + size_t(mslots[m]) * K) + base8;
+        const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+        const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+        const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+        ad0[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+        rad0[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+      }
+      if (has1) {
+        unpack_hsq4_16_eo<2u>(d1.x, d1.y, sd1b & 0x0Fu, e0, o0, e1, o1);
+        gx_lm2_unpack16_eo(r1.x, re0, ro0, re1, ro1);
+        #pragma unroll
+        for (uint m = 0u; m < M; ++m) {
+          const device half4* xp = (const device half4*)(Xrot + size_t(mslots[m]) * K) + base8;
+          const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+          const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+          const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+          ad1[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+          rad1[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+        }
+      }
+    }
+    {
+      float4 e0, o0, e1, o1, re0, ro0, re1, ro1;
+      unpack_hsq4_16_eo<2u>(d0.z, d0.w, sd0b >> 4u, e0, o0, e1, o1);
+      gx_lm2_unpack16_eo(r0.y, re0, ro0, re1, ro1);
+      #pragma unroll
+      for (uint m = 0u; m < M; ++m) {
+        const device half4* xp = (const device half4*)(Xrot + size_t(mslots[m]) * K) + base8 + 4u;
+        const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+        const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+        const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+        ad0[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+        rad0[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+      }
+      if (has1) {
+        unpack_hsq4_16_eo<2u>(d1.z, d1.w, sd1b >> 4u, e0, o0, e1, o1);
+        gx_lm2_unpack16_eo(r1.y, re0, ro0, re1, ro1);
+        #pragma unroll
+        for (uint m = 0u; m < M; ++m) {
+          const device half4* xp = (const device half4*)(Xrot + size_t(mslots[m]) * K) + base8 + 4u;
+          const half4 h0 = xp[0], h1 = xp[1], h2 = xp[2], h3 = xp[3];
+          const float4 xe0 = float4(h0.x, h0.z, h1.x, h1.z), xo0 = float4(h0.y, h0.w, h1.y, h1.w);
+          const float4 xe1 = float4(h2.x, h2.z, h3.x, h3.z), xo1 = float4(h2.y, h2.w, h3.y, h3.w);
+          ad1[m] += dot16_eo(e0, o0, e1, o1, xe0, xo0, xe1, xo1);
+          rad1[m] += dot16_eo(re0, ro0, re1, ro1, xe0, xo0, xe1, xo1);
+        }
+      }
+    }
+  }
+
+  #pragma unroll
+  for (uint m = 0u; m < M; ++m) {
+    const float v0 = fma(simd_sum(rad0[m]), rs_d0, simd_sum(ad0[m]) * s_d0);
+    const float v1 = has1 ? fma(simd_sum(rad1[m]), rs_d1, simd_sum(ad1[m]) * s_d1) : 0.0f;
+    if (lane == 0u) {
+      const size_t yoff = size_t(mslots[m]) * N;
+      Y[yoff + n0] = bfloat(v0);
+      if (has1) Y[yoff + n1] = bfloat(v1);
+    }
+  }
+}
+
+[[kernel]] void gx_sioq_moe_hsq4_g16_dynamoe_glu_decode(
+    const device half* Xrot [[buffer(0)]], const device int32_t* pick [[buffer(1)]],
+    const device uchar* WG [[buffer(2)]], const device half* SG [[buffer(3)]], const device uchar* SUBG [[buffer(4)]],
+    const device uchar* WU [[buffer(5)]], const device half* SU [[buffer(6)]], const device uchar* SUBU [[buffer(7)]],
+    device bfloat* Y [[buffer(8)]], constant GxSioqArgs& a [[buffer(9)]],
+    const device int32_t* HOT_MAP [[buffer(10)]],
+    const device uchar* HWG [[buffer(11)]], const device half* HSG [[buffer(12)]],
+    const device uchar* HWU [[buffer(13)]], const device half* HSU [[buffer(14)]],
+    device atomic_uint* HIST [[buffer(15)]], device atomic_uint* HIT_TOT [[buffer(16)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint n0 = tgid.x * 8u + sg * 2u;
+  const uint slot = tgid.y;
+  const uint slots = a.rows * a.topk;
+  if (n0 >= a.n || slot >= slots) return;
+
+  const int32_t ex_i = pick[slot];
+  uint8_t mslots[16];
+  uint8_t mtoks[16];
+  uint m = 0u;
+  if (a.rows == 1u) {
+    mslots[0] = uint8_t(slot);
+    mtoks[0] = 0u;
+    m = 1u;
+  } else {
+    for (uint j = 0u; j < slot; ++j) if (pick[j] == ex_i) return;
+    for (uint j = slot; j < slots && m < 16u; ++j) {
+      if (pick[j] == ex_i) {
+        mslots[m] = uint8_t(j);
+        mtoks[m] = uint8_t(j / a.topk);
+        ++m;
+      }
+    }
+  }
+
+  const uint ex = uint(ex_i);
+  const int32_t hslot = HOT_MAP[ex];
+  if (tgid.x == 0u && sg == 0u && lane == 0u) {
+    atomic_fetch_add_explicit(&HIST[ex], m, memory_order_relaxed);
+    if (hslot >= 0) atomic_fetch_add_explicit(&HIT_TOT[0], m, memory_order_relaxed);
+    atomic_fetch_add_explicit(&HIT_TOT[1], m, memory_order_relaxed);
+  }
+
+  const uint n1 = n0 + 1u;
+  const bool has1 = (n1 < a.n);
+  const size_t wrow0 = size_t(ex) * a.n + n0;
+  const size_t wrow1 = size_t(ex) * a.n + (has1 ? n1 : n0);
+  const uint k_half = a.k >> 1u;
+  const uint k_qtr  = a.k >> 2u;
+  const uint k_sub  = a.k >> 5u;
+  const device uint4* wg0 = (const device uint4*)(WG + wrow0 * k_half);
+  const device uint4* wg1 = (const device uint4*)(WG + wrow1 * k_half);
+  const device uchar* subg0 = SUBG + wrow0 * k_sub;
+  const device uchar* subg1 = SUBG + wrow1 * k_sub;
+  const device uint4* wu0 = (const device uint4*)(WU + wrow0 * k_half);
+  const device uint4* wu1 = (const device uint4*)(WU + wrow1 * k_half);
+  const device uchar* subu0 = SUBU + wrow0 * k_sub;
+  const device uchar* subu1 = SUBU + wrow1 * k_sub;
+  const float s_g0 = float(SG[wrow0]), s_g1 = has1 ? float(SG[wrow1]) : 0.0f;
+  const float s_u0 = float(SU[wrow0]), s_u1 = has1 ? float(SU[wrow1]) : 0.0f;
+
+  if (hslot >= 0) {
+    const size_t hrow0 = size_t(hslot) * a.n + n0;
+    const size_t hrow1 = size_t(hslot) * a.n + (has1 ? n1 : n0);
+    const device uint2* rg0 = (const device uint2*)(HWG + hrow0 * k_qtr);
+    const device uint2* rg1 = (const device uint2*)(HWG + hrow1 * k_qtr);
+    const device uint2* ru0 = (const device uint2*)(HWU + hrow0 * k_qtr);
+    const device uint2* ru1 = (const device uint2*)(HWU + hrow1 * k_qtr);
+    const float rs_g0 = float(HSG[hrow0]), rs_g1 = has1 ? float(HSG[hrow1]) : 0.0f;
+    const float rs_u0 = float(HSU[hrow0]), rs_u1 = has1 ? float(HSU[hrow1]) : 0.0f;
+    uint off = 0u;
+    while (off < m) {
+      const uint rem = m - off;
+      if (rem >= 4u)      { moe_hsq4_g16_p2b_glu_multi<4>(Xrot, mslots + off, mtoks + off, wg0, wg1, subg0, subg1, wu0, wu1, subu0, subu1, s_g0, s_g1, s_u0, s_u1, rg0, rg1, ru0, ru1, rs_g0, rs_g1, rs_u0, rs_u1, Y, n0, n1, has1, a.n, a.k, lane); off += 4u; }
+      else if (rem == 3u) { moe_hsq4_g16_p2b_glu_multi<3>(Xrot, mslots + off, mtoks + off, wg0, wg1, subg0, subg1, wu0, wu1, subu0, subu1, s_g0, s_g1, s_u0, s_u1, rg0, rg1, ru0, ru1, rs_g0, rs_g1, rs_u0, rs_u1, Y, n0, n1, has1, a.n, a.k, lane); off += 3u; }
+      else if (rem == 2u) { moe_hsq4_g16_p2b_glu_multi<2>(Xrot, mslots + off, mtoks + off, wg0, wg1, subg0, subg1, wu0, wu1, subu0, subu1, s_g0, s_g1, s_u0, s_u1, rg0, rg1, ru0, ru1, rs_g0, rs_g1, rs_u0, rs_u1, Y, n0, n1, has1, a.n, a.k, lane); off += 2u; }
+      else                { moe_hsq4_g16_p2b_glu_multi<1>(Xrot, mslots + off, mtoks + off, wg0, wg1, subg0, subg1, wu0, wu1, subu0, subu1, s_g0, s_g1, s_u0, s_u1, rg0, rg1, ru0, ru1, rs_g0, rs_g1, rs_u0, rs_u1, Y, n0, n1, has1, a.n, a.k, lane); off += 1u; }
+    }
+  } else {
+    uint off = 0u;
+    while (off < m) {
+      const uint rem = m - off;
+      if (rem >= 4u)      { moe_hsq4_glu_multi<2u, 4>(Xrot, mslots + off, mtoks + off, wg0, wg1, subg0, subg1, wu0, wu1, subu0, subu1, s_g0, s_g1, s_u0, s_u1, Y, n0, n1, has1, a.n, a.k, lane); off += 4u; }
+      else if (rem == 3u) { moe_hsq4_glu_multi<2u, 3>(Xrot, mslots + off, mtoks + off, wg0, wg1, subg0, subg1, wu0, wu1, subu0, subu1, s_g0, s_g1, s_u0, s_u1, Y, n0, n1, has1, a.n, a.k, lane); off += 3u; }
+      else if (rem == 2u) { moe_hsq4_glu_multi<2u, 2>(Xrot, mslots + off, mtoks + off, wg0, wg1, subg0, subg1, wu0, wu1, subu0, subu1, s_g0, s_g1, s_u0, s_u1, Y, n0, n1, has1, a.n, a.k, lane); off += 2u; }
+      else                { moe_hsq4_glu_multi<2u, 1>(Xrot, mslots + off, mtoks + off, wg0, wg1, subg0, subg1, wu0, wu1, subu0, subu1, s_g0, s_g1, s_u0, s_u1, Y, n0, n1, has1, a.n, a.k, lane); off += 1u; }
+    }
+  }
+}
+
+[[kernel]] void gx_sioq_moe_hsq4_g16_dynamoe_down_decode(
+    const device half* Xrot [[buffer(0)]], const device int32_t* pick [[buffer(1)]],
+    const device uchar* WD [[buffer(2)]], const device half* SD [[buffer(3)]], const device uchar* SUBD [[buffer(4)]],
+    device bfloat* Y [[buffer(5)]], constant GxSioqArgs& a [[buffer(6)]],
+    const device int32_t* HOT_MAP [[buffer(7)]],
+    const device uchar* HWD [[buffer(8)]], const device half* HSD [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint n0 = tgid.x * 8u + sg * 2u;
+  const uint slot = tgid.y;
+  const uint slots = a.rows * a.topk;
+  if (n0 >= a.n || slot >= slots) return;
+
+  const int32_t ex_i = pick[slot];
+  uint8_t mslots[16];
+  uint m = 0u;
+  if (a.rows == 1u) {
+    mslots[0] = uint8_t(slot);
+    m = 1u;
+  } else {
+    for (uint j = 0u; j < slot; ++j) if (pick[j] == ex_i) return;
+    for (uint j = slot; j < slots && m < 16u; ++j) if (pick[j] == ex_i) mslots[m++] = uint8_t(j);
+  }
+
+  const uint ex = uint(ex_i);
+  const int32_t hslot = HOT_MAP[ex];
+  const uint n1 = n0 + 1u;
+  const bool has1 = (n1 < a.n);
+  const size_t wrow0 = size_t(ex) * a.n + n0;
+  const size_t wrow1 = size_t(ex) * a.n + (has1 ? n1 : n0);
+  const uint k_half = a.k >> 1u;
+  const uint k_qtr  = a.k >> 2u;
+  const uint k_sub  = a.k >> 5u;
+  const device uint4* wd0 = (const device uint4*)(WD + wrow0 * k_half);
+  const device uint4* wd1 = (const device uint4*)(WD + wrow1 * k_half);
+  const device uchar* subd0 = SUBD + wrow0 * k_sub;
+  const device uchar* subd1 = SUBD + wrow1 * k_sub;
+  const float s_d0 = float(SD[wrow0]), s_d1 = has1 ? float(SD[wrow1]) : 0.0f;
+
+  if (hslot >= 0) {
+    const size_t hrow0 = size_t(hslot) * a.n + n0;
+    const size_t hrow1 = size_t(hslot) * a.n + (has1 ? n1 : n0);
+    const device uint2* rd0 = (const device uint2*)(HWD + hrow0 * k_qtr);
+    const device uint2* rd1 = (const device uint2*)(HWD + hrow1 * k_qtr);
+    const float rs_d0 = float(HSD[hrow0]), rs_d1 = has1 ? float(HSD[hrow1]) : 0.0f;
+    uint off = 0u;
+    while (off < m) {
+      const uint rem = m - off;
+      if (rem >= 4u)      { moe_hsq4_g16_p2b_down_multi<4>(Xrot, mslots + off, wd0, wd1, subd0, subd1, s_d0, s_d1, rd0, rd1, rs_d0, rs_d1, Y, n0, n1, has1, a.n, a.k, lane); off += 4u; }
+      else if (rem == 3u) { moe_hsq4_g16_p2b_down_multi<3>(Xrot, mslots + off, wd0, wd1, subd0, subd1, s_d0, s_d1, rd0, rd1, rs_d0, rs_d1, Y, n0, n1, has1, a.n, a.k, lane); off += 3u; }
+      else if (rem == 2u) { moe_hsq4_g16_p2b_down_multi<2>(Xrot, mslots + off, wd0, wd1, subd0, subd1, s_d0, s_d1, rd0, rd1, rs_d0, rs_d1, Y, n0, n1, has1, a.n, a.k, lane); off += 2u; }
+      else                { moe_hsq4_g16_p2b_down_multi<1>(Xrot, mslots + off, wd0, wd1, subd0, subd1, s_d0, s_d1, rd0, rd1, rs_d0, rs_d1, Y, n0, n1, has1, a.n, a.k, lane); off += 1u; }
+    }
+  } else {
+    uint off = 0u;
+    while (off < m) {
+      const uint rem = m - off;
+      if (rem >= 4u)      { moe_hsq4_down_multi<2u, 4>(Xrot, mslots + off, wd0, wd1, subd0, subd1, s_d0, s_d1, Y, n0, n1, has1, a.n, a.k, lane); off += 4u; }
+      else if (rem == 3u) { moe_hsq4_down_multi<2u, 3>(Xrot, mslots + off, wd0, wd1, subd0, subd1, s_d0, s_d1, Y, n0, n1, has1, a.n, a.k, lane); off += 3u; }
+      else if (rem == 2u) { moe_hsq4_down_multi<2u, 2>(Xrot, mslots + off, wd0, wd1, subd0, subd1, s_d0, s_d1, Y, n0, n1, has1, a.n, a.k, lane); off += 2u; }
+      else                { moe_hsq4_down_multi<2u, 1>(Xrot, mslots + off, wd0, wd1, subd0, subd1, s_d0, s_d1, Y, n0, n1, has1, a.n, a.k, lane); off += 1u; }
+    }
+  }
+}
+

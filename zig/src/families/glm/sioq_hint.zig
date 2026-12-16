@@ -35,6 +35,8 @@ const ROT_H128: u32 = 1;
 const ROT_HWIDE: u32 = 2;
 
 pub var last_loaded_has_damp_kv: bool = false;
+var last_loaded_dir_buf: [1024]u8 = undefined;
+var last_loaded_dir_len: usize = 0;
 
 const MAX_K: usize = 16384;
 const XROT_F32_BYTES: usize = 256 * 2048 * 4; // 2 MiB: covers 16*16384 dense AND (128+16)*2048 MoE routed+shared
@@ -573,6 +575,12 @@ pub fn loadWeights(
     const kvp = headerKvProfile(&ctx.hdr0);
     ctx.has_damp_kv = if (kvp) |p| sioq.kvProfileHasDamp(p) else false;
     last_loaded_has_damp_kv = ctx.has_damp_kv;
+    if (dir.len <= last_loaded_dir_buf.len) {
+        @memcpy(last_loaded_dir_buf[0..dir.len], dir);
+        last_loaded_dir_len = dir.len;
+    } else {
+        last_loaded_dir_len = 0;
+    }
     mapped_bytes += ctx.maps[0].?.mem.len;
 
     const table_off: usize = @intCast(ctx.hdr0.tensor_table_offset);
@@ -856,7 +864,11 @@ pub const Pipes = struct {
             .moe_hsq4_g16_down_row_32 = made[45],
             .moe_hsq4_g16_down_row_64 = made[46],
             .has_damp_kv = last_loaded_has_damp_kv,
-            .dynamoe = MetalDynaMoe.initFromEnv(std.heap.c_allocator, device) catch |err| blk: {
+            .dynamoe = MetalDynaMoe.initAuto(
+                std.heap.c_allocator,
+                device,
+                if (last_loaded_dir_len > 0) last_loaded_dir_buf[0..last_loaded_dir_len] else null,
+            ) catch |err| blk: {
                 std.log.warn("sioq-dynamoe metal: disabled ({})", .{err});
                 break :blk null;
             },

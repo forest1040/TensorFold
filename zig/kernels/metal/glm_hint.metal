@@ -2753,6 +2753,21 @@ static inline void hint4_plus2b_add16_eo(uint r32, thread float4& w0, thread flo
   w3 += (float4(float((r32 >> 18u) & 3u), float((r32 >> 22u) & 3u), float((r32 >> 26u) & 3u), float((r32 >> 30u) & 3u)) - 1.5f) * 0.25f;
 }
 
+// SiOQ v0.9.6 2-bit Lloyd-Max Gaussian residual LUT for HSQ4-Gauss-G16 -> 6.25 bpw (+9.0 dB SQNR)
+constant float SIOQ_LM2_LUT[4] = { -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f };
+
+static inline float hsq4_plus2b_dot16_eo(uint r32, float4 xe0, float4 xo0, float4 xe1, float4 xo1) {
+  const float4 r0 = float4(SIOQ_LM2_LUT[r32 & 3u], SIOQ_LM2_LUT[(r32 >> 4u) & 3u],
+                           SIOQ_LM2_LUT[(r32 >> 8u) & 3u], SIOQ_LM2_LUT[(r32 >> 12u) & 3u]);
+  const float4 r1 = float4(SIOQ_LM2_LUT[(r32 >> 2u) & 3u], SIOQ_LM2_LUT[(r32 >> 6u) & 3u],
+                           SIOQ_LM2_LUT[(r32 >> 10u) & 3u], SIOQ_LM2_LUT[(r32 >> 14u) & 3u]);
+  const float4 r2 = float4(SIOQ_LM2_LUT[(r32 >> 16u) & 3u], SIOQ_LM2_LUT[(r32 >> 20u) & 3u],
+                           SIOQ_LM2_LUT[(r32 >> 24u) & 3u], SIOQ_LM2_LUT[(r32 >> 28u) & 3u]);
+  const float4 r3 = float4(SIOQ_LM2_LUT[(r32 >> 18u) & 3u], SIOQ_LM2_LUT[(r32 >> 22u) & 3u],
+                           SIOQ_LM2_LUT[(r32 >> 26u) & 3u], SIOQ_LM2_LUT[(r32 >> 30u) & 3u]);
+  return dot(xe0, r0) + dot(xo0, r1) + dot(xe1, r2) + dot(xo1, r3);
+}
+
 [[max_total_threads_per_threadgroup(128)]]
 [[kernel]] void glm_hint4_dynamoe_glu_decode_2c(
     const device float*   XROT    [[buffer(0)]],
@@ -2907,9 +2922,15 @@ static inline void hint4_plus2b_add16_eo(uint r32, thread float4& w0, thread flo
     const device half*  su0 = SU + wrow * rs_stride;
     const device uchar* au0 = AU + wrow * (a.k >> 5);
     const bool use_p2b = (hslot >= 0 && hot_plus2b);
+    const bool use_hsq4_p2b = (use_p2b && hsq4_mode != 0);
     const long hrow = use_p2b ? (long(hslot) * a.n + col0) : 0;
     const device uchar* rg_ref = use_p2b ? (((const device uchar*)HWG) + hrow * (a.k >> 2)) : nullptr;
     const device uchar* ru_ref = use_p2b ? (((const device uchar*)HWU) + hrow * (a.k >> 2)) : nullptr;
+    const float rsg0 = use_hsq4_p2b ? float(HSG[hrow]) : 0.0f;
+    const float rsu0 = use_hsq4_p2b ? float(HSU[hrow]) : 0.0f;
+    const float rsg1 = (use_hsq4_p2b && has1) ? float(HSG[hrow + 1]) : 0.0f;
+    const float rsu1 = (use_hsq4_p2b && has1) ? float(HSU[hrow + 1]) : 0.0f;
+    float rg0_acc = 0.0f, ru0_acc = 0.0f, rg1_acc = 0.0f, ru1_acc = 0.0f;
     const size_t k_half = size_t(a.k >> 1), k_qtr = size_t(a.k >> 2), k_aux = size_t(a.k >> 5);
     for (int k0 = 0; k0 < a.k; k0 += 512) {
       const uint kx = uint(k0) + lane * 16u;
@@ -2925,24 +2946,36 @@ static inline void hint4_plus2b_add16_eo(uint r32, thread float4& w0, thread flo
       float eff = (hsq4_mode == 1) ? hsq4_g8_unpack16_eo(wg0 + w_off, sg0 + s_off, ag0 + a_off, lane, w0, w1, w2, w3)
                 : (hsq4_mode == 2) ? hsq4_g16_unpack16_eo(wg0 + w_off, sg0 + s_off, ag0 + a_off, lane, w0, w1, w2, w3)
                 : hint4_unpack16_eo(wg0 + w_off, sg0 + s_off, ag0 + a_off, lane, routed_row, w0, w1, w2, w3);
-      if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(rg_ref + r_off), w0, w1, w2, w3);
+      if (use_hsq4_p2b) rg0_acc += hsq4_plus2b_dot16_eo(*(const device uint*)(rg_ref + r_off), xe0, xo0, xe1, xo1);
+      else if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(rg_ref + r_off), w0, w1, w2, w3);
       ag0v = metal::fma(eff, dot(xe0, w0) + dot(xo0, w1) + dot(xe1, w2) + dot(xo1, w3), ag0v);
       eff = (hsq4_mode == 1) ? hsq4_g8_unpack16_eo(wu0 + w_off, su0 + s_off, au0 + a_off, lane, w0, w1, w2, w3)
           : (hsq4_mode == 2) ? hsq4_g16_unpack16_eo(wu0 + w_off, su0 + s_off, au0 + a_off, lane, w0, w1, w2, w3)
           : hint4_unpack16_eo(wu0 + w_off, su0 + s_off, au0 + a_off, lane, routed_row, w0, w1, w2, w3);
-      if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(ru_ref + r_off), w0, w1, w2, w3);
+      if (use_hsq4_p2b) ru0_acc += hsq4_plus2b_dot16_eo(*(const device uint*)(ru_ref + r_off), xe0, xo0, xe1, xo1);
+      else if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(ru_ref + r_off), w0, w1, w2, w3);
       au0v = metal::fma(eff, dot(xe0, w0) + dot(xo0, w1) + dot(xe1, w2) + dot(xo1, w3), au0v);
       if (has1) {
         eff = (hsq4_mode == 1) ? hsq4_g8_unpack16_eo(wg0 + k_half + w_off, sg0 + rs_stride + s_off, ag0 + k_aux + a_off, lane, w0, w1, w2, w3)
             : (hsq4_mode == 2) ? hsq4_g16_unpack16_eo(wg0 + k_half + w_off, sg0 + rs_stride + s_off, ag0 + k_aux + a_off, lane, w0, w1, w2, w3)
             : hint4_unpack16_eo(wg0 + k_half + w_off, sg0 + rs_stride + s_off, ag0 + k_aux + a_off, lane, routed_row, w0, w1, w2, w3);
-        if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(rg_ref + k_qtr + r_off), w0, w1, w2, w3);
+        if (use_hsq4_p2b) rg1_acc += hsq4_plus2b_dot16_eo(*(const device uint*)(rg_ref + k_qtr + r_off), xe0, xo0, xe1, xo1);
+        else if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(rg_ref + k_qtr + r_off), w0, w1, w2, w3);
         ag1v = metal::fma(eff, dot(xe0, w0) + dot(xo0, w1) + dot(xe1, w2) + dot(xo1, w3), ag1v);
         eff = (hsq4_mode == 1) ? hsq4_g8_unpack16_eo(wu0 + k_half + w_off, su0 + rs_stride + s_off, au0 + k_aux + a_off, lane, w0, w1, w2, w3)
             : (hsq4_mode == 2) ? hsq4_g16_unpack16_eo(wu0 + k_half + w_off, su0 + rs_stride + s_off, au0 + k_aux + a_off, lane, w0, w1, w2, w3)
             : hint4_unpack16_eo(wu0 + k_half + w_off, su0 + rs_stride + s_off, au0 + k_aux + a_off, lane, routed_row, w0, w1, w2, w3);
-        if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(ru_ref + k_qtr + r_off), w0, w1, w2, w3);
+        if (use_hsq4_p2b) ru1_acc += hsq4_plus2b_dot16_eo(*(const device uint*)(ru_ref + k_qtr + r_off), xe0, xo0, xe1, xo1);
+        else if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(ru_ref + k_qtr + r_off), w0, w1, w2, w3);
         au1v = metal::fma(eff, dot(xe0, w0) + dot(xo0, w1) + dot(xe1, w2) + dot(xo1, w3), au1v);
+      }
+    }
+    if (use_hsq4_p2b) {
+      ag0v = metal::fma(rsg0, rg0_acc, ag0v);
+      au0v = metal::fma(rsu0, ru0_acc, au0v);
+      if (has1) {
+        ag1v = metal::fma(rsg1, rg1_acc, ag1v);
+        au1v = metal::fma(rsu1, ru1_acc, au1v);
       }
     }
   }
@@ -3064,8 +3097,12 @@ static inline void hint4_plus2b_add16_eo(uint r32, thread float4& w0, thread flo
     const device half*  sd0 = SD + wrow * rs_stride;
     const device uchar* ad0 = AD + wrow * (a.k >> 5);
     const bool use_p2b = (hslot >= 0 && hot_plus2b);
+    const bool use_hsq4_p2b = (use_p2b && hsq4_mode != 0);
     const long hrow = use_p2b ? (long(hslot) * a.n + col0) : 0;
     const device uchar* rd_ref = use_p2b ? (((const device uchar*)HWD) + hrow * (a.k >> 2)) : nullptr;
+    const float rsd0 = use_hsq4_p2b ? float(HSD[hrow]) : 0.0f;
+    const float rsd1 = (use_hsq4_p2b && has1) ? float(HSD[hrow + 1]) : 0.0f;
+    float rd0_acc = 0.0f, rd1_acc = 0.0f;
     const size_t k_half = size_t(a.k >> 1), k_qtr = size_t(a.k >> 2), k_aux = size_t(a.k >> 5);
     for (int k0 = 0; k0 < a.k; k0 += 512) {
       const uint kx = uint(k0) + lane * 16u;
@@ -3081,15 +3118,21 @@ static inline void hint4_plus2b_add16_eo(uint r32, thread float4& w0, thread flo
       float eff = (hsq4_mode == 1) ? hsq4_g8_unpack16_eo(wd0 + w_off, sd0 + s_off, ad0 + a_off, lane, w0, w1, w2, w3)
                 : (hsq4_mode == 2) ? hsq4_g16_unpack16_eo(wd0 + w_off, sd0 + s_off, ad0 + a_off, lane, w0, w1, w2, w3)
                 : hint4_unpack16_eo(wd0 + w_off, sd0 + s_off, ad0 + a_off, lane, routed_row, w0, w1, w2, w3);
-      if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(rd_ref + r_off), w0, w1, w2, w3);
+      if (use_hsq4_p2b) rd0_acc += hsq4_plus2b_dot16_eo(*(const device uint*)(rd_ref + r_off), xe0, xo0, xe1, xo1);
+      else if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(rd_ref + r_off), w0, w1, w2, w3);
       a0v = metal::fma(eff, dot(xe0, w0) + dot(xo0, w1) + dot(xe1, w2) + dot(xo1, w3), a0v);
       if (has1) {
         eff = (hsq4_mode == 1) ? hsq4_g8_unpack16_eo(wd0 + k_half + w_off, sd0 + rs_stride + s_off, ad0 + k_aux + a_off, lane, w0, w1, w2, w3)
             : (hsq4_mode == 2) ? hsq4_g16_unpack16_eo(wd0 + k_half + w_off, sd0 + rs_stride + s_off, ad0 + k_aux + a_off, lane, w0, w1, w2, w3)
             : hint4_unpack16_eo(wd0 + k_half + w_off, sd0 + rs_stride + s_off, ad0 + k_aux + a_off, lane, routed_row, w0, w1, w2, w3);
-        if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(rd_ref + k_qtr + r_off), w0, w1, w2, w3);
+        if (use_hsq4_p2b) rd1_acc += hsq4_plus2b_dot16_eo(*(const device uint*)(rd_ref + k_qtr + r_off), xe0, xo0, xe1, xo1);
+        else if (use_p2b) hint4_plus2b_add16_eo(*(const device uint*)(rd_ref + k_qtr + r_off), w0, w1, w2, w3);
         a1v = metal::fma(eff, dot(xe0, w0) + dot(xo0, w1) + dot(xe1, w2) + dot(xo1, w3), a1v);
       }
+    }
+    if (use_hsq4_p2b) {
+      a0v = metal::fma(rsd0, rd0_acc, a0v);
+      if (has1) a1v = metal::fma(rsd1, rd1_acc, a1v);
     }
   }
 

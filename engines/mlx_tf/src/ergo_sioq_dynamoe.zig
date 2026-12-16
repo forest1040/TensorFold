@@ -31,6 +31,8 @@ const posix_c = struct {
     extern "c" fn close(fd: c_int) c_int;
     extern "c" fn usleep(usec: u32) c_int;
     extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+    extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*const anyopaque, newlen: usize) c_int;
+    extern "c" fn clock_gettime_nsec_np(clock_id: c_int) u64;
 };
 
 const O_RDONLY: c_int = 0x0000;
@@ -317,6 +319,24 @@ const HiDownArgs = extern struct {
     pad0: u32 = 0,
 };
 
+const GatherA8Args = extern struct {
+    total_pairs: u32,
+    dim: u32,
+    topk: u32,
+    pad0: u32 = 0,
+};
+
+const ActPostA8Args = extern struct {
+    inter: u32,
+    experts: u32,
+    rot_r_dn: u32,
+    cold_up_nax: u32,
+    hot_up_nax: u32,
+    cold_dn_nax: u32,
+    hot_dn_nax: u32,
+    pad0: u32 = 0,
+};
+
 const metal_source =
     \\#include <metal_stdlib>
     \\using namespace metal;
@@ -346,6 +366,11 @@ const metal_source =
     \\  uint hidden, inter, experts, topk;
     \\  ulong slot_bytes, off_codes, off_super, off_sub;
     \\  uint hot_fmt, pad0;
+    \\};
+    \\struct GatherA8Args { uint total_pairs, dim, topk, pad0; };
+    \\struct ActPostA8Args {
+    \\  uint inter, experts, rot_r_dn;
+    \\  uint cold_up_nax, hot_up_nax, cold_dn_nax, hot_dn_nax, pad0;
     \\};
     \\
     \\inline char sioq_pop25_i8(ushort state16) {
@@ -1273,6 +1298,643 @@ const metal_source =
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
     \\}
+    \\
+    \\// 5. Gather bucketed X_rot (FP16) -> contiguous slot-indexed INT8 + per-K=128 FP32 scales for NAX UP.
+    \\[[kernel, max_total_threads_per_threadgroup(32)]] void tf_ergo_gather_x_a8_b128(
+    \\    const device half*     X_rot  [[buffer(0)]],
+    \\    const device uint*     pairs  [[buffer(1)]],
+    \\    device char*           x_a8   [[buffer(2)]],
+    \\    device float*          x_sc   [[buffer(3)]],
+    \\    constant GatherA8Args& a      [[buffer(4)]],
+    \\    uint2                  gid    [[threadgroup_position_in_grid]],
+    \\    ushort                 lane   [[thread_index_in_simdgroup]])
+    \\{
+    \\  const uint kb = gid.x;
+    \\  const uint bpos = gid.y;
+    \\  if (bpos >= a.total_pairs) return;
+    \\  const uint nb = a.dim >> 7u;
+    \\  const uint c0 = kb * 128u;
+    \\  const uint src_row = pairs[bpos] / a.topk;
+    \\  const device half* src = X_rot + ulong(src_row) * ulong(a.dim) + c0;
+    \\  const float4 v = float4(float(src[lane]), float(src[lane + 32u]), float(src[lane + 64u]), float(src[lane + 96u]));
+    \\  const float amax = simd_max(max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w))));
+    \\  const float sc   = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    \\  const float inv  = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    \\  device char* dst = x_a8 + ulong(bpos) * ulong(a.dim) + c0;
+    \\  dst[lane +  0u] = char(clamp(rint(v.x * inv), -127.0f, 127.0f));
+    \\  dst[lane + 32u] = char(clamp(rint(v.y * inv), -127.0f, 127.0f));
+    \\  dst[lane + 64u] = char(clamp(rint(v.z * inv), -127.0f, 127.0f));
+    \\  dst[lane + 96u] = char(clamp(rint(v.w * inv), -127.0f, 127.0f));
+    \\  if (lane == 0u) x_sc[ulong(bpos) * ulong(nb) + kb] = sc;
+    \\}
+    \\
+    \\// 6. Post-UP optional right-FWHT-128 (for NAX UP slots when rot_r_dn != 0) + block-128 A8 quant for NAX DOWN.
+    \\[[kernel, max_total_threads_per_threadgroup(128)]] void tf_ergo_act_post_a8(
+    \\    device half*            act_rot   [[buffer(0)]],
+    \\    device char*            act_a8    [[buffer(1)]],
+    \\    device float*           act_a8_sc [[buffer(2)]],
+    \\    const device uint*      hot_table [[buffer(3)]],
+    \\    const device uint*      slots     [[buffer(4)]],
+    \\    const device uint*      nslots    [[buffer(5)]],
+    \\    const device float*     signs_rd  [[buffer(6)]],
+    \\    constant ActPostA8Args& a         [[buffer(7)]],
+    \\    uint2                   gid       [[threadgroup_position_in_grid]],
+    \\    ushort                  sg        [[simdgroup_index_in_threadgroup]],
+    \\    ushort                  lane      [[thread_index_in_simdgroup]])
+    \\{
+    \\  if (gid.y >= nslots[0]) return;
+    \\  const uint eid   = slots[3u * gid.y + 0u];
+    \\  const uint first = slots[3u * gid.y + 1u];
+    \\  const uint count = slots[3u * gid.y + 2u];
+    \\  if (eid >= a.experts || count == 0u) return;
+    \\
+    \\  const bool is_hot    = (hot_table[eid] != INVALID_SLOT);
+    \\  const bool need_fwht = (a.rot_r_dn != 0u) && (is_hot ? (a.hot_up_nax != 0u) : (a.cold_up_nax != 0u));
+    \\  const bool need_a8   = is_hot ? (a.hot_dn_nax != 0u) : (a.cold_dn_nax != 0u);
+    \\  if (!need_fwht && !need_a8) return;
+    \\
+    \\  const uint kb = gid.x;
+    \\  const uint nb = a.inter >> 7u;
+    \\  const uint c0 = kb * 128u;
+    \\  float4 sr = float4(1.0f);
+    \\  if (need_fwht) {
+    \\    const device float* s = signs_rd + c0;
+    \\    sr = float4(s[lane], s[lane + 32u], s[lane + 64u], s[lane + 96u]);
+    \\  }
+    \\  for (uint r = uint(sg); r < count; r += 4u) {
+    \\    const uint bpos = first + r;
+    \\    device half* hp = act_rot + ulong(bpos) * ulong(a.inter) + c0;
+    \\    float4 z = float4(float(hp[lane]), float(hp[lane + 32u]), float(hp[lane + 64u]), float(hp[lane + 96u]));
+    \\    if (need_fwht) {
+    \\      z *= sr;
+    \\      fwht128_simd4(z, lane);
+    \\      const half hx = half(z.x), hy = half(z.y), hz = half(z.z), hw = half(z.w);
+    \\      hp[lane +  0u] = hx;
+    \\      hp[lane + 32u] = hy;
+    \\      hp[lane + 64u] = hz;
+    \\      hp[lane + 96u] = hw;
+    \\      z = float4(float(hx), float(hy), float(hz), float(hw));
+    \\    }
+    \\    if (need_a8) {
+    \\      const float amax = simd_max(max(max(fabs(z.x), fabs(z.y)), max(fabs(z.z), fabs(z.w))));
+    \\      const float sc   = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    \\      const float inv  = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    \\      device char* dst = act_a8 + ulong(bpos) * ulong(a.inter) + c0;
+    \\      dst[lane +  0u] = char(clamp(rint(z.x * inv), -127.0f, 127.0f));
+    \\      dst[lane + 32u] = char(clamp(rint(z.y * inv), -127.0f, 127.0f));
+    \\      dst[lane + 64u] = char(clamp(rint(z.z * inv), -127.0f, 127.0f));
+    \\      dst[lane + 96u] = char(clamp(rint(z.w * inv), -127.0f, 127.0f));
+    \\      if (lane == 0u) act_a8_sc[ulong(bpos) * ulong(nb) + kb] = sc;
+    \\    }
+    \\  }
+    \\}
+;
+
+const metal_nax_source =
+    \\#include <metal_stdlib>
+    \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+    \\using namespace metal;
+    \\using namespace mpp::tensor_ops;
+    \\
+    \\constant constexpr uint INVALID_SLOT = 0xFFFFFFFFu;
+    \\
+    \\struct PopUpArgs {
+    \\  uint hidden, inter, experts, topk;
+    \\  uint rate_q4, state_bits;
+    \\  ulong per_expert_data;
+    \\  uint per_expert_scale, tier, cb, rot_l_up, rot_r_dn, pad0;
+    \\};
+    \\struct PopDownArgs {
+    \\  uint hidden, inter, experts, topk;
+    \\  uint rate_q4, state_bits;
+    \\  ulong per_expert_data;
+    \\  uint per_expert_scale, tier, cb, rot_l_dn;
+    \\};
+    \\struct HiUpArgs {
+    \\  uint hidden, inter, experts, topk;
+    \\  ulong slot_bytes, off_codes, off_super, off_sub;
+    \\  uint hot_fmt, rot_r_dn;
+    \\};
+    \\struct HiDownArgs {
+    \\  uint hidden, inter, experts, topk;
+    \\  ulong slot_bytes, off_codes, off_super, off_sub;
+    \\  uint hot_fmt, pad0;
+    \\};
+    \\
+    \\constant int8_t SIOQ_CPT_LUT_I8[64] = {
+    \\  -120, -105, -95, -88, -82, -77, -72, -68,
+    \\   -64,  -60, -57, -54, -51, -48, -45, -42,
+    \\   -39,  -36, -34, -31, -29, -26, -24, -21,
+    \\   -19,  -16, -13, -11,  -8,  -6,  -3,   0,
+    \\     3,    6,   8,  11,  13,  16,  19,  21,
+    \\    24,   26,  29,  31,  34,  36,  39,  42,
+    \\    45,   48,  51,  54,  57,  60,  64,  68,
+    \\    72,   77,  82,  88,  95, 105, 120,   0
+    \\};
+    \\
+    \\inline void sioq_prq_decode8_tg(ushort seed, const threadgroup int8_t* tg_lut, thread char4& lo4, thread char4& hi4) {
+    \\  const uint base = uint(seed & 0x7FFFu);
+    \\  const int sign = ((seed & 0x8000u) != 0u) ? -1 : 1;
+    \\  uint h0 = base * 0x9E3779B1u + 0x85EBCA77u;
+    \\  h0 ^= h0 >> 16u; h0 *= 0x7FEB352Du; h0 ^= h0 >> 15u;
+    \\  uint h1 = base * 0xC2B2AE3Du + 0x27D4EB2Fu;
+    \\  h1 ^= h1 >> 15u; h1 *= 0x165667B1u; h1 ^= h1 >> 16u;
+    \\  lo4 = char4(int8_t(sign * int(tg_lut[(h0 >>  0u) & 63u])),
+    \\              int8_t(sign * int(tg_lut[(h0 >>  6u) & 63u])),
+    \\              int8_t(sign * int(tg_lut[(h0 >> 12u) & 63u])),
+    \\              int8_t(sign * int(tg_lut[(h0 >> 18u) & 63u])));
+    \\  hi4 = char4(int8_t(sign * int(tg_lut[(h1 >>  0u) & 63u])),
+    \\              int8_t(sign * int(tg_lut[(h1 >>  6u) & 63u])),
+    \\              int8_t(sign * int(tg_lut[(h1 >> 12u) & 63u])),
+    \\              int8_t(sign * int(tg_lut[(h1 >> 18u) & 63u])));
+    \\}
+    \\
+    \\inline float ergo_relu2_bf16(float x_raw) {
+    \\  const float x = float(bfloat(x_raw));
+    \\  const float r = max(x, 0.0f);
+    \\  return float(bfloat(r * r));
+    \\}
+    \\
+    \\// Metal 4.1 NAX Cold PRQ-I8 up_proj + ReLU^2 -> act_rot (pre-FWHT when rot_r_dn != 0; post-pass handles FWHT + A8).
+    \\// Double-buffered tg_w[2][64 * 128] (16 KiB) + direct device int8_t A_i8 -> 115+ TOPS on M5 Ultra!
+    \\// Grid: (inter / 64, max_slots, 1), TG: (128, 1, 1)
+    \\[[kernel, max_total_threads_per_threadgroup(128)]] void tf_ergo_prq_up_nax(
+    \\    const device ushort* W_up      [[buffer(0)]],
+    \\    const device half*   S_up      [[buffer(1)]],
+    \\    const device int8_t* x_a8      [[buffer(2)]],
+    \\    const device float*  x_a8_sc   [[buffer(3)]],
+    \\    const device uint*   hot_table [[buffer(4)]],
+    \\    const device uint*   slots     [[buffer(5)]],
+    \\    const device uint*   nslots    [[buffer(6)]],
+    \\    device half*         act_rot   [[buffer(7)]],
+    \\    constant PopUpArgs&  a         [[buffer(8)]],
+    \\    uint2                gid       [[threadgroup_position_in_grid]],
+    \\    ushort               sg        [[simdgroup_index_in_threadgroup]],
+    \\    ushort               lane      [[thread_index_in_simdgroup]])
+    \\{
+    \\  if (gid.y >= nslots[0]) return;
+    \\  const uint eid   = slots[3u * gid.y + 0u];
+    \\  const uint first = slots[3u * gid.y + 1u];
+    \\  const uint count = slots[3u * gid.y + 2u];
+    \\  if (eid >= a.experts || count == 0u || hot_table[eid] != INVALID_SLOT) return;
+    \\
+    \\  const uint n0 = gid.x * 64u;
+    \\  const uint t  = uint(sg) * 32u + uint(lane);
+    \\  const uint r_w = t >> 1u;
+    \\  const uint h_w = t & 1u;
+    \\  const uint tm = 32u * (uint(sg) >> 1u);
+    \\  const uint tn = 32u * (uint(sg) & 1u);
+    \\  const uint nb = a.hidden >> 7u;
+    \\
+    \\  const device ushort* w_e = W_up + (ulong(eid) * a.per_expert_data) / 2ul;
+    \\  const device half*   s_e = S_up + (ulong(eid) * ulong(a.per_expert_scale)) / 2ul;
+    \\  const device ushort* w_row = w_e + ulong(n0 + r_w) * ulong(a.hidden >> 3u) + h_w * 8u;
+    \\
+    \\  threadgroup int8_t tg_w[2][64 * 128];
+    \\  threadgroup float  tg_as[2][64];
+    \\  threadgroup float  tg_sup[64];
+    \\  threadgroup int8_t tg_lut[64];
+    \\  if (t < 64u) {
+    \\    tg_lut[t] = SIOQ_CPT_LUT_I8[t];
+    \\    tg_sup[t] = float(s_e[n0 + t]);
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\  constexpr auto desc = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\  matmul2d<desc, execution_simdgroup> op;
+    \\  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB0(tg_w[0], dextents<int32_t, 2>(128, 64));
+    \\  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB1(tg_w[1], dextents<int32_t, 2>(128, 64));
+    \\  tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA_type((device int8_t*)x_a8, dextents<int32_t, 2>(int32_t(a.hidden), 64));
+    \\  auto a0_t = tA_type.template slice<128, 32>(0, 0);
+    \\  auto b0_t = tB0.template slice<128, 32>(0, 0);
+    \\  auto blk_acc = op.template get_destination_cooperative_tensor<
+    \\      metal::remove_addrspace_t<decltype(a0_t)>,
+    \\      metal::remove_addrspace_t<decltype(b0_t)>, int32_t>();
+    \\  const ushort cap = blk_acc.get_capacity();
+    \\
+    \\  for (uint r0 = 0u; r0 < count; r0 += 64u) {
+    \\    const uint live_m = min(64u, count - r0);
+    \\    float f_acc[32];
+    \\    #pragma clang loop unroll(full)
+    \\    for (ushort i = 0u; i < cap; ++i) f_acc[i] = 0.0f;
+    \\
+    \\    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+    \\        (device int8_t*)(x_a8 + ulong(first + r0) * ulong(a.hidden)),
+    \\        dextents<int32_t, 2>(int32_t(a.hidden), 64));
+    \\
+    \\    for (uint kb = 0u; kb < nb; ++kb) {
+    \\      const uint ping = kb & 1u;
+    \\      const device ushort* sb = w_row + ulong(kb) * 16ul;
+    \\      threadgroup char4* tgw4 = (threadgroup char4*)(tg_w[ping] + r_w * 128u + h_w * 64u);
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint g = 0u; g < 8u; ++g) {
+    \\        char4 lo4, hi4;
+    \\        sioq_prq_decode8_tg(sb[g], tg_lut, lo4, hi4);
+    \\        tgw4[g * 2u + 0u] = lo4;
+    \\        tgw4[g * 2u + 1u] = hi4;
+    \\      }
+    \\      if (t < 64u) tg_as[ping][t] = (t < live_m) ? x_a8_sc[ulong(first + r0 + t) * ulong(nb) + kb] : 0.0f;
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      if (tm < live_m) {
+    \\        auto a_sl = tA.template slice<128, 32>(int32_t(kb * 128u), int32_t(tm));
+    \\        if (ping == 0u) {
+    \\          auto b_sl = tB0.template slice<128, 32>(0, int32_t(tn));
+    \\          op.run(a_sl, b_sl, blk_acc);
+    \\        } else {
+    \\          auto b_sl = tB1.template slice<128, 32>(0, int32_t(tn));
+    \\          op.run(a_sl, b_sl, blk_acc);
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for (ushort i = 0u; i < cap; ++i) {
+    \\          if (blk_acc.is_valid_element(i)) {
+    \\            const auto idx = blk_acc.get_multidimensional_index(i);
+    \\            f_acc[i] = fma(float(blk_acc[i]), tg_as[ping][tm + uint(idx[1])], f_acc[i]);
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\    if (tm < live_m) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (ushort i = 0u; i < cap; ++i) {
+    \\        if (blk_acc.is_valid_element(i)) {
+    \\          const auto idx = blk_acc.get_multidimensional_index(i);
+    \\          const uint cc = tn + uint(idx[0]);
+    \\          const uint rr = tm + uint(idx[1]);
+    \\          if (rr < live_m) {
+    \\            const float z = ergo_relu2_bf16(f_acc[i] * tg_sup[cc]);
+    \\            act_rot[ulong(first + r0 + rr) * ulong(a.inter) + (n0 + cc)] = half(z);
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\    if (r0 + 64u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+    \\
+    \\// Metal 4.1 NAX Cold PRQ-I8 down_proj -> out_f32 (pair-indexed).
+    \\// Grid: (hidden / 64, max_slots, 1), TG: (128, 1, 1)
+    \\[[kernel, max_total_threads_per_threadgroup(128)]] void tf_ergo_prq_down_nax(
+    \\    const device ushort*  W_dn      [[buffer(0)]],
+    \\    const device half*    S_dn      [[buffer(1)]],
+    \\    const device int8_t*  act_a8    [[buffer(2)]],
+    \\    const device float*   act_a8_sc [[buffer(3)]],
+    \\    const device uint*    hot_table [[buffer(4)]],
+    \\    const device uint*    slots     [[buffer(5)]],
+    \\    const device uint*    nslots    [[buffer(6)]],
+    \\    const device uint*    pairs     [[buffer(7)]],
+    \\    device float*         out_f32   [[buffer(8)]],
+    \\    constant PopDownArgs& a         [[buffer(9)]],
+    \\    uint2                 gid       [[threadgroup_position_in_grid]],
+    \\    ushort                sg        [[simdgroup_index_in_threadgroup]],
+    \\    ushort                lane      [[thread_index_in_simdgroup]])
+    \\{
+    \\  if (gid.y >= nslots[0]) return;
+    \\  const uint eid   = slots[3u * gid.y + 0u];
+    \\  const uint first = slots[3u * gid.y + 1u];
+    \\  const uint count = slots[3u * gid.y + 2u];
+    \\  if (eid >= a.experts || count == 0u || hot_table[eid] != INVALID_SLOT) return;
+    \\
+    \\  const uint n0 = gid.x * 64u;
+    \\  const uint t  = uint(sg) * 32u + uint(lane);
+    \\  const uint r_w = t >> 1u;
+    \\  const uint h_w = t & 1u;
+    \\  const uint tm = 32u * (uint(sg) >> 1u);
+    \\  const uint tn = 32u * (uint(sg) & 1u);
+    \\  const uint nb = a.inter >> 7u;
+    \\
+    \\  const device ushort* w_e = W_dn + (ulong(eid) * a.per_expert_data) / 2ul;
+    \\  const device half*   s_e = S_dn + (ulong(eid) * ulong(a.per_expert_scale)) / 2ul;
+    \\  const device ushort* w_row = w_e + ulong(n0 + r_w) * ulong(a.inter >> 3u) + h_w * 8u;
+    \\
+    \\  threadgroup int8_t tg_w[2][64 * 128];
+    \\  threadgroup float  tg_as[2][64];
+    \\  threadgroup float  tg_sup[64];
+    \\  threadgroup uint   tg_pairs[64];
+    \\  threadgroup int8_t tg_lut[64];
+    \\  if (t < 64u) {
+    \\    tg_lut[t] = SIOQ_CPT_LUT_I8[t];
+    \\    tg_sup[t] = float(s_e[n0 + t]);
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\  constexpr auto desc = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\  matmul2d<desc, execution_simdgroup> op;
+    \\  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB0(tg_w[0], dextents<int32_t, 2>(128, 64));
+    \\  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB1(tg_w[1], dextents<int32_t, 2>(128, 64));
+    \\  tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA_type((device int8_t*)act_a8, dextents<int32_t, 2>(int32_t(a.inter), 64));
+    \\  auto a0_t = tA_type.template slice<128, 32>(0, 0);
+    \\  auto b0_t = tB0.template slice<128, 32>(0, 0);
+    \\  auto blk_acc = op.template get_destination_cooperative_tensor<
+    \\      metal::remove_addrspace_t<decltype(a0_t)>,
+    \\      metal::remove_addrspace_t<decltype(b0_t)>, int32_t>();
+    \\  const ushort cap = blk_acc.get_capacity();
+    \\
+    \\  for (uint r0 = 0u; r0 < count; r0 += 64u) {
+    \\    const uint live_m = min(64u, count - r0);
+    \\    if (t < live_m) tg_pairs[t] = pairs[first + r0 + t];
+    \\    float f_acc[32];
+    \\    #pragma clang loop unroll(full)
+    \\    for (ushort i = 0u; i < cap; ++i) f_acc[i] = 0.0f;
+    \\
+    \\    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+    \\        (device int8_t*)(act_a8 + ulong(first + r0) * ulong(a.inter)),
+    \\        dextents<int32_t, 2>(int32_t(a.inter), 64));
+    \\
+    \\    for (uint kb = 0u; kb < nb; ++kb) {
+    \\      const uint ping = kb & 1u;
+    \\      const device ushort* sb = w_row + ulong(kb) * 16ul;
+    \\      threadgroup char4* tgw4 = (threadgroup char4*)(tg_w[ping] + r_w * 128u + h_w * 64u);
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint g = 0u; g < 8u; ++g) {
+    \\        char4 lo4, hi4;
+    \\        sioq_prq_decode8_tg(sb[g], tg_lut, lo4, hi4);
+    \\        tgw4[g * 2u + 0u] = lo4;
+    \\        tgw4[g * 2u + 1u] = hi4;
+    \\      }
+    \\      if (t < 64u) tg_as[ping][t] = (t < live_m) ? act_a8_sc[ulong(first + r0 + t) * ulong(nb) + kb] : 0.0f;
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      if (tm < live_m) {
+    \\        auto a_sl = tA.template slice<128, 32>(int32_t(kb * 128u), int32_t(tm));
+    \\        if (ping == 0u) {
+    \\          auto b_sl = tB0.template slice<128, 32>(0, int32_t(tn));
+    \\          op.run(a_sl, b_sl, blk_acc);
+    \\        } else {
+    \\          auto b_sl = tB1.template slice<128, 32>(0, int32_t(tn));
+    \\          op.run(a_sl, b_sl, blk_acc);
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for (ushort i = 0u; i < cap; ++i) {
+    \\          if (blk_acc.is_valid_element(i)) {
+    \\            const auto idx = blk_acc.get_multidimensional_index(i);
+    \\            f_acc[i] = fma(float(blk_acc[i]), tg_as[ping][tm + uint(idx[1])], f_acc[i]);
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\    if (tm < live_m) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (ushort i = 0u; i < cap; ++i) {
+    \\        if (blk_acc.is_valid_element(i)) {
+    \\          const auto idx = blk_acc.get_multidimensional_index(i);
+    \\          const uint cc = tn + uint(idx[0]);
+    \\          const uint rr = tm + uint(idx[1]);
+    \\          if (rr < live_m) {
+    \\            out_f32[ulong(tg_pairs[rr]) * ulong(a.hidden) + (n0 + cc)] = f_acc[i] * tg_sup[cc];
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\    if (r0 + 64u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+    \\
+    \\// Metal 4.1 NAX Hot HSQ4-Unif-G8 (hot_fmt == 1) up_proj + ReLU^2 -> act_rot (ZERO LUT!).
+    \\// Grid: (inter / 64, max_slots, 1), TG: (128, 1, 1)
+    \\[[kernel, max_total_threads_per_threadgroup(128)]] void tf_ergo_hsq4_g8_up_nax(
+    \\    const device uchar*  hot_pool  [[buffer(0)]],
+    \\    const device int8_t* x_a8      [[buffer(1)]],
+    \\    const device float*  x_a8_sc   [[buffer(2)]],
+    \\    const device uint*   hot_table [[buffer(3)]],
+    \\    const device uint*   slots     [[buffer(4)]],
+    \\    const device uint*   nslots    [[buffer(5)]],
+    \\    device half*         act_rot   [[buffer(6)]],
+    \\    constant HiUpArgs&   a         [[buffer(7)]],
+    \\    uint2                gid       [[threadgroup_position_in_grid]],
+    \\    ushort               sg        [[simdgroup_index_in_threadgroup]],
+    \\    ushort               lane      [[thread_index_in_simdgroup]])
+    \\{
+    \\  if (gid.y >= nslots[0]) return;
+    \\  const uint eid   = slots[3u * gid.y + 0u];
+    \\  const uint first = slots[3u * gid.y + 1u];
+    \\  const uint count = slots[3u * gid.y + 2u];
+    \\  if (eid >= a.experts || count == 0u) return;
+    \\  const uint hslot = hot_table[eid];
+    \\  if (hslot == INVALID_SLOT) return;
+    \\
+    \\  const device uchar* base  = hot_pool + ulong(hslot) * a.slot_bytes;
+    \\  const device uchar* codes = base + a.off_codes;
+    \\  const device half*  super = (const device half*)(base + a.off_super);
+    \\  const device uchar* subs  = base + a.off_sub;
+    \\
+    \\  const uint n0 = gid.x * 64u;
+    \\  const uint t  = uint(sg) * 32u + uint(lane);
+    \\  const uint r_w = t >> 1u;
+    \\  const uint h_w = t & 1u;
+    \\  const uint tm = 32u * (uint(sg) >> 1u);
+    \\  const uint tn = 32u * (uint(sg) & 1u);
+    \\  const uint nb = a.hidden >> 7u;
+    \\
+    \\  const device uchar* wc_row = codes + ulong(n0 + r_w) * ulong(a.hidden >> 1u) + h_w * 32u;
+    \\  const device uchar* ws_row = subs  + ulong(n0 + r_w) * ulong(a.hidden >> 5u) + h_w * 2u;
+    \\
+    \\  threadgroup int8_t tg_w[2][64 * 128];
+    \\  threadgroup float  tg_as[2][64];
+    \\  threadgroup float  tg_sup[64];
+    \\  if (t < 64u) tg_sup[t] = float(super[n0 + t]);
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\  constexpr auto desc = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\  matmul2d<desc, execution_simdgroup> op;
+    \\  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB0(tg_w[0], dextents<int32_t, 2>(128, 64));
+    \\  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB1(tg_w[1], dextents<int32_t, 2>(128, 64));
+    \\  tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA_type((device int8_t*)x_a8, dextents<int32_t, 2>(int32_t(a.hidden), 64));
+    \\  auto a0_t = tA_type.template slice<128, 32>(0, 0);
+    \\  auto b0_t = tB0.template slice<128, 32>(0, 0);
+    \\  auto blk_acc = op.template get_destination_cooperative_tensor<
+    \\      metal::remove_addrspace_t<decltype(a0_t)>,
+    \\      metal::remove_addrspace_t<decltype(b0_t)>, int32_t>();
+    \\  const ushort cap = blk_acc.get_capacity();
+    \\
+    \\  for (uint r0 = 0u; r0 < count; r0 += 64u) {
+    \\    const uint live_m = min(64u, count - r0);
+    \\    float f_acc[32];
+    \\    #pragma clang loop unroll(full)
+    \\    for (ushort i = 0u; i < cap; ++i) f_acc[i] = 0.0f;
+    \\
+    \\    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+    \\        (device int8_t*)(x_a8 + ulong(first + r0) * ulong(a.hidden)),
+    \\        dextents<int32_t, 2>(int32_t(a.hidden), 64));
+    \\
+    \\    for (uint kb = 0u; kb < nb; ++kb) {
+    \\      const uint ping = kb & 1u;
+    \\      const device uint* w32 = (const device uint*)(wc_row + ulong(kb) * 64ul);
+    \\      const device uchar* cgp = ws_row + ulong(kb) * 4ul;
+    \\      const uint cg16 = uint(cgp[0]) | (uint(cgp[1]) << 8u);
+    \\      threadgroup char4* tgw4 = (threadgroup char4*)(tg_w[ping] + r_w * 128u + h_w * 64u);
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint g = 0u; g < 8u; ++g) {
+    \\        const int mult = 2 * (4 - int((cg16 >> (g * 2u)) & 3u));
+    \\        const uint b4 = w32[g];
+    \\        const uint by0 = b4 & 0xFFu, by1 = (b4 >> 8u) & 0xFFu, by2 = (b4 >> 16u) & 0xFFu, by3 = (b4 >> 24u) & 0xFFu;
+    \\        tgw4[g * 2u + 0u] = char4(
+    \\            int8_t((2 * int(by0 & 15u) - 15) * mult), int8_t((2 * int(by0 >> 4u) - 15) * mult),
+    \\            int8_t((2 * int(by1 & 15u) - 15) * mult), int8_t((2 * int(by1 >> 4u) - 15) * mult));
+    \\        tgw4[g * 2u + 1u] = char4(
+    \\            int8_t((2 * int(by2 & 15u) - 15) * mult), int8_t((2 * int(by2 >> 4u) - 15) * mult),
+    \\            int8_t((2 * int(by3 & 15u) - 15) * mult), int8_t((2 * int(by3 >> 4u) - 15) * mult));
+    \\      }
+    \\      if (t < 64u) tg_as[ping][t] = (t < live_m) ? x_a8_sc[ulong(first + r0 + t) * ulong(nb) + kb] : 0.0f;
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      if (tm < live_m) {
+    \\        auto a_sl = tA.template slice<128, 32>(int32_t(kb * 128u), int32_t(tm));
+    \\        if (ping == 0u) {
+    \\          auto b_sl = tB0.template slice<128, 32>(0, int32_t(tn));
+    \\          op.run(a_sl, b_sl, blk_acc);
+    \\        } else {
+    \\          auto b_sl = tB1.template slice<128, 32>(0, int32_t(tn));
+    \\          op.run(a_sl, b_sl, blk_acc);
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for (ushort i = 0u; i < cap; ++i) {
+    \\          if (blk_acc.is_valid_element(i)) {
+    \\            const auto idx = blk_acc.get_multidimensional_index(i);
+    \\            f_acc[i] = fma(float(blk_acc[i]), tg_as[ping][tm + uint(idx[1])], f_acc[i]);
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\    if (tm < live_m) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (ushort i = 0u; i < cap; ++i) {
+    \\        if (blk_acc.is_valid_element(i)) {
+    \\          const auto idx = blk_acc.get_multidimensional_index(i);
+    \\          const uint cc = tn + uint(idx[0]);
+    \\          const uint rr = tm + uint(idx[1]);
+    \\          if (rr < live_m) {
+    \\            const float z = ergo_relu2_bf16(f_acc[i] * tg_sup[cc]);
+    \\            act_rot[ulong(first + r0 + rr) * ulong(a.inter) + (n0 + cc)] = half(z);
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\    if (r0 + 64u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+    \\
+    \\// Metal 4.1 NAX Hot HSQ4-Unif-G8 (hot_fmt == 1) down_proj -> out_f32 (ZERO LUT, pair-indexed!).
+    \\// Grid: (hidden / 64, max_slots, 1), TG: (128, 1, 1)
+    \\[[kernel, max_total_threads_per_threadgroup(128)]] void tf_ergo_hsq4_g8_down_nax(
+    \\    const device uchar*  hot_pool  [[buffer(0)]],
+    \\    const device int8_t* act_a8    [[buffer(1)]],
+    \\    const device float*  act_a8_sc [[buffer(2)]],
+    \\    const device uint*   hot_table [[buffer(3)]],
+    \\    const device uint*   slots     [[buffer(4)]],
+    \\    const device uint*   nslots    [[buffer(5)]],
+    \\    const device uint*   pairs     [[buffer(6)]],
+    \\    device float*        out_f32   [[buffer(7)]],
+    \\    constant HiDownArgs& a         [[buffer(8)]],
+    \\    uint2                gid       [[threadgroup_position_in_grid]],
+    \\    ushort               sg        [[simdgroup_index_in_threadgroup]],
+    \\    ushort               lane      [[thread_index_in_simdgroup]])
+    \\{
+    \\  if (gid.y >= nslots[0]) return;
+    \\  const uint eid   = slots[3u * gid.y + 0u];
+    \\  const uint first = slots[3u * gid.y + 1u];
+    \\  const uint count = slots[3u * gid.y + 2u];
+    \\  if (eid >= a.experts || count == 0u) return;
+    \\  const uint hslot = hot_table[eid];
+    \\  if (hslot == INVALID_SLOT) return;
+    \\
+    \\  const device uchar* base  = hot_pool + ulong(hslot) * a.slot_bytes;
+    \\  const device uchar* codes = base + a.off_codes;
+    \\  const device half*  super = (const device half*)(base + a.off_super);
+    \\  const device uchar* subs  = base + a.off_sub;
+    \\
+    \\  const uint n0 = gid.x * 64u;
+    \\  const uint t  = uint(sg) * 32u + uint(lane);
+    \\  const uint r_w = t >> 1u;
+    \\  const uint h_w = t & 1u;
+    \\  const uint tm = 32u * (uint(sg) >> 1u);
+    \\  const uint tn = 32u * (uint(sg) & 1u);
+    \\  const uint nb = a.inter >> 7u;
+    \\
+    \\  const device uchar* wc_row = codes + ulong(n0 + r_w) * ulong(a.inter >> 1u) + h_w * 32u;
+    \\  const device uchar* ws_row = subs  + ulong(n0 + r_w) * ulong(a.inter >> 5u) + h_w * 2u;
+    \\
+    \\  threadgroup int8_t tg_w[2][64 * 128];
+    \\  threadgroup float  tg_as[2][64];
+    \\  threadgroup float  tg_sup[64];
+    \\  threadgroup uint   tg_pairs[64];
+    \\  if (t < 64u) tg_sup[t] = float(super[n0 + t]);
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\  constexpr auto desc = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\  matmul2d<desc, execution_simdgroup> op;
+    \\  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB0(tg_w[0], dextents<int32_t, 2>(128, 64));
+    \\  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB1(tg_w[1], dextents<int32_t, 2>(128, 64));
+    \\  tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA_type((device int8_t*)act_a8, dextents<int32_t, 2>(int32_t(a.inter), 64));
+    \\  auto a0_t = tA_type.template slice<128, 32>(0, 0);
+    \\  auto b0_t = tB0.template slice<128, 32>(0, 0);
+    \\  auto blk_acc = op.template get_destination_cooperative_tensor<
+    \\      metal::remove_addrspace_t<decltype(a0_t)>,
+    \\      metal::remove_addrspace_t<decltype(b0_t)>, int32_t>();
+    \\  const ushort cap = blk_acc.get_capacity();
+    \\
+    \\  for (uint r0 = 0u; r0 < count; r0 += 64u) {
+    \\    const uint live_m = min(64u, count - r0);
+    \\    if (t < live_m) tg_pairs[t] = pairs[first + r0 + t];
+    \\    float f_acc[32];
+    \\    #pragma clang loop unroll(full)
+    \\    for (ushort i = 0u; i < cap; ++i) f_acc[i] = 0.0f;
+    \\
+    \\    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+    \\        (device int8_t*)(act_a8 + ulong(first + r0) * ulong(a.inter)),
+    \\        dextents<int32_t, 2>(int32_t(a.inter), 64));
+    \\
+    \\    for (uint kb = 0u; kb < nb; ++kb) {
+    \\      const uint ping = kb & 1u;
+    \\      const device uint* w32 = (const device uint*)(wc_row + ulong(kb) * 64ul);
+    \\      const device uchar* cgp = ws_row + ulong(kb) * 4ul;
+    \\      const uint cg16 = uint(cgp[0]) | (uint(cgp[1]) << 8u);
+    \\      threadgroup char4* tgw4 = (threadgroup char4*)(tg_w[ping] + r_w * 128u + h_w * 64u);
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint g = 0u; g < 8u; ++g) {
+    \\        const int mult = 2 * (4 - int((cg16 >> (g * 2u)) & 3u));
+    \\        const uint b4 = w32[g];
+    \\        const uint by0 = b4 & 0xFFu, by1 = (b4 >> 8u) & 0xFFu, by2 = (b4 >> 16u) & 0xFFu, by3 = (b4 >> 24u) & 0xFFu;
+    \\        tgw4[g * 2u + 0u] = char4(
+    \\            int8_t((2 * int(by0 & 15u) - 15) * mult), int8_t((2 * int(by0 >> 4u) - 15) * mult),
+    \\            int8_t((2 * int(by1 & 15u) - 15) * mult), int8_t((2 * int(by1 >> 4u) - 15) * mult));
+    \\        tgw4[g * 2u + 1u] = char4(
+    \\            int8_t((2 * int(by2 & 15u) - 15) * mult), int8_t((2 * int(by2 >> 4u) - 15) * mult),
+    \\            int8_t((2 * int(by3 & 15u) - 15) * mult), int8_t((2 * int(by3 >> 4u) - 15) * mult));
+    \\      }
+    \\      if (t < 64u) tg_as[ping][t] = (t < live_m) ? act_a8_sc[ulong(first + r0 + t) * ulong(nb) + kb] : 0.0f;
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      if (tm < live_m) {
+    \\        auto a_sl = tA.template slice<128, 32>(int32_t(kb * 128u), int32_t(tm));
+    \\        if (ping == 0u) {
+    \\          auto b_sl = tB0.template slice<128, 32>(0, int32_t(tn));
+    \\          op.run(a_sl, b_sl, blk_acc);
+    \\        } else {
+    \\          auto b_sl = tB1.template slice<128, 32>(0, int32_t(tn));
+    \\          op.run(a_sl, b_sl, blk_acc);
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for (ushort i = 0u; i < cap; ++i) {
+    \\          if (blk_acc.is_valid_element(i)) {
+    \\            const auto idx = blk_acc.get_multidimensional_index(i);
+    \\            f_acc[i] = fma(float(blk_acc[i]), tg_as[ping][tm + uint(idx[1])], f_acc[i]);
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\    if (tm < live_m) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (ushort i = 0u; i < cap; ++i) {
+    \\        if (blk_acc.is_valid_element(i)) {
+    \\          const auto idx = blk_acc.get_multidimensional_index(i);
+    \\          const uint cc = tn + uint(idx[0]);
+    \\          const uint rr = tm + uint(idx[1]);
+    \\          if (rr < live_m) {
+    \\            out_f32[ulong(tg_pairs[rr]) * ulong(a.hidden) + (n0 + cc)] = f_acc[i] * tg_sup[cc];
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\    if (r0 + 64u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\}
 ;
 
 const SpinLock = struct {
@@ -1334,8 +1996,23 @@ const PoolSlot = struct {
     layer: u16 = 0,
     expert: u16 = 0,
     last_touch_step: u64 = 0,
+    last_touch_ns: u64 = 0,
     pin_until_step: u64 = 0,
 };
+
+const CLOCK_MONOTONIC_RAW: c_int = 4;
+inline fn ergoNowNs() u64 {
+    return posix_c.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+}
+inline fn ergoStaleMult(idle_steps: u64, idle_ns: u64) f32 {
+    const step_d: f32 = if (idle_steps > 0) @exp(-@as(f32, @floatFromInt(idle_steps)) / 256.0) else 1.0;
+    const idle_s: f64 = @as(f64, @floatFromInt(idle_ns)) * 1e-9;
+    const time_d: f32 = if (idle_s > 0.0) @floatCast(@exp(-idle_s / 180.0)) else 1.0;
+    return @max(1e-4, step_d * time_d);
+}
+inline fn ergoIsStale(idle_steps: u64, idle_ns: u64) bool {
+    return idle_steps >= 512 or (@as(f64, @floatFromInt(idle_ns)) * 1e-9) >= 300.0;
+}
 
 const SwapJob = struct {
     layer: u16 = 0,
@@ -1353,12 +2030,23 @@ fn parseModeEnv() Mode {
     return .adaptive;
 }
 
+fn detectSystemRamGiB() u64 {
+    var memsize: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    if (posix_c.sysctlbyname("hw.memsize", &memsize, &len, null, 0) == 0 and len == @sizeOf(u64)) {
+        return memsize / (1024 * 1024 * 1024);
+    }
+    return 0;
+}
+
 fn parseHotGibEnv() u64 {
     if (posix_c.getenv("TF_ERGO_DYNAMOE_HOT_GIB")) |raw| {
         const s = std.mem.span(raw);
         if (std.fmt.parseInt(u64, s, 10)) |v| return v else |_| {}
     }
-    return 64; // Default 64 GiB fixed wired HI4 pool on 512 GB target
+    const ram_gib = detectSystemRamGiB();
+    if (ram_gib >= 400) return 128; // Default 128 GiB fixed wired hot pool on 512 GiB M5 Ultra
+    return 64; // Default 64 GiB fixed wired hot pool on <= 256 GiB systems
 }
 
 pub const Store = struct {
@@ -1383,6 +2071,10 @@ pub const Store = struct {
     // Scratch & routing/hot-table GPU buffers
     x_rot: mtl.Buffer,
     act_rot: mtl.Buffer,
+    x_a8: ?mtl.Buffer = null,
+    x_a8_sc: ?mtl.Buffer = null,
+    act_a8: ?mtl.Buffer = null,
+    act_a8_sc: ?mtl.Buffer = null,
     slots_buf: mtl.Buffer,
     nslots_buf: mtl.Buffer,
     pairs_buf: mtl.Buffer,
@@ -1390,13 +2082,22 @@ pub const Store = struct {
     tally_buf: mtl.Buffer, // u32[num_layers * num_experts]
     scratch_max_rows: u32,
 
-    // Compiled Metal 4 pipelines
+    // Compiled Metal 3.1+ scalar & pre/post pipelines
     p_fwht_x: mtl.Pipeline,
     p_bucket: mtl.Pipeline,
     p_pop_up: mtl.Pipeline,
     p_pop_dn: mtl.Pipeline,
     p_hi4_up: mtl.Pipeline,
     p_hi4_dn: mtl.Pipeline,
+    p_gather_x_a8: mtl.Pipeline,
+    p_act_post_a8: mtl.Pipeline,
+
+    // Optional Metal 4.1 NAX prefill pipelines (M5 Ultra hardware tensor_ops)
+    has_nax: bool = false,
+    p_prq_up_nax: ?mtl.Pipeline = null,
+    p_prq_dn_nax: ?mtl.Pipeline = null,
+    p_hsq4_g8_up_nax: ?mtl.Pipeline = null,
+    p_hsq4_g8_dn_nax: ?mtl.Pipeline = null,
 
     // Hot SIOQHI01 HI4_ROW_U4 companion + single fixed wired MTLBuffer pool
     hi_files: [MAX_LAYERS]HiLayerFile = @splat(.{}),
@@ -1425,12 +2126,18 @@ pub const Store = struct {
     free_staging: [STAGING_SLOTS]u32 = undefined,
     free_staging_len: u32 = 0,
 
-    // Telemetry
+    // Telemetry & Soft-LRU / Shift-Boost state
     step: u64 = 0,
     total_routed: u64 = 0,
     total_hits: u64 = 0,
     promotions: u64 = 0,
     evictions: u64 = 0,
+    soft_lru_evictions: u64 = 0,
+    shift_boosts: u64 = 0,
+    shift_boost_waves: u32 = 0,
+    recent_hit_rates: [8]f32 = @splat(0.0),
+    recent_hit_count: usize = 0,
+    recent_hit_pos: usize = 0,
     pread_errors: u64 = 0,
 
     pub fn open(a: std.mem.Allocator, ctx: *mtl.Context, c: cfg_mod.ModelConfig, dir: []const u8) !?*Store {
@@ -1636,6 +2343,58 @@ pub const Store = struct {
         errdefer p_hi4_up.deinit();
         const p_hi4_dn = try ctx.makePipeline(lib, "tf_ergo_hi4_down");
         errdefer p_hi4_dn.deinit();
+        const p_gather_x_a8 = try ctx.makePipeline(lib, "tf_ergo_gather_x_a8_b128");
+        errdefer p_gather_x_a8.deinit();
+        const p_act_post_a8 = try ctx.makePipeline(lib, "tf_ergo_act_post_a8");
+        errdefer p_act_post_a8.deinit();
+
+        // Optional Metal 4.1 NAX prefill pipelines for cold PRQ-I8 and hot HSQ4-Unif-G8
+        var has_nax = false;
+        var p_prq_up_nax: ?mtl.Pipeline = null;
+        var p_prq_dn_nax: ?mtl.Pipeline = null;
+        var p_hsq4_g8_up_nax: ?mtl.Pipeline = null;
+        var p_hsq4_g8_dn_nax: ?mtl.Pipeline = null;
+        if (!ctx.force_simd) {
+            if (ctx.compileSourceM4(metal_nax_source, .fast)) |lib_nax| {
+                defer lib_nax.deinit();
+                const p1 = ctx.makePipeline(lib_nax, "tf_ergo_prq_up_nax") catch null;
+                const p2 = if (p1 != null) ctx.makePipeline(lib_nax, "tf_ergo_prq_down_nax") catch null else null;
+                const p3 = if (p2 != null) ctx.makePipeline(lib_nax, "tf_ergo_hsq4_g8_up_nax") catch null else null;
+                const p4 = if (p3 != null) ctx.makePipeline(lib_nax, "tf_ergo_hsq4_g8_down_nax") catch null else null;
+                if (p1 != null and p2 != null and p3 != null and p4 != null) {
+                    p_prq_up_nax = p1;
+                    p_prq_dn_nax = p2;
+                    p_hsq4_g8_up_nax = p3;
+                    p_hsq4_g8_dn_nax = p4;
+                    has_nax = true;
+                } else {
+                    if (p4) |p| p.deinit();
+                    if (p3) |p| p.deinit();
+                    if (p2) |p| p.deinit();
+                    if (p1) |p| p.deinit();
+                }
+            } else |_| {}
+        }
+        errdefer if (p_prq_up_nax) |p| p.deinit();
+        errdefer if (p_prq_dn_nax) |p| p.deinit();
+        errdefer if (p_hsq4_g8_up_nax) |p| p.deinit();
+        errdefer if (p_hsq4_g8_dn_nax) |p| p.deinit();
+
+        var x_a8: ?mtl.Buffer = null;
+        var x_a8_sc: ?mtl.Buffer = null;
+        var act_a8: ?mtl.Buffer = null;
+        var act_a8_sc: ?mtl.Buffer = null;
+        if (has_nax) {
+            const pad_pairs: usize = @as(usize, init_rows) * topk + 64;
+            x_a8 = try ctx.allocBuffer(pad_pairs * H);
+            x_a8_sc = try ctx.allocBuffer(pad_pairs * (H / 128) * @sizeOf(f32));
+            act_a8 = try ctx.allocBuffer(pad_pairs * N);
+            act_a8_sc = try ctx.allocBuffer(pad_pairs * (N / 128) * @sizeOf(f32));
+        }
+        errdefer if (x_a8) |b| ctx.freeBuffer(b);
+        errdefer if (x_a8_sc) |b| ctx.freeBuffer(b);
+        errdefer if (act_a8) |b| ctx.freeBuffer(b);
+        errdefer if (act_a8_sc) |b| ctx.freeBuffer(b);
 
         const dm = try a.create(Store);
         errdefer a.destroy(dm);
@@ -1658,6 +2417,10 @@ pub const Store = struct {
             .signs_buf = signs_buf,
             .x_rot = x_rot,
             .act_rot = act_rot,
+            .x_a8 = x_a8,
+            .x_a8_sc = x_a8_sc,
+            .act_a8 = act_a8,
+            .act_a8_sc = act_a8_sc,
             .slots_buf = slots_buf,
             .nslots_buf = nslots_buf,
             .pairs_buf = pairs_buf,
@@ -1670,6 +2433,13 @@ pub const Store = struct {
             .p_pop_dn = p_pop_dn,
             .p_hi4_up = p_hi4_up,
             .p_hi4_dn = p_hi4_dn,
+            .p_gather_x_a8 = p_gather_x_a8,
+            .p_act_post_a8 = p_act_post_a8,
+            .has_nax = has_nax,
+            .p_prq_up_nax = p_prq_up_nax,
+            .p_prq_dn_nax = p_prq_dn_nax,
+            .p_hsq4_g8_up_nax = p_hsq4_g8_up_nax,
+            .p_hsq4_g8_dn_nax = p_hsq4_g8_dn_nax,
         };
 
         if (dm.mode != .off) {
@@ -1693,7 +2463,7 @@ pub const Store = struct {
             else => "HI4_ROW_U4",
         };
         std.debug.print(
-            "Ergo SiOQ v0.9.3 DynaMoE: cold {s} ({d} shards, {d:.2} GiB zero-copy, rate_q4={d}, {d}b) | hot {s} mode={s} ({d} active + {d} staging slots, {d:.2} GiB fixed pool)\n",
+            "Ergo SiOQ v0.9.3 DynaMoE: cold {s} ({d} shards, {d:.2} GiB zero-copy, rate_q4={d}, {d}b) | hot {s} mode={s} ({d} active + {d} staging slots, {d:.2} GiB fixed pool) | nax={}\n",
             .{
                 cold_codec,
                 dm.cold_shards.len,
@@ -1705,6 +2475,7 @@ pub const Store = struct {
                 dm.active_slots,
                 if (dm.total_slots > dm.active_slots) dm.total_slots - dm.active_slots else 0,
                 @as(f64, @floatFromInt(@as(u64, dm.total_slots) * dm.hi_layout.slot_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                dm.has_nax,
             },
         );
         return dm;
@@ -1876,6 +2647,7 @@ pub const Store = struct {
                     .layer = @intCast(li),
                     .expert = @intCast(ei),
                     .last_touch_step = 0,
+                    .last_touch_ns = ergoNowNs(),
                     .pin_until_step = GRACE_STEPS,
                 };
                 dm.expert_to_slot[li * dm.num_experts + ei] = next_slot;
@@ -1926,12 +2698,36 @@ pub const Store = struct {
         const na = try dm.ctx.allocBuffer(@as(usize, new_rows) * dm.topk * dm.inter * 2);
         errdefer dm.ctx.freeBuffer(na);
         const np = try dm.ctx.allocBuffer(@as(usize, new_rows) * dm.topk * @sizeOf(u32));
+        errdefer dm.ctx.freeBuffer(np);
+        var n_xa8: ?mtl.Buffer = null;
+        var n_xsc: ?mtl.Buffer = null;
+        var n_aa8: ?mtl.Buffer = null;
+        var n_asc: ?mtl.Buffer = null;
+        errdefer if (n_xa8) |b| dm.ctx.freeBuffer(b);
+        errdefer if (n_xsc) |b| dm.ctx.freeBuffer(b);
+        errdefer if (n_aa8) |b| dm.ctx.freeBuffer(b);
+        errdefer if (n_asc) |b| dm.ctx.freeBuffer(b);
+        if (dm.has_nax) {
+            const pad_pairs: usize = @as(usize, new_rows) * dm.topk + 64;
+            n_xa8 = try dm.ctx.allocBuffer(pad_pairs * dm.hidden);
+            n_xsc = try dm.ctx.allocBuffer(pad_pairs * (dm.hidden / 128) * @sizeOf(f32));
+            n_aa8 = try dm.ctx.allocBuffer(pad_pairs * dm.inter);
+            n_asc = try dm.ctx.allocBuffer(pad_pairs * (dm.inter / 128) * @sizeOf(f32));
+        }
         dm.ctx.freeBuffer(dm.x_rot);
         dm.ctx.freeBuffer(dm.act_rot);
         dm.ctx.freeBuffer(dm.pairs_buf);
+        if (dm.x_a8) |b| dm.ctx.freeBuffer(b);
+        if (dm.x_a8_sc) |b| dm.ctx.freeBuffer(b);
+        if (dm.act_a8) |b| dm.ctx.freeBuffer(b);
+        if (dm.act_a8_sc) |b| dm.ctx.freeBuffer(b);
         dm.x_rot = nx;
         dm.act_rot = na;
         dm.pairs_buf = np;
+        dm.x_a8 = n_xa8;
+        dm.x_a8_sc = n_xsc;
+        dm.act_a8 = n_aa8;
+        dm.act_a8_sc = n_asc;
         dm.scratch_max_rows = new_rows;
         dm.ctx.commitResidency();
     }
@@ -1955,6 +2751,14 @@ pub const Store = struct {
         const total_pairs = rows * dm.topk;
         const max_slots = @min(dm.num_experts, total_pairs);
         const ht_off = li * dm.num_experts * @sizeOf(u32);
+
+        const use_nax_base = dm.has_nax and !dm.ctx.force_simd and rows >= 8;
+        const cold_up_nax = use_nax_base and lv.up.tier == SIOQ_TIER_PRQ_I8 and dm.p_prq_up_nax != null;
+        const cold_dn_nax = use_nax_base and lv.dn.tier == SIOQ_TIER_PRQ_I8 and dm.p_prq_dn_nax != null;
+        const hot_up_nax = use_nax_base and dm.hot_pool != null and dm.hi_files[li].hot_fmt == 1 and dm.p_hsq4_g8_up_nax != null;
+        const hot_dn_nax = use_nax_base and dm.hot_pool != null and dm.hi_files[li].hot_fmt == 1 and dm.p_hsq4_g8_dn_nax != null;
+        const any_up_nax = cold_up_nax or hot_up_nax;
+        const any_dn_nax = cold_dn_nax or hot_dn_nax;
 
         // 1. Shared input FWHT-128 (bypassed when CurveTQ ROT_NONE) + bucket routing pairs (concurrent!)
         enc.setPipeline(dm.p_fwht_x);
@@ -1983,19 +2787,24 @@ pub const Store = struct {
         enc.dispatchGroups(.{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
         enc.barrier();
 
+        // 1b. For NAX prefill: gather & block-128 A8-quantize X_rot once into contiguous slot-indexed x_a8
+        if (any_up_nax) {
+            enc.setPipeline(dm.p_gather_x_a8);
+            enc.setBuffer(dm.x_rot, 0, 0);
+            enc.setBuffer(dm.pairs_buf, 0, 1);
+            enc.setBuffer(dm.x_a8.?, 0, 2);
+            enc.setBuffer(dm.x_a8_sc.?, 0, 3);
+            enc.setValue(GatherA8Args{
+                .total_pairs = total_pairs,
+                .dim = dm.hidden,
+                .topk = dm.topk,
+            }, 4);
+            enc.dispatchGroups(.{ .width = dm.hidden / 128, .height = total_pairs, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+            enc.barrier();
+        }
+
         // 2. Dual-tier UP + ReLU^2 -> act_rot (disjoint cold/hot slots!)
-        enc.setPipeline(dm.p_pop_up);
-        enc.setBuffer(dm.cold_shards[lv.up.shard_idx].buf, lv.up.data_off, 0);
-        enc.setBuffer(dm.cold_shards[lv.up.shard_idx].buf, lv.up.scale_off, 1);
-        enc.setBuffer(dm.x_rot, 0, 2);
-        enc.setBuffer(dm.hot_table_buf, ht_off, 3);
-        enc.setBuffer(dm.slots_buf, 0, 4);
-        enc.setBuffer(dm.nslots_buf, 0, 5);
-        enc.setBuffer(dm.pairs_buf, 0, 6);
-        enc.setBuffer(dm.signs_buf, lv.signs_l_up_off, 7);
-        enc.setBuffer(dm.signs_buf, lv.signs_r_dn_off, 8);
-        enc.setBuffer(dm.act_rot, 0, 9);
-        enc.setValue(PopUpArgs{
+        const pop_up_args = PopUpArgs{
             .hidden = dm.hidden,
             .inter = dm.inter,
             .experts = dm.num_experts,
@@ -2008,20 +2817,37 @@ pub const Store = struct {
             .cb = lv.up.codebook,
             .rot_l_up = if (lv.up.tier == SIOQ_TIER_TRELLIS_I8 and up_rot) 1 else 0,
             .rot_r_dn = if (dn_rot) 1 else 0,
-        }, 10);
-        enc.dispatchGroups(.{ .width = dm.inter / 128, .height = max_slots, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        };
+        if (cold_up_nax) {
+            enc.setPipeline(dm.p_prq_up_nax.?);
+            enc.setBuffer(dm.cold_shards[lv.up.shard_idx].buf, lv.up.data_off, 0);
+            enc.setBuffer(dm.cold_shards[lv.up.shard_idx].buf, lv.up.scale_off, 1);
+            enc.setBuffer(dm.x_a8.?, 0, 2);
+            enc.setBuffer(dm.x_a8_sc.?, 0, 3);
+            enc.setBuffer(dm.hot_table_buf, ht_off, 4);
+            enc.setBuffer(dm.slots_buf, 0, 5);
+            enc.setBuffer(dm.nslots_buf, 0, 6);
+            enc.setBuffer(dm.act_rot, 0, 7);
+            enc.setValue(pop_up_args, 8);
+            enc.dispatchGroups(.{ .width = dm.inter / 64, .height = max_slots, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else {
+            enc.setPipeline(dm.p_pop_up);
+            enc.setBuffer(dm.cold_shards[lv.up.shard_idx].buf, lv.up.data_off, 0);
+            enc.setBuffer(dm.cold_shards[lv.up.shard_idx].buf, lv.up.scale_off, 1);
+            enc.setBuffer(dm.x_rot, 0, 2);
+            enc.setBuffer(dm.hot_table_buf, ht_off, 3);
+            enc.setBuffer(dm.slots_buf, 0, 4);
+            enc.setBuffer(dm.nslots_buf, 0, 5);
+            enc.setBuffer(dm.pairs_buf, 0, 6);
+            enc.setBuffer(dm.signs_buf, lv.signs_l_up_off, 7);
+            enc.setBuffer(dm.signs_buf, lv.signs_r_dn_off, 8);
+            enc.setBuffer(dm.act_rot, 0, 9);
+            enc.setValue(pop_up_args, 10);
+            enc.dispatchGroups(.{ .width = dm.inter / 128, .height = max_slots, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
 
         if (dm.hot_pool) |hp| {
-            enc.setPipeline(dm.p_hi4_up);
-            enc.setBuffer(hp, 0, 0);
-            enc.setBuffer(dm.x_rot, 0, 1);
-            enc.setBuffer(dm.hot_table_buf, ht_off, 2);
-            enc.setBuffer(dm.slots_buf, 0, 3);
-            enc.setBuffer(dm.nslots_buf, 0, 4);
-            enc.setBuffer(dm.pairs_buf, 0, 5);
-            enc.setBuffer(dm.signs_buf, lv.signs_r_dn_off, 6);
-            enc.setBuffer(dm.act_rot, 0, 7);
-            enc.setValue(HiUpArgs{
+            const hi_up_args = HiUpArgs{
                 .hidden = dm.hidden,
                 .inter = dm.inter,
                 .experts = dm.num_experts,
@@ -2032,23 +2858,59 @@ pub const Store = struct {
                 .off_sub = dm.hi_layout.off_up_sub,
                 .hot_fmt = dm.hi_files[li].hot_fmt,
                 .rot_r_dn = if (dn_rot) 1 else 0,
-            }, 8);
-            enc.dispatchGroups(.{ .width = dm.inter / 128, .height = max_slots, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            };
+            if (hot_up_nax) {
+                enc.setPipeline(dm.p_hsq4_g8_up_nax.?);
+                enc.setBuffer(hp, 0, 0);
+                enc.setBuffer(dm.x_a8.?, 0, 1);
+                enc.setBuffer(dm.x_a8_sc.?, 0, 2);
+                enc.setBuffer(dm.hot_table_buf, ht_off, 3);
+                enc.setBuffer(dm.slots_buf, 0, 4);
+                enc.setBuffer(dm.nslots_buf, 0, 5);
+                enc.setBuffer(dm.act_rot, 0, 6);
+                enc.setValue(hi_up_args, 7);
+                enc.dispatchGroups(.{ .width = dm.inter / 64, .height = max_slots, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            } else {
+                enc.setPipeline(dm.p_hi4_up);
+                enc.setBuffer(hp, 0, 0);
+                enc.setBuffer(dm.x_rot, 0, 1);
+                enc.setBuffer(dm.hot_table_buf, ht_off, 2);
+                enc.setBuffer(dm.slots_buf, 0, 3);
+                enc.setBuffer(dm.nslots_buf, 0, 4);
+                enc.setBuffer(dm.pairs_buf, 0, 5);
+                enc.setBuffer(dm.signs_buf, lv.signs_r_dn_off, 6);
+                enc.setBuffer(dm.act_rot, 0, 7);
+                enc.setValue(hi_up_args, 8);
+                enc.dispatchGroups(.{ .width = dm.inter / 128, .height = max_slots, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            }
         }
         enc.barrier();
 
+        // 2b. Optional post-UP FWHT-128 (for NAX UP when dn_rot) + block-128 A8 quant for NAX DOWN
+        if ((dn_rot and any_up_nax) or any_dn_nax) {
+            enc.setPipeline(dm.p_act_post_a8);
+            enc.setBuffer(dm.act_rot, 0, 0);
+            enc.setBuffer(dm.act_a8.?, 0, 1);
+            enc.setBuffer(dm.act_a8_sc.?, 0, 2);
+            enc.setBuffer(dm.hot_table_buf, ht_off, 3);
+            enc.setBuffer(dm.slots_buf, 0, 4);
+            enc.setBuffer(dm.nslots_buf, 0, 5);
+            enc.setBuffer(dm.signs_buf, lv.signs_r_dn_off, 6);
+            enc.setValue(ActPostA8Args{
+                .inter = dm.inter,
+                .experts = dm.num_experts,
+                .rot_r_dn = if (dn_rot) 1 else 0,
+                .cold_up_nax = if (cold_up_nax) 1 else 0,
+                .hot_up_nax = if (hot_up_nax) 1 else 0,
+                .cold_dn_nax = if (cold_dn_nax) 1 else 0,
+                .hot_dn_nax = if (hot_dn_nax) 1 else 0,
+            }, 7);
+            enc.dispatchGroups(.{ .width = dm.inter / 128, .height = max_slots, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            enc.barrier();
+        }
+
         // 3. Dual-tier DOWN -> out_f32 (disjoint cold/hot pair slots!)
-        enc.setPipeline(dm.p_pop_dn);
-        enc.setBuffer(dm.cold_shards[lv.dn.shard_idx].buf, lv.dn.data_off, 0);
-        enc.setBuffer(dm.cold_shards[lv.dn.shard_idx].buf, lv.dn.scale_off, 1);
-        enc.setBuffer(dm.act_rot, 0, 2);
-        enc.setBuffer(dm.hot_table_buf, ht_off, 3);
-        enc.setBuffer(dm.slots_buf, 0, 4);
-        enc.setBuffer(dm.nslots_buf, 0, 5);
-        enc.setBuffer(dm.pairs_buf, 0, 6);
-        enc.setBuffer(dm.signs_buf, lv.signs_l_dn_off, 7);
-        enc.setBuffer(out_f32, 0, 8);
-        enc.setValue(PopDownArgs{
+        const pop_dn_args = PopDownArgs{
             .hidden = dm.hidden,
             .inter = dm.inter,
             .experts = dm.num_experts,
@@ -2060,19 +2922,37 @@ pub const Store = struct {
             .tier = lv.dn.tier,
             .cb = lv.dn.codebook,
             .rot_l_dn = if (lv.dn.tier == SIOQ_TIER_TRELLIS_I8 and dn_rot) 1 else 0,
-        }, 9);
-        enc.dispatchGroups(.{ .width = dm.hidden / 128, .height = max_slots, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        };
+        if (cold_dn_nax) {
+            enc.setPipeline(dm.p_prq_dn_nax.?);
+            enc.setBuffer(dm.cold_shards[lv.dn.shard_idx].buf, lv.dn.data_off, 0);
+            enc.setBuffer(dm.cold_shards[lv.dn.shard_idx].buf, lv.dn.scale_off, 1);
+            enc.setBuffer(dm.act_a8.?, 0, 2);
+            enc.setBuffer(dm.act_a8_sc.?, 0, 3);
+            enc.setBuffer(dm.hot_table_buf, ht_off, 4);
+            enc.setBuffer(dm.slots_buf, 0, 5);
+            enc.setBuffer(dm.nslots_buf, 0, 6);
+            enc.setBuffer(dm.pairs_buf, 0, 7);
+            enc.setBuffer(out_f32, 0, 8);
+            enc.setValue(pop_dn_args, 9);
+            enc.dispatchGroups(.{ .width = dm.hidden / 64, .height = max_slots, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else {
+            enc.setPipeline(dm.p_pop_dn);
+            enc.setBuffer(dm.cold_shards[lv.dn.shard_idx].buf, lv.dn.data_off, 0);
+            enc.setBuffer(dm.cold_shards[lv.dn.shard_idx].buf, lv.dn.scale_off, 1);
+            enc.setBuffer(dm.act_rot, 0, 2);
+            enc.setBuffer(dm.hot_table_buf, ht_off, 3);
+            enc.setBuffer(dm.slots_buf, 0, 4);
+            enc.setBuffer(dm.nslots_buf, 0, 5);
+            enc.setBuffer(dm.pairs_buf, 0, 6);
+            enc.setBuffer(dm.signs_buf, lv.signs_l_dn_off, 7);
+            enc.setBuffer(out_f32, 0, 8);
+            enc.setValue(pop_dn_args, 9);
+            enc.dispatchGroups(.{ .width = dm.hidden / 128, .height = max_slots, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
 
         if (dm.hot_pool) |hp| {
-            enc.setPipeline(dm.p_hi4_dn);
-            enc.setBuffer(hp, 0, 0);
-            enc.setBuffer(dm.act_rot, 0, 1);
-            enc.setBuffer(dm.hot_table_buf, ht_off, 2);
-            enc.setBuffer(dm.slots_buf, 0, 3);
-            enc.setBuffer(dm.nslots_buf, 0, 4);
-            enc.setBuffer(dm.pairs_buf, 0, 5);
-            enc.setBuffer(out_f32, 0, 6);
-            enc.setValue(HiDownArgs{
+            const hi_dn_args = HiDownArgs{
                 .hidden = dm.hidden,
                 .inter = dm.inter,
                 .experts = dm.num_experts,
@@ -2082,8 +2962,31 @@ pub const Store = struct {
                 .off_super = dm.hi_layout.off_dn_super,
                 .off_sub = dm.hi_layout.off_dn_sub,
                 .hot_fmt = dm.hi_files[li].hot_fmt,
-            }, 7);
-            enc.dispatchGroups(.{ .width = dm.hidden / 128, .height = max_slots, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            };
+            if (hot_dn_nax) {
+                enc.setPipeline(dm.p_hsq4_g8_dn_nax.?);
+                enc.setBuffer(hp, 0, 0);
+                enc.setBuffer(dm.act_a8.?, 0, 1);
+                enc.setBuffer(dm.act_a8_sc.?, 0, 2);
+                enc.setBuffer(dm.hot_table_buf, ht_off, 3);
+                enc.setBuffer(dm.slots_buf, 0, 4);
+                enc.setBuffer(dm.nslots_buf, 0, 5);
+                enc.setBuffer(dm.pairs_buf, 0, 6);
+                enc.setBuffer(out_f32, 0, 7);
+                enc.setValue(hi_dn_args, 8);
+                enc.dispatchGroups(.{ .width = dm.hidden / 64, .height = max_slots, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            } else {
+                enc.setPipeline(dm.p_hi4_dn);
+                enc.setBuffer(hp, 0, 0);
+                enc.setBuffer(dm.act_rot, 0, 1);
+                enc.setBuffer(dm.hot_table_buf, ht_off, 2);
+                enc.setBuffer(dm.slots_buf, 0, 3);
+                enc.setBuffer(dm.nslots_buf, 0, 4);
+                enc.setBuffer(dm.pairs_buf, 0, 5);
+                enc.setBuffer(out_f32, 0, 6);
+                enc.setValue(hi_dn_args, 7);
+                enc.dispatchGroups(.{ .width = dm.hidden / 128, .height = max_slots, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            }
         }
         enc.barrier();
     }
@@ -2137,6 +3040,7 @@ pub const Store = struct {
                 .layer = job.layer,
                 .expert = job.expert,
                 .last_touch_step = dm.step,
+                .last_touch_ns = ergoNowNs(),
                 .pin_until_step = dm.step + GRACE_STEPS,
             };
             dm.expert_to_slot[idx] = job.staging_slot;
@@ -2145,13 +3049,18 @@ pub const Store = struct {
             dm.promotions += 1;
         }
 
-        // 2. Harvest GPU routing telemetry and update EWMA + hit streaks
+        // 2. Harvest GPU routing telemetry and update EWMA + Soft-LRU timestamps + Shift-Boost
         const tally = dm.tally_buf.slice(u32, n_total);
         const decay: f32 = if (is_prefill) 0.85 else 0.96;
+        const now_ns = ergoNowNs();
 
         const Cand = struct { layer: u16, expert: u16, score: f32 };
-        var top_cands: [16]Cand = undefined;
+        var top_cands: [32]Cand = undefined;
         var n_cands: usize = 0;
+        var step_routed: u64 = 0;
+        var step_hits: u64 = 0;
+        const shift_active = dm.shift_boost_waves > 0;
+        const min_streak: u16 = if (shift_active) 1 else 2;
 
         for (0..dm.num_layers) |li| {
             if (!dm.layers[li].present) continue;
@@ -2163,13 +3072,16 @@ pub const Store = struct {
                 const ew = dm.ewma[idx] * decay + @as(f32, @floatFromInt(c));
                 dm.ewma[idx] = ew;
                 if (c > 0) {
+                    step_routed += c;
                     dm.total_routed += c;
                     if (dm.expert_to_slot[idx] != INVALID_SLOT) {
+                        step_hits += c;
                         dm.total_hits += c;
                         dm.slots[dm.expert_to_slot[idx]].last_touch_step = dm.step;
+                        dm.slots[dm.expert_to_slot[idx]].last_touch_ns = now_ns;
                     } else {
                         dm.hit_streak[idx] +|= 1;
-                        if (!dm.inflight[idx] and (is_prefill or dm.hit_streak[idx] >= 2)) {
+                        if (!dm.inflight[idx] and (is_prefill or dm.hit_streak[idx] >= min_streak)) {
                             const score = ew * dm.sens_score[idx];
                             if (n_cands < top_cands.len) {
                                 top_cands[n_cands] = .{ .layer = @intCast(li), .expert = @intCast(ei), .score = score };
@@ -2191,25 +3103,49 @@ pub const Store = struct {
             }
         }
 
-        const budget: usize = if (is_prefill) 16 else 4;
+        if (step_routed > 0) {
+            const cur_hr: f32 = @as(f32, @floatFromInt(step_hits)) / @as(f32, @floatFromInt(step_routed));
+            if (dm.recent_hit_count >= 3) {
+                var s_hr: f32 = 0.0;
+                for (0..dm.recent_hit_count) |i| s_hr += dm.recent_hit_rates[i];
+                const mean_hr = s_hr / @as(f32, @floatFromInt(dm.recent_hit_count));
+                if (mean_hr > 0.25 and cur_hr < 0.50 * mean_hr) {
+                    dm.shift_boost_waves = 2;
+                    dm.shift_boosts += 1;
+                }
+            }
+            dm.recent_hit_rates[dm.recent_hit_pos] = cur_hr;
+            dm.recent_hit_pos = (dm.recent_hit_pos + 1) % dm.recent_hit_rates.len;
+            if (dm.recent_hit_count < dm.recent_hit_rates.len) dm.recent_hit_count += 1;
+        }
+
+        const budget: usize = if (is_prefill) (if (shift_active) @as(usize, 32) else 16) else (if (shift_active) @as(usize, 8) else 4);
+        const base_hyst: f32 = if (shift_active) 1.05 else 1.5;
+        if (shift_active and n_cands > 0) dm.shift_boost_waves -= 1;
         var queued: usize = 0;
         for (top_cands[0..n_cands]) |cand| {
             if (queued >= budget or dm.free_staging_len == 0) break;
             var best_victim: u32 = INVALID_SLOT;
             var best_vscore: f32 = std.math.inf(f32);
+            var best_stale = false;
             for (dm.slots, 0..) |sl, si| {
                 if (!sl.in_use) continue;
                 if (dm.step < sl.pin_until_step) continue;
                 if (dm.layer_hot_count[sl.layer] <= MIN_LAYER_FLOOR) continue;
                 const vidx = @as(usize, sl.layer) * dm.num_experts + sl.expert;
-                const vscore = dm.ewma[vidx] * dm.sens_score[vidx];
+                const idle_steps = dm.step -| sl.last_touch_step;
+                const idle_ns = now_ns -| sl.last_touch_ns;
+                const vscore = dm.ewma[vidx] * dm.sens_score[vidx] * ergoStaleMult(idle_steps, idle_ns);
                 if (vscore < best_vscore) {
                     best_vscore = vscore;
                     best_victim = @intCast(si);
+                    best_stale = ergoIsStale(idle_steps, idle_ns);
                 }
             }
             if (best_victim == INVALID_SLOT) break;
-            if (cand.score < best_vscore * 1.5) continue;
+            const eff_hyst: f32 = if (best_stale) 1.0 else base_hyst;
+            if (cand.score < best_vscore * eff_hyst) continue;
+            if (best_stale) dm.soft_lru_evictions += 1;
 
             const st_slot = dm.free_staging[dm.free_staging_len - 1];
             dm.free_staging_len -= 1;
@@ -2264,6 +3200,12 @@ pub const Store = struct {
         if (dm.ewma.len > 0) dm.a.free(dm.ewma);
         if (dm.hit_streak.len > 0) dm.a.free(dm.hit_streak);
         if (dm.inflight.len > 0) dm.a.free(dm.inflight);
+        if (dm.p_hsq4_g8_dn_nax) |p| p.deinit();
+        if (dm.p_hsq4_g8_up_nax) |p| p.deinit();
+        if (dm.p_prq_dn_nax) |p| p.deinit();
+        if (dm.p_prq_up_nax) |p| p.deinit();
+        dm.p_act_post_a8.deinit();
+        dm.p_gather_x_a8.deinit();
         dm.p_hi4_dn.deinit();
         dm.p_hi4_up.deinit();
         dm.p_pop_dn.deinit();
@@ -2275,6 +3217,10 @@ pub const Store = struct {
         dm.ctx.freeBuffer(dm.pairs_buf);
         dm.ctx.freeBuffer(dm.nslots_buf);
         dm.ctx.freeBuffer(dm.slots_buf);
+        if (dm.act_a8_sc) |b| dm.ctx.freeBuffer(b);
+        if (dm.act_a8) |b| dm.ctx.freeBuffer(b);
+        if (dm.x_a8_sc) |b| dm.ctx.freeBuffer(b);
+        if (dm.x_a8) |b| dm.ctx.freeBuffer(b);
         dm.ctx.freeBuffer(dm.act_rot);
         dm.ctx.freeBuffer(dm.x_rot);
         dm.ctx.freeBuffer(dm.signs_buf);
@@ -3225,5 +4171,889 @@ test "ergo sioq_dynamoe v0.9.3 GPU parity: CPT-I8 + CurveTQ + HSQ4-Unif-G8 and P
         }
         try std.testing.expect(max_err_cold < 5e-3);
         try std.testing.expect(max_err_hot < 5e-3);
+    }
+}
+
+const ParityMetrics = struct {
+    max_abs: f64 = 0.0,
+    rel_l2: f64 = 0.0,
+    cos: f64 = 0.0,
+};
+
+fn computeParity(ref: []const f32, got: []const f32) ParityMetrics {
+    var max_abs: f64 = 0.0;
+    var err2: f64 = 0.0;
+    var ref2: f64 = 0.0;
+    var got2: f64 = 0.0;
+    var dot: f64 = 0.0;
+    for (ref, got) |rv, gv| {
+        const r: f64 = rv;
+        const g: f64 = gv;
+        const d = @abs(r - g);
+        if (d > max_abs) max_abs = d;
+        err2 += d * d;
+        ref2 += r * r;
+        got2 += g * g;
+        dot += r * g;
+    }
+    const denom = @sqrt(ref2 * got2);
+    return .{
+        .max_abs = max_abs,
+        .rel_l2 = if (ref2 > 0.0) @sqrt(err2 / ref2) else @sqrt(err2),
+        .cos = if (denom > 0.0) dot / denom else 1.0,
+    };
+}
+
+test "ergo sioq_dynamoe layout_abi 0/1/16 validation and NAX edge-case counts (1..65)" {
+    // 1. Verify sioq.validateHeader accepts layout_abi == 0, 1, 16 (Universal Canonical 16 KiB aligned)
+    for ([_]u32{ 0, 1, 16 }) |abi| {
+        var hdr = std.mem.zeroes(sioq.FileHeader);
+        hdr.magic = sioq.magic_sioq_v6;
+        hdr.version_major = 9;
+        hdr.version_minor = 3;
+        hdr.header_bytes = 256;
+        hdr.shard_index = 0;
+        hdr.shard_count = 1;
+        hdr.tensor_count = 0;
+        hdr.payload_offset = 16384;
+        hdr.payload_bytes = 16384;
+        hdr.payload_align_bytes = 16384;
+        hdr.layout_abi = abi;
+        hdr.header_crc32 = sioq.computeHeaderCrc(&hdr);
+        var buf: [32768]u8 = @splat(0);
+        @memcpy(buf[0..256], std.mem.asBytes(&hdr));
+        const ok = try sioq.validateHeader(&buf, 0);
+        try std.testing.expectEqual(abi, ok.layout_abi);
+    }
+
+    // 2. Live Metal 4.1 NAX edge-case test: counts {1, 3, 7, 8, 15, 16, 17, 32, 33, 64, 65}
+    //    simultaneously on 11 cold PRQ-I8 + 11 hot HSQ4-Unif-G8 experts, for BOTH rot=0 and rot=1!
+    var ctx = mtl.Context.init(128) catch return;
+    defer ctx.deinit();
+
+    const lib_nax = ctx.compileSourceM4(metal_nax_source, .fast) catch return;
+    defer lib_nax.deinit();
+    const p_prq_up_nax = ctx.makePipeline(lib_nax, "tf_ergo_prq_up_nax") catch return;
+    defer p_prq_up_nax.deinit();
+    const p_prq_dn_nax = ctx.makePipeline(lib_nax, "tf_ergo_prq_down_nax") catch return;
+    defer p_prq_dn_nax.deinit();
+    const p_hsq_up_nax = ctx.makePipeline(lib_nax, "tf_ergo_hsq4_g8_up_nax") catch return;
+    defer p_hsq_up_nax.deinit();
+    const p_hsq_dn_nax = ctx.makePipeline(lib_nax, "tf_ergo_hsq4_g8_down_nax") catch return;
+    defer p_hsq_dn_nax.deinit();
+
+    const lib = try ctx.compileSource(metal_source, .fast);
+    defer lib.deinit();
+    const p_fwht = try ctx.makePipeline(lib, "tf_ergo_pop25_fwht_x");
+    defer p_fwht.deinit();
+    const p_bkt = try ctx.makePipeline(lib, "tf_ergo_bucket_slots");
+    defer p_bkt.deinit();
+    const p_pop_up = try ctx.makePipeline(lib, "tf_ergo_pop25_up");
+    defer p_pop_up.deinit();
+    const p_pop_dn = try ctx.makePipeline(lib, "tf_ergo_pop25_down");
+    defer p_pop_dn.deinit();
+    const p_hi4_up = try ctx.makePipeline(lib, "tf_ergo_hi4_up");
+    defer p_hi4_up.deinit();
+    const p_hi4_dn = try ctx.makePipeline(lib, "tf_ergo_hi4_down");
+    defer p_hi4_dn.deinit();
+    const p_gather = try ctx.makePipeline(lib, "tf_ergo_gather_x_a8_b128");
+    defer p_gather.deinit();
+    const p_post = try ctx.makePipeline(lib, "tf_ergo_act_post_a8");
+    defer p_post.deinit();
+
+    const edge_counts = [_]u32{ 1, 3, 7, 8, 15, 16, 17, 32, 33, 64, 65 };
+    const n_per_tier: u32 = edge_counts.len; // 11 cold + 11 hot = 22 experts
+    const E: u32 = n_per_tier * 2;
+    const TOPK: u32 = 2;
+    const ROWS: u32 = comptime blk: {
+        var s: u32 = 0;
+        for (edge_counts) |c| s += c;
+        break :blk s;
+    }; // 261 rows, each routes to 1 cold + 1 hot -> exact counts per expert!
+    const total_pairs: u32 = ROWS * TOPK;
+    const H: u32 = 512;
+    const N: u32 = 256;
+    const lay = HiSlotLayout.compute(H, N);
+
+    const w_up_seeds: usize = @as(usize, N) * (H / 8);
+    const w_dn_seeds: usize = @as(usize, H) * (N / 8);
+    const w_up_buf = try ctx.allocBuffer(E * w_up_seeds * 2);
+    defer ctx.freeBuffer(w_up_buf);
+    const s_up_buf = try ctx.allocBuffer(E * N * 2);
+    defer ctx.freeBuffer(s_up_buf);
+    const w_dn_buf = try ctx.allocBuffer(E * w_dn_seeds * 2);
+    defer ctx.freeBuffer(w_dn_buf);
+    const s_dn_buf = try ctx.allocBuffer(E * H * 2);
+    defer ctx.freeBuffer(s_dn_buf);
+    const hot_pool = try ctx.allocBuffer(@intCast(@as(u64, n_per_tier) * lay.slot_bytes));
+    defer ctx.freeBuffer(hot_pool);
+
+    var prng = std.Random.DefaultPrng.init(0xE860_4A55);
+    const rand = prng.random();
+    for (w_up_buf.slice(u16, E * w_up_seeds)) |*x| x.* = rand.int(u16);
+    for (w_dn_buf.slice(u16, E * w_dn_seeds)) |*x| x.* = rand.int(u16);
+    for (s_up_buf.slice(f16, E * N)) |*x| x.* = @floatCast(0.0015 + 0.001 * rand.float(f32));
+    for (s_dn_buf.slice(f16, E * H)) |*x| x.* = @floatCast(0.0015 + 0.001 * rand.float(f32));
+
+    for (0..n_per_tier) |hs| {
+        const hp_bytes = hot_pool.ptr[hs * @as(usize, @intCast(lay.slot_bytes)) ..][0..@intCast(lay.slot_bytes)];
+        @memset(hp_bytes, 0);
+        for (hp_bytes[@intCast(lay.off_up_codes)..][0 .. N * (H / 2)]) |*b| b.* = rand.int(u8);
+        for (hp_bytes[@intCast(lay.off_up_sub)..][0 .. N * (H / 32)]) |*b| b.* = rand.int(u8);
+        const up_sup: []f16 = @alignCast(std.mem.bytesAsSlice(f16, hp_bytes[@intCast(lay.off_up_super)..][0 .. N * 2]));
+        for (up_sup) |*s| s.* = @floatCast(0.001 + 0.0008 * rand.float(f32));
+        for (hp_bytes[@intCast(lay.off_dn_codes)..][0 .. H * (N / 2)]) |*b| b.* = rand.int(u8);
+        for (hp_bytes[@intCast(lay.off_dn_sub)..][0 .. H * (N / 32)]) |*b| b.* = rand.int(u8);
+        const dn_sup: []f16 = @alignCast(std.mem.bytesAsSlice(f16, hp_bytes[@intCast(lay.off_dn_super)..][0 .. H * 2]));
+        for (dn_sup) |*s| s.* = @floatCast(0.001 + 0.0008 * rand.float(f32));
+    }
+
+    const sr_in_buf = try ctx.allocBuffer(H * 4);
+    defer ctx.freeBuffer(sr_in_buf);
+    const sl_up_buf = try ctx.allocBuffer(N * 4);
+    defer ctx.freeBuffer(sl_up_buf);
+    const sr_dn_buf = try ctx.allocBuffer(N * 4);
+    defer ctx.freeBuffer(sr_dn_buf);
+    const sl_dn_buf = try ctx.allocBuffer(H * 4);
+    defer ctx.freeBuffer(sl_dn_buf);
+    fillSigns(0xA411, sr_in_buf.slice(f32, H));
+    @memset(sl_up_buf.slice(f32, N), 1.0);
+    fillSigns(0xC433, sr_dn_buf.slice(f32, N));
+    @memset(sl_dn_buf.slice(f32, H), 1.0);
+
+    const x_buf = try ctx.allocBuffer(ROWS * H * 2);
+    defer ctx.freeBuffer(x_buf);
+    for (x_buf.slice(u16, ROWS * H)) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 1.4);
+
+    const inds_buf = try ctx.allocBuffer(total_pairs * 4);
+    defer ctx.freeBuffer(inds_buf);
+    const inds = inds_buf.slice(u32, total_pairs);
+    var r_cur: usize = 0;
+    for (edge_counts, 0..) |cnt, ei| {
+        for (0..cnt) |_| {
+            inds[r_cur * TOPK + 0] = @intCast(ei); // cold PRQ-I8
+            inds[r_cur * TOPK + 1] = @intCast(n_per_tier + ei); // hot HSQ4-Unif-G8
+            r_cur += 1;
+        }
+    }
+
+    const ht_buf = try ctx.allocBuffer(@max(E * 4, 256));
+    defer ctx.freeBuffer(ht_buf);
+    const ht = ht_buf.slice(u32, E);
+    for (0..n_per_tier) |ei| {
+        ht[ei] = INVALID_SLOT;
+        ht[n_per_tier + ei] = @intCast(ei);
+    }
+
+    const x_rot = try ctx.allocBuffer(ROWS * H * 2);
+    defer ctx.freeBuffer(x_rot);
+    const act_rot = try ctx.allocBuffer(total_pairs * N * 2);
+    defer ctx.freeBuffer(act_rot);
+    const pad_pairs: usize = total_pairs + 64;
+    const x_a8 = try ctx.allocBuffer(pad_pairs * H);
+    defer ctx.freeBuffer(x_a8);
+    const x_a8_sc = try ctx.allocBuffer(pad_pairs * (H / 128) * 4);
+    defer ctx.freeBuffer(x_a8_sc);
+    const act_a8 = try ctx.allocBuffer(pad_pairs * N);
+    defer ctx.freeBuffer(act_a8);
+    const act_a8_sc = try ctx.allocBuffer(pad_pairs * (N / 128) * 4);
+    defer ctx.freeBuffer(act_a8_sc);
+    const slots_buf = try ctx.allocBuffer(E * 3 * 4);
+    defer ctx.freeBuffer(slots_buf);
+    const nslots_buf = try ctx.allocBuffer(256);
+    defer ctx.freeBuffer(nslots_buf);
+    const pairs_buf = try ctx.allocBuffer(total_pairs * 4);
+    defer ctx.freeBuffer(pairs_buf);
+    const tally_buf = try ctx.allocBuffer(@max(E * 4, 256));
+    defer ctx.freeBuffer(tally_buf);
+    const out_scalar = try ctx.allocBuffer(total_pairs * H * 4);
+    defer ctx.freeBuffer(out_scalar);
+    const out_nax = try ctx.allocBuffer(total_pairs * H * 4);
+    defer ctx.freeBuffer(out_nax);
+    ctx.commitResidency();
+
+    for ([_]u32{ 0, 1 }) |use_rot| {
+        @memset(out_scalar.slice(f32, total_pairs * H), -999.0);
+        @memset(out_nax.slice(f32, total_pairs * H), -999.0);
+
+        // Run scalar reference
+        {
+            const cb = ctx.beginCommandBuffer();
+            var enc = cb.beginCompute();
+            enc.setPipeline(p_fwht);
+            enc.setBuffer(x_buf, 0, 0);
+            enc.setBuffer(sr_in_buf, 0, 1);
+            enc.setBuffer(x_rot, 0, 2);
+            enc.setValue(FwhtArgs{ .rows = ROWS, .hidden = H, .use_rot = use_rot }, 3);
+            enc.dispatchGroups(.{ .width = H / 128, .height = ROWS, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            enc.setPipeline(p_bkt);
+            enc.setBuffer(inds_buf, 0, 0);
+            enc.setBuffer(slots_buf, 0, 1);
+            enc.setBuffer(nslots_buf, 0, 2);
+            enc.setBuffer(pairs_buf, 0, 3);
+            enc.setBuffer(tally_buf, 0, 4);
+            enc.setValue(BucketArgs{ .total_pairs = total_pairs, .num_experts = E, .layer = 0, .tally_active = 0 }, 5);
+            enc.dispatchGroups(.{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            enc.barrier();
+
+            enc.setPipeline(p_pop_up);
+            enc.setBuffer(w_up_buf, 0, 0);
+            enc.setBuffer(s_up_buf, 0, 1);
+            enc.setBuffer(x_rot, 0, 2);
+            enc.setBuffer(ht_buf, 0, 3);
+            enc.setBuffer(slots_buf, 0, 4);
+            enc.setBuffer(nslots_buf, 0, 5);
+            enc.setBuffer(pairs_buf, 0, 6);
+            enc.setBuffer(sl_up_buf, 0, 7);
+            enc.setBuffer(sr_dn_buf, 0, 8);
+            enc.setBuffer(act_rot, 0, 9);
+            enc.setValue(PopUpArgs{
+                .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+                .rate_q4 = 8, .state_bits = 16,
+                .per_expert_data = w_up_seeds * 2, .per_expert_scale = N * 2,
+                .tier = SIOQ_TIER_PRQ_I8, .cb = 0, .rot_l_up = 0, .rot_r_dn = use_rot,
+            }, 10);
+            enc.dispatchGroups(.{ .width = N / 128, .height = E, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+            enc.setPipeline(p_hi4_up);
+            enc.setBuffer(hot_pool, 0, 0);
+            enc.setBuffer(x_rot, 0, 1);
+            enc.setBuffer(ht_buf, 0, 2);
+            enc.setBuffer(slots_buf, 0, 3);
+            enc.setBuffer(nslots_buf, 0, 4);
+            enc.setBuffer(pairs_buf, 0, 5);
+            enc.setBuffer(sr_dn_buf, 0, 6);
+            enc.setBuffer(act_rot, 0, 7);
+            enc.setValue(HiUpArgs{
+                .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+                .slot_bytes = lay.slot_bytes, .off_codes = lay.off_up_codes,
+                .off_super = lay.off_up_super, .off_sub = lay.off_up_sub,
+                .hot_fmt = 1, .rot_r_dn = use_rot,
+            }, 8);
+            enc.dispatchGroups(.{ .width = N / 128, .height = E, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            enc.barrier();
+
+            enc.setPipeline(p_pop_dn);
+            enc.setBuffer(w_dn_buf, 0, 0);
+            enc.setBuffer(s_dn_buf, 0, 1);
+            enc.setBuffer(act_rot, 0, 2);
+            enc.setBuffer(ht_buf, 0, 3);
+            enc.setBuffer(slots_buf, 0, 4);
+            enc.setBuffer(nslots_buf, 0, 5);
+            enc.setBuffer(pairs_buf, 0, 6);
+            enc.setBuffer(sl_dn_buf, 0, 7);
+            enc.setBuffer(out_scalar, 0, 8);
+            enc.setValue(PopDownArgs{
+                .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+                .rate_q4 = 8, .state_bits = 16,
+                .per_expert_data = w_dn_seeds * 2, .per_expert_scale = H * 2,
+                .tier = SIOQ_TIER_PRQ_I8, .cb = 0, .rot_l_dn = 0,
+            }, 9);
+            enc.dispatchGroups(.{ .width = H / 128, .height = E, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+            enc.setPipeline(p_hi4_dn);
+            enc.setBuffer(hot_pool, 0, 0);
+            enc.setBuffer(act_rot, 0, 1);
+            enc.setBuffer(ht_buf, 0, 2);
+            enc.setBuffer(slots_buf, 0, 3);
+            enc.setBuffer(nslots_buf, 0, 4);
+            enc.setBuffer(pairs_buf, 0, 5);
+            enc.setBuffer(out_scalar, 0, 6);
+            enc.setValue(HiDownArgs{
+                .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+                .slot_bytes = lay.slot_bytes, .off_codes = lay.off_dn_codes,
+                .off_super = lay.off_dn_super, .off_sub = lay.off_dn_sub,
+                .hot_fmt = 1,
+            }, 7);
+            enc.dispatchGroups(.{ .width = H / 128, .height = E, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            enc.end();
+            cb.commit();
+            try ctx.waitIdle();
+        }
+
+        // Run Metal 4.1 NAX path
+        {
+            const cb = ctx.beginCommandBuffer();
+            var enc = cb.beginCompute();
+            enc.setPipeline(p_gather);
+            enc.setBuffer(x_rot, 0, 0);
+            enc.setBuffer(pairs_buf, 0, 1);
+            enc.setBuffer(x_a8, 0, 2);
+            enc.setBuffer(x_a8_sc, 0, 3);
+            enc.setValue(GatherA8Args{ .total_pairs = total_pairs, .dim = H, .topk = TOPK }, 4);
+            enc.dispatchGroups(.{ .width = H / 128, .height = total_pairs, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+            enc.barrier();
+
+            enc.setPipeline(p_prq_up_nax);
+            enc.setBuffer(w_up_buf, 0, 0);
+            enc.setBuffer(s_up_buf, 0, 1);
+            enc.setBuffer(x_a8, 0, 2);
+            enc.setBuffer(x_a8_sc, 0, 3);
+            enc.setBuffer(ht_buf, 0, 4);
+            enc.setBuffer(slots_buf, 0, 5);
+            enc.setBuffer(nslots_buf, 0, 6);
+            enc.setBuffer(act_rot, 0, 7);
+            enc.setValue(PopUpArgs{
+                .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+                .rate_q4 = 8, .state_bits = 16,
+                .per_expert_data = w_up_seeds * 2, .per_expert_scale = N * 2,
+                .tier = SIOQ_TIER_PRQ_I8, .cb = 0, .rot_l_up = 0, .rot_r_dn = use_rot,
+            }, 8);
+            enc.dispatchGroups(.{ .width = N / 64, .height = E, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+
+            enc.setPipeline(p_hsq_up_nax);
+            enc.setBuffer(hot_pool, 0, 0);
+            enc.setBuffer(x_a8, 0, 1);
+            enc.setBuffer(x_a8_sc, 0, 2);
+            enc.setBuffer(ht_buf, 0, 3);
+            enc.setBuffer(slots_buf, 0, 4);
+            enc.setBuffer(nslots_buf, 0, 5);
+            enc.setBuffer(act_rot, 0, 6);
+            enc.setValue(HiUpArgs{
+                .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+                .slot_bytes = lay.slot_bytes, .off_codes = lay.off_up_codes,
+                .off_super = lay.off_up_super, .off_sub = lay.off_up_sub,
+                .hot_fmt = 1, .rot_r_dn = use_rot,
+            }, 7);
+            enc.dispatchGroups(.{ .width = N / 64, .height = E, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            enc.barrier();
+
+            enc.setPipeline(p_post);
+            enc.setBuffer(act_rot, 0, 0);
+            enc.setBuffer(act_a8, 0, 1);
+            enc.setBuffer(act_a8_sc, 0, 2);
+            enc.setBuffer(ht_buf, 0, 3);
+            enc.setBuffer(slots_buf, 0, 4);
+            enc.setBuffer(nslots_buf, 0, 5);
+            enc.setBuffer(sr_dn_buf, 0, 6);
+            enc.setValue(ActPostA8Args{
+                .inter = N, .experts = E, .rot_r_dn = use_rot,
+                .cold_up_nax = 1, .hot_up_nax = 1, .cold_dn_nax = 1, .hot_dn_nax = 1,
+            }, 7);
+            enc.dispatchGroups(.{ .width = N / 128, .height = E, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            enc.barrier();
+
+            enc.setPipeline(p_prq_dn_nax);
+            enc.setBuffer(w_dn_buf, 0, 0);
+            enc.setBuffer(s_dn_buf, 0, 1);
+            enc.setBuffer(act_a8, 0, 2);
+            enc.setBuffer(act_a8_sc, 0, 3);
+            enc.setBuffer(ht_buf, 0, 4);
+            enc.setBuffer(slots_buf, 0, 5);
+            enc.setBuffer(nslots_buf, 0, 6);
+            enc.setBuffer(pairs_buf, 0, 7);
+            enc.setBuffer(out_nax, 0, 8);
+            enc.setValue(PopDownArgs{
+                .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+                .rate_q4 = 8, .state_bits = 16,
+                .per_expert_data = w_dn_seeds * 2, .per_expert_scale = H * 2,
+                .tier = SIOQ_TIER_PRQ_I8, .cb = 0, .rot_l_dn = 0,
+            }, 9);
+            enc.dispatchGroups(.{ .width = H / 64, .height = E, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+
+            enc.setPipeline(p_hsq_dn_nax);
+            enc.setBuffer(hot_pool, 0, 0);
+            enc.setBuffer(act_a8, 0, 1);
+            enc.setBuffer(act_a8_sc, 0, 2);
+            enc.setBuffer(ht_buf, 0, 3);
+            enc.setBuffer(slots_buf, 0, 4);
+            enc.setBuffer(nslots_buf, 0, 5);
+            enc.setBuffer(pairs_buf, 0, 6);
+            enc.setBuffer(out_nax, 0, 7);
+            enc.setValue(HiDownArgs{
+                .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+                .slot_bytes = lay.slot_bytes, .off_codes = lay.off_dn_codes,
+                .off_super = lay.off_dn_super, .off_sub = lay.off_dn_sub,
+                .hot_fmt = 1,
+            }, 8);
+            enc.dispatchGroups(.{ .width = H / 64, .height = E, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            enc.end();
+            cb.commit();
+            try ctx.waitIdle();
+        }
+
+        const ref_all = out_scalar.slice(f32, total_pairs * H);
+        const got_all = out_nax.slice(f32, total_pairs * H);
+        // Verify every single element was written (no -999 sentinel left behind) and check parity per tier
+        var ref_cold: [ROWS * H]f32 = undefined;
+        var got_cold: [ROWS * H]f32 = undefined;
+        var ref_hot: [ROWS * H]f32 = undefined;
+        var got_hot: [ROWS * H]f32 = undefined;
+        for (0..ROWS) |r| {
+            const pc = (r * TOPK + 0) * H;
+            const ph = (r * TOPK + 1) * H;
+            for (0..H) |c| {
+                try std.testing.expect(got_all[pc + c] != -999.0);
+                try std.testing.expect(got_all[ph + c] != -999.0);
+                try std.testing.expect(std.math.isFinite(got_all[pc + c]));
+                try std.testing.expect(std.math.isFinite(got_all[ph + c]));
+                ref_cold[r * H + c] = ref_all[pc + c];
+                got_cold[r * H + c] = got_all[pc + c];
+                ref_hot[r * H + c] = ref_all[ph + c];
+                got_hot[r * H + c] = got_all[ph + c];
+            }
+        }
+        const mc = computeParity(&ref_cold, &got_cold);
+        const mh = computeParity(&ref_hot, &got_hot);
+        std.debug.print(
+            "[EDGE-COUNTS rot={d}] PRQ-I8: max_abs={d:.5} rel_l2={d:.5} cos={d:.6} | HSQ4-G8: max_abs={d:.5} rel_l2={d:.5} cos={d:.6}\n",
+            .{ use_rot, mc.max_abs, mc.rel_l2, mc.cos, mh.max_abs, mh.rel_l2, mh.cos },
+        );
+        try std.testing.expect(mc.cos >= 0.9999);
+        try std.testing.expect(mh.cos >= 0.9999);
+        try std.testing.expect(mc.rel_l2 < 0.015);
+        try std.testing.expect(mh.rel_l2 < 0.015);
+    }
+}
+
+test "ergo sioq_dynamoe Metal 4.1 NAX Ergo shape (H=8192, N=4096) parity & M5 Ultra benchmark" {
+    var ctx = mtl.Context.init(128) catch return;
+    defer ctx.deinit();
+    if (ctx.has_metal4) ctx.api = .metal4_device;
+
+    const lib_nax = ctx.compileSourceM4(metal_nax_source, .fast) catch return;
+    defer lib_nax.deinit();
+    const p_prq_up_nax = ctx.makePipeline(lib_nax, "tf_ergo_prq_up_nax") catch return;
+    defer p_prq_up_nax.deinit();
+    const p_prq_dn_nax = ctx.makePipeline(lib_nax, "tf_ergo_prq_down_nax") catch return;
+    defer p_prq_dn_nax.deinit();
+    const p_hsq_up_nax = ctx.makePipeline(lib_nax, "tf_ergo_hsq4_g8_up_nax") catch return;
+    defer p_hsq_up_nax.deinit();
+    const p_hsq_dn_nax = ctx.makePipeline(lib_nax, "tf_ergo_hsq4_g8_down_nax") catch return;
+    defer p_hsq_dn_nax.deinit();
+
+    const lib = try ctx.compileSource(metal_source, .fast);
+    defer lib.deinit();
+    const p_fwht = try ctx.makePipeline(lib, "tf_ergo_pop25_fwht_x");
+    defer p_fwht.deinit();
+    const p_bkt = try ctx.makePipeline(lib, "tf_ergo_bucket_slots");
+    defer p_bkt.deinit();
+    const p_pop_up = try ctx.makePipeline(lib, "tf_ergo_pop25_up");
+    defer p_pop_up.deinit();
+    const p_pop_dn = try ctx.makePipeline(lib, "tf_ergo_pop25_down");
+    defer p_pop_dn.deinit();
+    const p_hi4_up = try ctx.makePipeline(lib, "tf_ergo_hi4_up");
+    defer p_hi4_up.deinit();
+    const p_hi4_dn = try ctx.makePipeline(lib, "tf_ergo_hi4_down");
+    defer p_hi4_dn.deinit();
+    const p_gather = try ctx.makePipeline(lib, "tf_ergo_gather_x_a8_b128");
+    defer p_gather.deinit();
+    const p_post = try ctx.makePipeline(lib, "tf_ergo_act_post_a8");
+    defer p_post.deinit();
+
+    // Real Ergo dimensions: H=8192, N=4096; 4 experts (2 cold PRQ-I8, 2 hot HSQ4-Unif-G8), topk=2
+    const H: u32 = 8192;
+    const N: u32 = 4096;
+    const E: u32 = 4;
+    const TOPK: u32 = 2;
+    const MAX_ROWS: u32 = 256;
+    const MAX_PAIRS: u32 = MAX_ROWS * TOPK;
+    const lay = HiSlotLayout.compute(H, N);
+
+    const w_up_seeds: usize = @as(usize, N) * (H / 8);
+    const w_dn_seeds: usize = @as(usize, H) * (N / 8);
+    const w_up_buf = try ctx.allocBuffer(E * w_up_seeds * 2);
+    defer ctx.freeBuffer(w_up_buf);
+    const s_up_buf = try ctx.allocBuffer(E * N * 2);
+    defer ctx.freeBuffer(s_up_buf);
+    const w_dn_buf = try ctx.allocBuffer(E * w_dn_seeds * 2);
+    defer ctx.freeBuffer(w_dn_buf);
+    const s_dn_buf = try ctx.allocBuffer(E * H * 2);
+    defer ctx.freeBuffer(s_dn_buf);
+    const hot_pool = try ctx.allocBuffer(@intCast(2 * lay.slot_bytes));
+    defer ctx.freeBuffer(hot_pool);
+
+    var prng = std.Random.DefaultPrng.init(0xE860_8192);
+    const rand = prng.random();
+    for (w_up_buf.slice(u16, E * w_up_seeds)) |*x| x.* = rand.int(u16);
+    for (w_dn_buf.slice(u16, E * w_dn_seeds)) |*x| x.* = rand.int(u16);
+    for (s_up_buf.slice(f16, E * N)) |*x| x.* = @floatCast(0.0004 + 0.0002 * rand.float(f32));
+    for (s_dn_buf.slice(f16, E * H)) |*x| x.* = @floatCast(0.0004 + 0.0002 * rand.float(f32));
+
+    for (0..2) |hs| {
+        const hp_bytes = hot_pool.ptr[hs * @as(usize, @intCast(lay.slot_bytes)) ..][0..@intCast(lay.slot_bytes)];
+        @memset(hp_bytes, 0);
+        for (hp_bytes[@intCast(lay.off_up_codes)..][0 .. N * (H / 2)]) |*b| b.* = rand.int(u8);
+        for (hp_bytes[@intCast(lay.off_up_sub)..][0 .. N * (H / 32)]) |*b| b.* = rand.int(u8);
+        const up_sup: []f16 = @alignCast(std.mem.bytesAsSlice(f16, hp_bytes[@intCast(lay.off_up_super)..][0 .. N * 2]));
+        for (up_sup) |*s| s.* = @floatCast(0.0003 + 0.0002 * rand.float(f32));
+        for (hp_bytes[@intCast(lay.off_dn_codes)..][0 .. H * (N / 2)]) |*b| b.* = rand.int(u8);
+        for (hp_bytes[@intCast(lay.off_dn_sub)..][0 .. H * (N / 32)]) |*b| b.* = rand.int(u8);
+        const dn_sup: []f16 = @alignCast(std.mem.bytesAsSlice(f16, hp_bytes[@intCast(lay.off_dn_super)..][0 .. H * 2]));
+        for (dn_sup) |*s| s.* = @floatCast(0.0003 + 0.0002 * rand.float(f32));
+    }
+
+    const sr_in_buf = try ctx.allocBuffer(H * 4);
+    defer ctx.freeBuffer(sr_in_buf);
+    const sl_up_buf = try ctx.allocBuffer(N * 4);
+    defer ctx.freeBuffer(sl_up_buf);
+    const sr_dn_buf = try ctx.allocBuffer(N * 4);
+    defer ctx.freeBuffer(sr_dn_buf);
+    const sl_dn_buf = try ctx.allocBuffer(H * 4);
+    defer ctx.freeBuffer(sl_dn_buf);
+    fillSigns(0xA819, sr_in_buf.slice(f32, H));
+    @memset(sl_up_buf.slice(f32, N), 1.0);
+    fillSigns(0xC819, sr_dn_buf.slice(f32, N));
+    @memset(sl_dn_buf.slice(f32, H), 1.0);
+
+    const x_buf = try ctx.allocBuffer(MAX_ROWS * H * 2);
+    defer ctx.freeBuffer(x_buf);
+    for (x_buf.slice(u16, MAX_ROWS * H)) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 1.2);
+
+    const inds_buf = try ctx.allocBuffer(MAX_PAIRS * 4);
+    defer ctx.freeBuffer(inds_buf);
+    const ht_buf = try ctx.allocBuffer(256);
+    defer ctx.freeBuffer(ht_buf);
+    const ht = ht_buf.slice(u32, E);
+    ht[0] = INVALID_SLOT; // cold PRQ-I8
+    ht[1] = 0; // hot HSQ4-Unif-G8 slot 0
+    ht[2] = INVALID_SLOT; // cold PRQ-I8
+    ht[3] = 1; // hot HSQ4-Unif-G8 slot 1
+
+    const x_rot = try ctx.allocBuffer(MAX_ROWS * H * 2);
+    defer ctx.freeBuffer(x_rot);
+    const act_rot = try ctx.allocBuffer(MAX_PAIRS * N * 2);
+    defer ctx.freeBuffer(act_rot);
+    const pad_pairs: usize = MAX_PAIRS + 64;
+    const x_a8 = try ctx.allocBuffer(pad_pairs * H);
+    defer ctx.freeBuffer(x_a8);
+    const x_a8_sc = try ctx.allocBuffer(pad_pairs * (H / 128) * 4);
+    defer ctx.freeBuffer(x_a8_sc);
+    const act_a8 = try ctx.allocBuffer(pad_pairs * N);
+    defer ctx.freeBuffer(act_a8);
+    const act_a8_sc = try ctx.allocBuffer(pad_pairs * (N / 128) * 4);
+    defer ctx.freeBuffer(act_a8_sc);
+    const slots_buf = try ctx.allocBuffer(E * 3 * 4);
+    defer ctx.freeBuffer(slots_buf);
+    const nslots_buf = try ctx.allocBuffer(256);
+    defer ctx.freeBuffer(nslots_buf);
+    const pairs_buf = try ctx.allocBuffer(MAX_PAIRS * 4);
+    defer ctx.freeBuffer(pairs_buf);
+    const tally_buf = try ctx.allocBuffer(256);
+    defer ctx.freeBuffer(tally_buf);
+    const out_scalar = try ctx.allocBuffer(MAX_PAIRS * H * 4);
+    defer ctx.freeBuffer(out_scalar);
+    const out_nax = try ctx.allocBuffer(MAX_PAIRS * H * 4);
+    defer ctx.freeBuffer(out_nax);
+    ctx.commitResidency();
+
+    std.debug.print("\n=== Ergo SiOQ v0.9.3 Metal 4.1 NAX Prefill Parity & Speed ({s}, H={d}, N={d}) ===\n", .{ ctx.deviceName(), H, N });
+    const row_sizes = [_]u32{ 1, 16, 64, 128, 256 };
+    for (row_sizes) |rows| {
+        const total_pairs = rows * TOPK;
+        const inds = inds_buf.slice(u32, total_pairs);
+        for (0..rows) |r| {
+            // Split across 2 cold PRQ-I8 (0, 2) and 2 hot HSQ4-Unif-G8 (1, 3)
+            inds[r * TOPK + 0] = if ((r & 1) == 0) 0 else 2;
+            inds[r * TOPK + 1] = if ((r & 1) == 0) 1 else 3;
+        }
+        const pop_up_args = PopUpArgs{
+            .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+            .rate_q4 = 8, .state_bits = 16,
+            .per_expert_data = w_up_seeds * 2, .per_expert_scale = N * 2,
+            .tier = SIOQ_TIER_PRQ_I8, .cb = 0, .rot_l_up = 0, .rot_r_dn = 0,
+        };
+        const pop_dn_args = PopDownArgs{
+            .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+            .rate_q4 = 8, .state_bits = 16,
+            .per_expert_data = w_dn_seeds * 2, .per_expert_scale = H * 2,
+            .tier = SIOQ_TIER_PRQ_I8, .cb = 0, .rot_l_dn = 0,
+        };
+        const hi_up_args = HiUpArgs{
+            .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+            .slot_bytes = lay.slot_bytes, .off_codes = lay.off_up_codes,
+            .off_super = lay.off_up_super, .off_sub = lay.off_up_sub,
+            .hot_fmt = 1, .rot_r_dn = 0,
+        };
+        const hi_dn_args = HiDownArgs{
+            .hidden = H, .inter = N, .experts = E, .topk = TOPK,
+            .slot_bytes = lay.slot_bytes, .off_codes = lay.off_dn_codes,
+            .off_super = lay.off_dn_super, .off_sub = lay.off_dn_sub,
+            .hot_fmt = 1,
+        };
+
+        // Prep X_rot + bucket slots once
+        {
+            const cb = ctx.beginCommandBuffer();
+            var enc = cb.beginCompute();
+            enc.setPipeline(p_fwht);
+            enc.setBuffer(x_buf, 0, 0);
+            enc.setBuffer(sr_in_buf, 0, 1);
+            enc.setBuffer(x_rot, 0, 2);
+            enc.setValue(FwhtArgs{ .rows = rows, .hidden = H, .use_rot = 0 }, 3);
+            enc.dispatchGroups(.{ .width = H / 128, .height = rows, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+            enc.setPipeline(p_bkt);
+            enc.setBuffer(inds_buf, 0, 0);
+            enc.setBuffer(slots_buf, 0, 1);
+            enc.setBuffer(nslots_buf, 0, 2);
+            enc.setBuffer(pairs_buf, 0, 3);
+            enc.setBuffer(tally_buf, 0, 4);
+            enc.setValue(BucketArgs{ .total_pairs = total_pairs, .num_experts = E, .layer = 0, .tally_active = 0 }, 5);
+            enc.dispatchGroups(.{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            enc.end();
+            cb.commit();
+            try ctx.waitIdle();
+        }
+
+        // Helper timings: 1 warmup CB + 1 Metal 4 CB with `reps` back-to-back layer dispatches (matches 63-layer Ergo prefill!)
+        const reps: usize = if (rows <= 64) 10 else 6;
+        var prq_sc_ms: f64 = 0;
+        var prq_nax_ms: f64 = 0;
+        var hsq_sc_ms: f64 = 0;
+        var hsq_nax_ms: f64 = 0;
+
+        const CLOCK_MONOTONIC_RAW: c_int = 4;
+        // 1. PRQ-I8 scalar
+        for (0..2) |phase| {
+            const n_it: usize = if (phase == 0) 1 else reps;
+            const t0 = posix_c.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            const cb = ctx.beginCommandBuffer();
+            var enc = cb.beginCompute();
+            for (0..n_it) |_| {
+                enc.setPipeline(p_pop_up);
+                enc.setBuffer(w_up_buf, 0, 0);
+                enc.setBuffer(s_up_buf, 0, 1);
+                enc.setBuffer(x_rot, 0, 2);
+                enc.setBuffer(ht_buf, 0, 3);
+                enc.setBuffer(slots_buf, 0, 4);
+                enc.setBuffer(nslots_buf, 0, 5);
+                enc.setBuffer(pairs_buf, 0, 6);
+                enc.setBuffer(sl_up_buf, 0, 7);
+                enc.setBuffer(sr_dn_buf, 0, 8);
+                enc.setBuffer(act_rot, 0, 9);
+                enc.setValue(pop_up_args, 10);
+                enc.dispatchGroups(.{ .width = N / 128, .height = E, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                enc.barrier();
+                enc.setPipeline(p_pop_dn);
+                enc.setBuffer(w_dn_buf, 0, 0);
+                enc.setBuffer(s_dn_buf, 0, 1);
+                enc.setBuffer(act_rot, 0, 2);
+                enc.setBuffer(ht_buf, 0, 3);
+                enc.setBuffer(slots_buf, 0, 4);
+                enc.setBuffer(nslots_buf, 0, 5);
+                enc.setBuffer(pairs_buf, 0, 6);
+                enc.setBuffer(sl_dn_buf, 0, 7);
+                enc.setBuffer(out_scalar, 0, 8);
+                enc.setValue(pop_dn_args, 9);
+                enc.dispatchGroups(.{ .width = H / 128, .height = E, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                enc.barrier();
+            }
+            enc.end();
+            cb.commit();
+            try ctx.waitIdle();
+            if (phase == 1) prq_sc_ms = @as(f64, @floatFromInt(posix_c.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0)) / 1e6 / @as(f64, @floatFromInt(reps));
+        }
+
+        // 2. HSQ4-Unif-G8 scalar
+        for (0..2) |phase| {
+            const n_it: usize = if (phase == 0) 1 else reps;
+            const t0 = posix_c.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            const cb = ctx.beginCommandBuffer();
+            var enc = cb.beginCompute();
+            for (0..n_it) |_| {
+                enc.setPipeline(p_hi4_up);
+                enc.setBuffer(hot_pool, 0, 0);
+                enc.setBuffer(x_rot, 0, 1);
+                enc.setBuffer(ht_buf, 0, 2);
+                enc.setBuffer(slots_buf, 0, 3);
+                enc.setBuffer(nslots_buf, 0, 4);
+                enc.setBuffer(pairs_buf, 0, 5);
+                enc.setBuffer(sr_dn_buf, 0, 6);
+                enc.setBuffer(act_rot, 0, 7);
+                enc.setValue(hi_up_args, 8);
+                enc.dispatchGroups(.{ .width = N / 128, .height = E, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                enc.barrier();
+                enc.setPipeline(p_hi4_dn);
+                enc.setBuffer(hot_pool, 0, 0);
+                enc.setBuffer(act_rot, 0, 1);
+                enc.setBuffer(ht_buf, 0, 2);
+                enc.setBuffer(slots_buf, 0, 3);
+                enc.setBuffer(nslots_buf, 0, 4);
+                enc.setBuffer(pairs_buf, 0, 5);
+                enc.setBuffer(out_scalar, 0, 6);
+                enc.setValue(hi_dn_args, 7);
+                enc.dispatchGroups(.{ .width = H / 128, .height = E, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                enc.barrier();
+            }
+            enc.end();
+            cb.commit();
+            try ctx.waitIdle();
+            if (phase == 1) hsq_sc_ms = @as(f64, @floatFromInt(posix_c.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0)) / 1e6 / @as(f64, @floatFromInt(reps));
+        }
+
+        // 3. PRQ-I8 NAX (including gather_x_a8 + post_a8)
+        for (0..2) |phase| {
+            const n_it: usize = if (phase == 0) 1 else reps;
+            const t0 = posix_c.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            const cb = ctx.beginCommandBuffer();
+            var enc = cb.beginCompute();
+            for (0..n_it) |_| {
+                enc.setPipeline(p_gather);
+                enc.setBuffer(x_rot, 0, 0);
+                enc.setBuffer(pairs_buf, 0, 1);
+                enc.setBuffer(x_a8, 0, 2);
+                enc.setBuffer(x_a8_sc, 0, 3);
+                enc.setValue(GatherA8Args{ .total_pairs = total_pairs, .dim = H, .topk = TOPK }, 4);
+                enc.dispatchGroups(.{ .width = H / 128, .height = total_pairs, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+                enc.barrier();
+                enc.setPipeline(p_prq_up_nax);
+                enc.setBuffer(w_up_buf, 0, 0);
+                enc.setBuffer(s_up_buf, 0, 1);
+                enc.setBuffer(x_a8, 0, 2);
+                enc.setBuffer(x_a8_sc, 0, 3);
+                enc.setBuffer(ht_buf, 0, 4);
+                enc.setBuffer(slots_buf, 0, 5);
+                enc.setBuffer(nslots_buf, 0, 6);
+                enc.setBuffer(act_rot, 0, 7);
+                enc.setValue(pop_up_args, 8);
+                enc.dispatchGroups(.{ .width = N / 64, .height = E, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.barrier();
+                enc.setPipeline(p_post);
+                enc.setBuffer(act_rot, 0, 0);
+                enc.setBuffer(act_a8, 0, 1);
+                enc.setBuffer(act_a8_sc, 0, 2);
+                enc.setBuffer(ht_buf, 0, 3);
+                enc.setBuffer(slots_buf, 0, 4);
+                enc.setBuffer(nslots_buf, 0, 5);
+                enc.setBuffer(sr_dn_buf, 0, 6);
+                enc.setValue(ActPostA8Args{ .inter = N, .experts = E, .rot_r_dn = 0, .cold_up_nax = 1, .hot_up_nax = 0, .cold_dn_nax = 1, .hot_dn_nax = 0 }, 7);
+                enc.dispatchGroups(.{ .width = N / 128, .height = E, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.barrier();
+                enc.setPipeline(p_prq_dn_nax);
+                enc.setBuffer(w_dn_buf, 0, 0);
+                enc.setBuffer(s_dn_buf, 0, 1);
+                enc.setBuffer(act_a8, 0, 2);
+                enc.setBuffer(act_a8_sc, 0, 3);
+                enc.setBuffer(ht_buf, 0, 4);
+                enc.setBuffer(slots_buf, 0, 5);
+                enc.setBuffer(nslots_buf, 0, 6);
+                enc.setBuffer(pairs_buf, 0, 7);
+                enc.setBuffer(out_nax, 0, 8);
+                enc.setValue(pop_dn_args, 9);
+                enc.dispatchGroups(.{ .width = H / 64, .height = E, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.barrier();
+            }
+            enc.end();
+            cb.commit();
+            try ctx.waitIdle();
+            if (phase == 1) prq_nax_ms = @as(f64, @floatFromInt(posix_c.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0)) / 1e6 / @as(f64, @floatFromInt(reps));
+        }
+
+        // 4. HSQ4-Unif-G8 NAX (including gather_x_a8 + post_a8)
+        for (0..2) |phase| {
+            const n_it: usize = if (phase == 0) 1 else reps;
+            const t0 = posix_c.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            const cb = ctx.beginCommandBuffer();
+            var enc = cb.beginCompute();
+            for (0..n_it) |_| {
+                enc.setPipeline(p_gather);
+                enc.setBuffer(x_rot, 0, 0);
+                enc.setBuffer(pairs_buf, 0, 1);
+                enc.setBuffer(x_a8, 0, 2);
+                enc.setBuffer(x_a8_sc, 0, 3);
+                enc.setValue(GatherA8Args{ .total_pairs = total_pairs, .dim = H, .topk = TOPK }, 4);
+                enc.dispatchGroups(.{ .width = H / 128, .height = total_pairs, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+                enc.barrier();
+                enc.setPipeline(p_hsq_up_nax);
+                enc.setBuffer(hot_pool, 0, 0);
+                enc.setBuffer(x_a8, 0, 1);
+                enc.setBuffer(x_a8_sc, 0, 2);
+                enc.setBuffer(ht_buf, 0, 3);
+                enc.setBuffer(slots_buf, 0, 4);
+                enc.setBuffer(nslots_buf, 0, 5);
+                enc.setBuffer(act_rot, 0, 6);
+                enc.setValue(hi_up_args, 7);
+                enc.dispatchGroups(.{ .width = N / 64, .height = E, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.barrier();
+                enc.setPipeline(p_post);
+                enc.setBuffer(act_rot, 0, 0);
+                enc.setBuffer(act_a8, 0, 1);
+                enc.setBuffer(act_a8_sc, 0, 2);
+                enc.setBuffer(ht_buf, 0, 3);
+                enc.setBuffer(slots_buf, 0, 4);
+                enc.setBuffer(nslots_buf, 0, 5);
+                enc.setBuffer(sr_dn_buf, 0, 6);
+                enc.setValue(ActPostA8Args{ .inter = N, .experts = E, .rot_r_dn = 0, .cold_up_nax = 0, .hot_up_nax = 1, .cold_dn_nax = 0, .hot_dn_nax = 1 }, 7);
+                enc.dispatchGroups(.{ .width = N / 128, .height = E, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.barrier();
+                enc.setPipeline(p_hsq_dn_nax);
+                enc.setBuffer(hot_pool, 0, 0);
+                enc.setBuffer(act_a8, 0, 1);
+                enc.setBuffer(act_a8_sc, 0, 2);
+                enc.setBuffer(ht_buf, 0, 3);
+                enc.setBuffer(slots_buf, 0, 4);
+                enc.setBuffer(nslots_buf, 0, 5);
+                enc.setBuffer(pairs_buf, 0, 6);
+                enc.setBuffer(out_nax, 0, 7);
+                enc.setValue(hi_dn_args, 8);
+                enc.dispatchGroups(.{ .width = H / 64, .height = E, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.barrier();
+            }
+            enc.end();
+            cb.commit();
+            try ctx.waitIdle();
+            if (phase == 1) hsq_nax_ms = @as(f64, @floatFromInt(posix_c.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0)) / 1e6 / @as(f64, @floatFromInt(reps));
+        }
+
+        // Parity comparison across cold (pair = r*2+0) and hot (pair = r*2+1)
+        const ref_all = out_scalar.slice(f32, total_pairs * H);
+        const got_all = out_nax.slice(f32, total_pairs * H);
+        var mc = ParityMetrics{};
+        var mh = ParityMetrics{};
+        {
+            var err2_c: f64 = 0;
+            var ref2_c: f64 = 0;
+            var got2_c: f64 = 0;
+            var dot_c: f64 = 0;
+            var err2_h: f64 = 0;
+            var ref2_h: f64 = 0;
+            var got2_h: f64 = 0;
+            var dot_h: f64 = 0;
+            for (0..rows) |r| {
+                const pc = (r * TOPK + 0) * H;
+                const ph = (r * TOPK + 1) * H;
+                for (0..H) |c| {
+                    const rc: f64 = ref_all[pc + c];
+                    const gc: f64 = got_all[pc + c];
+                    const dc = @abs(rc - gc);
+                    if (dc > mc.max_abs) mc.max_abs = dc;
+                    err2_c += dc * dc;
+                    ref2_c += rc * rc;
+                    got2_c += gc * gc;
+                    dot_c += rc * gc;
+
+                    const rh: f64 = ref_all[ph + c];
+                    const gh: f64 = got_all[ph + c];
+                    const dh = @abs(rh - gh);
+                    if (dh > mh.max_abs) mh.max_abs = dh;
+                    err2_h += dh * dh;
+                    ref2_h += rh * rh;
+                    got2_h += gh * gh;
+                    dot_h += rh * gh;
+                }
+            }
+            mc.rel_l2 = if (ref2_c > 0.0) @sqrt(err2_c / ref2_c) else 0.0;
+            mc.cos = if (ref2_c * got2_c > 0.0) dot_c / @sqrt(ref2_c * got2_c) else 1.0;
+            mh.rel_l2 = if (ref2_h > 0.0) @sqrt(err2_h / ref2_h) else 0.0;
+            mh.cos = if (ref2_h * got2_h > 0.0) dot_h / @sqrt(ref2_h * got2_h) else 1.0;
+        }
+
+        // Total FLOPs per tier (up + down across `rows` tokens = 2 * (2 * rows * N * H))
+        const tier_ops: f64 = 4.0 * @as(f64, @floatFromInt(rows)) * @as(f64, @floatFromInt(N)) * @as(f64, @floatFromInt(H));
+        const prq_tops = tier_ops / (prq_nax_ms * 1e9);
+        const hsq_tops = tier_ops / (hsq_nax_ms * 1e9);
+        std.debug.print(
+            "rows={d:3} | PRQ-I8: scalar={d:.3}ms NAX={d:.3}ms ({d:.2}x, {d:.1} TOPS) max={d:.5} rel_l2={d:.5} cos={d:.6}\n",
+            .{ rows, prq_sc_ms, prq_nax_ms, prq_sc_ms / prq_nax_ms, prq_tops, mc.max_abs, mc.rel_l2, mc.cos },
+        );
+        std.debug.print(
+            "        | HSQ4-G8: scalar={d:.3}ms NAX={d:.3}ms ({d:.2}x, {d:.1} TOPS) max={d:.5} rel_l2={d:.5} cos={d:.6}\n",
+            .{ hsq_sc_ms, hsq_nax_ms, hsq_sc_ms / hsq_nax_ms, hsq_tops, mh.max_abs, mh.rel_l2, mh.cos },
+        );
+        try std.testing.expect(mc.cos >= 0.9999);
+        try std.testing.expect(mh.cos >= 0.9999);
+        try std.testing.expect(mc.rel_l2 < 0.015);
+        try std.testing.expect(mh.rel_l2 < 0.015);
     }
 }

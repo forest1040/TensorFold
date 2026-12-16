@@ -13,6 +13,7 @@ const platform = @import("sys");
 const mtl = @import("metal");
 const sources = @import("kernel_sources");
 const sioq = @import("../../core/sioq_loader.zig");
+const MetalDynaMoe = @import("../glm/metal_sioq_dynamoe.zig").MetalDynaMoe;
 const ck = @import("../../core/checkpoint_metal.zig");
 const rows_mod = @import("../../core/row_projection.zig");
 const route = @import("../../core/moe_route.zig");
@@ -268,6 +269,9 @@ pub const Context = struct {
     moe_hsq4_g16_glu_decode: mtl.Pipeline,
     moe_hsq4_g16_down_r1: mtl.Pipeline,
     moe_hsq4_g16_down_decode: mtl.Pipeline,
+    moe_hsq4_g16_dynamoe_glu: mtl.Pipeline,
+    moe_hsq4_g16_dynamoe_down: mtl.Pipeline,
+    dynamoe: ?*MetalDynaMoe = null,
 
     // Shared scratch buffers (two half Xrot buffers for concurrent shared/indexer overlap + indirect MoE owner table!)
     signs_buf: mtl.Buffer,
@@ -355,6 +359,9 @@ pub const Context = struct {
         self.moe_hsq4_g16_glu_decode.deinit();
         self.moe_hsq4_g16_down_r1.deinit();
         self.moe_hsq4_g16_down_decode.deinit();
+        self.moe_hsq4_g16_dynamoe_glu.deinit();
+        self.moe_hsq4_g16_dynamoe_down.deinit();
+        if (self.dynamoe) |dm| dm.deinit();
         if (self.l0_aux_buf) |b| b.deinit();
         self.signs_buf.deinit();
         self.xrot_f32.deinit();
@@ -994,6 +1001,74 @@ pub const Context = struct {
 
         // 1. ZERO act_rot launches & ZERO barriers! xrot_f32 (H128 of s.x) and xrot_alt (SwiGLU+HWIDE of s.gate) are ALREADY ready!
         const g_hmode = hsq4Mode(gate.group);
+        const dm_layer: ?usize = if (g_hmode == 2 and self.dynamoe != null and self.dynamoe.?.hot_hsq4_p2b)
+            self.dynamoe.?.resolveLayer(@intFromPtr(gate.w.id) ^ gate.w_off)
+        else
+            null;
+        if (dm_layer) |li| {
+            const dm = self.dynamoe.?;
+            if (li == 0) dm.maybeAdaptOnLayer0();
+            const map_off = li * dm.n_experts * 4;
+            e.setPipeline(self.moe_hsq4_g16_dynamoe_glu);
+            e.setBuffer(self.xrot_f32, 0, 0);
+            e.setBuffer(pick, 0, 1);
+            e.setBuffer(gate.w, gate.w_off, 2);
+            e.setBuffer(gate.scales, gate.s_off, 3);
+            e.setBuffer(gate.biases, gate.b_off, 4);
+            e.setBuffer(up.w, up.w_off, 5);
+            e.setBuffer(up.scales, up.s_off, 6);
+            e.setBuffer(up.biases, up.b_off, 7);
+            e.setBuffer(ea, 0, 8);
+            e.setValue(GxSioqArgs{
+                .rows = @intCast(n_rows),
+                .n = @intCast(gate.n),
+                .k = @intCast(gate.k),
+                .topk = @intCast(topk),
+                .heads = 1,
+                .in_stride = @intCast(gate.k),
+                .out_stride = @intCast(gate.n),
+            }, 9);
+            e.setBuffer(dm.buf_hot_map, map_off, 10);
+            e.setBuffer(dm.buf_hwg, 0, 11);
+            e.setBuffer(dm.buf_hsg, 0, 12);
+            e.setBuffer(dm.buf_hwu, 0, 13);
+            e.setBuffer(dm.buf_hsu, 0, 14);
+            e.setBuffer(dm.buf_hist, map_off, 15);
+            e.setBuffer(dm.buf_hit_tot, 0, 16);
+            e.dispatchGroups(mtl.Size.of((gate.n + 7) / 8, slots, 1), mtl.Size.of(128, 1, 1));
+            self.dispatchLinearDecode(e, shared_down, self.xrot_alt, s_shared, 0, n_rows);
+            e.barrierBuffers(&.{ea});
+
+            e.setPipeline(self.act_rot_h128_f16);
+            e.setBuffer(ea, 0, 0);
+            e.setBuffer(self.signs_buf, 0, 1);
+            e.setBuffer(self.xrot_f32, 0, 2);
+            e.setValue(HwideArgs{ .rows = @intCast(slots), .k = @intCast(down.k), .ldx = @intCast(down.k), .rot_width = 128 }, 3);
+            e.dispatchGroups(mtl.Size.of(down.k / 128, slots, 1), mtl.Size.of(32, 1, 1));
+            e.barrierBuffers(&.{self.xrot_f32});
+
+            e.setPipeline(self.moe_hsq4_g16_dynamoe_down);
+            e.setBuffer(self.xrot_f32, 0, 0);
+            e.setBuffer(pick, 0, 1);
+            e.setBuffer(down.w, down.w_off, 2);
+            e.setBuffer(down.scales, down.s_off, 3);
+            e.setBuffer(down.biases, down.b_off, 4);
+            e.setBuffer(ey, 0, 5);
+            e.setValue(GxSioqArgs{
+                .rows = @intCast(n_rows),
+                .n = @intCast(down.n),
+                .k = @intCast(down.k),
+                .topk = @intCast(topk),
+                .heads = 1,
+                .in_stride = @intCast(down.k),
+                .out_stride = @intCast(down.n),
+            }, 6);
+            e.setBuffer(dm.buf_hot_map, map_off, 7);
+            e.setBuffer(dm.buf_hwd, 0, 8);
+            e.setBuffer(dm.buf_hsd, 0, 9);
+            e.dispatchGroups(mtl.Size.of((down.n + 7) / 8, slots, 1), mtl.Size.of(128, 1, 1));
+            return;
+        }
         if (g_hmode == 1) {
             e.setPipeline(if (n_rows == 1) self.moe_hsq4_g8_glu_r1 else self.moe_hsq4_g8_glu_decode);
         } else if (g_hmode == 2) {
@@ -1151,6 +1226,76 @@ pub const Context = struct {
 
         // 2. CONCURRENT: ZERO-SPILL split HI4_ROW_U4 / HSQ4 GLU (r1=128T 2col, r24/r58=64T 1col!) AND shared_experts.down!
         const g_hmode = hsq4Mode(gate.group);
+        const dm_layer: ?usize = if (g_hmode == 2 and self.dynamoe != null and self.dynamoe.?.hot_hsq4_p2b)
+            self.dynamoe.?.resolveLayer(@intFromPtr(gate.w.id) ^ gate.w_off)
+        else
+            null;
+        if (dm_layer) |li| {
+            const dm = self.dynamoe.?;
+            if (li == 0) dm.maybeAdaptOnLayer0();
+            const map_off = li * dm.n_experts * 4;
+            e.setPipeline(self.moe_hsq4_g16_dynamoe_glu);
+            e.setBuffer(self.xrot_f32, 0, 0);
+            e.setBuffer(pick, 0, 1);
+            e.setBuffer(gate.w, gate.w_off, 2);
+            e.setBuffer(gate.scales, gate.s_off, 3);
+            e.setBuffer(gate.biases, gate.b_off, 4);
+            e.setBuffer(up.w, up.w_off, 5);
+            e.setBuffer(up.scales, up.s_off, 6);
+            e.setBuffer(up.biases, up.b_off, 7);
+            e.setBuffer(ea, 0, 8);
+            e.setValue(GxSioqArgs{
+                .rows = @intCast(n_rows),
+                .n = @intCast(gate.n),
+                .k = @intCast(gate.k),
+                .topk = @intCast(topk),
+                .heads = 1,
+                .in_stride = @intCast(gate.k),
+                .out_stride = @intCast(gate.n),
+            }, 9);
+            e.setBuffer(dm.buf_hot_map, map_off, 10);
+            e.setBuffer(dm.buf_hwg, 0, 11);
+            e.setBuffer(dm.buf_hsg, 0, 12);
+            e.setBuffer(dm.buf_hwu, 0, 13);
+            e.setBuffer(dm.buf_hsu, 0, 14);
+            e.setBuffer(dm.buf_hist, map_off, 15);
+            e.setBuffer(dm.buf_hit_tot, 0, 16);
+            e.dispatchGroups(mtl.Size.of((gate.n + 7) / 8, slots, 1), mtl.Size.of(128, 1, 1));
+            if (shared_down_opt) |sd| {
+                self.dispatchLinearDecode(e, sd, self.xrot_alt, s_shared, 0, n_rows);
+            }
+            e.barrierBuffers(&.{ea});
+
+            e.setPipeline(self.act_rot_h128_f16);
+            e.setBuffer(ea, 0, 0);
+            e.setBuffer(self.signs_buf, 0, 1);
+            e.setBuffer(self.xrot_f32, 0, 2);
+            e.setValue(HwideArgs{ .rows = @intCast(slots), .k = @intCast(down.k), .ldx = @intCast(down.k), .rot_width = 128 }, 3);
+            e.dispatchGroups(mtl.Size.of(down.k / 128, slots, 1), mtl.Size.of(32, 1, 1));
+            e.barrierBuffers(&.{self.xrot_f32});
+
+            e.setPipeline(self.moe_hsq4_g16_dynamoe_down);
+            e.setBuffer(self.xrot_f32, 0, 0);
+            e.setBuffer(pick, 0, 1);
+            e.setBuffer(down.w, down.w_off, 2);
+            e.setBuffer(down.scales, down.s_off, 3);
+            e.setBuffer(down.biases, down.b_off, 4);
+            e.setBuffer(ey, 0, 5);
+            e.setValue(GxSioqArgs{
+                .rows = @intCast(n_rows),
+                .n = @intCast(down.n),
+                .k = @intCast(down.k),
+                .topk = @intCast(topk),
+                .heads = 1,
+                .in_stride = @intCast(down.k),
+                .out_stride = @intCast(down.n),
+            }, 6);
+            e.setBuffer(dm.buf_hot_map, map_off, 7);
+            e.setBuffer(dm.buf_hwd, 0, 8);
+            e.setBuffer(dm.buf_hsd, 0, 9);
+            e.dispatchGroups(mtl.Size.of((down.n + 7) / 8, slots, 1), mtl.Size.of(128, 1, 1));
+            return;
+        }
         if (g_hmode == 1) {
             e.setPipeline(if (n_rows == 1) self.moe_hsq4_g8_glu_r1 else self.moe_hsq4_g8_glu_decode);
         } else if (g_hmode == 2) {
@@ -1880,6 +2025,12 @@ pub fn load(
         .moe_hsq4_g16_glu_decode = try mtl.Pipeline.init(device, lib_ax, "gx_sioq_moe_hsq4_g16_glu_decode", false),
         .moe_hsq4_g16_down_r1 = try mtl.Pipeline.init(device, lib_ax, "gx_sioq_moe_hsq4_g16_down_r1", false),
         .moe_hsq4_g16_down_decode = try mtl.Pipeline.init(device, lib_ax, "gx_sioq_moe_hsq4_g16_down_decode", false),
+        .moe_hsq4_g16_dynamoe_glu = try mtl.Pipeline.init(device, lib_ax, "gx_sioq_moe_hsq4_g16_dynamoe_glu_decode", false),
+        .moe_hsq4_g16_dynamoe_down = try mtl.Pipeline.init(device, lib_ax, "gx_sioq_moe_hsq4_g16_dynamoe_down_decode", false),
+        .dynamoe = MetalDynaMoe.initAuto(gpa, device, dir) catch |err| blk: {
+            std.log.warn("glm_ax sioq-dynamoe metal: disabled ({})", .{err});
+            break :blk null;
+        },
         .signs_buf = signs_buf,
         .xrot_f32 = xrot_f32,
         .xrot_alt = xrot_alt,

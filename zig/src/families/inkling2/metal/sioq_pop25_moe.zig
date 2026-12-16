@@ -16,6 +16,8 @@ pub const rotation_none: u32 = 0;
 pub const rotation_h128: u32 = 1;
 pub const scale_tile128_fp16: u32 = 1;
 pub const scale_hi_row_f16: u32 = 11;
+pub const scale_trellis_row_u4_g128: u32 = 17;
+pub const abi_flags_known_mask: u16 = 0x0007;
 pub const codebook_cpt_i8: u32 = 1;
 pub const codebook_pop25: u32 = 8;
 pub const tflag_curvetq_norot: u8 = 1 << 3;
@@ -32,6 +34,7 @@ pub const TensorView = struct {
     per_expert_data: usize,
     per_expert_scale: usize,
     tier: u32,
+    scale_mode: u32,
     codebook: u32,
     rotation: u32,
     tensor_flags: u8,
@@ -82,6 +85,8 @@ const GuArgs = extern struct {
     rot_l_up: u32,
     rot_r_down: u32,
     state_bits_up: u32,
+    scale_mode_gate: u32,
+    scale_mode_up: u32,
 };
 
 const DownArgs = extern struct {
@@ -97,7 +102,7 @@ const DownArgs = extern struct {
     per_expert_scale: u32,
     cb: u32,
     rot_l: u32,
-    pad0: u32 = 0,
+    scale_mode: u32,
 };
 
 const metal_source =
@@ -113,13 +118,14 @@ const metal_source =
     \\  float gate_cap, up_cap;
     \\  uint tier_gate, tier_up, cb_gate, cb_up;
     \\  uint rot_l_gate, rot_l_up, rot_r_down, state_bits_up;
+    \\  uint scale_mode_gate, scale_mode_up;
     \\};
     \\struct DownArgs {
     \\  uint rows, hidden, inter, experts, topk;
     \\  uint rate_q4, state_bits, tier;
     \\  ulong per_expert_data;
     \\  uint per_expert_scale, cb;
-    \\  uint rot_l, pad0;
+    \\  uint rot_l, scale_mode;
     \\};
     \\
     \\inline char sioq_pop25_i8(ushort state16) {
@@ -428,10 +434,15 @@ const metal_source =
     \\  const device uint* wu_e = W_up   + (ulong(eid) * a.per_expert_data_up) / 4ul;
     \\  const device ushort* wg_prq_e = (const device ushort*)wg_e;
     \\  const device ushort* wu_prq_e = (const device ushort*)wu_e;
-    \\  const device half* sg_base = S_gate + (ulong(eid) * ulong(a.per_expert_scale_gate)) / 2ul;
-    \\  const device half* su_base = S_up   + (ulong(eid) * ulong(a.per_expert_scale_up)) / 2ul;
+    \\  const device uchar* sg_raw = ((const device uchar*)S_gate) + ulong(eid) * ulong(a.per_expert_scale_gate);
+    \\  const device uchar* su_raw = ((const device uchar*)S_up)   + ulong(eid) * ulong(a.per_expert_scale_up);
+    \\  const device half* sg_base = (const device half*)sg_raw;
+    \\  const device half* su_base = (const device half*)su_raw;
     \\  const device half* sg_e = sg_base + ulong(tr) * ulong(tc_cnt);
     \\  const device half* su_e = su_base + ulong(tr) * ulong(tc_cnt);
+    \\  const device uchar* sg_u4 = sg_raw + ulong(a.inter) * 2ul;
+    \\  const device uchar* su_u4 = su_raw + ulong(a.inter) * 2ul;
+    \\  const uint sub_rb = (tc_cnt + 1u) >> 1u;
     \\  const device half* xr_row = X_rot + ulong(row) * ulong(a.hidden);
     \\
     \\  // 2x Split-K: k_half=0 (sg 0..3) handles even tc=0,2..16; k_half=1 (sg 4..7) handles odd tc=1,3..17
@@ -458,14 +469,30 @@ const metal_source =
     \\      } else {
     \\        const ulong sg_idx = ulong(sg_row) * ulong(tc_cnt) + ulong(tc);
     \\        float dg = pop25_ring128_dot_tile(wg_e + sg_idx * sg_words_g, tg_x[k_half], nwg, a.state_bits, a.cb_gate, lane);
-    \\        acc_g = fma(dg, float(sg_e[tc]), acc_g);
+    \\        float scg;
+    \\        if (a.scale_mode_gate == 17u) {
+    \\          const uchar pb = sg_u4[ulong(out_r) * ulong(sub_rb) + (tc >> 1u)];
+    \\          const uint nib = ((tc & 1u) != 0u) ? (uint(pb) >> 4u) : (uint(pb) & 0x0Fu);
+    \\          scg = float(sg_base[out_r]) * (float(nib + 1u) * 0.0625f);
+    \\        } else {
+    \\          scg = float(sg_e[tc]);
+    \\        }
+    \\        acc_g = fma(dg, scg, acc_g);
     \\      }
     \\      if (a.tier_up == 7u) {
     \\        acc_u += prq_i8_dot_tile(wu_prq_e + ulong(out_r) * prq_row_seeds + ulong(tc) * 16ul, tg_x[k_half]);
     \\      } else {
     \\        const ulong sg_idx = ulong(sg_row) * ulong(tc_cnt) + ulong(tc);
     \\        float du = pop25_ring128_dot_tile(wu_e + sg_idx * sg_words_u, tg_x[k_half], nwu, a.state_bits_up, a.cb_up, lane);
-    \\        acc_u = fma(du, float(su_e[tc]), acc_u);
+    \\        float scu;
+    \\        if (a.scale_mode_up == 17u) {
+    \\          const uchar pb = su_u4[ulong(out_r) * ulong(sub_rb) + (tc >> 1u)];
+    \\          const uint nib = ((tc & 1u) != 0u) ? (uint(pb) >> 4u) : (uint(pb) & 0x0Fu);
+    \\          scu = float(su_base[out_r]) * (float(nib + 1u) * 0.0625f);
+    \\        } else {
+    \\          scu = float(su_e[tc]);
+    \\        }
+    \\        acc_u = fma(du, scu, acc_u);
     \\      }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -557,8 +584,11 @@ const metal_source =
     \\  const ulong sg_words = ulong(nw) * 32ul;
     \\  const device uint* wd_e = W_down + (ulong(eid) * a.per_expert_data) / 4ul;
     \\  const device ushort* wd_prq_e = (const device ushort*)wd_e;
-    \\  const device half* sd_base = S_down + (ulong(eid) * ulong(a.per_expert_scale)) / 2ul;
+    \\  const device uchar* sd_raw = ((const device uchar*)S_down) + ulong(eid) * ulong(a.per_expert_scale);
+    \\  const device half* sd_base = (const device half*)sd_raw;
     \\  const device half* sd_e = sd_base + ulong(tr) * ulong(tc_cnt);
+    \\  const device uchar* sd_u4 = sd_raw + ulong(a.hidden) * 2ul;
+    \\  const uint sub_rb = (tc_cnt + 1u) >> 1u;
     \\  const device half* ar_row = act_rot + ulong(slot_flat) * ulong(a.inter);
     \\
     \\  const uint k_half = uint(sg) >> 2u;
@@ -583,7 +613,15 @@ const metal_source =
     \\      } else {
     \\        const ulong sg_idx = ulong(sg_row) * ulong(tc_cnt) + ulong(tc);
     \\        float d = pop25_ring128_dot_tile(wd_e + sg_idx * sg_words, tg_x[k_half], nw, a.state_bits, a.cb, lane);
-    \\        acc = fma(d, float(sd_e[tc]), acc);
+    \\        float scd;
+    \\        if (a.scale_mode == 17u) {
+    \\          const uchar pb = sd_u4[ulong(out_r) * ulong(sub_rb) + (tc >> 1u)];
+    \\          const uint nib = ((tc & 1u) != 0u) ? (uint(pb) >> 4u) : (uint(pb) & 0x0Fu);
+    \\          scd = float(sd_base[out_r]) * (float(nib + 1u) * 0.0625f);
+    \\        } else {
+    \\          scd = float(sd_e[tc]);
+    \\        }
+    \\        acc = fma(d, scd, acc);
     \\      }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -700,7 +738,9 @@ pub const Pop25Moe = struct {
         const payload_off = readU64(bytes, 48);
         const payload_bytes = readU64(bytes, 56);
         const hdr_crc = readU32(bytes, 68);
+        const abi_flags = readU16(bytes, 182);
         if (ver_major < 7 or ver_major > 9 or hdr_bytes != header_size) return error.BadSioqVersion;
+        if ((abi_flags & ~abi_flags_known_mask) != 0) return error.BadSioqVersion;
         if (headerCrc32c(bytes[0..header_size]) != hdr_crc) return error.BadSioqHeaderCrc;
         const table_bytes = std.math.mul(u64, tensor_count, desc_size) catch return error.BadSioqTable;
         if (table_off + table_bytes > mapped.size or payload_off + payload_bytes > mapped.size) return error.BadSioqBounds;
@@ -739,7 +779,7 @@ pub const Pop25Moe = struct {
             if (!is_trellis and !is_prq) return error.UnsupportedSioqPop25Tier;
             if (rotation != rotation_h128 and rotation != rotation_none) return error.UnsupportedSioqPop25Tier;
             if (is_trellis) {
-                if (scale_mode != scale_tile128_fp16) return error.UnsupportedSioqPop25Tier;
+                if (scale_mode != scale_tile128_fp16 and scale_mode != scale_trellis_row_u4_g128) return error.UnsupportedSioqPop25Tier;
                 if (codebook != codebook_pop25 and codebook != codebook_cpt_i8) return error.UnsupportedSioqPop25Tier;
                 if (state_bits != 12 and state_bits != 16) return error.UnsupportedSioqStateBits;
             } else {
@@ -777,6 +817,8 @@ pub const Pop25Moe = struct {
                 (want_r / 32) * (want_c / 128) * (@as(usize, rate_q4) * 128);
             const per_e_scale = if (is_prq)
                 want_r * 2
+            else if (scale_mode == scale_trellis_row_u4_g128)
+                want_r * 2 + want_r * (((want_c / 128) + 1) / 2)
             else
                 (want_r / 128) * (want_c / 128) * 2;
             if (data_bytes != per_e_data * num_experts or scale_bytes != per_e_scale * num_experts) return error.BadSioqTensorSize;
@@ -787,6 +829,7 @@ pub const Pop25Moe = struct {
                 .per_expert_data = per_e_data,
                 .per_expert_scale = per_e_scale,
                 .tier = tier,
+                .scale_mode = scale_mode,
                 .codebook = codebook,
                 .rotation = rotation,
                 .tensor_flags = tensor_flags,
@@ -960,6 +1003,8 @@ pub const Pop25Moe = struct {
             .rot_l_up = if (lv.up.tier == tier_trellis_i8 and up_rot) 1 else 0,
             .rot_r_down = if (down_rot) 1 else 0,
             .state_bits_up = lv.up.state_bits,
+            .scale_mode_gate = lv.gate.scale_mode,
+            .scale_mode_up = lv.up.scale_mode,
         };
         e.setPipeline(self.moe_gu);
         e.setBuffer(self.buf, lv.gate.data_off, 0);
@@ -990,6 +1035,7 @@ pub const Pop25Moe = struct {
             .per_expert_scale = @intCast(lv.down.per_expert_scale),
             .cb = lv.down.codebook,
             .rot_l = if (lv.down.tier == tier_trellis_i8 and down_rot) 1 else 0,
+            .scale_mode = lv.down.scale_mode,
         };
         e.setPipeline(self.moe_down);
         e.setBuffer(self.buf, lv.down.data_off, 0);

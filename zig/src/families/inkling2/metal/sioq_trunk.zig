@@ -179,6 +179,52 @@ fn dequantRowMajorBf16(words: []const u32, sb: []const u16, n: usize, valid_n: u
     }
 }
 
+fn computeCanonicalWeightsSha256(gpa: std.mem.Allocator, bytes: []const u8, table_off: usize, tensor_count: u32) ![32]u8 {
+    const Entry = struct { idx: usize, name: []const u8 };
+    const entries = try gpa.alloc(Entry, tensor_count);
+    defer gpa.free(entries);
+    for (0..tensor_count) |i| {
+        const desc = bytes[table_off + i * desc_size ..][0..desc_size];
+        entries[i] = .{ .idx = i, .name = descName(desc) };
+    }
+    std.mem.sort(Entry, entries, {}, struct {
+        fn lessThan(_: void, a: Entry, b: Entry) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("SIOQ-WEIGHTS-V9\x00");
+    var u32buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &u32buf, tensor_count, .little);
+    h.update(&u32buf);
+    std.mem.writeInt(u32, &u32buf, 0, .little);
+    h.update(&u32buf);
+    for (entries) |e| {
+        const desc = bytes[table_off + e.idx * desc_size ..][0..desc_size];
+        std.mem.writeInt(u32, &u32buf, @intCast(e.name.len), .little);
+        h.update(&u32buf);
+        h.update(e.name);
+        h.update(desc[132..172]);
+        h.update(desc[220..236]);
+        h.update(desc[240..248]);
+        const d_off: usize = @intCast(readU64(desc, 172));
+        const d_len: usize = @intCast(readU64(desc, 180));
+        const s_off: usize = @intCast(readU64(desc, 188));
+        const s_len: usize = @intCast(readU64(desc, 196));
+        const a_off: usize = @intCast(readU64(desc, 204));
+        const a_len: usize = @intCast(readU64(desc, 212));
+        h.update(desc[180..188]);
+        if (d_len > 0) h.update(bytes[d_off..][0..d_len]);
+        h.update(desc[196..204]);
+        if (s_len > 0) h.update(bytes[s_off..][0..s_len]);
+        h.update(desc[212..220]);
+        if (a_len > 0) h.update(bytes[a_off..][0..a_len]);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
 pub const Trunk = struct {
     mapped: mtl.MappedFile,
     buf: mtl.Buffer,
@@ -321,7 +367,10 @@ pub const Trunk = struct {
         }
         var got_sha: [32]u8 = undefined;
         payload_sha.final(&got_sha);
-        if (!std.mem.eql(u8, &got_sha, &weights_sha)) return error.BadSioqWeightsSha256;
+        if (!std.mem.eql(u8, &got_sha, &weights_sha)) {
+            const canon_sha = try computeCanonicalWeightsSha256(gpa, bytes, @intCast(table_off), tensor_count);
+            if (!std.mem.eql(u8, &canon_sha, &weights_sha)) return error.BadSioqWeightsSha256;
+        }
         if (!seen_unembed) return error.MissingSioqTensor;
         const trunk_bits = layers[0].wq.bits;
         var alt_bits: ?u8 = null;
