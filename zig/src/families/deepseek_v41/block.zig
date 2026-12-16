@@ -42,6 +42,7 @@ pub const Options = struct {
     format: @import("config.zig").Format = .exl3,
     /// SiOQ v0.9.3 `moe_pop25-*.sioq` Expert-Parallel routed experts on backbone layers (TP2/EP2)
     sioq_moe: bool = false,
+    has_lora: bool = false,
     /// TF_DSV41_IMAGES=native: this prefill segment holds image positions, so Engram fuses with a keep vector
     image_keep: bool = false,
     /// TF_DSV41_BIAS_VL: the segment's image rows (MoE call apart, gate.bias_vl); 0: none; < 0: the buffer plan's
@@ -65,6 +66,10 @@ pub const Options = struct {
     mhc_defer_hold: bool = false,
     /// TF_DSV41_COEF_LATE (with MHC_DEFER): a deferred coef launch moves to just before its sublayer's exchange
     coef_late: bool = false,
+    /// TF_DSV41_MHC_PROJ_DEFER (0059): ALL4 MIX=false boundary + single fused deferred proj_coef (0=off, 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch, 5=attn/down)
+    mhc_proj_defer: u8 = 0,
+    /// TF_DSV41_MHC_PROJ_SPIN (0059): bounded tail spin cycles for proj_coef_kernel (default 2048)
+    mhc_proj_spin: i64 = 2048,
     mhc_defer_hold_rows: i64 = 0,
     /// TF_DSV41_MHC_PFDEC (0 = off): mixing sites of windows of at least this many rows on mhc_pf (block_wide.zig)
     mhc_pf_rows: i64 = 0,
@@ -98,6 +103,8 @@ pub const Options = struct {
     stream_rb: i64 = 0,
     /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
     index_bound: bool = false,
+    /// TF_DSV41_SHORT_IDX_SKIP (0050, default 1): skip decode indexer scoring/top-k when end <= ratio * index_topk
+    short_idx_skip: bool = true,
     /// decode knob set (same bits): ATTN_SPLIT, ATTN_ROPE, MHC_TAIL, MHC_DEFER, RG_PRUNE, PRUNE_KIT, MOE_BF16, RMS_FOLD
     r1: bool = false,
     /// TF_DSV41_ROUTER_GROUP_ROT: wide grouping and expert input rotation in one launch (default off).
@@ -176,8 +183,11 @@ pub const Emitter = struct {
     df_side: bool = false,
     df_join: bool = false,
     df_pending: bool = false,
-    /// TF_DSV41_COEF_LATE: the index of a deferred coefficient launch not joined yet (moved to the next exchange)
+    /// TF_DSV41_COEF_LATE / 0059: index of a deferred coef/proj_coef launch not joined yet, placement flags
     df_at: ?usize = null,
+    df_which_attn: bool = false,
+    df_wob_at: ?usize = null,
+    df_mark_wob: bool = false,
     /// a multi-segment prefill: the current segment's first row in the run's per-row roles; 0 elsewhere
     row0: i64 = 0,
     /// TF_DSV41_PF_TBO (block_prefill.emitTbo): the call indexes where each layer's attention part and MoE part start
@@ -237,8 +247,60 @@ pub const Emitter = struct {
         x.defer_join = e.df_join;
         e.df_side = false;
         e.df_join = false;
-        if (e.o.coef_late and e.marks == null) try e.lateCoef(&x);
+        if (e.o.mhc_proj_defer > 0 and e.marks == null) {
+            try e.placeProjCoef(&x);
+        } else if (e.o.coef_late and e.marks == null) {
+            try e.lateCoef(&x);
+        }
         try e.out.append(e.a, x);
+    }
+
+    /// 0059: asymmetric placement for deferred proj_coef (precedence over legacy coef_late).
+    /// Modes: 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch (compact fallback: wob), 5=attn/down.
+    fn placeProjCoef(e: *Emitter, x: *const calls.Call) !void {
+        if (x.defer_side and std.mem.eql(u8, x.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) {
+            e.df_at = e.out.items.len;
+            e.df_wob_at = null;
+            return;
+        }
+        const at = e.df_at orelse return;
+        if (e.df_mark_wob and e.df_wob_at == null) e.df_wob_at = e.out.items.len;
+        if (x.defer_join) {
+            if (e.o.mhc_proj_defer == 4 and e.df_which_attn) {
+                if (e.df_wob_at) |wob_idx| {
+                    if (wob_idx > at) {
+                        const c = e.out.orderedRemove(at);
+                        std.debug.assert(c.defer_side and !c.side and !c.fork and !c.join and !c.defer_join and c.begin == .none);
+                        try e.out.insert(e.a, wob_idx - 1, c);
+                    }
+                }
+            }
+            e.df_at = null;
+            e.df_wob_at = null;
+            return;
+        }
+        const mode = e.o.mhc_proj_defer;
+        if (mode <= 1) {
+            e.df_at = null;
+            return;
+        }
+        if (x.side) return;
+        const match: bool = if (e.df_which_attn) switch (mode) {
+            2, 5 => std.mem.eql(u8, x.name, "tf_dsv41_attn_cuda_v1.attn"),
+            3 => e.df_mark_wob,
+            4 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
+            else => false,
+        } else switch (mode) {
+            2, 3, 4 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
+            5 => std.mem.eql(u8, x.name, "tf_dsv41_x3ld_epi_v1.down") or (x.glue and std.mem.eql(u8, x.name, "glue.sioq_moe")),
+            else => false,
+        };
+        if (!match) return;
+        e.df_at = null;
+        e.df_wob_at = null;
+        const c = e.out.orderedRemove(at);
+        std.debug.assert(c.defer_side and !c.side and !c.fork and !c.join and !c.defer_join and c.begin == .none);
+        try e.out.append(e.a, c);
     }
 
     /// TF_DSV41_COEF_LATE: a deferred coef launch moves to just before the next exchange of its fork region; same data.
@@ -337,6 +399,8 @@ pub const Emitter = struct {
     pub fn fusedNorm(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm) !void {
         if (e.o.format == .release_fp8) {
             if (norm != null) return error.ReleaseRefusesR1; // RMS_FOLD is part of r1, which the release path refuses
+            e.df_mark_wob = std.mem.eql(u8, tag, "wo_b");
+            defer e.df_mark_wob = false;
             return @import("release_dense.zig").fused(e, tag, ps);
         }
         const m: usize = @intCast(e.n);
@@ -362,7 +426,10 @@ pub const Emitter = struct {
         } else try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = false } });
         const z: Arg = if (lay.z_total > 0) try e.buf("L.{s}.z", .{tag}, .f32, &.{@intCast(lay.z_total)}) else .none;
         const counters = try e.buf("L.{s}.cnt", .{tag}, .i32, &.{@intCast(lay.c_total)});
+        const mark_wob = std.mem.eql(u8, tag, "wo_b");
         for (lay.launches[0..lay.n_launches]) |l| {
+            e.df_mark_wob = mark_wob;
+            defer e.df_mark_wob = false;
             const T = try e.a.alloc(Arg, l.count);
             const svh = try e.a.alloc(Arg, l.count);
             const ys = try e.a.alloc(Arg, l.count);

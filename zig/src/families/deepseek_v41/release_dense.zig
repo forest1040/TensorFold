@@ -94,6 +94,11 @@ pub fn fused(e: *Emitter, tag: []const u8, ps: []const Emitter.Proj) !void {
     for (ps, ops) |p, o| {
         const form = try formOf(e, p.w);
         try project(e, p.w, form, if (o) |v| Src{ .fp8 = v } else Src{ .bf16 = p.x }, m, @intCast(p.k), @intCast(p.n), p.y, @intCast(p.col));
+        if (e.o.has_lora) if (@import("cuda_lora.zig").Slot.parseWeightName(p.w)) |ls| {
+            if (e.cfg.isBackbone(ls.layer)) {
+                try e.glue("lora_apply", &.{ p.x, p.y, .{ .i = ls.layer }, .{ .i = @intFromEnum(ls.slot) }, .{ .i = m }, .{ .i = @intFromBool(p.y.t.dt == .f32) } });
+            }
+        };
     }
 }
 

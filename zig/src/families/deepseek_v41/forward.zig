@@ -140,6 +140,17 @@ pub const Forward = struct {
     calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
     /// SiOQ v0.9.3 EP cold CPT-I8 + optional DynaMoE hot MXFP4 runtime (owned by Model)
     sioq_moe: ?*@import("sioq_dynamoe_cuda.zig").DynaMoE = null,
+    lora: ?*@import("cuda_lora.zig").Adapter = null,
+    lora_mask: u64 = 0,
+
+    /// Synchronizes `lora_mask` across all TP ranks before any graphed or prefill pass.
+    pub fn setLoraMask(f: *Forward, mask: u64) !void {
+        if (f.lora_mask == mask) return;
+        f.lora_mask = mask;
+        if (f.leads()) {
+            if (f.link) |l| try l.send(&.{ @import("forward_follow.zig").op_lora_mask, @bitCast(mask) });
+        }
+    }
 
     pub fn init(gpa: std.mem.Allocator, cfg: *const Config, widths: *const block.Widths, opts: block.Options, runner: *run.Runner, comm: tp.collective.Collective) Forward {
         var o = opts;
@@ -377,8 +388,11 @@ pub const Forward = struct {
     /// Work enqueued from the device pick, on every rank, after the pick's copy back and before the host waits for it.
     pub const AfterPick = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, pick: PickDevice) anyerror!void };
 
+    /// Per-segment sampling parameters propagated symmetrically to both ranks on device-start hooks.
+    pub const SampleInfo = struct { seed: u64 = 0, temperature: f64 = 0.0, top_k: u32 = 0, top_p: f64 = 1.0, min_p: f64 = 0.0 };
+
     /// Work enqueued from sampled device choices (rows [row0, row0 + n) into `chosen` int64 [n]), every rank.
-    pub const AfterSample = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void };
+    pub const AfterSample = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, row0: u32, n: u32, chosen: u64, s: ?SampleInfo) anyerror!void };
 
     pub fn pickDevice(f: *const Forward) ?PickDevice {
         return f.pick_last;

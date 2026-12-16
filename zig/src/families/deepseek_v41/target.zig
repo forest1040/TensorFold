@@ -69,6 +69,10 @@ pub const GpuTarget = struct {
     /// TF_DSV41_REPLAY_RUNS: slots whose decoder replay a batched run did (`finish` / `tail` skip it), and the runs
     replayed: [16]bool = @splat(false),
     replay_runs: u64 = 0,
+    /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
+    slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
+    /// Per-slot runtime PEFT LoRA activation (Phase C; true when slot runs LoRA alias or global LoRA).
+    slot_lora: [16]bool = @splat(false),
 
     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
     pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
@@ -77,7 +81,52 @@ pub const GpuTarget = struct {
         return .{ .ptr = t, .vtable = &vtable };
     }
 
-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt };
+    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .lora = setLora };
+
+    fn setLora(p: *anyopaque, slot: u32, active: bool) void {
+        const t = self_(p);
+        if (slot >= t.slot_lora.len) return;
+        const la = t.f.lora orelse {
+            t.slot_lora[slot] = false;
+            return;
+        };
+        t.slot_lora[slot] = if (la.alias != null) active else true;
+    }
+
+    fn slotLoraActive(t: *const GpuTarget, slot: u32) bool {
+        if (t.f.lora == null or slot >= t.slot_lora.len) return false;
+        return t.slot_lora[slot];
+    }
+
+    fn slotLoraIsolated(t: *const GpuTarget, slot: u32) bool {
+        const la = t.f.lora orelse return false;
+        return la.alias != null and slot < t.slot_lora.len and t.slot_lora[slot];
+    }
+
+    fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+        const t = self_(p);
+        if (slot >= t.slot_images.len) return error.Slots;
+        t.slot_images[slot] = images;
+    }
+
+    fn takeImages(t: *GpuTarget, slot: u32) []const lanes.stream.Image {
+        if (slot >= t.slot_images.len) return &.{};
+        defer t.slot_images[slot] = &.{};
+        return t.slot_images[slot];
+    }
+
+    fn buildVidIds(a: std.mem.Allocator, ids: []const u32, images: []const lanes.stream.Image) ![]u32 {
+        const out = try a.dupe(u32, ids);
+        errdefer a.free(out);
+        const vbase = @import("image_opts.zig").VBASE;
+        var row_off: u32 = 0;
+        for (images) |im| {
+            if (@as(u64, im.at) + im.tokens > out.len) return error.BadImageSpan;
+            for (0..im.tokens) |k| out[im.at + k] = vbase + row_off + @as(u32, @intCast(k));
+            row_off += im.tokens;
+        }
+        return out;
+    }
 
     fn admit(p: *anyopaque, slot: u32, max_new: u64) void {
         const t = self_(p);
@@ -151,33 +200,62 @@ pub const GpuTarget = struct {
         if (slot < t.max_new.len) t.max_new[slot] = null;
         // a failed prompt leaves the slot empty on every rank, its pages and reservation back
         errdefer if (t.sessions != null) t.abandon(slot);
-        const at: usize = if (t.sessions) |ss| blk: {
-            const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
+        const imgs = t.takeImages(slot);
+        var vid_ids_owned: ?[]u32 = null;
+        defer if (vid_ids_owned) |b| t.f.gpa.free(b);
+        var vrows: ?@import("vision_cuda.zig").Rows = null;
+        defer {
+            if (vrows) |*vr| {
+                t.f.vision = null;
+                vr.deinit();
+            }
+        }
+        const eff_ids: []const u32 = if (imgs.len > 0) blk: {
+            vid_ids_owned = try buildVidIds(t.f.gpa, ids, imgs);
+            vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
+            t.f.vision = &vrows.?;
+            break :blk vid_ids_owned.?;
+        } else ids;
+        const text_end: usize = if (imgs.len > 0) blk: {
+            var m: usize = eff_ids.len;
+            for (imgs) |im| m = @min(m, @as(usize, im.at));
+            break :blk m;
+        } else eff_ids.len;
+        const lora_iso = t.slotLoraIsolated(slot);
+        try t.f.setLoraMask(if (t.slotLoraActive(slot)) 0xFFFFFFFFFFFFFFFF else 0);
+        const at: usize = if (t.sessions != null and !lora_iso and (imgs.len == 0 or text_end >= ced.session_min)) blk: {
+            const probe = eff_ids[0..text_end];
+            const extra: u64 = @intCast(eff_ids.len - text_end);
+            const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, (max_new orelse 0) + extra);
             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
-            break :blk @intCast(r.at);
+            break :blk @intCast(@min(r.at, text_end));
         } else 0;
         if (slot < t.last_resumed.len) t.last_resumed[slot] = at;
-        const rest = ids[at..];
+        const rest = eff_ids[at..];
         if (t.own_prefill and t.prompt_tail == .verify) {
             // the rows before the last token prefill; the last token is the pending row of the first verify window
             const sp = pk.promptSplit(rest.len, .verify);
             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
             // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
-            const save_at: ?u64 = if (t.sessions != null) ced.savePoint(ids.len, at) else null;
+            const save_at: ?u64 = if (t.sessions == null or lora_iso) null else if (imgs.len == 0) ced.savePoint(eff_ids.len, at) else blk: {
+                const s_at = ced.savePoint(text_end + 1, at) orelse break :blk null;
+                break :blk if (s_at <= at + sp.prefill) s_at else null;
+            };
             if (save_at) |s_at| {
                 const cut: usize = @intCast(s_at);
-                try t.f.prefill(ids[at..cut]);
+                try t.f.prefill(eff_ids[at..cut]);
                 // full mode: the piece's last rows to the drafter first, so the snapshot's drafter rings hold them
                 if (pf.state(t.f).mode == .full) try t.handTaps(slot);
                 _ = try t.sessions.?.savePrompt();
-                try t.f.prefill(ids[cut .. at + sp.prefill]);
+                try t.f.prefill(eff_ids[cut .. at + sp.prefill]);
             } else try t.f.prefill(rest[0..sp.prefill]);
             // the decoder replay over the prompt's tail (full mode: nothing)
             try t.f.finishPrompt();
+            if (vrows != null) t.f.vision = null;
             try t.handTaps(slot);
             var one: [1]u32 = undefined;
             var out = [_][]u32{&one};
-            try window(p, &.{.{ .slot = slot, .start = ids.len - sp.window, .tokens = ids[ids.len - sp.window ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
+            try window(p, &.{.{ .slot = slot, .start = eff_ids.len - sp.window, .tokens = eff_ids[eff_ids.len - sp.window ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
             return one[0];
         }
         if (t.own_prefill) {
@@ -252,10 +330,12 @@ pub const GpuTarget = struct {
     fn piece(p: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
         const t = self_(p);
         try t.onSlot(slot);
+        try t.f.setLoraMask(if (t.slotLoraActive(slot)) 0xFFFFFFFFFFFFFFFF else 0);
+        const lora_iso = t.slotLoraIsolated(slot);
         if (start == end and save) {
             // a leaving prompt's finished rows kept as they stand (the lane host: its client left mid-prompt)
             if (t.f.slot.pos != start or start < ced.session_min or end + 1 > ids.len) return error.NotAChain;
-            if (t.sessions) |ss| _ = try ss.savePrompt();
+            if (!lora_iso) if (t.sessions) |ss| { _ = try ss.savePrompt(); };
             return;
         }
         if (t.f.slot.pos != start or start >= end or end + 1 > ids.len) return error.NotAChain;
@@ -276,7 +356,7 @@ pub const GpuTarget = struct {
                 try e.target.handTaps(e.slot);
             }
         };
-        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, save and end >= ced.session_min) catch |err| {
+        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, !lora_iso and save and end >= ced.session_min) catch |err| {
             if (err == error.PoolExhausted) t.abandon(slot);
             return err;
         };
@@ -367,6 +447,19 @@ pub const GpuTarget = struct {
 
     fn window(p: *anyopaque, segments: []const iface.Segment, choices: [][]u32) anyerror!void {
         const t = self_(p);
+        if (t.f.lora != null) {
+            var mask: u64 = 0;
+            var r0: usize = 0;
+            for (segments) |seg| {
+                if (t.slotLoraActive(seg.slot)) {
+                    for (0..seg.tokens.len) |k| if (r0 + k < 64) {
+                        mask |= (@as(u64, 1) << @intCast(r0 + k));
+                    };
+                }
+                r0 += seg.tokens.len;
+            }
+            try t.f.setLoraMask(mask);
+        }
         if (t.rows) |b| return b.targetWindow(segments, choices, t.sampler, t.grammar);
         if (segments.len != 1) return error.Slots;
         const s = segments[0];

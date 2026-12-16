@@ -193,11 +193,14 @@ pub fn attention(e: *Emitter, L: u32) !void {
     const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
     const indexer = md == .full or md == .reindex;
     const own_kv = md == .full;
+    const idx_ratio: i64 = if (md == .reindex) e.cfg.compressRatio(kv_src.?) else ratio;
+    const skip_index = indexer and e.o.short_idx_skip and !e.o.front_stage and
+        idx_ratio > 0 and e.end() <= idx_ratio * @as(i64, e.cfg.index_topk);
     // the indexer's head weights (a bf16 GEMV over the normed input)
     const iw = try e.buf("L.ix_w", .{}, .bf16, &.{ n, IH });
     // index layer: fork, side indexer chain, main q group, join, attn; other layers: side SWA store, main q group
-    if (indexer) e.fork();
-    if (indexer) try e.triton("_plain", .{ n, IH, 1 }, &.{
+    if (indexer and !skip_index) e.fork();
+    if (indexer and !skip_index) try e.triton("_plain", .{ n, IH, 1 }, &.{
         .{ .name = "X", .arg = x },                                                        .{ .name = "x_rs", .arg = .{ .i = D } },
         .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_wp", .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
         .{ .name = "OUT", .arg = iw },                                                     .{ .name = "K", .arg = .{ .i = D } },
@@ -231,8 +234,9 @@ pub fn attention(e: *Emitter, L: u32) !void {
     if (fused_n > 0) try e.fused("x", ps[0..fused_n]);
     const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
     const kvn = try e.buf("L.kvn", .{}, .bf16, &.{ n, hd });
-    // `r1` (RMS_FOLD): no launch here; q_norm runs in its consumers' rot_in, kv_norm beside the SWA store
-    const qnorm: ?Norm = if (e.o.r1) .{ .w = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}), .eps = dec(e.cfg.eps) } else null;
+    // `r1` (RMS_FOLD): on EXL3 q_norm runs in its consumers' rot_in; on release_fp8 (SiOQ) q_norm runs via e.rms while kv_norm stays folded into swaStore.
+    const rms_fold = e.o.r1 and e.o.format != .release_fp8;
+    const qnorm: ?Norm = if (rms_fold) .{ .w = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}), .eps = dec(e.cfg.eps) } else null;
     if (!e.o.r1) try e.triton("_rms2", .{ n, 2, 1 }, &.{
         .{ .name = "XA", .arg = qa },                                                             .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
         .{ .name = "WA", .arg = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}) }, .{ .name = "OA", .arg = qn },
@@ -243,7 +247,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
         .{ .name = "KB", .arg = .{ .i = hd } },                                                   .{ .name = "inv_kb", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(hd)) } },
         .{ .name = "eps", .arg = .{ .f = dec(e.cfg.eps) } },                                      .{ .name = "BK", .arg = .{ .i = 512 } },
         .{ .name = "NARROW", .arg = .{ .b = true } },                                             .{ .name = "PDL", .arg = .{ .b = false } },
-    });
+    }) else if (!rms_fold) try e.rms(qa, try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}), qn, e.cfg.q_lora);
     if (!indexer) {
         e.fork();
         try e.swaStore(L, kv, kvn); // `r1` (RMS_FOLD): its kv_norm with it, on the side
@@ -282,7 +286,14 @@ pub fn attention(e: *Emitter, L: u32) !void {
             .{ .name = "ROWS", .arg = .{ .b = false } },                                     .{ .name = "PDL", .arg = .{ .b = false } },
         });
     }
-    if (indexer) try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
+    if (indexer) {
+        if (skip_index) {
+            const sel = try e.selection(L);
+            try e.glue("iota_vis", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = idx_ratio } });
+        } else {
+            try e.index(L, if (rms_fold) qa else qn, iw, qnorm);
+        }
+    }
     const early: ?Received = if (indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows))
         try e.exchange(kv_src.?, e.cfg.compressRatio(kv_src.?), (try e.selection(L))[0])
     else
@@ -290,7 +301,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
     e.onMain();
     // q group: wq_b
     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
-    try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = if (e.o.r1) qa else qn, .y = q, .k = e.cfg.q_lora, .n = @intCast(H * hd) }}, qnorm);
+    try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = if (rms_fold) qa else qn, .y = q, .k = e.cfg.q_lora, .n = @intCast(H * hd) }}, qnorm);
     try e.prefetchO(L);
     if (!e.o.r1) try e.rope(q, H, hd, hd - 64); // `r1` (ATTN_ROPE): the attention kernel rotates q as it loads it
     if (indexer) try e.swaStore(L, kv, kvn);

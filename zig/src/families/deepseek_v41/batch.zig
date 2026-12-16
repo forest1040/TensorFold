@@ -236,7 +236,7 @@ pub const Batch = struct {
         try k.dev.syncTables();
         pt.mark(.tables);
         const s = b.settings;
-        const key: graphs.Key = .{ .rows = R, .ctx = graphs.bucketOf(rowtab.lastPos(mix), s.bucket, s.grow) };
+        const key: graphs.Key = .{ .rows = R, .ctx = graphs.bucketOf(rowtab.lastPos(mix), s.bucket, s.grow), .lora_mask = b.f.lora_mask };
         const cs = try b.program(key, s);
         pt.mark(.program);
         const r = f.runner;
@@ -298,7 +298,7 @@ pub const Batch = struct {
             for (parts, 0..) |sp, pi| {
                 if (sp[0] == sp[1]) continue;
                 b.span = sp;
-                const pk: graphs.Key = .{ .rows = key.rows, .ctx = key.ctx, .part = if (at == null) 0 else @intCast(pi + 1) };
+                const pk: graphs.Key = .{ .rows = key.rows, .ctx = key.ctx, .part = if (at == null) 0 else @intCast(pi + 1), .lora_mask = key.lora_mask };
                 const t0 = ph.nowNs();
                 const out = try g.cache.run(pk, r.stream, fp, .{ .ctx = b, .run = body });
                 pt.mark(if (pi == 0) .launch_head else .launch_tail);

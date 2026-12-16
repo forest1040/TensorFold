@@ -175,6 +175,7 @@ pub const mhc = struct {
     }
 
     pub const coef_symbol = "_ZN9dsv41_mhc11coef_kernelENS_4ArgsE";
+    pub const proj_coef_symbol = "_ZN9dsv41_mhc16proj_coef_kernelENS_4ArgsE";
 
     /// (POST, COLL, MIX, ALL4, FN32) of dispatch's cases, by mode * 2 + fn32 (mode 3 ignores fn32).
     pub const instances = [_]struct { post: bool, coll: u32, mix: bool, all4: bool, fn32: bool }{

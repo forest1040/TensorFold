@@ -30,6 +30,7 @@ pub const Functions = struct {
     topk_b: cuda.Function,
     mhc: [2][mhc.instances.len]cuda.Function, // [tail][instance]
     mhc_coef: cuda.Function,
+    mhc_proj_coef: cuda.Function,
     mhc_pf: [mhc_pf.instances.len]cuda.Function,
     gemv: [rg.rts.len][rg.wide.len]cuda.Function,
     narrow: [rg.rts.len][rg.narrow.len]cuda.Function,
@@ -54,6 +55,15 @@ pub const Functions = struct {
     glue: [10]cuda.Function, // glue.syms order
     /// glue.cu's DSpark candidates (TF_DSV41_DRAFT_GRAPHS); null in a fatbin built before it (the host's candidates)
     ds_cands: ?cuda.Function = null,
+    /// glue.cu's parallel 2-stage DSpark candidates (bit-identical to ds_cands)
+    ds_cands_part: ?cuda.Function = null,
+    ds_cands_part_anchor: ?cuda.Function = null,
+    ds_markov_anchor_scores: ?cuda.Function = null,
+    ds_markov_scores_full: ?cuda.Function = null,
+    ds_markov_pack_fp8: ?cuda.Function = null,
+    ds_markov_scores_full_fp8: ?cuda.Function = null,
+    ds_cands_merge: ?cuda.Function = null,
+    ds_cands_merge_markov: ?cuda.Function = null,
     /// glue.cu's device pick (TF_DSV41_GREEDY_GPU); null in a fatbin built before it (the pairs merged on the host)
     pick_pack: ?cuda.Function = null,
     pick_merge: ?cuda.Function = null,
@@ -64,6 +74,14 @@ pub const Functions = struct {
     ds_stage_rows: ?cuda.Function = null,
     /// glue.cu's device keyed choice (vsample.choose; the sampled rounds' device start); optional
     vs_choose: ?cuda.Function = null,
+    vision_fill: ?cuda.Function = null,
+    image_keep: ?cuda.Function = null,
+    image_split: ?cuda.Function = null,
+    image_merge: ?cuda.Function = null,
+    lora_a: ?cuda.Function = null,
+    lora_b_bf16: ?cuda.Function = null,
+    lora_b_f32: ?cuda.Function = null,
+    iota_vis: ?cuda.Function = null,
     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
 
     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
@@ -87,6 +105,7 @@ pub const Functions = struct {
             f.mhc[ti][i] = try m_mhc.function(mhc.symbol(i, tail));
         };
         f.mhc_coef = try m_mhc.function(mhc.coef_symbol);
+        f.mhc_proj_coef = try m_mhc.function(mhc.proj_coef_symbol);
         inline for (0..mhc_pf.instances.len) |i| {
             f.mhc_pf[i] = try m_mhc_pf.function(mhc_pf.symbol(i));
             if (!try fitShared(f.mhc_pf[i], mhc_pf.symbol(i), mhc_pf.smem(mhc_pf.instances[i].fn32), optin)) return error.SharedMemoryTooSmall;
@@ -121,12 +140,28 @@ pub const Functions = struct {
         f.kv_hist = kvsplit.histFns(m_kv) catch null;
         inline for (glue.syms, 0..) |name, i| f.glue[i] = try m_glue.function(name);
         f.ds_cands = m_glue.function(glue.ds_cands_sym) catch null;
+        f.ds_cands_part = m_glue.function("dsv41_ds_cands_part") catch null;
+        f.ds_cands_part_anchor = m_glue.function("dsv41_ds_cands_part_anchor") catch null;
+        f.ds_markov_anchor_scores = m_glue.function("dsv41_ds_markov_anchor_scores") catch null;
+        f.ds_markov_scores_full = m_glue.function("dsv41_ds_markov_scores_full") catch null;
+        f.ds_markov_pack_fp8 = m_glue.function("dsv41_ds_markov_pack_fp8") catch null;
+        f.ds_markov_scores_full_fp8 = m_glue.function("dsv41_ds_markov_scores_full_fp8") catch null;
+        f.ds_cands_merge = m_glue.function("dsv41_ds_cands_merge") catch null;
+        f.ds_cands_merge_markov = m_glue.function("dsv41_ds_cands_merge_markov") catch null;
         f.pick_pack = m_glue.function(glue.pick_pack_sym) catch null;
         f.pick_merge = m_glue.function(glue.pick_merge_sym) catch null;
         f.ds_stage = m_glue.function(glue.ds_stage_sym) catch null;
         f.ds_accept_rows = m_glue.function(glue.ds_accept_rows_sym) catch null;
         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+        f.vision_fill = m_glue.function("dsv41_vision_fill") catch null;
+        f.image_keep = m_glue.function("dsv41_image_keep") catch null;
+        f.image_split = m_glue.function("dsv41_image_split") catch null;
+        f.image_merge = m_glue.function("dsv41_image_merge") catch null;
+        f.lora_a = m_glue.function("dsv41_lora_a") catch null;
+        f.lora_b_bf16 = m_glue.function("dsv41_lora_b_add_bf16") catch null;
+        f.lora_b_f32 = m_glue.function("dsv41_lora_b_add_f32") catch null;
+        f.iota_vis = m_glue.function("dsv41_iota_vis") catch null;
         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
         return f;
     }
@@ -333,7 +368,8 @@ pub const Ops = struct {
         if (b.spin < 0) b.@"defer" = 0; // as the binding: defer only with the tail
         var args: cuda.Args = .{};
         args.add(b);
-        try o.go(o.f.mhc[@intFromBool(b.spin >= 0)][i], .{ mhc.NB, if (mhc.instances[i].all4) 1 else 4, 1 }, mhc.NT, @intCast(@as(u32, @intCast(a.R)) * mhc.ROWB), null, &args);
+        const dyn_smem: u32 = if (mode == 3 and b.spin >= 0) 0 else @intCast(@as(u32, @intCast(a.R)) * mhc.ROWB);
+        try o.go(o.f.mhc[@intFromBool(b.spin >= 0)][i], .{ mhc.NB, if (mhc.instances[i].all4) 1 else 4, 1 }, mhc.NT, dyn_smem, null, &args);
     }
 
     /// dsv41_mhc_coef_cuda (R1): the next site's coefficients of a deferred boundary, a CTA a row.
@@ -342,6 +378,14 @@ pub const Ops = struct {
         var args: cuda.Args = .{};
         args.add(a);
         try o.go(o.f.mhc_coef, .{ @intCast(a.R), 1, 1 }, mhc.NT, 0, null, &args);
+    }
+
+    /// 0059: fused deferred mHC projection (kinds 0..24) + bounded-tail parallel coef_item on w.mhc.proj_cnt.
+    pub fn mhcProjCoef(o: Ops, a: mhc.Args) !void {
+        if (a.R < 1 or a.R > mhc.MAXR) return error.Shape;
+        var args: cuda.Args = .{};
+        args.add(a);
+        try o.go(o.f.mhc_proj_coef, .{ mhc.NB, 4, 1 }, mhc.NT, 0, null, &args);
     }
 
     /// dsv41_mhc_pf_run_cuda: `tap` = a tap buffer is given.
@@ -545,10 +589,23 @@ pub const Ops = struct {
     pub const kitLogits = glue_ops.kitLogits;
     pub const positions = glue_ops.positions;
     pub const dsCandidates = glue_ops.dsCandidates;
+    pub const dsCandidatesFast = glue_ops.dsCandidatesFast;
+    pub const dsCandidatesFastMarkov = glue_ops.dsCandidatesFastMarkov;
+    pub const dsMarkovScoresFull = glue_ops.dsMarkovScoresFull;
+    pub const dsMarkovPackFp8 = glue_ops.dsMarkovPackFp8;
+    pub const dsMarkovScoresFullFp8 = glue_ops.dsMarkovScoresFullFp8;
     pub const dsStage = glue_ops.dsStage;
     pub const dsAcceptRows = glue_ops.dsAcceptRows;
     pub const dsStageRows = glue_ops.dsStageRows;
     pub const vsChoose = glue_ops.vsChoose;
+    pub const visionFill = glue_ops.visionFill;
+    pub const imageKeep = glue_ops.imageKeep;
+    pub const imageSplit = glue_ops.imageSplit;
+    pub const imageMerge = glue_ops.imageMerge;
+    pub const loraA = glue_ops.loraA;
+    pub const loraBAddBf16 = glue_ops.loraBAddBf16;
+    pub const loraBAddF32 = glue_ops.loraBAddF32;
+    pub const iotaVis = glue_ops.iotaVis;
     pub const widenF32 = glue_ops.widenF32;
     pub const pfGo = glue_ops.pfGo;
     pub const topPositions = glue_ops.topPositions;

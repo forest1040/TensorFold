@@ -75,6 +75,7 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_PF_OVERLAP_SITE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_PF_TBO", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_INDEX_BOUND", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_SHORT_IDX_SKIP", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_X3LD_EPI", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_PF_DENSE", .scope = .dsv41, .kind = .word, .words = &.{ "off", "0", "no", "false", "fused" }, .word_values = &.{ 0, 0, 0, 0, 1 }, .fold = true, .trim = " ", .forms = "off or 0 or no or false or fused" },
             .{ .name = "TF_DSV41_GM_V2", .scope = .dsv41, .kind = .word, .words = &.{ "0", "1", "split" }, .fold = false, .trim = " \t", .forms = "0 or 1 or split" },
@@ -137,7 +138,7 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .scope = .dsv41, .kind = .u32, .trim = " \t\r\n", .max = 600000, .forms = "whole milliseconds from 0 to 600000 (0: no limit)" },
             .{ .name = "TF_DSV41_RELEASE_PREVIEW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
             .{ .name = "TF_DSV41_DYNAMOE_MODE", .scope = .dsv41, .kind = .word, .words = &.{ "off", "0", "cold", "static", "hot", "adaptive" }, .fold = true, .trim = " \t\r\n", .forms = "off, cold, static, hot, or adaptive (default adaptive)" },
-            .{ .name = "TF_DSV41_DYNAMOE_HOT_GIB", .scope = .dsv41, .kind = .u64, .max = 512, .trim = " \t\r\n", .forms = "whole GiB 0..512 for fixed wired MXFP4 DynaMoE hot pool" },
+            .{ .name = "TF_DSV41_DYNAMOE_HOT_GIB", .scope = .dsv41, .kind = .parallel, .min = 0, .max = 512, .trim = " \t\r\n", .forms = "whole GiB 0..512 or auto for fixed wired MXFP4 DynaMoE hot pool" },
             .{ .name = "TF_DSV41_DYNAMOE_PROFILE", .scope = .dsv41, .kind = .path, .forms = "a path without control characters to a SIQPROF1 warm-bank file" },
             .{ .name = "TF_DSV41_DYNAMOE_STATS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
         };

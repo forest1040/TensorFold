@@ -39,7 +39,7 @@ pub const CptUp = extern struct {
     cb_w1: u32,
     cb_w3: u32,
     limit: f32,
-    pad0: u32 = 0,
+    scale_modes_packed: u32 = 0,
 };
 
 pub const CptDown = extern struct {
@@ -59,7 +59,7 @@ pub const CptDown = extern struct {
     rate_q4: u32,
     state_bits: u32,
     cb: u32,
-    pad0: u32 = 0,
+    scale_mode: u32 = 0,
 };
 
 pub const HotGateUp = extern struct {
@@ -116,6 +116,8 @@ comptime {
 pub const Functions = struct {
     cpt_gateup: cuda.Function,
     cpt_down: cuda.Function,
+    cpt_gateup_fp8: cuda.Function,
+    cpt_down_fp8: cuda.Function,
     cpt_gateup_dec: cuda.Function,
     cpt_gateup_dec1: cuda.Function,
     cpt_down_dec: cuda.Function,
@@ -127,6 +129,8 @@ pub const Functions = struct {
         return .{
             .cpt_gateup = try m.function("tf_dsv41_sioq_cpt_gateup"),
             .cpt_down = try m.function("tf_dsv41_sioq_cpt_down"),
+            .cpt_gateup_fp8 = try m.function("tf_dsv41_sioq_cpt_gateup_fp8"),
+            .cpt_down_fp8 = try m.function("tf_dsv41_sioq_cpt_down_fp8"),
             .cpt_gateup_dec = try m.function("tf_dsv41_sioq_cpt_gateup_dec"),
             .cpt_gateup_dec1 = try m.function("tf_dsv41_sioq_cpt_gateup_dec1"),
             .cpt_down_dec = try m.function("tf_dsv41_sioq_cpt_down_dec"),
@@ -156,6 +160,11 @@ pub const Ops = struct {
                 .grid = .{ .x = p.inter / 32, .y = max_active },
                 .block = .{ .x = 64 },
             }, o.s, &args);
+        } else if (p.cb_w1 == 2 and p.cb_w3 == 2 and p.state_bits_w1 == 12 and p.state_bits_w3 == 12) {
+            try cuda.launch.launch(o.f.cpt_gateup_fp8, .{
+                .grid = .{ .x = p.inter / 64, .y = max_active },
+                .block = .{ .x = 256 },
+            }, o.s, &args);
         } else {
             try cuda.launch.launch(o.f.cpt_gateup, .{
                 .grid = .{ .x = p.inter / 64, .y = max_active },
@@ -173,6 +182,11 @@ pub const Ops = struct {
             try cuda.launch.launch(o.f.cpt_down_dec, .{
                 .grid = .{ .x = p.hidden / 32, .y = max_active },
                 .block = .{ .x = 64 },
+            }, o.s, &args);
+        } else if (p.cb == 2 and p.state_bits == 12) {
+            try cuda.launch.launch(o.f.cpt_down_fp8, .{
+                .grid = .{ .x = p.hidden / 64, .y = max_active },
+                .block = .{ .x = 256 },
             }, o.s, &args);
         } else {
             try cuda.launch.launch(o.f.cpt_down, .{

@@ -200,6 +200,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
     if (is(ext, "tf_dsv41_topk_b_v1") and is(func, "topk")) return topkCall(k.others(s), args, kwargs, true);
     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "run")) return mhcRun(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "coef")) return mhcCoef(k.others(s), args, kwargs);
+    if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "proj_coef")) return mhcProjCoef(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_mhc_pf_v1") and is(func, "run")) return mhcPfRun(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "route")) return route(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), func, args, kwargs);
@@ -218,6 +219,7 @@ const attnExt = replay_ops.attnExt;
 const topkCall = replay_ops.topkCall;
 const mhcRun = replay_ops.mhcRun;
 const mhcCoef = replay_ops.mhcCoef;
+const mhcProjCoef = replay_ops.mhcProjCoef;
 const mhcPfRun = replay_ops.mhcPfRun;
 const route = replay_ops.route;
 const pfdenseExt = replay_ops.pfdenseExt;

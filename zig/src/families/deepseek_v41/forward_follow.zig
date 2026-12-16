@@ -17,6 +17,8 @@ pub const op_ds_propose: i64 = 6;
 pub const op_prefill: i64 = 7;
 /// 60: [op, ids...] the next prompt piece's ids for the coming prefill's Engram read-ahead (prefillAhead)
 pub const op_ahead: i64 = 60;
+/// 61: [op, mask_i64] sets per-row CUDA runtime LoRA activation mask identically on all TP ranks
+pub const op_lora_mask: i64 = 61;
 pub const op_sess_save: i64 = 8;
 pub const op_sess_restore: i64 = 9;
 pub const op_release: i64 = 10;
@@ -270,6 +272,10 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
             defer nx.deinit(f.gpa);
             for (msg[1..]) |t| try nx.append(f.gpa, @intCast(t));
             try f.prefillAhead(nx.items);
+        },
+        op_lora_mask => {
+            if (msg.len != 2) return error.BadPlan;
+            f.lora_mask = @bitCast(msg[1]);
         },
         op_keep => try f.keep(@intCast(msg[1])),
         op_release => try f.release(),

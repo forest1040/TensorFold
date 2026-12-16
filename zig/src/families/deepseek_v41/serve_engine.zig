@@ -82,6 +82,7 @@ pub const Served = struct {
     io: std.Io,
     m: *model.Model,
     x: *ln.Lanes,
+    vision_sc: ?*@import("vision_sidecar.zig").Sidecar = null,
     nd: drive.NoDraft = .{},
     costs: costs_mod.Costs,
     arena: std.heap.ArenaAllocator,
@@ -149,7 +150,10 @@ pub const Served = struct {
         const dsettings = try calib_env.bootDepthSettings(&calib_env.env, forward_rows, @min(forward_rows, gs.rows_max), gs.on, trees.siblings);
         // Only rank 0 allocates; its explicit row plans keep every TP follower on the same windows.
         const lane_alloc = try @import("sys").environment.read(bool, "TF_DSV41_LANE_ALLOC", false);
-        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dsettings, .lane_alloc = lane_alloc, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
+        const ls = try lookup.Settings.fromEnv();
+        const copy_first_env = try @import("sys").environment.read(bool, "TF_DSV41_COPY_FIRST", false);
+        const copy_first = copy_first_env and ls.plan and ls.lookup;
+        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dsettings, .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
         s.arena = std.heap.ArenaAllocator.init(gpa);
         const slot_cap: u32 = if (s.x.policy.depth.set.hybrid.enabled) @intCast(s.x.policy.depth.set.hybrid.max_rows) else 16;
         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), slot_cap, slot_cap - 1);
@@ -165,6 +169,29 @@ pub const Served = struct {
         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
         s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
+        s.host.info_.lora_cache_isolated = m.lora != null;
+        s.vision_sc = null;
+        if (@import("sys").environment.rawText("TF_DSV41_VISION_ADDR")) |raw_va| {
+            const vs_mod = @import("vision_sidecar.zig");
+            if (vs_mod.Sidecar.parseAddr(raw_va)) |hp| {
+                const max_imgs = try @import("sys").environment.read(u32, "TF_DSV41_VISION_MAX_IMAGES", 50);
+                const max_rows = try @import("sys").environment.read(u32, "TF_DSV41_VISION_MAX_ROWS", 40000);
+                const sc = try gpa.create(vs_mod.Sidecar);
+                sc.* = .{ .host = hp.host, .port = hp.port, .max_images = max_imgs, .max_rows = max_rows, .dim = m.f.cfg.hidden };
+                s.vision_sc = sc;
+                s.host.info_.vision = .{
+                    .ctx = sc,
+                    .prepare = vs_mod.Sidecar.prepare,
+                    .image_token = 129264,
+                    .image_tokens = max_imgs * 1024,
+                    .max_images = max_imgs,
+                    .explain = vs_mod.Sidecar.explain,
+                };
+                std.log.info("dsv41 vision: sidecar {s} (up to {d} images/frames, {d} max visual tokens)", .{ raw_va, max_imgs, max_rows });
+            } else {
+                std.log.warn("dsv41 vision: ignoring invalid TF_DSV41_VISION_ADDR={s}", .{raw_va});
+            }
+        }
         // the lanes run on LaneHost's thread: the model's CUDA context must be current there
         s.host.on_thread = .{ .ctx = m, .run = bindContext };
         // /metrics' device memory: bytes this rank holds in cuda.DeviceBuffers (weights, KV pool, staging), peak
@@ -188,13 +215,23 @@ pub const Served = struct {
         } else std.log.info("dsv41 rounds: whole prompts at admission (TF_DSV41_PREFILL_PIECES=1: the reference server's pieces between decode rounds)", .{});
         logStartup(m, if (s.sched) |sh| sh.p.s.floor != null else false);
         s.lookup = null;
-        const ls = try lookup.Settings.fromEnv();
+        const pred_on = try @import("sys").environment.read(bool, "TF_DSV41_PREDICTION", false);
+        const pred_max = try @import("sys").environment.read(u32, "TF_DSV41_PREDICTION_MAX", 65536);
         if (ls.plan) {
             const pl = try gpa.create(lookup.Planner);
             pl.* = lookup.Planner.init(ls, &s.x.policy.depth.costs, m.pass != null);
             s.lookup = pl;
-            s.host.proposers = .{ .ctx = pl, .make = makeLookup, .free = freeLookup };
-            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (ls.lookup) "" else ", lookup off" });
+            s.host.proposers = .{
+                .ctx = pl,
+                .make = makeLookup,
+                .make_with_prediction = if (pred_on and ls.lookup) makeLookupWithPrediction else null,
+                .free = freeLookup,
+            };
+            s.host.info_.prediction = pred_on and ls.lookup;
+            s.host.info_.prediction_max = pred_max;
+            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s}{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (copy_first) ", copy-first" else "", if (pred_on and ls.lookup) ", prediction" else "", if (ls.lookup) "" else ", lookup off" });
+        } else if (pred_on) {
+            std.log.warn("dsv41 prediction: TF_DSV41_PREDICTION=1 requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; disabled", .{});
         }
         try s.host.start();
         s.rec = Recorder.init(gpa, io, s.host.engine());
@@ -245,6 +282,14 @@ pub const Served = struct {
         return x.proposer();
     }
 
+    fn makeLookupWithPrediction(ctx: *anyopaque, gpa: Allocator, prompt: []const u32, prediction: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer {
+        const pl: *const lookup.Planner = @ptrCast(@alignCast(ctx));
+        const x = try gpa.create(lookup.Proposer);
+        errdefer gpa.destroy(x);
+        x.* = try lookup.Proposer.initWithPrediction(pl, gpa, prompt, prediction, eos);
+        return x.proposer();
+    }
+
     fn freeLookup(_: *anyopaque, p: lanes.proposer.Proposer) void {
         const x: *lookup.Proposer = @ptrCast(@alignCast(p.ptr));
         const gpa = x.req.index.gpa;
@@ -263,6 +308,7 @@ pub const Served = struct {
         const gpa = s.gpa;
         s.host.stop();
         if (s.lookup) |pl| gpa.destroy(pl);
+        if (s.vision_sc) |sc| gpa.destroy(sc);
         if (s.sched) |sh| {
             s.m.gt.settleReleases();
             sh.deinit();

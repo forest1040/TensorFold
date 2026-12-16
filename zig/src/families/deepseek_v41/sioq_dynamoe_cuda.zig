@@ -16,6 +16,7 @@ const core = @import("core");
 const sioq = core.sioq_loader;
 const dk = @import("dsv41_kernels");
 const Config = @import("config.zig").Config;
+const engram_rows = @import("engram_rows_linux.zig");
 
 const HotExpertPtrs = dk.release.sioq.HotExpertPtrs;
 
@@ -90,6 +91,9 @@ pub const LayerCold = struct {
     cb_w1: u32,
     cb_w3: u32,
     cb_w2: u32,
+    scale_mode_w1: u32,
+    scale_mode_w3: u32,
+    scale_mode_w2: u32,
 };
 
 const DescEntry = struct {
@@ -101,6 +105,7 @@ const DescEntry = struct {
     rate_q4: u16,
     state_bits: u16,
     codebook: u32,
+    scale_mode: u32,
 };
 
 const HiLayerFile = struct {
@@ -233,13 +238,46 @@ pub fn parseModeEnv() Mode {
     return .adaptive;
 }
 
+fn readMemAvailableGib() ?u64 {
+    const fd = c_io.open("/proc/meminfo", O_RDONLY);
+    if (fd < 0) return null;
+    defer _ = c_io.close(fd);
+    var buf: [4096]u8 = undefined;
+    const n = c_io.pread(fd, &buf, buf.len, 0);
+    if (n <= 0) return null;
+    const text = buf[0..@intCast(n)];
+    const key = "MemAvailable:";
+    const pos = std.mem.indexOf(u8, text, key) orelse return null;
+    var rest: []const u8 = text[pos + key.len ..];
+    const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    rest = std.mem.trim(u8, rest[0..nl], " \t\r");
+    const sp = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+    const kib = std.fmt.parseInt(u64, rest[0..sp], 10) catch return null;
+    return kib / (1024 * 1024);
+}
+
 pub fn parseHotGibEnv() u64 {
+    var auto_mode = true;
     if (std.c.getenv("TF_DSV41_DYNAMOE_HOT_GIB")) |raw| {
         const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.fmt.parseInt(u64, s, 10)) |v| return v else |_| {}
+        if (!std.ascii.eqlIgnoreCase(s, "auto")) {
+            auto_mode = false;
+            if (std.fmt.parseInt(u64, s, 10)) |v| return v else |_| {}
+        }
     }
-    // Sensible default on 128 GB DGX Spark GB10 at TP2: 20 GiB/rank hot MXFP4 pool.
-    return 20;
+    if (auto_mode) {
+        // Auto-size hot MXFP4 pool from current MemAvailable (after trunk upload, before cold CPT + KV + scratch).
+        // Reserve: cold CPT (~67 GiB) + KV pool (~4 GiB) + scratch/graphs/vision (~14 GiB) + 12 GiB headroom = 97 GiB.
+        if (readMemAvailableGib()) |avail_gib| {
+            const reserve: u64 = 97;
+            if (avail_gib > reserve + 4) {
+                return @min(@as(u64, 20), avail_gib - reserve);
+            }
+            return 8;
+        }
+    }
+    // Safe fallback on 2x128 GB DGX Spark GB10 TP2 (leaves ~12-16 GiB/rank free with 2M KV pool + vision).
+    return 10;
 }
 
 fn uploadSliceFromFd(d: *const cuda.Driver, fd: c_int, file_off: u64, dst_ptr: u64, total_bytes: u64, stage: []u8) !void {
@@ -422,9 +460,13 @@ pub const DynaMoE = struct {
             const lp = parseLayerAndProj(td.nameSlice()) orelse continue;
             if (lp.layer >= c.layers) continue;
             if (td.tier != @intFromEnum(sioq.Tier.trellis_i8)) return error.Unsupported;
-            if (td.codebook != @intFromEnum(sioq.Codebook.cpt_i8) and td.codebook != @intFromEnum(sioq.Codebook.pop25))
+            if (td.codebook != @intFromEnum(sioq.Codebook.cpt_i8) and
+                td.codebook != @intFromEnum(sioq.Codebook.cpt_fp8) and
+                td.codebook != @intFromEnum(sioq.Codebook.pop25))
                 return error.Unsupported;
-            if (td.scale_mode != @intFromEnum(sioq.ScaleMode.tile128_fp16)) return error.Unsupported;
+            if (td.scale_mode != @intFromEnum(sioq.ScaleMode.tile128_fp16) and
+                td.scale_mode != @intFromEnum(sioq.ScaleMode.trellis_row_u4_g128))
+                return error.Unsupported;
             if (td.state_bits != 12 and td.state_bits != 16) return error.Unsupported;
             const no_rot = (td.rotation == SIOQ_ROT_NONE) or ((td.reserved[0] & sioq.TensorFlags.CURVETQ_NOROT) != 0);
             if (!no_rot) return error.Unsupported;
@@ -442,6 +484,7 @@ pub const DynaMoE = struct {
                 .rate_q4 = td.rate_q4,
                 .state_bits = td.state_bits,
                 .codebook = td.codebook,
+                .scale_mode = td.scale_mode,
             };
             seen[lp.layer][lp.proj] = true;
         }
@@ -515,6 +558,9 @@ pub const DynaMoE = struct {
                 .cb_w1 = d1.codebook,
                 .cb_w3 = d3.codebook,
                 .cb_w2 = d2.codebook,
+                .scale_mode_w1 = d1.scale_mode,
+                .scale_mode_w3 = d3.scale_mode,
+                .scale_mode_w2 = d2.scale_mode,
             };
             built_layers += 1;
             total_cold += layer_bytes;
@@ -766,8 +812,19 @@ pub const DynaMoE = struct {
             const global_e: u64 = dm.ep_lo + job.local_slot;
             const foff = hf.payload_offset + global_e * hf.expert_stride;
             const ok_read = blk: {
-                preadExact(hf.fd, bounce[0..SLOT_BYTES], foff) catch break :blk false;
-                linux_fadv.drop(hf.fd, foff, SLOT_BYTES);
+                // 256 KiB chunked pread yielding to active Engram NVMe reads (prevents NVMe queue head-of-line stalls)
+                const CHUNK_BYTES: usize = 256 * 1024;
+                var off_c: usize = 0;
+                while (off_c < SLOT_BYTES) {
+                    var spins: u32 = 0;
+                    while (engram_rows.engram_io_busy.load(.acquire) > 0 and spins < 50) : (spins += 1) {
+                        _ = c_io.usleep(100);
+                    }
+                    const n_c = @min(CHUNK_BYTES, SLOT_BYTES - off_c);
+                    preadExact(hf.fd, bounce[off_c .. off_c + n_c], foff + off_c) catch break :blk false;
+                    linux_fadv.drop(hf.fd, foff + off_c, n_c);
+                    off_c += n_c;
+                }
                 const dst_gpu = pool_ptr + @as(u64, job.staging_slot) * SLOT_BYTES;
                 if (dm.d.api.cuMemcpyHtoDAsync_v2(dst_gpu, bounce, SLOT_BYTES, cs.handle) != cuda.abi.success)
                     break :blk false;
@@ -833,6 +890,7 @@ pub const DynaMoE = struct {
             .cb_w1 = lv.cb_w1,
             .cb_w3 = lv.cb_w3,
             .limit = dm.swiglu_limit,
+            .scale_modes_packed = (lv.scale_mode_w1 & 0xFFFF) | ((lv.scale_mode_w3 & 0xFFFF) << 16),
         }, max_active, a.n_rows);
 
         try ops.cptDown(.{
@@ -852,6 +910,7 @@ pub const DynaMoE = struct {
             .rate_q4 = lv.rate_q4_w2,
             .state_bits = lv.state_bits_w2,
             .cb = lv.cb_w2,
+            .scale_mode = lv.scale_mode_w2,
         }, max_active, a.n_rows);
 
         // Hot lossless MXFP4 via sm_121a hardware MMA (only when companion is resident)

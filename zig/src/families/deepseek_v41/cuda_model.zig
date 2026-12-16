@@ -132,6 +132,8 @@ pub const Model = struct {
     l2pf: ?*l2pf_mod.L2pf = null,
     /// SiOQ v0.9.3 EP cold CPT-I8 + optional DynaMoE hot MXFP4 runtime (`moe_pop25-*.sioq`)
     sioq_moe: ?*@import("sioq_dynamoe_cuda.zig").DynaMoE = null,
+    /// Optional runtime PEFT LoRA overlay (`TF_DSV41_LORA_DIR`, Phase C)
+    lora: ?*@import("cuda_lora.zig").Adapter = null,
 
     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
     pub fn draftPass(m: *Model) ?iface.Pass {
@@ -164,6 +166,7 @@ pub const Model = struct {
         m.pass = null;
         m.l2pf = null;
         m.sioq_moe = null;
+        m.lora = null;
         m.sessions = null;
         m.slots = 1;
         m.slot_set = null;
@@ -319,6 +322,12 @@ pub const Model = struct {
             m.sioq_moe = try sioq_mod.DynaMoE.open(gpa, io, &m.driver, &m.ctx, pack_dir, &m.cfg, m.tcfg.rank, world);
             tr.step("sioq moe", cuda.usage(false));
         }
+        const env_sys = @import("sys").environment;
+        if (try env_sys.path("TF_DSV41_LORA_DIR", env_sys.Process.get(.{}, "TF_DSV41_LORA_DIR"))) |lora_dir| {
+            const scale_mult: f32 = @floatCast(try env_sys.read(f64, "TF_DSV41_LORA_SCALE", 1.0));
+            const lora_alias = env_sys.Process.get(.{}, "TF_DSV41_LORA_ALIAS");
+            m.lora = try @import("cuda_lora.zig").Adapter.load(gpa, io, &m.driver, &m.cfg, m.tcfg.rank, world, lora_dir, scale_mult, lora_alias, 4096);
+        }
         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
         m.widths = try gate_forward.widths(a, &m.weights, &m.pl);
@@ -328,8 +337,9 @@ pub const Model = struct {
         const topp = try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null);
         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .sioq_moe = has_sioq_moe, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
+        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .sioq_moe = has_sioq_moe, .has_lora = m.lora != null, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
         m.f.sioq_moe = m.sioq_moe;
+        m.f.lora = m.lora;
         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
         cuda_stage.configureForward(&m.f, backbone, o);
         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
@@ -537,10 +547,16 @@ pub const Model = struct {
             p.deinit();
             gpa.destroy(p);
         }
+        if (m.lora) |la| {
+            m.f.lora = null;
+            la.deinit();
+            m.lora = null;
+        }
         if (m.sioq_moe) |dm| {
             m.f.sioq_moe = null;
             dm.deinit();
             m.sioq_moe = null;
+        m.lora = null;
         }
         m.runner.deinit();
         m.aot.deinit();
