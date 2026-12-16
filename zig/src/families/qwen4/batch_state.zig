@@ -12,7 +12,7 @@ pub fn Batch(comptime S: type) type {
         pub fn count(b: *const Self) !usize {
             if (b.items.len == 0) return error.Qwen4EmptyBatch;
             const max_seg: usize = if (b.last_only and b.items.len == 1) 8192 else 16;
-            const max_tot: usize = if (b.last_only and b.items.len == 1) 8192 else 128;
+            const max_tot: usize = if (b.last_only and b.items.len == 1) 8192 else 256;
             var total: usize = 0;
             for (b.items, 0..) |item, i| {
                 if (item.tokens.len == 0 or item.tokens.len > max_seg) return error.Qwen4BatchWindow;

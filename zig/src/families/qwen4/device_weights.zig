@@ -1,6 +1,7 @@
 //! Backend-neutral placement keeps lexical tables mapped and uploads each projection in its stored weight format.
 const std = @import("std");
 const cfg = @import("config.zig");
+const sioq_hi_mod = @import("metal_sioq_hi.zig");
 const schema = @import("weights.zig");
 const Reader = @import("reader.zig").Reader;
 const wo = @import("core").weight_only;
@@ -64,6 +65,7 @@ pub fn Placed(comptime B: type) type {
         dummy: B.Buffer = undefined,
         bytes: u64 = 0,
         dry: bool = true,
+        sioq_hi: ?*const sioq_hi_mod.Index = null,
         input: embed.Held(B) = .{},
         embedding_bytes: embed.Bytes = .{},
         /// The text model, or the MTP draft head (whose tensors plain decoding never places).
@@ -79,7 +81,10 @@ pub fn Placed(comptime B: type) type {
             return measurePart(a, reader, c, .model, problem);
         }
         pub fn measurePart(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, part: Part, problem: *cfg.Problem) !u64 {
-            var out: Self = .{ .a = a, .storage = .init(a), .backend = undefined, .reader = reader, .c = c };
+            return measurePartSioqHi(a, reader, c, part, null, problem);
+        }
+        fn measurePartSioqHi(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, part: Part, sioq_hi: ?*const sioq_hi_mod.Index, problem: *cfg.Problem) !u64 {
+            var out: Self = .{ .a = a, .storage = .init(a), .backend = undefined, .reader = reader, .c = c, .sioq_hi = sioq_hi };
             defer out.storage.deinit();
             try out.addBytes(4);
             try out.walk(part, problem);
@@ -89,19 +94,25 @@ pub fn Placed(comptime B: type) type {
             return openFor(a, backend, reader, c, budget, .auto, problem);
         }
         pub fn measureFor(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, mode: embed.Residency, problem: *cfg.Problem) !embed.Summary {
+            return measureForSioqHi(a, reader, c, mode, null, problem);
+        }
+        pub fn measureForSioqHi(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, mode: embed.Residency, sioq_hi: ?*const sioq_hi_mod.Index, problem: *cfg.Problem) !embed.Summary {
             if (comptime !@hasDecl(B, "Mapped")) if (mode == .host) return problem.reject("--embedding-residency host: backend has no mapped-host storage");
             const embedding = try embed.measure(B, reader, c, mode, problem);
             const extra = if (mode == .device and !c.tie_embeddings) embedding.device else 0;
-            return .{ .device = try std.math.add(u64, try measure(a, reader, c, problem), extra), .embedding = embedding };
+            return .{ .device = try std.math.add(u64, try measurePartSioqHi(a, reader, c, .model, sioq_hi, problem), extra), .embedding = embedding };
         }
         pub fn openFor(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, budget: u64, mode: embed.Residency, problem: *cfg.Problem) !Self {
-            return openPartFor(a, backend, reader, c, .model, budget, mode, problem);
+            return openPartFor(a, backend, reader, c, .model, budget, mode, null, problem);
+        }
+        pub fn openForSioqHi(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, budget: u64, mode: embed.Residency, sioq_hi: ?*const sioq_hi_mod.Index, problem: *cfg.Problem) !Self {
+            return openPartFor(a, backend, reader, c, .model, budget, mode, sioq_hi, problem);
         }
         pub fn openPart(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, part: Part, budget: u64, problem: *cfg.Problem) !Self {
-            return openPartFor(a, backend, reader, c, part, budget, .auto, problem);
+            return openPartFor(a, backend, reader, c, part, budget, .auto, null, problem);
         }
-        fn openPartFor(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, part: Part, budget: u64, mode: embed.Residency, problem: *cfg.Problem) !Self {
-            var out: Self = .{ .a = a, .storage = .init(a), .backend = backend, .reader = reader, .c = c };
+        fn openPartFor(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, part: Part, budget: u64, mode: embed.Residency, sioq_hi: ?*const sioq_hi_mod.Index, problem: *cfg.Problem) !Self {
+            var out: Self = .{ .a = a, .storage = .init(a), .backend = backend, .reader = reader, .c = c, .sioq_hi = sioq_hi };
             errdefer out.drop();
             if (part == .model) {
                 out.embedding_bytes = try embed.measure(B, reader, c, mode, problem);
@@ -241,6 +252,20 @@ pub fn Placed(comptime B: type) type {
                     .exl3_codebook = spec.codebook,
                 });
                 return;
+            }
+            if (self.sioq_hi) |hi_idx| {
+                if (hi_idx.lookup(name, n, k)) |hi_id| {
+                    if (self.dry) return;
+                    const p_hi: wo.Params = .{ .rows = 1, .n = @intCast(n), .k = @intCast(k), .format = .bf16, .group = 64, .scale_kind = .bf16, .global_scale = 1 };
+                    try self.matrices.put(mem, try mem.dupe(u8, name), .{
+                        .weight = self.dummy,
+                        .scales = self.dummy,
+                        .biases = self.dummy,
+                        .params = p_hi,
+                        .sioq_hi_id = hi_id,
+                    });
+                    return;
+                }
             }
             const scale = switch (recipe.format) {
                 .bf16 => self.dummy,

@@ -10,6 +10,14 @@ fn enabled(g: anytype) bool {
 }
 
 pub fn projectPair(g: anytype, w0: anytype, w1: anytype, x: anytype, y0: anytype, y1: anytype) !bool {
+    if (w0.sioq_hi_id != 0 and w1.sioq_hi_id != 0) {
+        if (@hasField(@TypeOf(g.*), "sioq_hi")) {
+            if (g.sioq_hi) |*hi| {
+                return hi.projectPair(try g.encoder(), w0.sioq_hi_id - 1, w1.sioq_hi_id - 1, x, y0, y1);
+            }
+        }
+        return false;
+    }
     if (!enabled(g)) return false;
     if (w0.sioq_hi_id != 0 or w1.sioq_hi_id != 0) return false;
     const fast = if (g.bf16) |*f| f else return false;
@@ -28,8 +36,91 @@ pub fn projectPair(g: anytype, w0: anytype, w1: anytype, x: anytype, y0: anytype
 }
 
 pub fn projectPacked(g: anytype, matrices: anytype, x: anytype, out: anytype) !bool {
-    if (!enabled(g)) return false;
     const G = @TypeOf(g.*);
+    if (matrices.len > 0 and matrices.len <= 8) {
+        var any_hi = false;
+        var all_hi = true;
+        for (matrices) |m| {
+            if (m.sioq_hi_id != 0) any_hi = true else all_hi = false;
+        }
+        if (any_hi) {
+            if (@hasField(@TypeOf(g.*), "sioq_hi")) {
+                if (g.sioq_hi) |*hi| {
+                    if (all_hi) {
+                        var ids: [8]usize = undefined;
+                        for (matrices, 0..) |m, i| ids[i] = m.sioq_hi_id - 1;
+                        return hi.projectPacked(try g.encoder(), ids[0..matrices.len], x, out);
+                    }
+                    // Mixed SiOQ Family H + small BF16 sibling matrices (e.g. GDN qkv+z+b+a, QSA q+k+v+index):
+                    // write directly into strided `out[:, col_off..]` with ZERO per-row blits!
+                    const Bf16 = Bf16Mod.Kernels(G.Metal);
+                    const fast_opt: ?*Bf16 = if (enabled(g)) (if (g.bf16) |*f| f else null) else null;
+                    const rows_u32: u32 = @intCast(x.rows);
+                    if (rows_u32 > 0 and @as(usize, rows_u32) * x.width <= hi.x_rot_cap_elems) {
+                        var total_n: u32 = 0;
+                        var first_hi_id: ?usize = null;
+                        var can_mixed = true;
+                        var all_hi_nax = hi.nax != null and rows_u32 >= hi.nax_min_rows;
+                        for (matrices) |m| {
+                            if (m.sioq_hi_id != 0) {
+                                const id = m.sioq_hi_id - 1;
+                                if (id >= hi.entries.len) {
+                                    can_mixed = false;
+                                    break;
+                                }
+                                const e = hi.entries[id];
+                                if (e.cols != @as(u32, @intCast(x.width))) {
+                                    can_mixed = false;
+                                    break;
+                                }
+                                if (first_hi_id) |fid| {
+                                    if (!hi.canShareInput(fid, id)) {
+                                        can_mixed = false;
+                                        break;
+                                    }
+                                } else first_hi_id = id;
+                                if (!@TypeOf(hi.*).supportsNax(e)) all_hi_nax = false;
+                                total_n += e.rows;
+                            } else {
+                                if (fast_opt == null or m.exl3_halves != 0 or x.rows > G.projection_rows) {
+                                    can_mixed = false;
+                                    break;
+                                }
+                                var mp = m.params;
+                                mp.rows = @intCast(x.rows);
+                                if (!Bf16.canHandle(mp, x.offset) or mp.k != @as(c_int, @intCast(x.width))) {
+                                    can_mixed = false;
+                                    break;
+                                }
+                                total_n += @intCast(m.params.n);
+                            }
+                        }
+                        if (can_mixed and first_hi_id != null and out.rows == x.rows and @as(u32, @intCast(out.width)) == total_n) {
+                            const enc = try g.encoder();
+                            try hi.encodeRotate(enc, hi.entries[first_hi_id.?], x, all_hi_nax);
+                            var col_off: u32 = 0;
+                            for (matrices) |m| {
+                                if (m.sioq_hi_id != 0) {
+                                    const e = hi.entries[m.sioq_hi_id - 1];
+                                    hi.encodeLinear(enc, e, rows_u32, out, total_n, col_off, all_hi_nax);
+                                    col_off += e.rows;
+                                } else {
+                                    var mp = m.params;
+                                    mp.rows = @intCast(x.rows);
+                                    fast_opt.?.encode(enc, mp, x.buffer, x.offset, m.weight, out.buffer, out.offset, total_n, col_off, false);
+                                    col_off += @intCast(m.params.n);
+                                }
+                            }
+                            enc.barrier();
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+    }
+    if (!enabled(g)) return false;
     const fast = if (g.bf16) |*f| f else return false;
     const Bf16 = Bf16Mod.Kernels(G.Metal);
     if (x.rows == 0 or x.rows > G.projection_rows) return false;

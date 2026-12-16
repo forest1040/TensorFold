@@ -52,7 +52,7 @@ pub fn prefillWindow(o: Options) usize {
     return if (o.prefill_window > 0) @min(o.prefill_window, o.capacity) else o.window;
 }
 pub fn verifyRows(o: Options) !usize {
-    return @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
+    return @min(@as(usize, 256), try std.math.mul(usize, o.window, o.streams));
 }
 pub fn maxBatchRows(o: Options) !usize {
     return @max(prefillWindow(o), try verifyRows(o));

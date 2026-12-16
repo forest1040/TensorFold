@@ -127,6 +127,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             if (mode != .auto and E.Gpu.kind != .cuda) return p.reject("--embedding-residency: explicit Qwen4 placement requires CUDA");
             _ = try @import("native_admission.zig").check(&c, E.Gpu.kind, p);
             const uses_tfp6 = if (@hasDecl(E.Gpu, "usesTfp6")) c.experts > 0 and E.Gpu.usesTfp6(a, io, o.dir) else false;
+            const uses_sioq_pop25 = if (@hasDecl(E.Gpu, "usesSioqPop25")) c.experts > 0 and E.Gpu.usesSioqPop25(a, io, o.dir) else false;
+            const uses_sioq_hi = if (@hasDecl(E.Gpu, "usesSioqHi")) E.Gpu.usesSioqHi(a, io, o.dir) else false;
             // --no-drafts never drafts, so it never reads --drafter's files (missing or not, they refuse nothing)
             if (o.drafts) if (o.drafter) |dir| {
                 // the reader layout the engine will use: packed TFP6 shared experts where the device takes them
@@ -155,7 +157,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 null;
             var streams: usize = o.lanes;
             while (streams > 0) : (streams -= 1) {
-                const rows = @min(@as(usize, 128), streams * 16);
+                const rows = @min(@as(usize, 256), streams * 16);
                 const vis_bytes: u64 = if (comptime has_vision and @hasDecl(P, "visionBytes"))
                     if (o.vision) |vo| try platform.visionBytes(a, io, o.dir, c.hidden, streams, vo, p) else 0
                 else
@@ -171,9 +173,9 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 const pinned: u64 = if (mode == .host) if (@hasDecl(P, "pinnedRoom")) platform.pinnedRoom(a, io) catch return p.reject("--embedding-residency host: available host memory cannot be measured") else 0 else 0;
                 const shared_pool = if (mode == .host) if (@hasDecl(P, "sharedPool")) try platform.sharedPool() else false else false;
                 const is_metal4 = if (@hasDecl(P, "isMetal4")) platform.isMetal4() else false;
-                const wide_prefill = (comptime E.Gpu.kind == .metal) and is_metal4 and c.experts > 0 and c.quant.mode == .exl3 and !uses_tfp6;
+                const wide_prefill = (comptime E.Gpu.kind == .metal) and is_metal4 and c.experts > 0 and (c.quant.mode == .exl3 or uses_sioq_pop25 or uses_sioq_hi) and !uses_tfp6;
                 const metal_pw = [_]usize{ 8192, 4096, 2048, 1024, 512, 256, 0 };
-                const pw_memory: usize = if (room >= @as(u64, 64) << 30) 0 else if (room >= @as(u64, 32) << 30) 1 else if (room >= @as(u64, 16) << 30) 2 else 6;
+                const pw_memory: usize = if (room >= @as(u64, 64) << 30) 0 else if (room >= @as(u64, 32) << 30) 1 else if (room >= @as(u64, 16) << 30) 2 else if (room >= @as(u64, 8) << 30) 3 else if (room >= @as(u64, 4) << 30) 4 else 5;
                 const pw_start = if (wide_prefill) @max(pw_memory, try @import("prefill_invariant.zig").windowStart(a, io, &metal_pw)) else pw_memory;
                 const prefill_candidates: []const usize = if (wide_prefill) metal_pw[pw_start..] else &.{0};
                 var opened = false;
@@ -204,7 +206,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 h.adapter.vision = h.vis.?.hook();
                 vision_offer = h.vis.?.offer();
             }
-            h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
+            const cache_chunk: u32 = @intCast(@min(@max(@import("native_admission.zig").prefillWindow(e.o), 16), 256));
+            h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = cache_chunk, .warm = .on }, cache);
             h.store_ready = true;
             if (o.keep) |n| h.store.most = @intCast(n);
             var facts = h.adapter.facts();

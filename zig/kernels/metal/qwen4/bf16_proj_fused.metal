@@ -93,9 +93,9 @@ inline bool q4_mtp_route_better(float v, int id, float best_v, int best_id) {
     }
 }
 
-// Fused K-split shared gate + up + SwiGLU (exact match to ksplit + pf_act, eliminates shared_g/u + swiglu barrier).
+// Fused K-split shared gate + up + SwiGLU (0-alloca SSA registers, exact match to ksplit + pf_act).
 template <uint ROWS>
-inline void q4_bf16_gu_swiglu_multi(
+__attribute__((always_inline)) inline void q4_bf16_gu_swiglu_multi(
     const device bfloat* X, const device bfloat* Wg, const device bfloat* Wu, device bfloat* ACT,
     constant Qwen4Bf16Args& a, uint j, uint sg, uint lane, uint tid, threadgroup float (&pg)[4][ROWS], threadgroup float (&pu)[4][ROWS]
 ) {
@@ -105,9 +105,8 @@ inline void q4_bf16_gu_swiglu_multi(
     for (uint base = 0u; base < a.rows; base += ROWS) {
         if (base != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint active = min(ROWS, a.rows - base);
-        float ag[ROWS], au[ROWS];
-        #pragma unroll
-        for (uint r = 0u; r < ROWS; ++r) { ag[r] = 0.0f; au[r] = 0.0f; }
+        float4 ag0 = float4(0.0f), ag1 = float4(0.0f), ag2 = float4(0.0f), ag3 = float4(0.0f);
+        float4 au0 = float4(0.0f), au1 = float4(0.0f), au2 = float4(0.0f), au3 = float4(0.0f);
         uint i = 8u * tid;
         if constexpr (ROWS == 1u) {
             for (; i + 1024u < a.k; i += 2048u) {
@@ -117,26 +116,40 @@ inline void q4_bf16_gu_swiglu_multi(
                 const uint4 xb = *(const device uint4*)(X + ulong(base) * a.k + i + 1024u);
                 const float4 xa0 = float4(as_type<bfloat4>(xa.xy)), xa1 = float4(as_type<bfloat4>(xa.zw));
                 const float4 xb0 = float4(as_type<bfloat4>(xb.xy)), xb1 = float4(as_type<bfloat4>(xb.zw));
-                ag[0] += dot(float4(as_type<bfloat4>(ga.xy)), xa0) + dot(float4(as_type<bfloat4>(ga.zw)), xa1);
-                ag[0] += dot(float4(as_type<bfloat4>(gb.xy)), xb0) + dot(float4(as_type<bfloat4>(gb.zw)), xb1);
-                au[0] += dot(float4(as_type<bfloat4>(ua.xy)), xa0) + dot(float4(as_type<bfloat4>(ua.zw)), xa1);
-                au[0] += dot(float4(as_type<bfloat4>(ub.xy)), xb0) + dot(float4(as_type<bfloat4>(ub.zw)), xb1);
+                ag0.x += dot(float4(as_type<bfloat4>(ga.xy)), xa0) + dot(float4(as_type<bfloat4>(ga.zw)), xa1);
+                ag0.x += dot(float4(as_type<bfloat4>(gb.xy)), xb0) + dot(float4(as_type<bfloat4>(gb.zw)), xb1);
+                au0.x += dot(float4(as_type<bfloat4>(ua.xy)), xa0) + dot(float4(as_type<bfloat4>(ua.zw)), xa1);
+                au0.x += dot(float4(as_type<bfloat4>(ub.xy)), xb0) + dot(float4(as_type<bfloat4>(ub.zw)), xb1);
             }
         }
+        #define Q4_GU_ROW(IDX, AG, AU) do { \
+            const uint4 xv = *(const device uint4*)(X + ulong(base + min(uint(IDX), active - 1u)) * a.k + i); \
+            const float4 x0 = float4(as_type<bfloat4>(xv.xy)), x1 = float4(as_type<bfloat4>(xv.zw)); \
+            AG += dot(g0, x0) + dot(g1, x1); \
+            AU += dot(u0, x0) + dot(u1, x1); \
+        } while (0)
         for (; i < a.k; i += 1024u) {
             const uint4 gv = *(const device uint4*)(wg + i), uv = *(const device uint4*)(wu + i);
             const float4 g0 = float4(as_type<bfloat4>(gv.xy)), g1 = float4(as_type<bfloat4>(gv.zw));
             const float4 u0 = float4(as_type<bfloat4>(uv.xy)), u1 = float4(as_type<bfloat4>(uv.zw));
-            #pragma unroll
-            for (uint r = 0u; r < ROWS; ++r) {
-                const uint4 xv = *(const device uint4*)(X + ulong(base + min(r, active - 1u)) * a.k + i);
-                const float4 x0 = float4(as_type<bfloat4>(xv.xy)), x1 = float4(as_type<bfloat4>(xv.zw));
-                ag[r] += dot(g0, x0) + dot(g1, x1);
-                au[r] += dot(u0, x0) + dot(u1, x1);
+            Q4_GU_ROW(0u, ag0.x, au0.x);
+            if constexpr (ROWS >= 4u) { Q4_GU_ROW(1u, ag0.y, au0.y); Q4_GU_ROW(2u, ag0.z, au0.z); Q4_GU_ROW(3u, ag0.w, au0.w); }
+            if constexpr (ROWS >= 8u) { Q4_GU_ROW(4u, ag1.x, au1.x); Q4_GU_ROW(5u, ag1.y, au1.y); Q4_GU_ROW(6u, ag1.z, au1.z); Q4_GU_ROW(7u, ag1.w, au1.w); }
+            if constexpr (ROWS >= 16u) {
+                Q4_GU_ROW(8u, ag2.x, au2.x); Q4_GU_ROW(9u, ag2.y, au2.y); Q4_GU_ROW(10u, ag2.z, au2.z); Q4_GU_ROW(11u, ag2.w, au2.w);
+                Q4_GU_ROW(12u, ag3.x, au3.x); Q4_GU_ROW(13u, ag3.y, au3.y); Q4_GU_ROW(14u, ag3.z, au3.z); Q4_GU_ROW(15u, ag3.w, au3.w);
             }
         }
-        #pragma unroll
-        for (uint r = 0u; r < ROWS; ++r) { const float sgv = simd_sum(ag[r]), suv = simd_sum(au[r]); if (lane == 0u) { pg[sg][r] = sgv; pu[sg][r] = suv; } }
+        #undef Q4_GU_ROW
+        #define Q4_GU_ST(IDX, AG, AU) do { const float sgv = simd_sum(AG), suv = simd_sum(AU); if (lane == 0u) { pg[sg][IDX] = sgv; pu[sg][IDX] = suv; } } while (0)
+        Q4_GU_ST(0u, ag0.x, au0.x);
+        if constexpr (ROWS >= 4u) { Q4_GU_ST(1u, ag0.y, au0.y); Q4_GU_ST(2u, ag0.z, au0.z); Q4_GU_ST(3u, ag0.w, au0.w); }
+        if constexpr (ROWS >= 8u) { Q4_GU_ST(4u, ag1.x, au1.x); Q4_GU_ST(5u, ag1.y, au1.y); Q4_GU_ST(6u, ag1.z, au1.z); Q4_GU_ST(7u, ag1.w, au1.w); }
+        if constexpr (ROWS >= 16u) {
+            Q4_GU_ST(8u, ag2.x, au2.x); Q4_GU_ST(9u, ag2.y, au2.y); Q4_GU_ST(10u, ag2.z, au2.z); Q4_GU_ST(11u, ag2.w, au2.w);
+            Q4_GU_ST(12u, ag3.x, au3.x); Q4_GU_ST(13u, ag3.y, au3.y); Q4_GU_ST(14u, ag3.z, au3.z); Q4_GU_ST(15u, ag3.w, au3.w);
+        }
+        #undef Q4_GU_ST
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u && lane < active) {
             const float g = float(bfloat(pg[0][lane] + pg[1][lane] + pg[2][lane] + pg[3][lane]));

@@ -287,8 +287,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         fn verify(p: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
             const l = self(p);
             if (windows.len == 0 or windows.len != out.len or windows.len > l.lanes.len) return error.Qwen4VerifyShape;
-            var segments: [128]E.Segment = undefined;
-            var tokens: [128]u32 = undefined;
+            var segments: [256]E.Segment = undefined;
+            var tokens: [256]u32 = undefined;
             var count: usize = 0;
             for (windows, out, 0..) |w, result, i| {
                 const lane = try l.find(w.stream);
@@ -360,7 +360,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 }
             }
             if (!used_fused) try l.e.forwardMode(segments[0..windows.len], true, Draw{ .l = l, .windows = windows, .logits_out = &logits_tensor }, &problem);
-            var sampled: [128]u32 = undefined;
+            var sampled: [256]u32 = undefined;
             l.d.read(0, sampled[0..count]) catch |err| {
                 l.e.fail();
                 return err;
