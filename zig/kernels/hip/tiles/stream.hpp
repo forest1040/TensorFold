@@ -112,8 +112,8 @@ __device__ inline void stream_codes(const uint32_t (&w)[Dec::kWords], typename T
             return __builtin_bit_cast(typename T::pair, stream_pick(lo, hi, 1));
         };
         auto pack4 = [](uint32_t v24) -> uint32_t {
-            return (v24 & 0x0000003Fu) | ((v24 << 2) & 0x00003F00u) |
-                   ((v24 << 4) & 0x003F0000u) | ((v24 << 6) & 0x3F000000u);
+            const uint32_t t = (v24 & 0x00000FFFu) | ((v24 & 0x00FFF000u) << 4);
+            return (t & 0x003F003Fu) | ((t & 0x0FC00FC0u) << 2);
         };
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -347,12 +347,8 @@ __device__ inline void stream_body(const typename Dec::Args& a, int lpc_log2, in
 
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
-        if constexpr (Dec::kBits == 4 && R == 4 && std::is_same_v<Epi, StreamRound<T>>) {
-            // a.m and row0 are the block's, so its lanes skip the fold of dead item rows together
-            if (a.route.item_rows != 0 && row0 + r >= a.m) continue;
-        }
-#endif
+        // a.m and row0 are uniform across the block, so all lanes exit dead rows together (0-ULP exact).
+        if (row0 + r >= a.m) break;
         float v[CB];
 #pragma unroll
         for (int c = 0; c < CB; ++c) {

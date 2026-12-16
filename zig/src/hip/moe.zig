@@ -346,6 +346,56 @@ fn expertParts(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize, logits: u6
             }
         }
     };
+    // Zero-ws K_TILE=64 fused Gate+Up+SwiGLU + Down grouped BF16 WMMA for 4-bit g64 routed MoE prefill (kills `both` + moeAct!).
+    if (o.prefill and o.fused() and o.l.affine.wmma_gu_silu_on and kind == .bf16 and x.kind == .bf16 and expert_rows > 12 and ex.fused.nvfp4 == null and ex.down.nvfp4 == null) {
+        if (ex.fused.handle) |fh| if (fh == .mlx and fh.mlx.bits == 4 and fh.mlx.group == 64) {
+            if (ex.down.handle) |dh| if (dh == .mlx and dh.mlx.bits == 4 and dh.mlx.group == 64) {
+                const fm = fh.mlx;
+                const dm = dh.mlx;
+                const fk: c_int = switch (fm.tables) { .bf16 => 1, .f16 => 2, .f32 => 0 };
+                const dk: c_int = switch (dm.tables) { .bf16 => 1, .f16 => 2, .f32 => 0 };
+                const act = try o.arena.take(pairs * ex.width * kind.size());
+                const y = try o.arena.of(f32, pairs * ex.dims);
+                const grid_z: c_int = @intCast(@min(count, @max(n, 1)));
+                const item_m: c_int = @intCast(@min(tile, rows));
+                const a_gu: @import("launches/affine.zig").Arg = .{
+                    .x = x.ptr,
+                    .words = fm.words,
+                    .scale = .{ .p = fm.scale, .kind = fk },
+                    .bias = .{ .p = fm.bias, .kind = fk },
+                    .out = 0,
+                    .m = item_m,
+                    .n = @intCast(ex.fused.n),
+                    .k = @intCast(ex.fused.k),
+                    .bits = 4,
+                    .group = 64,
+                    .fp16 = 0,
+                    .route = .{ .items = items, .members = members, .x_div = @intCast(slots) },
+                    .out16 = act,
+                };
+                const a_dn: @import("launches/affine.zig").Arg = .{
+                    .x = act,
+                    .words = dm.words,
+                    .scale = .{ .p = dm.scale, .kind = dk },
+                    .bias = .{ .p = dm.bias, .kind = dk },
+                    .out = y,
+                    .m = item_m,
+                    .n = @intCast(ex.down.n),
+                    .k = @intCast(ex.down.k),
+                    .bits = 4,
+                    .group = 64,
+                    .fp16 = 0,
+                    .route = .{ .items = items, .members = members, .x_div = 1 },
+                    .out16 = 0,
+                };
+                if (try o.l.affine.wmmaItemGuSiluGo(o.l.r, a_gu, ex.limit, grid_z, o.stream)) {
+                    if (try o.l.affine.wmmaItemDownGo(o.l.r, a_dn, grid_z, o.stream)) {
+                        return .{ .y = y };
+                    }
+                }
+            };
+        };
+    }
     const act_t: Tensor = if (try o.projectRoutedAct(x, ex.fused, items, count, members, pairs, slots, @min(tile, rows), ex.limit)) |t| t else blk: {
         const both = try o.projectRouted(x, ex.fused, items, count, members, pairs, slots, @min(tile, rows), expert_rows, n);
         const act = try o.arena.take(pairs * ex.width * kind.size());

@@ -33,15 +33,25 @@ pub fn resolve(k: *Kernels, comptime dot: []const u8, comptime shape: []const u8
                 try m.function("tf_affine_wmma_iu8_hoisted_6")
             else
                 null;
+            k.wmma_m64[b] = if (bits == 4)
+                try m.function("tf_affine_wmma_m64_4")
+            else if (bits == 6)
+                try m.function("tf_affine_wmma_m64_6")
+            else if (bits == 8)
+                try m.function("tf_affine_wmma_m64_8")
+            else
+                null;
             k.item[b] = try matrix_item.load(m, bits);
         } else if (k.matrix) {
             k.wmma_iu8[b] = null;
             k.wmma_iu8_hoisted[b] = null;
+            k.wmma_m64[b] = null;
             k.wmma_gemm[b] = try m.function(std.fmt.comptimePrint("_ZN2tf4rocm18affine_wmma12_gemmILi{d}EEEvNS0_6AffineE", .{bits}));
             k.rows12[b] = try matrix_rows.load(m, bits);
         } else {
             k.wmma_iu8[b] = null;
             k.wmma_iu8_hoisted[b] = null;
+            k.wmma_m64[b] = null;
         }
         k.gemm[b] = try m.function(std.fmt.comptimePrint("_ZN2tf4rocm17affine_gemm_blockINS0_{s}ELi{d}E{s}EEvNS0_6AffineE", .{ dot, bits, shape }));
         inline for (kp_tiles, 0..) |t, i| {

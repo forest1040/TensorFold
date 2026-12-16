@@ -92,6 +92,34 @@ struct StreamRound {
     }
 };
 
+// Fused Flash Next hc.down + tf_fn_hc_gates epilogue (0-ULP bit-exact with BF16 z + tf_fn_hc_gates kind=102):
+// a.out16 = act[rows, low], a.out (reinterpreted as elem*) = inject[rows, streams] (nullable),
+// pair_cols = low, limit = 1.0f / streams.
+template <class T>
+struct StreamHcGates {
+    static constexpr bool kPair = false;
+
+    __device__ static float widen_e(typename T::elem v) {
+        if constexpr (std::is_same_v<typename T::elem, __half>) return __half2float(v);
+        else return __uint_as_float(static_cast<uint32_t>(__builtin_bit_cast(unsigned short, v)) << 16);
+    }
+
+    template <int CB, class Args>
+    __device__ static void put(const Args& a, long long row, int col, const float (&v)[CB], int c, int low,
+                               float inv_streams) {
+        const float zv = widen_e(narrow<T>(v[c]));
+        const float vd = widen_e(narrow<T>(zv * inv_streams));
+        if (col < low) {
+            const float sig = 1.f / (1.f + expf(-vd));
+            static_cast<typename T::elem*>(static_cast<void*>(a.out16))[row * low + col] = narrow<T>(vd * sig);
+        } else if (a.out != nullptr) {
+            const int streams = a.n - low;
+            const float sig = widen_e(narrow<T>(1.f / (1.f + expf(-vd))));
+            reinterpret_cast<typename T::elem*>(a.out)[row * streams + (col - low)] = narrow<T>(2.f * sig);
+        }
+    }
+};
+
 // A lane's columns are CB / 2 gate columns and the same up columns; out is silu(gate) * up in T, `pair_cols` wide.
 template <class T>
 struct StreamSwiglu {

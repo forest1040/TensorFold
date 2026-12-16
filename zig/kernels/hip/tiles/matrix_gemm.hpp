@@ -105,6 +105,7 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
         const uint32_t* wsrc = Dec::words(a) + static_cast<long long>(col_s) * words_row;
         const long long sb = static_cast<long long>(col_s) * groups;
         constexpr bool kCoalW8 = (Dec::kBits == 8 && !std::is_same_v<typename T::elem, __half>);
+        constexpr bool kCoalW6 = (Dec::kBits == 6 && !std::is_same_v<typename T::elem, __half>);
         constexpr bool kCoalW4 = (Dec::kBits == 4 && !std::is_same_v<typename T::elem, __half>);
 
         // X-waves only touch pf.x and W-waves only touch pf.wt, so overlay them to stay <= 240 VGPRs (3 WGs/WGP).
@@ -118,6 +119,10 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
                 u32x4 w[kCoalW8 ? 4 : 2];
                 typename Dec::Term term;
             } wc;
+            struct {
+                uint3 w[4];
+                typename Dec::Term term;
+            } wc6;
         } pf;
 
         auto fetch64 = [&](int g) {
@@ -136,6 +141,18 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
                     pf.wc.w[p] = wp[g * 4 + w_col4];
                 }
                 pf.wc.term = Dec::term(a, sb + g);
+            } else if constexpr (kCoalW6) {
+                // 4 consecutive lanes load one column's 48 bytes (4 x 12B uint3) contiguously across 4 passes of 32 columns.
+                const int w_col4 = line & 3;
+                const int w_c0 = line >> 2;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int c = n0 + w_c0 + p * 32;
+                    const int cs = c < a.n ? c : a.n - 1;
+                    const uint3* wp = reinterpret_cast<const uint3*>(Dec::words(a) + static_cast<long long>(cs) * words_row);
+                    pf.wc6.w[p] = wp[g * 4 + w_col4];
+                }
+                pf.wc6.term = Dec::term(a, sb + g);
             } else if constexpr (kCoalW4) {
                 // 2 consecutive lanes load one column's 32 bytes (2 x 16B) contiguously across 2 passes of 64 columns.
                 const int w_col2 = line & 1;
@@ -193,6 +210,36 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
                 }
                 sh.k64.sc[line] = Dec::scale_value(a, pf.wc.term);
                 sh.k64.bi[line] = Dec::bias_value(a, pf.wc.term);
+            } else if constexpr (kCoalW6) {
+                const int w_col4 = line & 3;
+                const int w_c0 = line >> 2;
+                auto pack4 = [](uint32_t v24) -> uint32_t {
+                    return (v24 & 0x0000003Fu) | ((v24 << 2) & 0x00003F00u) |
+                           ((v24 << 4) & 0x003F0000u) | ((v24 << 6) & 0x3F000000u);
+                };
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const uint32_t u0 = pf.wc6.w[p].x, u1 = pf.wc6.w[p].y, u2 = pf.wc6.w[p].z;
+                    const uint32_t p0 = pack4(u0);
+                    const uint32_t p1 = pack4((u0 >> 24) | (u1 << 8));
+                    const uint32_t p2 = pack4((u1 >> 16) | (u2 << 16));
+                    const uint32_t p3 = pack4(u2 >> 8);
+                    u32x4* wdst = reinterpret_cast<u32x4*>(sh.k64.ws + (w_c0 + p * 32) * kLdw64);
+                    wdst[w_col4 * 2 + 0] = u32x4{
+                        wmma_pack_bf16(wmma_cvt_u8(p0, 0), wmma_cvt_u8(p0, 1)),
+                        wmma_pack_bf16(wmma_cvt_u8(p0, 2), wmma_cvt_u8(p0, 3)),
+                        wmma_pack_bf16(wmma_cvt_u8(p1, 0), wmma_cvt_u8(p1, 1)),
+                        wmma_pack_bf16(wmma_cvt_u8(p1, 2), wmma_cvt_u8(p1, 3)),
+                    };
+                    wdst[w_col4 * 2 + 1] = u32x4{
+                        wmma_pack_bf16(wmma_cvt_u8(p2, 0), wmma_cvt_u8(p2, 1)),
+                        wmma_pack_bf16(wmma_cvt_u8(p2, 2), wmma_cvt_u8(p2, 3)),
+                        wmma_pack_bf16(wmma_cvt_u8(p3, 0), wmma_cvt_u8(p3, 1)),
+                        wmma_pack_bf16(wmma_cvt_u8(p3, 2), wmma_cvt_u8(p3, 3)),
+                    };
+                }
+                sh.k64.sc[line] = Dec::scale_value(a, pf.wc6.term);
+                sh.k64.bi[line] = Dec::bias_value(a, pf.wc6.term);
             } else if constexpr (kCoalW4) {
                 const int w_col2 = line & 1;
                 const int w_c0 = line >> 1;
@@ -249,11 +296,13 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
                         bf[nt] = frag16(sh.k64.ws + (wn * 64 + nt * 16 + rl) * kLdw64 + t * 8);
                     }
                     const bf16x16 a0 = frag16(sh.k64.xs + (wm * 32 + rl) * kLdw64 + t * 8);
-                    const bf16x16 a1 = frag16(sh.k64.xs + (wm * 32 + 16 + rl) * kLdw64 + t * 8);
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) d[0][nt] = T::mma(a0, bf[nt], d[0][nt]);
+                    if (live1) {
+                        const bf16x16 a1 = frag16(sh.k64.xs + (wm * 32 + 16 + rl) * kLdw64 + t * 8);
 #pragma unroll
-                    for (int nt = 0; nt < 4; ++nt) d[1][nt] = T::mma(a1, bf[nt], d[1][nt]);
+                        for (int nt = 0; nt < 4; ++nt) d[1][nt] = T::mma(a1, bf[nt], d[1][nt]);
+                    }
                 }
                 float sc[4], bi[4];
 #pragma unroll
@@ -495,6 +544,256 @@ __device__ __forceinline__ void wmma_gemm_tile(typename Dec::Args& a) {
             for (int nt = 0; nt < 4; ++nt) {
                 const int col = n0 + wn * 64 + nt * 16 + rl;
                 if (col < a.n) Epi::store(a, row, col, acc[mt][nt][i]);
+            }
+        }
+    }
+#else
+    (void)a;
+    __builtin_trap();
+#endif
+}
+
+// gfx11 Wave32 64x64 BF16 WMMA tile (BM=64, BN=64, BK=64, group=64, bits in {4,6,8}):
+// Designed for M=33..64 (c=16 batched decode & medium prompts): 4 M-waves x 2 N-waves (8 waves = 100% active),
+// 19.2 KiB LDS (3 blocks/CU), grid.y=1 (1x weight reads), 2x grid.x vs 128x128, 0-ULP bit-exact with wmma_gemm.
+template <class Dec, class Act, class T, class Epi>
+__device__ __forceinline__ void wmma_m64_tile(typename Dec::Args& a) {
+#if TF_DEVICE_WMMA_GFX11
+    constexpr int kM64 = 64;
+    constexpr int kN64 = 64;
+    constexpr int kLdw64 = 36;
+    const int m0 = static_cast<int>(blockIdx.y) * kM64;
+    const int n0 = static_cast<int>(blockIdx.x) * kN64;
+    if (m0 >= a.m || n0 >= a.n) return;
+
+    struct SharedM64 {
+        alignas(16) uint32_t xs[kM64 * kLdw64];
+        alignas(16) uint32_t ws[kN64 * kLdw64];
+        float sx[kM64];
+        float sc[kN64];
+        float bi[kN64];
+    };
+    __shared__ SharedM64 sh;
+
+    const int tid = threadIdx.x;
+    const bool is_w = (tid >= 128);
+    const int line = tid & 127;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane = tid & 31;
+    const int wm = wave & 3;   // 0..3 -> rows 0..15, 16..31, 32..47, 48..63
+    const int wn = wave >> 2;  // 0..1 -> cols 0..31, 32..63 (2 x 16)
+    const int rl = lane & 15;
+    const int rh = lane >> 4;
+    const int rows_left = a.m - m0;
+    const int cols_left = a.n - n0;
+    const bool wlive = (wm * 16 < rows_left) && (wn * 32 < cols_left);
+
+    const int words_row = Dec::template row_words<int>(a);
+    const int groups = a.k / 64;
+
+    const int x_row = line >> 1;  // 0..63
+    const int x_q = line & 1;     // 0..1 (2 lanes = 128B row, 4 u32x4 per lane)
+    const int row_s = (m0 + x_row < a.m) ? (m0 + x_row) : 0;
+    const u32x4* xsrc = reinterpret_cast<const u32x4*>(Act::row(a, row_s));
+
+    const int col_term = (n0 + line < a.n) ? (n0 + line) : (a.n - 1);
+    const long long sb_term = static_cast<long long>(col_term) * groups;
+
+    constexpr bool kCoalW8 = (Dec::kBits == 8);
+    constexpr bool kCoalW6 = (Dec::kBits == 6);
+    constexpr bool kCoalW4 = (Dec::kBits == 4);
+
+    union {
+        u32x4 x[4];
+        struct {
+            u32x4 w[kCoalW8 ? 2 : 1];
+            typename Dec::Term term;
+        } wc;
+        struct {
+            uint3 w[2];
+            typename Dec::Term term;
+        } wc6;
+    } pf;
+
+    auto fetch64 = [&](int g) {
+        if (!is_w) {
+#pragma unroll
+            for (int v = 0; v < 4; ++v) pf.x[v] = xsrc[g * 8 + x_q * 4 + v];
+        } else if constexpr (kCoalW8) {
+            const int w_col4 = line & 3;
+            const int w_c0 = line >> 2;
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int c = n0 + w_c0 + p * 32;
+                const int cs = c < a.n ? c : a.n - 1;
+                const u32x4* wp = reinterpret_cast<const u32x4*>(Dec::words(a) + static_cast<long long>(cs) * words_row);
+                pf.wc.w[p] = wp[g * 4 + w_col4];
+            }
+            if (line < kN64) pf.wc.term = Dec::term(a, sb_term + g);
+        } else if constexpr (kCoalW6) {
+            const int w_col4 = line & 3;
+            const int w_c0 = line >> 2;
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int c = n0 + w_c0 + p * 32;
+                const int cs = c < a.n ? c : a.n - 1;
+                const uint3* wp = reinterpret_cast<const uint3*>(Dec::words(a) + static_cast<long long>(cs) * words_row);
+                pf.wc6.w[p] = wp[g * 4 + w_col4];
+            }
+            if (line < kN64) pf.wc6.term = Dec::term(a, sb_term + g);
+        } else if constexpr (kCoalW4) {
+            const int w_col2 = line & 1;
+            const int w_c = line >> 1;
+            const int c = n0 + w_c;
+            const int cs = c < a.n ? c : a.n - 1;
+            const u32x4* wp = reinterpret_cast<const u32x4*>(Dec::words(a) + static_cast<long long>(cs) * words_row);
+            pf.wc.w[0] = wp[g * 2 + w_col2];
+            if (line < kN64) pf.wc.term = Dec::term(a, sb_term + g);
+        }
+    };
+
+    auto stash64 = [&]() {
+        if (!is_w) {
+            u32x4* xdst = reinterpret_cast<u32x4*>(sh.xs + x_row * kLdw64);
+#pragma unroll
+            for (int v = 0; v < 4; ++v) xdst[x_q * 4 + v] = pf.x[v];
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            if (x_q == 0) {
+                float run = 0.f;
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const u32x4 u = xdst[v];
+                    const uint32_t q[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        const typename T::pair p = __builtin_bit_cast(typename T::pair, q[h]);
+                        run += T::lo(p);
+                        run += T::hi(p);
+                    }
+                }
+                sh.sx[x_row] = run;
+            }
+        } else if constexpr (kCoalW8) {
+            const int w_col4 = line & 3;
+            const int w_c0 = line >> 2;
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint32_t w0 = pf.wc.w[p].x, w1 = pf.wc.w[p].y, w2 = pf.wc.w[p].z, w3 = pf.wc.w[p].w;
+                u32x4* wdst = reinterpret_cast<u32x4*>(sh.ws + (w_c0 + p * 32) * kLdw64);
+                wdst[w_col4 * 2 + 0] = u32x4{
+                    wmma_pack_bf16(wmma_cvt_u8(w0, 0), wmma_cvt_u8(w0, 1)),
+                    wmma_pack_bf16(wmma_cvt_u8(w0, 2), wmma_cvt_u8(w0, 3)),
+                    wmma_pack_bf16(wmma_cvt_u8(w1, 0), wmma_cvt_u8(w1, 1)),
+                    wmma_pack_bf16(wmma_cvt_u8(w1, 2), wmma_cvt_u8(w1, 3)),
+                };
+                wdst[w_col4 * 2 + 1] = u32x4{
+                    wmma_pack_bf16(wmma_cvt_u8(w2, 0), wmma_cvt_u8(w2, 1)),
+                    wmma_pack_bf16(wmma_cvt_u8(w2, 2), wmma_cvt_u8(w2, 3)),
+                    wmma_pack_bf16(wmma_cvt_u8(w3, 0), wmma_cvt_u8(w3, 1)),
+                    wmma_pack_bf16(wmma_cvt_u8(w3, 2), wmma_cvt_u8(w3, 3)),
+                };
+            }
+            if (line < kN64) {
+                sh.sc[line] = Dec::scale_value(a, pf.wc.term);
+                sh.bi[line] = Dec::bias_value(a, pf.wc.term);
+            }
+        } else if constexpr (kCoalW6) {
+            const int w_col4 = line & 3;
+            const int w_c0 = line >> 2;
+            auto pack4 = [](uint32_t v24) -> uint32_t {
+                return (v24 & 0x0000003Fu) | ((v24 << 2) & 0x00003F00u) |
+                       ((v24 << 4) & 0x003F0000u) | ((v24 << 6) & 0x3F000000u);
+            };
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint32_t u0 = pf.wc6.w[p].x, u1 = pf.wc6.w[p].y, u2 = pf.wc6.w[p].z;
+                const uint32_t p0 = pack4(u0);
+                const uint32_t p1 = pack4((u0 >> 24) | (u1 << 8));
+                const uint32_t p2 = pack4((u1 >> 16) | (u2 << 16));
+                const uint32_t p3 = pack4(u2 >> 8);
+                u32x4* wdst = reinterpret_cast<u32x4*>(sh.ws + (w_c0 + p * 32) * kLdw64);
+                wdst[w_col4 * 2 + 0] = u32x4{
+                    wmma_pack_bf16(wmma_cvt_u8(p0, 0), wmma_cvt_u8(p0, 1)),
+                    wmma_pack_bf16(wmma_cvt_u8(p0, 2), wmma_cvt_u8(p0, 3)),
+                    wmma_pack_bf16(wmma_cvt_u8(p1, 0), wmma_cvt_u8(p1, 1)),
+                    wmma_pack_bf16(wmma_cvt_u8(p1, 2), wmma_cvt_u8(p1, 3)),
+                };
+                wdst[w_col4 * 2 + 1] = u32x4{
+                    wmma_pack_bf16(wmma_cvt_u8(p2, 0), wmma_cvt_u8(p2, 1)),
+                    wmma_pack_bf16(wmma_cvt_u8(p2, 2), wmma_cvt_u8(p2, 3)),
+                    wmma_pack_bf16(wmma_cvt_u8(p3, 0), wmma_cvt_u8(p3, 1)),
+                    wmma_pack_bf16(wmma_cvt_u8(p3, 2), wmma_cvt_u8(p3, 3)),
+                };
+            }
+            if (line < kN64) {
+                sh.sc[line] = Dec::scale_value(a, pf.wc6.term);
+                sh.bi[line] = Dec::bias_value(a, pf.wc6.term);
+            }
+        } else if constexpr (kCoalW4) {
+            const int w_col2 = line & 1;
+            const int w_c = line >> 1;
+            const uint32_t words[4] = {pf.wc.w[0].x, pf.wc.w[0].y, pf.wc.w[0].z, pf.wc.w[0].w};
+            u32x4* wdst = reinterpret_cast<u32x4*>(sh.ws + w_c * kLdw64);
+#pragma unroll
+            for (int wd = 0; wd < 4; ++wd) {
+                const uint32_t e = words[wd] & 0x0F0F0F0Fu;
+                const uint32_t o = (words[wd] >> 4) & 0x0F0F0F0Fu;
+                wdst[w_col2 * 4 + wd] = u32x4{
+                    wmma_pack_bf16(wmma_cvt_u8(e, 0), wmma_cvt_u8(o, 0)),
+                    wmma_pack_bf16(wmma_cvt_u8(e, 1), wmma_cvt_u8(o, 1)),
+                    wmma_pack_bf16(wmma_cvt_u8(e, 2), wmma_cvt_u8(o, 2)),
+                    wmma_pack_bf16(wmma_cvt_u8(e, 3), wmma_cvt_u8(o, 3)),
+                };
+            }
+            if (line < kN64) {
+                sh.sc[line] = Dec::scale_value(a, pf.wc.term);
+                sh.bi[line] = Dec::bias_value(a, pf.wc.term);
+            }
+        }
+    };
+
+    const f32x8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+    f32x8 acc[2] = {zero, zero};
+
+    fetch64(0);
+    for (int g = 0; g < groups; ++g) {
+        stash64();
+        wmma_lds_sync();
+        if (g + 1 < groups) fetch64(g + 1);
+        if (wlive) {
+            f32x8 d[2] = {zero, zero};
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const bf16x16 af = frag16(sh.xs + (wm * 16 + rl) * kLdw64 + t * 8);
+                const bf16x16 bf0 = frag16(sh.ws + (wn * 32 + rl) * kLdw64 + t * 8);
+                const bf16x16 bf1 = frag16(sh.ws + (wn * 32 + 16 + rl) * kLdw64 + t * 8);
+                d[0] = T::mma(af, bf0, d[0]);
+                d[1] = T::mma(af, bf1, d[1]);
+            }
+            float sx_r[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sx_r[i] = sh.sx[wm * 16 + 2 * i + rh];
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const float scale = sh.sc[wn * 32 + nt * 16 + rl];
+                const float bias = sh.bi[wn * 32 + nt * 16 + rl];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[nt][i] = Dec::fold_scale(acc[nt][i], d[nt][i], scale);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[nt][i] = Dec::fold_bias(acc[nt][i], sx_r[i], bias);
+            }
+        }
+        wmma_lds_sync();
+    }
+    if (wlive) {
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int col = n0 + wn * 32 + nt * 16 + rl;
+            if (col >= a.n) continue;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = m0 + wm * 16 + 2 * i + rh;
+                if (row < a.m) Epi::store(a, row, col, acc[nt][i]);
             }
         }
     }

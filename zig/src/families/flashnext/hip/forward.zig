@@ -82,6 +82,87 @@ pub const Out = struct { mixed: Tensor, streams: Tensor };
 pub fn hcPre(o: Ops, m: *const model.Model, hc: model.Hc, x: Tensor, rows: usize, inject: ?Tensor) !Tensor {
     const d = m.dims;
     const bf16_compact = (m.act == .bf16 and d.hidden % 4 == 0);
+    // Fused 0-ULP MLX decode HC path: hc.down+hc_gates (kills z DRAM + 80 launches) and optional hc.up+hc_mix.
+    if (!o.prefill and (o.l.affine.fuse_hc_down_on or o.l.affine.fuse_hc_up_on) and m.act == .bf16 and d.streams == 4 and d.low == 256 and rows <= o.l.affine.fuse_hc_max_rows) {
+        const act_fused: ?Tensor = blk: {
+            if (!o.l.affine.fuse_hc_down_on) break :blk null;
+            const dh = hc.down.handle orelse break :blk null;
+            if (dh != .mlx or hc.down.nvfp4 != null or hc.down.fp8 != null) break :blk null;
+            const dm = dh.mlx;
+            const d_kind: c_int = switch (dm.tables) { .bf16 => 1, .f16 => 2, .f32 => 0 };
+            const act = try take(o, m.act, rows * d.low);
+            const a_down: @import("hip").launches.affine.Arg = .{
+                .x = x.ptr,
+                .words = dm.words,
+                .scale = .{ .p = dm.scale, .kind = d_kind },
+                .bias = .{ .p = dm.bias, .kind = d_kind },
+                .out = if (inject) |i| i.ptr else 0,
+                .m = @intCast(rows),
+                .n = @intCast(hc.down.n),
+                .k = @intCast(hc.down.k),
+                .bits = @intCast(dm.bits),
+                .group = @intCast(dm.group),
+                .fp16 = 0,
+                .out16 = act.ptr,
+            };
+            if (try o.l.affine.hcDownGatesGo(o.l.r, a_down, @intCast(d.low), @intCast(d.streams), o.stream)) break :blk act;
+            break :blk null;
+        };
+        const act = act_fused orelse blk: {
+            const z = try o.project(x, hc.down, rows, !bf16_compact);
+            const a = try take(o, m.act, rows * d.low);
+            const kind: c_int = if (bf16_compact) 102 else @backingInt(m.act);
+            try o.l.fn_hc_gates(
+                @ptrFromInt(z.ptr),
+                @ptrFromInt(a.ptr),
+                if (inject) |i| @ptrFromInt(i.ptr) else null,
+                kind,
+                @intCast(rows),
+                @intCast(d.low),
+                @intCast(d.streams),
+                o.stream,
+            );
+            break :blk a;
+        };
+        if (o.l.affine.fuse_hc_up_on) {
+            if (hc.up.handle) |uh| if (uh == .mlx and hc.up.nvfp4 == null and hc.up.fp8 == null) {
+                const um = uh.mlx;
+                const u_kind: c_int = switch (um.tables) { .bf16 => 1, .f16 => 2, .f32 => 0 };
+                const mixed = try take(o, m.act, rows * d.hidden);
+                const a_up: @import("hip").launches.affine.Arg = .{
+                    .x = act.ptr,
+                    .words = um.words,
+                    .scale = .{ .p = um.scale, .kind = u_kind },
+                    .bias = .{ .p = um.bias, .kind = u_kind },
+                    .out = 0,
+                    .m = @intCast(rows),
+                    .n = @intCast(hc.up.n),
+                    .k = @intCast(hc.up.k),
+                    .bits = @intCast(um.bits),
+                    .group = @intCast(um.group),
+                    .fp16 = 0,
+                    .out16 = 0,
+                };
+                if (try o.l.affine.hcUpMixGo(o.l.r, a_up, x.ptr, mixed.ptr, @intCast(d.hidden), o.stream)) {
+                    return mixed;
+                }
+            };
+        }
+        const g = try o.project(act, hc.up, rows, !bf16_compact);
+        const mixed = try take(o, m.act, rows * d.hidden);
+        const mix_streams: c_int = if (bf16_compact) -@as(c_int, @intCast(d.streams)) else @intCast(d.streams);
+        try o.l.fn_hc_mix(
+            @ptrFromInt(g.ptr),
+            @ptrFromInt(x.ptr),
+            @ptrFromInt(mixed.ptr),
+            @backingInt(m.act),
+            @intCast(rows),
+            mix_streams,
+            @intCast(d.hidden),
+            o.stream,
+        );
+        return mixed;
+    }
     // Both tf_fn_hc_gates and tf_fn_hc_mix immediately round z and g to BF16: storing z and g directly
     // as BF16 is 0-ULP bit-identical while halving DRAM traffic (saves ~21 GB at pp8K, ~5.2 GB at pp2K).
     const z = try o.project(x, hc.down, rows, !bf16_compact);
