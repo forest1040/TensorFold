@@ -14,6 +14,7 @@ const builtin = @import("builtin");
 const cuda = @import("cuda");
 const core = @import("core");
 const sioq = core.sioq_loader;
+const proto = core.sioq_dynamoe_proto;
 const dk = @import("dsv41_kernels");
 const Config = @import("config.zig").Config;
 const engram_rows = @import("engram_rows_linux.zig");
@@ -120,6 +121,7 @@ const PoolSlot = struct {
     layer: u16 = 0,
     local_slot: u16 = 0,
     last_touch_step: u64 = 0,
+    last_touch_ns: u64 = 0,
     pin_until_step: u64 = 0,
 };
 
@@ -361,12 +363,19 @@ pub const DynaMoE = struct {
     free_staging: [STAGING_SLOTS]u32 = undefined,
     free_staging_len: u32 = 0,
 
-    // Stats
+    // Stats & Soft-LRU / SIQPROF2 state
+    lru_cfg: proto.SoftLruConfig = .{},
+    proto_bank: ?proto.ProtoBank = null,
+    last_prompt_sketch: [proto.SKETCH_DIM]f32 = @splat(0.0),
+    has_prompt_sketch: bool = false,
     step: u64 = 0,
     total_routed: u64 = 0,
     total_hits: u64 = 0,
     promotions: u64 = 0,
     evictions: u64 = 0,
+    soft_lru_evictions: u64 = 0,
+    proto_switch_hits: u64 = 0,
+    proto_preloads: u64 = 0,
     pread_errors: u64 = 0,
 
     pub fn open(
@@ -1006,6 +1015,7 @@ pub const DynaMoE = struct {
                     .layer = job.layer,
                     .local_slot = job.local_slot,
                     .last_touch_step = dm.step,
+                    .last_touch_ns = proto.monotonicNs(),
                     .pin_until_step = dm.step + GRACE_STEPS,
                 };
                 dm.expert_to_slot[idx] = job.staging_slot;
@@ -1029,6 +1039,7 @@ pub const DynaMoE = struct {
         if (dm.d.api.cuMemsetD8Async(dm.d_tally.?.ptr, 0, tally_bytes, stream.handle) != cuda.abi.success) return;
         if (dm.d.api.cuStreamSynchronize(stream.handle) != cuda.abi.success) return;
 
+        const now_ns = proto.monotonicNs();
         const decay: f32 = 0.96;
         const Cand = struct { layer: u16, local_slot: u16, score: f32 };
         var top_cands: [4]Cand = undefined;
@@ -1053,6 +1064,7 @@ pub const DynaMoE = struct {
                     if (slot != INVALID_SLOT) {
                         dm.total_hits += cnt;
                         dm.slots[slot].last_touch_step = dm.step;
+                        dm.slots[slot].last_touch_ns = now_ns;
                         dm.hit_streak[idx] = 0;
                     } else if (!dm.inflight[idx]) {
                         dm.hit_streak[idx] +|= 1;
@@ -1076,26 +1088,39 @@ pub const DynaMoE = struct {
             }
         }
 
-        // 3. Schedule up to 2 cold->hot promotions using free staging slots
+        if (dm.proto_bank) |*pb| {
+            if (dm.has_prompt_sketch and (is_prefill or (dm.step & 31) == 0)) {
+                _ = pb.updateFromScores(&dm.last_prompt_sketch, dm.ewma, dm.ewma, null, now_ns);
+            }
+        }
+
+        // 3. Schedule up to 2 cold->hot promotions using free staging slots + Soft-LRU staleness eviction
         var scheduled: usize = 0;
         for (top_cands[0..n_cands]) |cand| {
             if (scheduled >= 2 or dm.free_staging_len == 0) break;
-            // Find lowest-value evictable active slot
+            // Find lowest-value evictable active slot (attenuated by dual-clock Soft-LRU staleness)
             var victim: u32 = INVALID_SLOT;
             var victim_score: f32 = std.math.inf(f32);
+            var victim_stale: bool = false;
             for (0..dm.total_slots) |si| {
                 const s = dm.slots[si];
                 if (!s.in_use or s.pin_until_step > dm.step) continue;
                 if (dm.layer_hot_count[s.layer] <= MIN_LAYER_FLOOR) continue;
                 const vidx = @as(usize, s.layer) * dm.ep_len + s.local_slot;
-                const sc = dm.ewma[vidx] * dm.sens_score[vidx];
+                const idle_steps = dm.step -| s.last_touch_step;
+                const idle_ns = now_ns -| s.last_touch_ns;
+                const stale = proto.isStale(idle_steps, idle_ns, dm.lru_cfg);
+                const mult = proto.staleMult(idle_steps, idle_ns, dm.lru_cfg);
+                const sc = dm.ewma[vidx] * dm.sens_score[vidx] * mult;
                 if (sc < victim_score) {
                     victim_score = sc;
                     victim = @intCast(si);
+                    victim_stale = stale;
                 }
             }
             if (victim == INVALID_SLOT) break;
-            if (cand.score <= victim_score * 1.15) continue;
+            if (!victim_stale and cand.score <= victim_score * 1.15) continue;
+            if (victim_stale) dm.soft_lru_evictions += 1;
 
             dm.free_staging_len -= 1;
             const st_slot = dm.free_staging[dm.free_staging_len];
@@ -1137,6 +1162,7 @@ pub const DynaMoE = struct {
             _ = c_io.close(hf.fd);
             hf.fd = -1;
         };
+        if (dm.proto_bank) |*pb| pb.deinit();
         if (dm.h_hot_tables.len > 0) dm.gpa.free(dm.h_hot_tables);
         if (dm.slots.len > 0) dm.gpa.free(dm.slots);
         if (dm.expert_to_slot.len > 0) dm.gpa.free(dm.expert_to_slot);

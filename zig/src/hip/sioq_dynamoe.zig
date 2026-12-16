@@ -11,6 +11,7 @@ const abi = @import("abi.zig");
 const runtime = @import("runtime.zig");
 const types = @import("ops/types.zig");
 const sioq = @import("core").sioq_loader;
+const proto = @import("core").sioq_dynamoe_proto;
 
 extern "c" fn pread(fd: c_int, buf: [*]u8, count: usize, offset: i64) isize;
 extern "c" fn usleep(usec: u32) c_int;
@@ -84,12 +85,18 @@ pub const HipDynaMoe = struct {
     layer_keys: [64]u64 = @splat(0),
     layer_count_seen: usize = 0,
 
-    // Host slot state & two-timescale EWMA
+    // Host slot state, two-timescale EWMA & Soft-LRU / SIQPROF2 controller
     slot_owner: []i32,
     slot_layer: []i16,
     slot_busy: []u8,
+    slot_last_step: []u64,
+    slot_last_ns: []u64,
     ewma: []f32,
     stage_buf: []align(65536) u8,
+    lru_cfg: proto.SoftLruConfig = .{},
+    proto_bank: ?proto.ProtoBank = null,
+    last_prompt_sketch: [proto.SKETCH_DIM]f32 = @splat(0.0),
+    has_prompt_sketch: bool = false,
 
     // Async off-thread O_DIRECT RCU swap worker (0=idle, 1=loading, 2=ready, 3=stop)
     async_state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -104,6 +111,8 @@ pub const HipDynaMoe = struct {
     updates: u64 = 0,
     promotions: u64 = 0,
     demotions: u64 = 0,
+    soft_lru_evictions: u64 = 0,
+    proto_switch_hits: u64 = 0,
     total_hot_hits: u64 = 0,
     total_routed: u64 = 0,
     pread_ns_total: u64 = 0,
@@ -258,8 +267,13 @@ pub const HipDynaMoe = struct {
         @memset(slot_layer, -1);
         const slot_busy = try gpa.alloc(u8, @max(1, total_phys));
         @memset(slot_busy, 0);
+        const slot_last_step = try gpa.alloc(u64, @max(1, total_phys));
+        @memset(slot_last_step, 0);
+        const slot_last_ns = try gpa.alloc(u64, @max(1, total_phys));
+        @memset(slot_last_ns, proto.monotonicNs());
         const ewma = try gpa.alloc(f32, total_e);
         @memset(ewma, 0.0);
+        const proto_bank = proto.ProtoBank.init(gpa, n_layers, n_experts, proto.DEFAULT_PROTO_K) catch null;
         const stage_len = std.mem.alignForward(usize, expert_stride, 65536);
         const stage_buf = try gpa.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(65536), stage_len);
 
@@ -316,8 +330,11 @@ pub const HipDynaMoe = struct {
             .slot_owner = slot_owner,
             .slot_layer = slot_layer,
             .slot_busy = slot_busy,
+            .slot_last_step = slot_last_step,
+            .slot_last_ns = slot_last_ns,
             .ewma = ewma,
             .stage_buf = stage_buf,
+            .proto_bank = proto_bank,
             .stats_path = stats_path,
         };
 
@@ -441,6 +458,8 @@ pub const HipDynaMoe = struct {
         }
         self.slot_layer[gslot] = @intCast(layer);
         self.slot_owner[gslot] = @intCast(expert);
+        self.slot_last_step[gslot] = self.step_counter;
+        self.slot_last_ns[gslot] = proto.monotonicNs();
         hmap[layer * self.n_experts + expert] = @intCast(gslot);
         self.promotions += 1;
     }
@@ -490,6 +509,8 @@ pub const HipDynaMoe = struct {
                 }
                 self.slot_layer[op.free_g] = @intCast(op.dl);
                 self.slot_owner[op.free_g] = @intCast(op.de);
+                self.slot_last_step[op.free_g] = self.step_counter;
+                self.slot_last_ns[op.free_g] = proto.monotonicNs();
                 hmap[@as(usize, op.dl) * self.n_experts + @as(usize, op.de)] = @intCast(op.free_g);
                 self.promotions += 1;
             }
@@ -511,11 +532,24 @@ pub const HipDynaMoe = struct {
             self.writeStats() catch {};
             return;
         }
+        const now_ns = proto.monotonicNs();
         const hist: []u32 = @as([*]u32, @ptrCast(@alignCast(self.h_hist.?)))[0..total_e];
         for (0..total_e) |i| {
             const c = hist[i];
             hist[i] = 0;
             self.ewma[i] = 0.65 * self.ewma[i] + @as(f32, @floatFromInt(c));
+            if (c > 0 and hmap[i] >= 0) {
+                const gs: usize = @intCast(hmap[i]);
+                if (gs < self.total_phys) {
+                    self.slot_last_step[gs] = self.step_counter;
+                    self.slot_last_ns[gs] = now_ns;
+                }
+            }
+        }
+        if (self.proto_bank) |*pb| {
+            if (self.has_prompt_sketch) {
+                _ = pb.updateFromScores(&self.last_prompt_sketch, self.ewma, self.ewma, null, now_ns);
+            }
         }
         self.updates += 1;
 
@@ -559,9 +593,10 @@ pub const HipDynaMoe = struct {
                 const dl = cand_idx / self.n_experts;
                 const de = cand_idx % self.n_experts;
 
-                // Find coldest resident victim in layer dl (not already chosen as victim)
+                // Find coldest resident victim in layer dl using dual-clock Soft-LRU staleness decay
                 var vic_g: i32 = -1;
                 var vic_sc: f32 = std.math.inf(f32);
+                var vic_stale: bool = false;
                 var layer_cnt: usize = 0;
                 for (0..self.total_phys) |g| {
                     if (self.slot_owner[g] >= 0 and self.slot_layer[g] == @as(i16, @intCast(dl))) {
@@ -574,15 +609,21 @@ pub const HipDynaMoe = struct {
                             }
                         }
                         if (vdup) continue;
-                        const sc = self.ewma[dl * self.n_experts + @as(usize, @intCast(self.slot_owner[g]))];
+                        const idle_steps = self.step_counter -| self.slot_last_step[g];
+                        const idle_ns = now_ns -| self.slot_last_ns[g];
+                        const stale = proto.isStale(idle_steps, idle_ns, self.lru_cfg);
+                        const mult = proto.staleMult(idle_steps, idle_ns, self.lru_cfg);
+                        const sc = self.ewma[dl * self.n_experts + @as(usize, @intCast(self.slot_owner[g]))] * mult;
                         if (sc < vic_sc) {
                             vic_sc = sc;
                             vic_g = @intCast(g);
+                            vic_stale = stale;
                         }
                     }
                 }
                 if (layer_cnt >= self.slots_per_layer) {
-                    if (vic_g < 0 or best_sc <= vic_sc * 1.15) break;
+                    if (vic_g < 0 or (!vic_stale and best_sc <= vic_sc * 1.15)) break;
+                    if (vic_stale) self.soft_lru_evictions += 1;
                     picked_v[n_v] = @intCast(vic_g);
                     n_v += 1;
                 } else {
@@ -617,8 +658,8 @@ pub const HipDynaMoe = struct {
         var buf: [1024]u8 = undefined;
         const s = try std.fmt.bufPrint(
             &buf,
-            "{{\"backend\":\"hip_gfx1151\",\"hot_bits\":{d},\"hot_group\":{d},\"companion_kind\":{d},\"hot_tier\":{d},\"odirect\":{},\"async_worker\":{},\"layers\":{d},\"experts\":{d},\"slots_per_layer\":{d},\"pool_mib\":{d:.2},\"updates\":{d},\"async_waves_launched\":{d},\"async_waves_committed\":{d},\"total_routed\":{d},\"total_hot_hits\":{d},\"overall_hit_rate\":{d:.4},\"promotions\":{d},\"demotions\":{d},\"pread_ms_per_expert\":{d:.3}}}\n",
-            .{ self.hot_bits, self.hot_group, self.companion_kind, self.hot_tier, self.odirect_active, self.worker_thread != null, self.n_layers, self.n_experts, self.slots_per_layer, pool_mib, self.updates, self.async_waves_launched, self.async_waves_committed, self.total_routed, self.total_hot_hits, overall, self.promotions, self.demotions, avg_ms },
+            "{{\"backend\":\"hip_gfx1151\",\"hot_bits\":{d},\"hot_group\":{d},\"companion_kind\":{d},\"hot_tier\":{d},\"odirect\":{},\"async_worker\":{},\"layers\":{d},\"experts\":{d},\"slots_per_layer\":{d},\"pool_mib\":{d:.2},\"updates\":{d},\"async_waves_launched\":{d},\"async_waves_committed\":{d},\"total_routed\":{d},\"total_hot_hits\":{d},\"overall_hit_rate\":{d:.4},\"promotions\":{d},\"demotions\":{d},\"soft_lru_evictions\":{d},\"proto_switch_hits\":{d},\"pread_ms_per_expert\":{d:.3}}}\n",
+            .{ self.hot_bits, self.hot_group, self.companion_kind, self.hot_tier, self.odirect_active, self.worker_thread != null, self.n_layers, self.n_experts, self.slots_per_layer, pool_mib, self.updates, self.async_waves_launched, self.async_waves_committed, self.total_routed, self.total_hot_hits, overall, self.promotions, self.demotions, self.soft_lru_evictions, self.proto_switch_hits, avg_ms },
         );
         var zbuf: [1024]u8 = undefined;
         if (path.len >= zbuf.len) return;
