@@ -4803,7 +4803,6 @@ test "ergo sioq_dynamoe Metal 4.1 NAX Ergo shape (H=8192, N=4096) parity & M5 Ul
         var hsq_sc_ms: f64 = 0;
         var hsq_nax_ms: f64 = 0;
 
-        const CLOCK_MONOTONIC_RAW: c_int = 4;
         // 1. PRQ-I8 scalar
         for (0..2) |phase| {
             const n_it: usize = if (phase == 0) 1 else reps;

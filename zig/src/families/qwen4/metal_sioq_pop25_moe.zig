@@ -26,6 +26,7 @@ pub const scale_trellis_row_u4_g128: u32 = 17;
 pub const abi_flags_known_mask: u16 = 0x0007;
 pub const codebook_cpt_i8: u32 = 1;
 pub const codebook_pop25: u32 = 8;
+pub const tflag_shared_moe_seed: u8 = 1 << 2;
 pub const tflag_curvetq_norot: u8 = 1 << 3;
 
 pub const TensorView = struct {
@@ -108,6 +109,13 @@ const DownArgs = extern struct {
     cb: u32,
     rot_l: u32,
     scale_mode: u32,
+};
+
+const MixInvFwhtArgs = extern struct {
+    rows: u32,
+    hidden: u32,
+    topk: u32,
+    pad0: u32 = 0,
 };
 
 const metal_source =
@@ -1309,6 +1317,50 @@ const metal_source =
     \\    dst[lane + 64u] = bfloat(v.z);
     \\    dst[lane + 96u] = bfloat(v.w);
     \\  }
+    \\}
+    \\
+    \\struct MixInvFwhtArgs { uint rows; uint hidden; uint topk; uint pad0; };
+    \\
+    \\// CVQ W2 Amortized Post-Sum MoE Output Inverse-FWHT (SIOQ_TFLAG_SHARED_MOE_SEED):
+    \\// Sums topk rotated expert down_proj outputs with router weights -> 1x FWHT-128 + D_L signs -> adds gated shared expert!
+    \\[[kernel, max_total_threads_per_threadgroup(32)]] void q4_pop25_mix_inv_fwht(
+    \\    const device bfloat*     experts  [[buffer(0)]],
+    \\    const device bfloat*     weights  [[buffer(1)]],
+    \\    const device bfloat*     shared   [[buffer(2)]],
+    \\    const device bfloat*     gate     [[buffer(3)]],
+    \\    const device float*      signs_ld [[buffer(4)]],
+    \\    device bfloat*           out      [[buffer(5)]],
+    \\    constant MixInvFwhtArgs& a        [[buffer(6)]],
+    \\    uint2                    gid      [[threadgroup_position_in_grid]],
+    \\    ushort                   lane     [[thread_index_in_simdgroup]])
+    \\{
+    \\  const uint row = gid.y, c0 = gid.x * 128u;
+    \\  if (row >= a.rows || c0 + 128u > a.hidden) return;
+    \\  float4 v = float4(0.0f);
+    \\  const ulong slot0 = ulong(row) * ulong(a.topk);
+    \\  for (uint j = 0u; j < a.topk; ++j) {
+    \\    const ulong sl = slot0 + j;
+    \\    const float w = float(weights[sl]);
+    \\    const device bfloat* e = experts + sl * ulong(a.hidden) + c0;
+    \\    v.x += float(e[lane +  0u]) * w;
+    \\    v.y += float(e[lane + 32u]) * w;
+    \\    v.z += float(e[lane + 64u]) * w;
+    \\    v.w += float(e[lane + 96u]) * w;
+    \\  }
+    \\  fwht128_simd4(v, lane);
+    \\  const device float* sl = signs_ld + c0;
+    \\  v.x *= sl[lane +  0u];
+    \\  v.y *= sl[lane + 32u];
+    \\  v.z *= sl[lane + 64u];
+    \\  v.w *= sl[lane + 96u];
+    \\  const float g = float(bfloat(1.0f / (1.0f + precise::exp(-float(gate[row])))));
+    \\  const ulong base = ulong(row) * ulong(a.hidden) + c0;
+    \\  const device bfloat* sh = shared + base;
+    \\  device bfloat* dst = out + base;
+    \\  dst[lane +  0u] = bfloat(float(bfloat(v.x)) + float(bfloat(float(sh[lane +  0u]) * g)));
+    \\  dst[lane + 32u] = bfloat(float(bfloat(v.y)) + float(bfloat(float(sh[lane + 32u]) * g)));
+    \\  dst[lane + 64u] = bfloat(float(bfloat(v.z)) + float(bfloat(float(sh[lane + 64u]) * g)));
+    \\  dst[lane + 96u] = bfloat(float(bfloat(v.w)) + float(bfloat(float(sh[lane + 96u]) * g)));
     \\}
     \\
     \\struct Hsq4W8 { float4 lo, hi; };
@@ -2761,6 +2813,7 @@ pub fn Experts(comptime M: type) type {
         xrot_max_rows: usize,
         route: M.Pipeline,
         mix: M.Pipeline,
+        mix_inv_fwht: M.Pipeline,
         fwht_x: M.Pipeline,
         bucket_pipe: M.Pipeline,
         moe_gu: M.Pipeline,
@@ -3003,6 +3056,8 @@ pub fn Experts(comptime M: type) type {
             defer plib.deinit();
             const fwht_x = try M.Pipeline.init(device, plib, "q4_pop25_fwht_x", false);
             errdefer fwht_x.deinit();
+            const mix_inv_fwht = try M.Pipeline.init(device, plib, "q4_pop25_mix_inv_fwht", false);
+            errdefer mix_inv_fwht.deinit();
             const bucket_pipe = try M.Pipeline.init(device, plib, "q4_pop25_bucket_experts", false);
             errdefer bucket_pipe.deinit();
             const moe_gu = try M.Pipeline.init(device, plib, "q4_pop25_moe_gu", false);
@@ -3064,6 +3119,7 @@ pub fn Experts(comptime M: type) type {
                 .xrot_max_rows = xrot_rows,
                 .route = route,
                 .mix = mix,
+                .mix_inv_fwht = mix_inv_fwht,
                 .fwht_x = fwht_x,
                 .bucket_pipe = bucket_pipe,
                 .moe_gu = moe_gu,
@@ -3095,6 +3151,7 @@ pub fn Experts(comptime M: type) type {
             s.moe_down.deinit();
             s.moe_gu.deinit();
             s.bucket_pipe.deinit();
+            s.mix_inv_fwht.deinit();
             s.fwht_x.deinit();
             s.mix.deinit();
             s.route.deinit();
@@ -3153,6 +3210,7 @@ pub fn Experts(comptime M: type) type {
             const gate_rot = hasRotation(lv.gate);
             const up_rot = hasRotation(lv.up);
             const down_rot = hasRotation(lv.down);
+            const amortize_down_fwht = (lv.down.tier == tier_trellis_i8 and down_rot and ((lv.down.tensor_flags & tflag_shared_moe_seed) != 0));
 
             const use_nax = (s.nax != null and rows >= s.nax_min_rows and c.experts <= 512);
             if (use_nax) {
@@ -3220,7 +3278,7 @@ pub fn Experts(comptime M: type) type {
                     .per_expert_data = lv.down.per_expert_data,
                     .per_expert_scale = @intCast(lv.down.per_expert_scale),
                     .cb = lv.down.codebook,
-                    .rot_l = if (lv.down.tier == tier_trellis_i8 and down_rot) 1 else 0,
+                    .rot_l = if (lv.down.tier == tier_trellis_i8 and down_rot and !amortize_down_fwht) 1 else 0,
                     .scale_mode = lv.down.scale_mode,
                 };
 
@@ -3312,7 +3370,7 @@ pub fn Experts(comptime M: type) type {
                     .per_expert_data = lv.down.per_expert_data,
                     .per_expert_scale = @intCast(lv.down.per_expert_scale),
                     .cb = lv.down.codebook,
-                    .rot_l = if (lv.down.tier == tier_trellis_i8 and down_rot) 1 else 0,
+                    .rot_l = if (lv.down.tier == tier_trellis_i8 and down_rot and !amortize_down_fwht) 1 else 0,
                     .scale_mode = lv.down.scale_mode,
                 };
 
@@ -3460,14 +3518,32 @@ pub fn Experts(comptime M: type) type {
                 }
             }
 
-            // 5. Weighted mix with shared expert
-            enc.setPipeline(s.mix);
-            inline for (.{ expert_out, weights, shared, shared_gate, y }, 0..) |t, i| enc.setBuffer(t.buffer, t.offset, i);
-            enc.setBytes(std.mem.asBytes(&mix_args), 5);
-            const m_grid = metal_experts.dispatch.mixGrid(x.width, rows);
-            const m_tg = metal_experts.dispatch.mixThreads();
-            enc.dispatchThreads(.{ .width = m_grid.width, .height = m_grid.height, .depth = m_grid.depth }, .{ .width = m_tg.width, .height = m_tg.height, .depth = m_tg.depth });
-            enc.barrier();
+            // 5. Weighted mix with shared expert (CVQ W2: 1x post-sum inverse-FWHT when SHARED_MOE_SEED is set)
+            if (amortize_down_fwht) {
+                const ma: MixInvFwhtArgs = .{
+                    .rows = @intCast(rows),
+                    .hidden = @intCast(hidden),
+                    .topk = @intCast(top),
+                };
+                enc.setPipeline(s.mix_inv_fwht);
+                enc.setBuffer(expert_out.buffer, expert_out.offset, 0);
+                enc.setBuffer(weights.buffer, weights.offset, 1);
+                enc.setBuffer(shared.buffer, shared.offset, 2);
+                enc.setBuffer(shared_gate.buffer, shared_gate.offset, 3);
+                enc.setBuffer(s.signs_buf, lv.signs_l_down_off, 4);
+                enc.setBuffer(y.buffer, y.offset, 5);
+                enc.setBytes(std.mem.asBytes(&ma), 6);
+                enc.dispatchGroups(.{ .width = hidden / 128, .height = rows, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+                enc.barrier();
+            } else {
+                enc.setPipeline(s.mix);
+                inline for (.{ expert_out, weights, shared, shared_gate, y }, 0..) |t, i| enc.setBuffer(t.buffer, t.offset, i);
+                enc.setBytes(std.mem.asBytes(&mix_args), 5);
+                const m_grid = metal_experts.dispatch.mixGrid(x.width, rows);
+                const m_tg = metal_experts.dispatch.mixThreads();
+                enc.dispatchThreads(.{ .width = m_grid.width, .height = m_grid.height, .depth = m_grid.depth }, .{ .width = m_tg.width, .height = m_tg.height, .depth = m_tg.depth });
+                enc.barrier();
+            }
         }
     };
 }
