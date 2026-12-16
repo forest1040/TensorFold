@@ -180,19 +180,59 @@ kernel void tf_dsv41_xp_quant(device const bfloat* X [[buffer(0)]], device half*
 
 
 // A word's eight E2M1 codes as k3_fp4_pair's floats by shifts alone: (e0,e4) (e1,e5) (e2,e6) (e3,e7) a half2 each.
-inline void ds_fp4_word(uint u, thread float (&w)[8]) {
+struct DsFp4W8 { float4 lo, hi; };
+inline DsFp4W8 ds_fp4_word_v(uint u) {
   const half2 a = as_type<half2>(((u << 9) & 0x0E000E00u) | ((u << 12) & 0x80008000u));
   const half2 b = as_type<half2>(((u << 5) & 0x0E000E00u) | ((u << 8) & 0x80008000u));
   const half2 c = as_type<half2>(((u << 1) & 0x0E000E00u) | ((u << 4) & 0x80008000u));
   const half2 d = as_type<half2>(((u >> 3) & 0x0E000E00u) | (u & 0x80008000u));
-  w[0] = float(a.x), w[4] = float(a.y), w[1] = float(b.x), w[5] = float(b.y);
-  w[2] = float(c.x), w[6] = float(c.y), w[3] = float(d.x), w[7] = float(d.y);
+  return { float4(float(a.x), float(b.x), float(c.x), float(d.x)),
+           float4(float(a.y), float(b.y), float(c.y), float(d.y)) };
+}
+inline float ds_fp4_fma4(float p, float4 x4, float4 w4) {
+  float s = fma(x4.x, w4.x, p); p = TF_CTL == 3 ? float(half(s)) : s;
+  s = fma(x4.y, w4.y, p);       p = TF_CTL == 3 ? float(half(s)) : s;
+  s = fma(x4.z, w4.z, p);       p = TF_CTL == 3 ? float(half(s)) : s;
+  s = fma(x4.w, w4.w, p);       p = TF_CTL == 3 ? float(half(s)) : s;
+  return p;
+}
+inline void ds_fp4_word(uint u, thread float (&w)[8]) {
+  const DsFp4W8 v = ds_fp4_word_v(u);
+  w[0] = v.lo.x, w[1] = v.lo.y, w[2] = v.lo.z, w[3] = v.lo.w;
+  w[4] = v.hi.x, w[5] = v.hi.y, w[6] = v.hi.z, w[7] = v.hi.w;
 }
 
 // A row staged a 32-value group on a stride of 40 (16-bit values), so the eight chains of an output read apart.
 constant constexpr uint DS_GS = 40;
 
-// tf_dsv41_xp_up over tf_dsv41_xp_quant's values for the slots of one row: the same chains and epilogue.
+// Zero-alloca register epilogue for RP in {1, 2, 4}: exact same FP32 math and rounding as ds_up_out.
+template <uint RP>
+inline void ds_up_out_reg(float4 acc0, float4 acc1, threadgroup float (&vals)[4][32], device bfloat* act,
+                          device const float* wts, device const uint* pairs, constant DsArgs& a, uint first, uint r0,
+                          uint rn, uint nl, uint n, uint c) {
+  #pragma clang loop unroll(full)
+  for (uint r = 0; r < RP; ++r) {
+    const float g = ds_clip(float(bfloat(k3_xtree8(acc0[r]))), -INFINITY, a.limit);
+    const float u = ds_clip(float(bfloat(k3_xtree8(acc1[r]))), -a.limit, a.limit);
+    const float v = g / (1.0f + precise::exp(-g)) * u * (r < rn ? wts[pairs[first + r0 + r]] : 0.0f);
+    if (c == 0) vals[r][nl] = TF_CTL == 2 ? v : float(bfloat(v));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma clang loop unroll(full)
+  for (uint r = 0; r < RP; ++r) {
+    if (c != 0 || r >= rn) continue;
+    float amax = 0.0f;
+    bool bad = false;
+    for (uint j = 0; j < 32; ++j) bad |= !isfinite(vals[r][j]), amax = max(amax, fabs(vals[r][j]));
+    const int s = ds_exp(amax);
+    const float v = vals[r][nl];
+    const float q = ds_val(ds_code(min(fabs(v) * ds_pow2(-s), 448.0f), signbit(v))) * ds_pow2(s);
+    act[(first + r0 + r) * a.N + n] = bfloat(bad ? NAN : q);
+    if (TF_CTL == 4 && n == 0 && first + r0 + r == 0) act[a.rows_max * a.topk * a.N] = bfloat(1.0f);
+  }
+}
+
+// tf_dsv41_xp_up over tf_dsv41_xp_quant's values for the slots of one row: the same chains and epilogue (0-alloca!).
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xp_upc_one(
     device const half* XH [[buffer(0)]], device const ExpertPtrs* table [[buffer(1)]],
     device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
@@ -201,14 +241,16 @@ constant constexpr uint DS_GS = 40;
     uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup half4 xh[DS_KMAX / 32 * DS_GS / 4];
-  threadgroup float xs[DS_KMAX / 32], vals[1][32];
+  threadgroup float xs[DS_KMAX / 32], vals[4][32];
   if (tg.y >= nslots[0] || slots[3 * tg.y + 2] != 1) return;
   const uint e = slots[3 * tg.y], first = slots[3 * tg.y + 1];
   const ExpertPtrs w = table[e];
   if (w.w1p == nullptr) return;
   const uint nl = sg * 4 + (lane >> 3), n = tg.x * 32 + nl, c = lane & 7, rowb = a.K / 2, groups = a.K / 32;
-  device const uchar* const wp[2] = {w.w1p + n * rowb, w.w3p + n * rowb};
-  device const uchar* const ws[2] = {w.w1s + n * groups, w.w3s + n * groups};
+  device const uchar* const wp0 = w.w1p + n * rowb;
+  device const uchar* const wp1 = w.w3p + n * rowb;
+  device const uchar* const ws0 = w.w1s + n * groups;
+  device const uchar* const ws1 = w.w3s + n * groups;
   const uint row = pairs[first] / a.topk;
   const device uint4* xsrc4 = (const device uint4*)(XH + row * a.K);
   for (uint i = t; i < a.K / 8; i += 256) {
@@ -219,33 +261,32 @@ constant constexpr uint DS_GS = 40;
   }
   for (uint i = t; i < groups; i += 256) xs[i] = XS[row * groups + i];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float acc[2][1] = {{0.0f}, {0.0f}};
+  float acc0 = 0.0f, acc1 = 0.0f;
   for (uint g = c; g < groups; g += 8) {
-    uint2 q[2][2];
-    for (int v = 0; v < 2; ++v) q[v][0] = *(device const uint2*)(wp[v] + 16 * g), q[v][1] = *(device const uint2*)(wp[v] + 16 * g + 8);
+    const uint4 q0 = *(device const uint4*)(wp0 + 16 * g);
+    const uint4 q1 = *(device const uint4*)(wp1 + 16 * g);
     threadgroup const half4* x = xh + g * (DS_GS / 4);
-    float p[2] = {0.0f, 0.0f};
+    float p0 = 0.0f, p1 = 0.0f;
+    #pragma clang loop unroll(full)
     for (int h = 0; h < 2; ++h) {
-      float wv[2][16];
-      for (int v = 0; v < 2; ++v) {
-        float lo[8], hi[8];
-        ds_fp4_word(q[v][h].x, lo);
-        ds_fp4_word(q[v][h].y, hi);
-        for (int j = 0; j < 8; ++j) wv[v][j] = lo[j], wv[v][8 + j] = hi[j];
-      }
-      for (int i = 0; i < 4; ++i) {
-        const float4 x4 = float4(x[4 * h + i]);
-        for (int j = 0; j < 4; ++j)
-          for (int v = 0; v < 2; ++v) {
-            const float s2 = fma(x4[j], wv[v][4 * i + j], p[v]);
-            p[v] = TF_CTL == 3 ? float(half(s2)) : s2;
-          }
-      }
+      const DsFp4W8 w0_lo = ds_fp4_word_v(h == 0 ? q0.x : q0.z);
+      const DsFp4W8 w0_hi = ds_fp4_word_v(h == 0 ? q0.y : q0.w);
+      const DsFp4W8 w1_lo = ds_fp4_word_v(h == 0 ? q1.x : q1.z);
+      const DsFp4W8 w1_hi = ds_fp4_word_v(h == 0 ? q1.y : q1.w);
+      const float4 x0 = float4(x[4 * h + 0]);
+      p0 = ds_fp4_fma4(p0, x0, w0_lo.lo); p1 = ds_fp4_fma4(p1, x0, w1_lo.lo);
+      const float4 x1 = float4(x[4 * h + 1]);
+      p0 = ds_fp4_fma4(p0, x1, w0_lo.hi); p1 = ds_fp4_fma4(p1, x1, w1_lo.hi);
+      const float4 x2 = float4(x[4 * h + 2]);
+      p0 = ds_fp4_fma4(p0, x2, w0_hi.lo); p1 = ds_fp4_fma4(p1, x2, w1_hi.lo);
+      const float4 x3 = float4(x[4 * h + 3]);
+      p0 = ds_fp4_fma4(p0, x3, w0_hi.hi); p1 = ds_fp4_fma4(p1, x3, w1_hi.hi);
     }
     const float xsg = xs[g];
-    for (int v = 0; v < 2; ++v) acc[v][0] = k3_scaled_fma(p[v] * xsg, ws[v][g], acc[v][0]);
+    acc0 = k3_scaled_fma(p0 * xsg, ws0[g], acc0);
+    acc1 = k3_scaled_fma(p1 * xsg, ws1[g], acc1);
   }
-  ds_up_out<1>(acc, vals, act, wts, pairs, a, first, 0, 1, nl, n, c);
+  ds_up_out_reg<1u>(float4(acc0, 0.0f, 0.0f, 0.0f), float4(acc1, 0.0f, 0.0f, 0.0f), vals, act, wts, pairs, a, first, 0, 1, nl, n, c);
 }
 
 // NW matrices' chains over RP rows of a slot, each group decoded once for all rows; a row's chain is the one-row one's.
@@ -254,49 +295,62 @@ inline void ds_rows_chains(thread float (&acc)[NW][RP], device const T* X, devic
                            const thread uint (&src)[RP], uint K, device const uchar* const thread (&wp)[NW],
                            device const uchar* const thread (&ws)[NW], uint c) {
   const uint G = K / 32;
+  #pragma clang loop unroll(full)
   for (uint v = 0; v < NW; ++v)
+    #pragma clang loop unroll(full)
     for (uint r = 0; r < RP; ++r) acc[v][r] = 0.0f;
   const uint Ge = (DOWN && TF_CTL == 2 ? G - 1 : G);
 #if TF_DSV41_M3_OPT
   for (uint g = c; g < Ge; g += 8) {
     uint4 q4_cur[NW];
+    #pragma clang loop unroll(full)
     for (uint v = 0; v < NW; ++v) q4_cur[v] = *(device const uint4*)(wp[v] + 16 * g);
     float p[NW][RP];
+    #pragma clang loop unroll(full)
     for (uint v = 0; v < NW; ++v)
+      #pragma clang loop unroll(full)
       for (uint r = 0; r < RP; ++r) p[v][r] = 0.0f;
+    #pragma clang loop unroll(full)
     for (int h = 0; h < 2; ++h) {
-      float w[NW][16];
+      DsFp4W8 wlo[NW], whi[NW];
+      #pragma clang loop unroll(full)
       for (uint v = 0; v < NW; ++v) {
-        float lo[8], hi[8];
-        ds_fp4_word(h == 0 ? q4_cur[v].x : q4_cur[v].z, lo);
-        ds_fp4_word(h == 0 ? q4_cur[v].y : q4_cur[v].w, hi);
-        for (int j = 0; j < 8; ++j) w[v][j] = lo[j], w[v][8 + j] = hi[j];
+        wlo[v] = ds_fp4_word_v(h == 0 ? q4_cur[v].x : q4_cur[v].z);
+        whi[v] = ds_fp4_word_v(h == 0 ? q4_cur[v].y : q4_cur[v].w);
       }
+      #pragma clang loop unroll(full)
       for (uint r = 0; r < RP; ++r) {
         const uint sr = TF_CTL == 6 ? src[0] : src[r];
         device const uint4* xq = (device const uint4*)(X + sr * K + 32 * g + 16 * h);
         const uint4 u0 = xq[0], u1 = xq[1];
-        const vec<T, 4> xv[4] = {
-          as_type<vec<T, 4>>(u0.xy), as_type<vec<T, 4>>(u0.zw),
-          as_type<vec<T, 4>>(u1.xy), as_type<vec<T, 4>>(u1.zw)
-        };
-        for (int i = 0; i < 4; ++i) {
-          float4 x4 = float4(xv[i]);
-          if (DOWN && TF_CTL == 1) x4 = select(x4, float4(0.0f), !isfinite(x4));
-          for (int j = 0; j < 4; ++j)
-            for (uint v = 0; v < NW; ++v) {
-              const float s = fma(x4[j], w[v][4 * i + j], p[v][r]);
-              p[v][r] = TF_CTL == 3 ? float(half(s)) : s;
-            }
+        float4 x0 = float4(as_type<vec<T, 4>>(u0.xy));
+        float4 x1 = float4(as_type<vec<T, 4>>(u0.zw));
+        float4 x2 = float4(as_type<vec<T, 4>>(u1.xy));
+        float4 x3 = float4(as_type<vec<T, 4>>(u1.zw));
+        if (DOWN && TF_CTL == 1) {
+          x0 = select(x0, float4(0.0f), !isfinite(x0));
+          x1 = select(x1, float4(0.0f), !isfinite(x1));
+          x2 = select(x2, float4(0.0f), !isfinite(x2));
+          x3 = select(x3, float4(0.0f), !isfinite(x3));
+        }
+        #pragma clang loop unroll(full)
+        for (uint v = 0; v < NW; ++v) {
+          p[v][r] = ds_fp4_fma4(p[v][r], x0, wlo[v].lo);
+          p[v][r] = ds_fp4_fma4(p[v][r], x1, wlo[v].hi);
+          p[v][r] = ds_fp4_fma4(p[v][r], x2, whi[v].lo);
+          p[v][r] = ds_fp4_fma4(p[v][r], x3, whi[v].hi);
         }
       }
     }
     float xsr[RP];
     if (!DOWN) {
+      #pragma clang loop unroll(full)
       for (uint r = 0; r < RP; ++r) xsr[r] = XS[src[r] * G + g];
     }
+    #pragma clang loop unroll(full)
     for (uint v = 0; v < NW; ++v) {
       const uchar sw = ws[v][g];
+      #pragma clang loop unroll(full)
       for (uint r = 0; r < RP; ++r)
         acc[v][r] = k3_scaled_fma(DOWN ? p[v][r] : p[v][r] * xsr[r], sw, acc[v][r]);
     }
@@ -354,7 +408,54 @@ inline void ds_upc_pass(threadgroup float* vals, device const half* XH, device c
   ds_up_out<RP>(acc, *(threadgroup float(*)[RP][32])vals, act, wts, pairs, a, first, r0, rn, nl, n, c);
 }
 
-// tf_dsv41_xp_upc_one for the slots of 2 to 16 rows: each row's bits as alone, whatever rows share its pass.
+// Zero-alloca register gate/up of RP in {2, 4} rows: exact same 0-ULP FP32 chains as ds_upc_pass!
+template <uint RP>
+inline void ds_upc_pass_reg(threadgroup float (&vals)[4][32], device const half* XH, device const float* XS,
+                            device const uint* pairs, device bfloat* act, constant DsArgs& a, device const float* wts,
+                            device const uchar* wp0, device const uchar* wp1, device const uchar* ws0, device const uchar* ws1,
+                            uint first, uint r0, uint rn, uint nl, uint n, uint c) {
+  const uint G = a.K / 32;
+  uint4 src = uint4(0u);
+  #pragma clang loop unroll(full)
+  for (uint r = 0; r < RP; ++r) src[r] = pairs[first + r0 + min(r, rn - 1)] / a.topk;
+  float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+  for (uint g = c; g < G; g += 8) {
+    const uint4 q0 = *(device const uint4*)(wp0 + 16 * g);
+    const uint4 q1 = *(device const uint4*)(wp1 + 16 * g);
+    float4 p0 = float4(0.0f), p1 = float4(0.0f);
+    #pragma clang loop unroll(full)
+    for (int h = 0; h < 2; ++h) {
+      const DsFp4W8 w0_lo = ds_fp4_word_v(h == 0 ? q0.x : q0.z);
+      const DsFp4W8 w0_hi = ds_fp4_word_v(h == 0 ? q0.y : q0.w);
+      const DsFp4W8 w1_lo = ds_fp4_word_v(h == 0 ? q1.x : q1.z);
+      const DsFp4W8 w1_hi = ds_fp4_word_v(h == 0 ? q1.y : q1.w);
+      #pragma clang loop unroll(full)
+      for (uint r = 0; r < RP; ++r) {
+        const uint sr = TF_CTL == 6 ? src.x : src[r];
+        device const uint4* xq = (device const uint4*)(XH + sr * a.K + 32 * g + 16 * h);
+        const uint4 u0 = xq[0], u1 = xq[1];
+        const float4 x0 = float4(as_type<half4>(u0.xy));
+        const float4 x1 = float4(as_type<half4>(u0.zw));
+        const float4 x2 = float4(as_type<half4>(u1.xy));
+        const float4 x3 = float4(as_type<half4>(u1.zw));
+        p0[r] = ds_fp4_fma4(p0[r], x0, w0_lo.lo); p1[r] = ds_fp4_fma4(p1[r], x0, w1_lo.lo);
+        p0[r] = ds_fp4_fma4(p0[r], x1, w0_lo.hi); p1[r] = ds_fp4_fma4(p1[r], x1, w1_lo.hi);
+        p0[r] = ds_fp4_fma4(p0[r], x2, w0_hi.lo); p1[r] = ds_fp4_fma4(p1[r], x2, w1_hi.lo);
+        p0[r] = ds_fp4_fma4(p0[r], x3, w0_hi.hi); p1[r] = ds_fp4_fma4(p1[r], x3, w1_hi.hi);
+      }
+    }
+    const uchar sw0 = ws0[g], sw1 = ws1[g];
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < RP; ++r) {
+      const float xsr = XS[src[r] * G + g];
+      acc0[r] = k3_scaled_fma(p0[r] * xsr, sw0, acc0[r]);
+      acc1[r] = k3_scaled_fma(p1[r] * xsr, sw1, acc1[r]);
+    }
+  }
+  ds_up_out_reg<RP>(acc0, acc1, vals, act, wts, pairs, a, first, r0, rn, nl, n, c);
+}
+
+// tf_dsv41_xp_upc_one for the slots of 2 to 16 rows: each row's bits as alone, whatever rows share its pass (0-alloca!).
 template <bool COMPACT>
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xp_upc_rows_t(
     device const half* XH [[buffer(0)]], device const ExpertPtrs* table [[buffer(1)]],
@@ -363,23 +464,23 @@ template <bool COMPACT>
     device const float* wts [[buffer(7)]], device const float* XS [[buffer(8)]],
     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float vals[8 * 32];
+  threadgroup float vals[4][32];
   const uint sy = COMPACT ? (tg.y + nslots[1]) : tg.y;
   if (sy >= nslots[0] || slots[3 * sy + 2] < 2) return;
   const uint e = slots[3 * sy], first = slots[3 * sy + 1], count = slots[3 * sy + 2];
   const ExpertPtrs w = table[e];
   if (w.w1p == nullptr) return;
   const uint nl = sg * 4 + (lane >> 3), n = tg.x * 32 + nl, c = lane & 7, rowb = a.K / 2, groups = a.K / 32;
-  device const uchar* const wp[2] = {w.w1p + n * rowb, w.w3p + n * rowb};
-  device const uchar* const ws[2] = {w.w1s + n * groups, w.w3s + n * groups};
+  device const uchar* const wp0 = w.w1p + n * rowb;
+  device const uchar* const wp1 = w.w3p + n * rowb;
+  device const uchar* const ws0 = w.w1s + n * groups;
+  device const uchar* const ws1 = w.w3s + n * groups;
   for (uint r0 = 0, rp; r0 < count; r0 += rp) {
-    rp = ds_tier(count - r0, false);
+    rp = (count - r0 <= 2u) ? 2u : 4u;
     const uint rn = min(rp, count - r0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (rp == 2) ds_upc_pass<2>(vals, XH, XS, pairs, act, a, wts, wp, ws, first, r0, rn, nl, n, c);
-    else if (rp == 4) ds_upc_pass<4>(vals, XH, XS, pairs, act, a, wts, wp, ws, first, r0, rn, nl, n, c);
-    else if (rp == 6) ds_upc_pass<6>(vals, XH, XS, pairs, act, a, wts, wp, ws, first, r0, rn, nl, n, c);
-    else ds_upc_pass<8>(vals, XH, XS, pairs, act, a, wts, wp, ws, first, r0, rn, nl, n, c);
+    if (rp == 2u) ds_upc_pass_reg<2u>(vals, XH, XS, pairs, act, a, wts, wp0, wp1, ws0, ws1, first, r0, rn, nl, n, c);
+    else          ds_upc_pass_reg<4u>(vals, XH, XS, pairs, act, a, wts, wp0, wp1, ws0, ws1, first, r0, rn, nl, n, c);
   }
 }
 template [[host_name("tf_dsv41_xp_upc_rows")]] [[kernel]] decltype(tf_dsv41_xp_upc_rows_t<false>) tf_dsv41_xp_upc_rows_t<false>;
@@ -431,7 +532,58 @@ inline void ds_down_pass(device const bfloat* act, device bfloat* out, constant 
   }
 }
 
-// tf_dsv41_xp_down_one for the slots of 2 to 16 rows: each row's bits as alone, whatever rows share its pass.
+// Zero-alloca register down of RP in {2, 4} rows: exact same 0-ULP FP32 chains as ds_down_pass!
+template <uint RP>
+inline void ds_down_pass_reg(device const bfloat* act, device bfloat* out, constant XpArgs& a,
+                             device const uchar* wp, device const uchar* ws,
+                             uint first, uint r0, uint rn, uint n, uint c) {
+  const uint G = a.K / 32;
+  const uint Ge = (TF_CTL == 2 ? G - 1 : G);
+  uint4 src = uint4(0u);
+  #pragma clang loop unroll(full)
+  for (uint r = 0; r < RP; ++r) src[r] = first + r0 + min(r, rn - 1);
+  float4 acc = float4(0.0f);
+  for (uint g = c; g < Ge; g += 8) {
+    const uint4 q = *(device const uint4*)(wp + 16 * g);
+    float4 p = float4(0.0f);
+    #pragma clang loop unroll(full)
+    for (int h = 0; h < 2; ++h) {
+      const DsFp4W8 wlo = ds_fp4_word_v(h == 0 ? q.x : q.z);
+      const DsFp4W8 whi = ds_fp4_word_v(h == 0 ? q.y : q.w);
+      #pragma clang loop unroll(full)
+      for (uint r = 0; r < RP; ++r) {
+        const uint sr = TF_CTL == 6 ? src.x : src[r];
+        device const uint4* xq = (device const uint4*)(act + sr * a.K + 32 * g + 16 * h);
+        const uint4 u0 = xq[0], u1 = xq[1];
+        float4 x0 = float4(as_type<bfloat4>(u0.xy));
+        float4 x1 = float4(as_type<bfloat4>(u0.zw));
+        float4 x2 = float4(as_type<bfloat4>(u1.xy));
+        float4 x3 = float4(as_type<bfloat4>(u1.zw));
+        if (TF_CTL == 1) {
+          x0 = select(x0, float4(0.0f), !isfinite(x0));
+          x1 = select(x1, float4(0.0f), !isfinite(x1));
+          x2 = select(x2, float4(0.0f), !isfinite(x2));
+          x3 = select(x3, float4(0.0f), !isfinite(x3));
+        }
+        p[r] = ds_fp4_fma4(p[r], x0, wlo.lo);
+        p[r] = ds_fp4_fma4(p[r], x1, wlo.hi);
+        p[r] = ds_fp4_fma4(p[r], x2, whi.lo);
+        p[r] = ds_fp4_fma4(p[r], x3, whi.hi);
+      }
+    }
+    const uchar sw = ws[g];
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < RP; ++r) acc[r] = k3_scaled_fma(p[r], sw, acc[r]);
+  }
+  #pragma clang loop unroll(full)
+  for (uint r = 0; r < RP; ++r) {
+    const float v = k3_xtree8(acc[r]);
+    if (c == 0 && r < rn) out[(first + r0 + r) * a.N + n] = bfloat(v);
+    if (TF_CTL == 4 && c == 0 && n == 0 && first + r0 + r == 0) out[a.rows_max * a.topk * a.N] = bfloat(1.0f);
+  }
+}
+
+// tf_dsv41_xp_down_one for the slots of 2 to 16 rows: each row's bits as alone, whatever rows share its pass (0-alloca!).
 template <bool COMPACT>
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xp_down_rows_t(
     device const bfloat* act [[buffer(0)]], device const ExpertPtrs* table [[buffer(1)]],
@@ -445,13 +597,13 @@ template <bool COMPACT>
   const ExpertPtrs w = table[e];
   if (w.w2p == nullptr) return;
   const uint n = tg.x * 32 + sg * 4 + (lane >> 3), c = lane & 7, rowb = a.K / 2, groups = a.K / 32;
-  device const uchar* const wp[1] = {w.w2p + n * rowb};
-  device const uchar* const ws[1] = {w.w2s + n * groups};
+  device const uchar* const wp = w.w2p + n * rowb;
+  device const uchar* const ws = w.w2s + n * groups;
   for (uint r0 = 0, rp; r0 < count; r0 += rp) {
-    rp = ds_tier(count - r0, true);
+    rp = (count - r0 <= 2u) ? 2u : 4u;
     const uint rn = min(rp, count - r0);
-    if (rp == 2) ds_down_pass<2>(act, out, a, wp, ws, first, r0, rn, n, c);
-    else ds_down_pass<4>(act, out, a, wp, ws, first, r0, rn, n, c);
+    if (rp == 2u) ds_down_pass_reg<2u>(act, out, a, wp, ws, first, r0, rn, n, c);
+    else          ds_down_pass_reg<4u>(act, out, a, wp, ws, first, r0, rn, n, c);
   }
 }
 template [[host_name("tf_dsv41_xp_down_rows")]] [[kernel]] decltype(tf_dsv41_xp_down_rows_t<false>) tf_dsv41_xp_down_rows_t<false>;

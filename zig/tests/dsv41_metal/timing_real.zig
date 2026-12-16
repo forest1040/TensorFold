@@ -268,7 +268,7 @@ pub fn time(a: std.mem.Allocator, r: *fixture.Rig, junk: mtl.Buffer, names: *con
         var pipe: ?mtl.objc.Id = null;
         for (rec.ops.items) |op| switch (op) {
             .pipe => |p| pipe = p,
-            .groups, .threads => {
+            .groups, .threads, .indirect => {
                 pipes[k] = pipe;
                 k += 1;
             },

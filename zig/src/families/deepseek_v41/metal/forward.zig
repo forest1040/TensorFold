@@ -368,6 +368,9 @@ pub fn runTail(x: *const Ctx, q: mtl.Queue, m: Model, b: *const Bufs, h: Hooks, 
     var name: [24]u8 = undefined;
     q.roundBegin(std.fmt.bufPrint(&name, "decode {d} rows", .{x.rows}) catch "decode");
     var committed: [max_buffers]u64 = undefined;
+    var engram_held = (h.rows != null and m.dynamoe != null);
+    if (engram_held) m.dynamoe.?.setEngramBusy(true);
+    defer if (engram_held) m.dynamoe.?.setEngramBusy(false);
     var lo: usize = 0;
     while (true) {
         const hi = chunkEnd(lo, m.layers.len);
@@ -391,6 +394,10 @@ pub fn runTail(x: *const Ctx, q: mtl.Queue, m: Model, b: *const Bufs, h: Hooks, 
         n += 1;
         if (hi == m.layers.len) break;
         lo = hi;
+    }
+    if (engram_held) {
+        m.dynamoe.?.setEngramBusy(false);
+        engram_held = false;
     }
     if (rec) |r| r.lap(.encode);
     if (h.then) |f| f(h.ctx);

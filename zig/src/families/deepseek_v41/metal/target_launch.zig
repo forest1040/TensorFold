@@ -42,12 +42,14 @@ pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*r
     const look_up = try forward.prepareIds(&t.b, c, pieces[0..runs.len], e.lookup);
     var flat_engram: forward.FlatEngram = .{};
     if (look_up) |l| {
+        if (e.model.dynamoe) |dm| dm.setEngramBusy(true);
         if (forward.buildEngramIndices(c, pieces[0..runs.len], l, &flat_engram)) {
             forward.prefetchFlat(l, &flat_engram);
         } else {
             forward.prefetchRows(pieces[0..runs.len], l);
         }
     }
+    errdefer if (look_up != null) if (e.model.dynamoe) |dm| dm.setEngramBusy(false);
     try e.s.writeSpans(c, spans[0..runs.len]);
     if (rec) |r| r.lap(.prepare);
     const x: ctx_.Ctx = .{ .c = c, .p = e.p, .s = e.s, .slot = segs[0].slot, .tables = e.tables, .p0 = segs[0].p0, .rows = r0, .segs = segs[0..runs.len], .lora = e.lora, .lora_mask = lora_mask, .resident = all_resident, .dynamoe = e.model.dynamoe };

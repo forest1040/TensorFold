@@ -2,6 +2,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifndef TF_DSV41_NAX_QUALIFIED
+#define TF_DSV41_NAX_QUALIFIED 1
+#endif
+
 #if defined(TF_DSV41_NAX_QUALIFIED) && !defined(TF_SIMD_FRAGS) && __METAL_VERSION__ >= 400
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #define TF_DSV41_NAX 1

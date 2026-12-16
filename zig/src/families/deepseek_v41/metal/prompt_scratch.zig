@@ -156,12 +156,20 @@ pub const Scratch = struct {
         s.rec = Rec.of(R);
         inline for (.{ "h", "hn", "hq", "aout", "h2", "hn2", "hq2", "sout", "mout" }) |f| @field(s, f) = L.take(s, &off, R * H * 2);
         inline for (.{ "qa", "qr", "qrq" }) |f| @field(s, f) = L.take(s, &off, R * QL * 2);
-        inline for (.{ "q", "qrope", "o", "oq" }) |f| @field(s, f) = L.take(s, &off, R * QH * 2);
-        inline for (.{ "kv", "kvn", "kvr", "lat", "latn", "latr" }) |f| @field(s, f) = L.take(s, &off, R * D * 2);
+        // Alias roped scratch buffers in-place (qrope=q, kvr=kvn, latr=latn, ikr=ikn, ixqr=ixq):
+        // g.rope dispatches tf_dsv41_g_rope_tail_inplace (last 64 dims only), saving ~586 MiB wired RAM
+        // and ~45 GB/8K-chunk DRAM traffic across 40 layers with 0-ULP bit-exact parity.
+        inline for (.{ "q", "o", "oq" }) |f| @field(s, f) = L.take(s, &off, R * QH * 2);
+        s.qrope = s.q;
+        inline for (.{ "kv", "kvn", "lat", "latn" }) |f| @field(s, f) = L.take(s, &off, R * D * 2);
+        s.kvr = s.kvn;
+        s.latr = s.latn;
         s.lin = L.take(s, &off, (back + R) * D * 2);
         inline for (.{ "cf", "cg" }) |f| @field(s, f) = L.take(s, &off, R * D * 4);
-        inline for (.{ "ik", "ikn", "ikr" }) |f| @field(s, f) = L.take(s, &off, R * c.index_dim * 2);
-        inline for (.{ "ixq", "ixqr" }) |f| @field(s, f) = L.take(s, &off, R * IX * 2);
+        inline for (.{ "ik", "ikn" }) |f| @field(s, f) = L.take(s, &off, R * c.index_dim * 2);
+        s.ikr = s.ikn;
+        s.ixq = L.take(s, &off, R * IX * 2);
+        s.ixqr = s.ixq;
         s.ixqc = L.take(s, &off, R * IX / 2);
         s.ixqs = L.take(s, &off, R * IX / 32);
         s.ixw = L.take(s, &off, R * c.index_heads * 2);

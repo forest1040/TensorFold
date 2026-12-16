@@ -86,7 +86,14 @@ pub const Metal = struct {
 
     const Prep = struct { io: std.Io, cfg: @import("vision.zig").Config };
 
-    pub fn open(a: Allocator, parts: Parts, opt: Options) !*Metal {
+    pub fn open(a: Allocator, parts: Parts, opt_in: Options) !*Metal {
+        var opt = opt_in;
+        if (std.c.getenv("TF_DSV41_PROMPT_CHUNK")) |raw| {
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (std.fmt.parseInt(u32, s, 10)) |v| {
+                if (v >= 256 and v <= 16384 and (v % 64) == 0) opt.prompt.chunk = v;
+            } else |_| {}
+        }
         const m = try a.create(Metal);
         errdefer a.destroy(m);
         m.* = .{ .a = a, .parts = parts, .opt = opt, .t = undefined };

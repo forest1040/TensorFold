@@ -7,11 +7,11 @@ pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 const tg = 256;
 
 pub const names = [_][:0]const u8{
-    "tf_dsv41_g_rmsnorm", "tf_dsv41_g_rope",    "tf_dsv41_g_fp4pack", "tf_dsv41_g_fp4rt",
+    "tf_dsv41_g_rmsnorm", "tf_dsv41_g_rope",    "tf_dsv41_g_rope_tail_inplace", "tf_dsv41_g_fp4pack", "tf_dsv41_g_fp4rt",
     "tf_dsv41_g_pool2",   "tf_dsv41_g_cand",    "tf_dsv41_g_hcmix",   "tf_dsv41_g_hcpre",
     "tf_dsv41_g_hcpost",  "tf_dsv41_g_scatter", "tf_dsv41_g_embed",   "tf_dsv41_g_hcmean",
 };
-const Kind = enum { rmsnorm, rope, fp4pack, fp4rt, pool2, cand, hcmix, hcpre, hcpost, scatter, embed, hcmean };
+const Kind = enum { rmsnorm, rope, rope_tail_inplace, fp4pack, fp4rt, pool2, cand, hcmix, hcpre, hcpost, scatter, embed, hcmean };
 
 /// The glue kernels by name.
 pub const Pipelines = struct {
@@ -59,6 +59,13 @@ pub const Strides = struct { k: u32, nb: u32, na: u32 = 1, sa: u32 = 0, sb: u32,
 /// Rows of `heads` heads of `head` dims, copied with the last 64 dims of each head rotated at the row's position.
 pub fn rope(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, y: Ref, pos: Ref, table: Ref, rows: u32, heads: u32, head: u32, positions: u32) !void {
     try checkRope(heads, head, positions);
+    if (x.buf.id == y.buf.id and x.off == y.off) {
+        e.setPipeline(p.of(.rope_tail_inplace));
+        bind(e, &.{ y, pos, table });
+        e.setValue([6]u32{ 32, heads, head, heads * head, head - 64, positions }, 3);
+        grid(e, 32, heads, rows);
+        return;
+    }
     e.setPipeline(p.of(.rope));
     bind(e, &.{ x, y, pos, table });
     e.setValue([6]u32{ head / 2, heads, head, heads * head, head - 64, positions }, 4);

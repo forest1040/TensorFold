@@ -26,6 +26,7 @@ const merge_names = [_][:0]const u8{ "tf_dsv41_attn_sgmm_merge_f32", "tf_dsv41_a
 
 pub const Pipelines = struct {
     single: [2]mtl.Pipeline,
+    nax_bf16: ?mtl.Pipeline = null,
     segs: mtl.Pipeline,
     part: mtl.Pipeline,
     part_segs: mtl.Pipeline,
@@ -41,6 +42,15 @@ pub const Pipelines = struct {
         defer lib.deinit();
         var p: Pipelines = undefined;
         for (single_names, 0..) |name, i| p.single[i] = try mtl.Pipeline.init(device, lib, name, false);
+        const allow_nax: bool = blk: {
+            const raw = std.c.getenv("TF_DSV41_FLASH_ATTN") orelse break :blk true;
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+        };
+        p.nax_bf16 = if (allow_nax and device.tensorUnits())
+            (mtl.Pipeline.init(device, lib, "tf_dsv41_attn_nax_bf16", false) catch null)
+        else
+            null;
         p.segs = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_sgmm_segs_bf16", false);
         p.part = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_sgmm_part", false);
         p.part_segs = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_sgmm_part_segs", false);
@@ -50,6 +60,7 @@ pub const Pipelines = struct {
 
     pub fn deinit(p: *Pipelines) void {
         for (p.single) |x| x.deinit();
+        if (p.nax_bf16) |x| x.deinit();
         p.segs.deinit();
         p.part.deinit();
         p.part_segs.deinit();
@@ -93,9 +104,17 @@ fn bindSingle(e: mtl.ComputeEncoder, b: Bind, c: Call) void {
     e.setValue(Args{ .rows = c.rows, .heads = c.heads, .scale = scale(), .splits = 1 }, 8);
 }
 
-/// Single-pass SGMM attention (decode or prompt, ring or linear window, zero scratch buffer).
+/// Single-pass SGMM (or M5 NAX Flash on prompt rows >= 32) attention, zero scratch buffer.
 pub fn encodeSingle(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind, c: Call) !void {
     try check(c);
+    if (p.nax_bf16) |nax| {
+        if (c.out == .bf16 and c.rows >= 32 and (c.heads % 16) == 0) {
+            e.setPipeline(nax);
+            bindSingle(e, b, c);
+            e.dispatchGroups(mtl.Size.of(c.rows, c.heads / 16, 1), mtl.Size.of(threads, 1, 1));
+            return;
+        }
+    }
     e.setPipeline(p.single[@backingInt(c.out)]);
     bindSingle(e, b, c);
     e.dispatchGroups(mtl.Size.of(c.rows, headGroups(c.heads), 1), mtl.Size.of(threads, 1, 1));

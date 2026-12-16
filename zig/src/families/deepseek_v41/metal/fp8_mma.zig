@@ -29,8 +29,13 @@ pub const Pipelines = struct {
     }
 
     pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
+        const env_allow = blk: {
+            const raw = std.c.getenv("TF_DSV41_FP8_NAX") orelse break :blk true;
+            const s = std.mem.span(raw);
+            break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false"));
+        };
         const qualified = std.mem.indexOf(u8, text, "#define TF_DSV41_NAX_QUALIFIED 1") != null;
-        const units = qualified and useUnits(device) and std.mem.indexOf(u8, text, "#define TF_SIMD_FRAGS") == null;
+        const units = env_allow and qualified and useUnits(device) and std.mem.indexOf(u8, text, "#define TF_SIMD_FRAGS") == null;
         var buf: [32768]u8 = undefined;
         const src: []const u8 = if (units) text else blk: {
             const prefix = "#define TF_SIMD_FRAGS 1\n";

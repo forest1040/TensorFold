@@ -1,6 +1,13 @@
 // DeepSeek V4.1 CSA2 sparse attention on pure Metal 3.2 simdgroup_matrix (M1-M5, single-pass and Split-K, ~10 KiB TG).
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define TF_SGMM_HAS_NAX 1
+#else
+#define TF_SGMM_HAS_NAX 0
+#endif
 using namespace metal;
 #pragma clang fp contract(off)
 
@@ -426,3 +433,246 @@ template [[host_name("tf_dsv41_attn_sgmm_bf16")]] [[kernel]] decltype(tf_dsv41_a
 template [[host_name("tf_dsv41_attn_sgmm_segs_bf16")]] [[kernel]] decltype(tf_dsv41_attn_sgmm_segs<bfloat>) tf_dsv41_attn_sgmm_segs<bfloat>;
 template [[host_name("tf_dsv41_attn_sgmm_merge_f32")]] [[kernel]] decltype(tf_dsv41_attn_sgmm_merge<float>) tf_dsv41_attn_sgmm_merge<float>;
 template [[host_name("tf_dsv41_attn_sgmm_merge_bf16")]] [[kernel]] decltype(tf_dsv41_attn_sgmm_merge<bfloat>) tf_dsv41_attn_sgmm_merge<bfloat>;
+
+#if TF_SGMM_HAS_NAX
+// Metal 4.1 NAX Flash CSA2 Attention (prompt prefill: 16 heads/TG, 128-key blocks, 5.6 KiB TG SRAM -> 4+ TGs/core!).
+// Grid: (rows, heads / 16, 1), TG: (128, 1, 1) (4 simdgroups).
+[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_attn_nax_bf16(
+    const device uint4* Q [[buffer(0)]], const device uint4* W [[buffer(1)]], const device uint4* C [[buffer(2)]],
+    const device int* I [[buffer(3)]], const device TfAttnSgmmMeta* M [[buffer(4)]],
+    const device float* SK [[buffer(5)]], const device float* CS [[buffer(6)]], device bfloat* O [[buffer(7)]],
+    constant TfAttnSgmmArgs& a [[buffer(8)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  using namespace mpp::tensor_ops;
+  constexpr int D = 512;
+  constexpr int BK = 128;
+  constexpr int RING = 1 << 30;
+
+  const uint r = tg.x;
+  const uint hg = tg.y;
+  const uint h_base = hg * 16u;
+  if (r >= a.rows || h_base + 16u > a.heads) return;
+
+  const uint qq = sg;
+  const uint tid = sg * 32u + lane;
+  const short qid = short(lane >> 2u);
+  const short fm = short((qid & 4) | ((lane >> 1u) & 3u));
+  const short fn = short(((qid & 2) | (lane & 1u)) * 4);
+  const bool row_writer = (lane & 9u) == 0u;
+
+  threadgroup int   sel[2][BK];
+  threadgroup float red_max[4][16];
+  threadgroup float red_sum[4][16];
+  threadgroup half  p_tg[BK / 16][32 * 8];
+
+  const device bfloat* Q_bf = reinterpret_cast<const device bfloat*>(Q);
+  const device bfloat* W_bf = reinterpret_cast<const device bfloat*>(W);
+  const device bfloat* C_bf = reinterpret_cast<const device bfloat*>(C);
+  auto krow = [&](int s) -> const device bfloat* {
+    return (s & RING) != 0 ? (W_bf + ulong(s & ~RING) * ulong(D)) : (C_bf + ulong(max(s, 0)) * ulong(D));
+  };
+
+  const TfAttnSgmmMeta m = M[r];
+  const int win_lo = max(max(m.pos - int(TF_SGMM_WIN) + 1, 0), m.wlo);
+  const uint win_cnt = m.pos >= win_lo ? uint(m.pos - win_lo + 1) : 0u;
+  const uint ncomp = m.ncomp > 0 ? uint(m.ncomp) : 0u;
+  const uint total = win_cnt + ncomp;
+
+  constexpr auto qk_desc = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_desc, execution_simdgroup> qk_op;
+  constexpr auto pv_desc = matmul2d_descriptor(16, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<pv_desc, execution_simdgroup> pv_op;
+
+  auto qa = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto kb = qk_op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto sc = qk_op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(qa)>, metal::remove_addrspace_t<decltype(kb)>, float>();
+  auto pa = pv_op.template get_left_input_cooperative_tensor<half, bfloat, float>();
+  auto pb = pv_op.template get_right_input_cooperative_tensor<half, bfloat, float>();
+  auto o0 = pv_op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(pb)>, float>();
+  auto o1 = pv_op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(pb)>, float>();
+  auto o2 = pv_op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(pb)>, float>();
+  auto o3 = pv_op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(pb)>, float>();
+  #pragma clang loop unroll(full)
+  for (short e = 0; e < 16; ++e) { o0[e] = 0.0f; o1[e] = 0.0f; o2[e] = 0.0f; o3[e] = 0.0f; }
+
+  const uint h0 = h_base + uint(fm);
+  float m_run[2] = { SK[h0], SK[h0 + 8u] };
+  float l_run[2] = { 1.0f, 1.0f };
+  const device bfloat* qr0 = Q_bf + (ulong(r) * a.heads + h0) * ulong(D) + uint(fn);
+  const device bfloat* qr1 = qr0 + 8u * D;
+
+  const uint nb = (total + uint(BK) - 1u) / uint(BK);
+  for (uint b = 0u; b < nb; ++b) {
+    const uint sb = b & 1u;
+    const uint slot = b * uint(BK) + tid;
+    int s = -1;
+    if (slot < total) {
+      if (slot < win_cnt) {
+        const int t = win_lo + int(slot);
+        const uint wrow = uint(m.wofs + (m.wbase < 0 ? (t & int(TF_SGMM_WIN - 1u)) : (t - m.wbase)));
+        s = int(wrow) | RING;
+      } else {
+        const int idx = I[ulong(r) * TF_SGMM_SEL + (slot - win_cnt)];
+        if (idx >= 0) s = int(uint(m.cofs + idx));
+      }
+    }
+    sel[sb][tid] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 1. S = Q K^T (16 heads x 32 keys per simdgroup)
+    #pragma clang loop unroll(full)
+    for (short e = 0; e < 16; ++e) sc[e] = 0.0f;
+    if (simd_any(sel[sb][qq * 32u + lane] >= 0)) {
+      const device bfloat* kr[2][2];
+      #pragma clang loop unroll(full)
+      for (short tn = 0; tn < 2; ++tn)
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 2; ++i)
+          kr[tn][i] = krow(sel[sb][qq * 32u + uint(tn) * 16u + uint(fm) + uint(i) * 8u]) + uint(fn);
+      _Pragma("clang loop unroll_count(4)")
+      for (short kk = 0; kk < D; kk += 16) {
+        const bfloat4 a0 = *(const device bfloat4*)(qr0 + kk);
+        const bfloat4 a1 = *(const device bfloat4*)(qr1 + kk);
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) { qa[j] = a0[j]; qa[4 + j] = a1[j]; }
+        #pragma clang loop unroll(full)
+        for (short tn = 0; tn < 2; ++tn)
+          #pragma clang loop unroll(full)
+          for (short i = 0; i < 2; ++i) {
+            const bfloat4 kv = *(const device bfloat4*)(kr[tn][i] + kk);
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 4; ++j) kb[tn * 8 + i * 4 + j] = kv[j];
+          }
+        qk_op.run(qa, kb, sc);
+      }
+    }
+
+    // 2. Online softmax max across the 4 simdgroups
+    bool ok[2][4];
+    #pragma clang loop unroll(full)
+    for (short tn = 0; tn < 2; ++tn)
+      #pragma clang loop unroll(full)
+      for (short j = 0; j < 4; ++j)
+        ok[tn][j] = sel[sb][qq * 32u + uint(tn) * 16u + uint(fn) + uint(j)] >= 0;
+    float bmx[2];
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+      float mx = -INFINITY;
+      #pragma clang loop unroll(full)
+      for (short tn = 0; tn < 2; ++tn)
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j)
+          if (ok[tn][j]) mx = max(mx, a.scale * float(sc[tn * 8 + i * 4 + j]));
+      mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
+      mx = max(mx, simd_shuffle_xor(mx, ushort(8)));
+      bmx[i] = mx;
+    }
+    if (row_writer) {
+      red_max[sg][fm] = bmx[0];
+      red_max[sg][fm + 8] = bmx[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mnew[2], alpha[2];
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+      const int rr = fm + i * 8;
+      const float bm = max(max(red_max[0][rr], red_max[1][rr]), max(red_max[2][rr], red_max[3][rr]));
+      mnew[i] = max(m_run[i], bm);
+      alpha[i] = precise::exp(m_run[i] - mnew[i]);
+      m_run[i] = mnew[i];
+    }
+
+    // 3. P = exp(scale * s - mnew) as f16 into p_tg + row sums
+    float rs[2] = { 0.0f, 0.0f };
+    #pragma clang loop unroll(full)
+    for (short tn = 0; tn < 2; ++tn) {
+      vec<half, 8> hv;
+      #pragma clang loop unroll(full)
+      for (short i = 0; i < 2; ++i)
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) {
+          const float e = ok[tn][j] ? precise::exp(a.scale * float(sc[tn * 8 + i * 4 + j]) - mnew[i]) : 0.0f;
+          hv[i * 4 + j] = half(e);
+          rs[i] += e;
+        }
+      *(threadgroup vec<half, 8>*)(&p_tg[qq * 2u + uint(tn)][lane * 8u]) = hv;
+    }
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+      rs[i] += simd_shuffle_xor(rs[i], ushort(1));
+      rs[i] += simd_shuffle_xor(rs[i], ushort(8));
+    }
+    if (row_writer) {
+      red_sum[sg][fm] = rs[0];
+      red_sum[sg][fm + 8] = rs[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+      const int rr = fm + i * 8;
+      l_run[i] = l_run[i] * alpha[i] + (((red_sum[0][rr] + red_sum[1][rr]) + red_sum[2][rr]) + red_sum[3][rr]);
+    }
+
+    // 4. O = O * alpha + P V (128 output dims per simdgroup)
+    #pragma clang loop unroll(full)
+    for (short e = 0; e < 16; ++e) {
+      const float al = alpha[(e >> 2) & 1];
+      o0[e] *= al; o1[e] *= al; o2[e] *= al; o3[e] *= al;
+    }
+    for (short ks = 0; ks < BK / 16; ++ks) {
+      if (!simd_any(sel[sb][uint(ks) * 16u + (lane & 15u)] >= 0)) continue;
+      const vec<half, 8> hv = *(const threadgroup vec<half, 8>*)(&p_tg[ks][lane * 8u]);
+      #pragma clang loop unroll(full)
+      for (short e = 0; e < 8; ++e) pa[e] = hv[e];
+      const device bfloat* v0 = krow(sel[sb][uint(ks) * 16u + uint(fm)]) + qq * 128u + uint(fn);
+      const device bfloat* v1 = krow(sel[sb][uint(ks) * 16u + uint(fm) + 8u]) + qq * 128u + uint(fn);
+      #define TF_NAX_PV_STEP(OO, NP) do { \
+        for (short tn = 0; tn < 2; ++tn) { \
+          const bfloat4 x0 = *(const device bfloat4*)(v0 + (NP) * 32 + tn * 16); \
+          const bfloat4 x1 = *(const device bfloat4*)(v1 + (NP) * 32 + tn * 16); \
+          for (short j = 0; j < 4; ++j) { pb[tn * 8 + j] = x0[j]; pb[tn * 8 + 4 + j] = x1[j]; } \
+        } \
+        pv_op.run(pa, pb, OO); \
+      } while (0)
+      TF_NAX_PV_STEP(o0, 0);
+      TF_NAX_PV_STEP(o1, 1);
+      TF_NAX_PV_STEP(o2, 2);
+      TF_NAX_PV_STEP(o3, 3);
+      #undef TF_NAX_PV_STEP
+    }
+  }
+
+  // 5. Epilogue: O / l + exact CS inverse RoPE on dims 448..511
+  const float inv[2] = { 1.0f / l_run[0], 1.0f / l_run[1] };
+  const device float* cs_row = CS + ulong(m.pos + m.rope) * 64ul;
+  #define TF_NAX_STORE(OO, NP) do { \
+    for (short e = 0; e < 16; e += 2) { \
+      const short i = (e >> 2) & 1, tn = e >> 3, j = e & 3; \
+      const uint d = qq * 128u + uint(NP) * 32u + uint(tn) * 16u + uint(fn) + uint(j); \
+      const uint h = h0 + uint(i) * 8u; \
+      float x0 = OO[e] * inv[i], x1 = OO[e + 1] * inv[i]; \
+      if (d >= 448u) { \
+        const uint pr = (d - 448u) >> 1u; \
+        const float cc = cs_row[pr], sn = cs_row[32u + pr]; \
+        const float ne = fma(x0, cc, x1 * sn); \
+        const float no = fma(x1, cc, -(x0 * sn)); \
+        x0 = ne; x1 = no; \
+      } \
+      device bfloat* dst = O + (ulong(r) * a.heads + h) * ulong(D) + d; \
+      dst[0] = bfloat(x0); \
+      dst[1] = bfloat(x1); \
+    } \
+  } while (0)
+  TF_NAX_STORE(o0, 0);
+  TF_NAX_STORE(o1, 1);
+  TF_NAX_STORE(o2, 2);
+  TF_NAX_STORE(o3, 3);
+  #undef TF_NAX_STORE
+}
+#endif

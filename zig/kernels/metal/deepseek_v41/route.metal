@@ -394,13 +394,18 @@ struct Dsv41GateArgs256 {
                 uint i = lane;
                 for (; i + 32u * 7u < k; i += 32u * 8u) {
                     if (TF_GCTL == 2 && i + 32u * 8u >= k) break;
-                    float wv[8], xv[8];
-                    #pragma unroll
-                    for (uint u = 0; u < 8u; ++u) wv[u] = float(w[i + 32u * u]);
-                    #pragma unroll
-                    for (uint u = 0; u < 8u; ++u) xv[u] = tf_dsv41_gx(x[i + 32u * u]);
-                    #pragma unroll
-                    for (uint u = 0; u < 8u; ++u) acc = tf_dsv41_gstep(acc, xv[u], wv[u]);
+                    const float w0 = float(w[i]), w1 = float(w[i + 32u]), w2 = float(w[i + 64u]), w3 = float(w[i + 96u]);
+                    const float w4 = float(w[i + 128u]), w5 = float(w[i + 160u]), w6 = float(w[i + 192u]), w7 = float(w[i + 224u]);
+                    const float x0 = tf_dsv41_gx(x[i]), x1 = tf_dsv41_gx(x[i + 32u]), x2 = tf_dsv41_gx(x[i + 64u]), x3 = tf_dsv41_gx(x[i + 96u]);
+                    const float x4 = tf_dsv41_gx(x[i + 128u]), x5 = tf_dsv41_gx(x[i + 160u]), x6 = tf_dsv41_gx(x[i + 192u]), x7 = tf_dsv41_gx(x[i + 224u]);
+                    acc = tf_dsv41_gstep(acc, x0, w0);
+                    acc = tf_dsv41_gstep(acc, x1, w1);
+                    acc = tf_dsv41_gstep(acc, x2, w2);
+                    acc = tf_dsv41_gstep(acc, x3, w3);
+                    acc = tf_dsv41_gstep(acc, x4, w4);
+                    acc = tf_dsv41_gstep(acc, x5, w5);
+                    acc = tf_dsv41_gstep(acc, x6, w6);
+                    acc = tf_dsv41_gstep(acc, x7, w7);
                 }
                 for (; i < k; i += 32u) {
                     if (TF_GCTL == 2 && i - lane + 32u >= k) break;
@@ -410,21 +415,115 @@ struct Dsv41GateArgs256 {
                 if (lane == 0) atomic_store_explicit((device atomic_uint*)(LOGITS + size_t(r0) * TF_DSV41_E + col), as_type<uint>(acc), memory_order_relaxed);
                 continue;
             }
+            if (rn <= 4) {
+                const device bfloat* x0p = X + ulong(r0) * k;
+                const device bfloat* x1p = X + ulong(r0 + 1) * k;
+                const device bfloat* x2p = X + ulong(r0 + min(2, rn - 1)) * k;
+                const device bfloat* x3p = X + ulong(r0 + min(3, rn - 1)) * k;
+                float4 acc4 = float4(0.0f);
+                uint i = lane;
+                for (; i + 32u * 7u < k; i += 32u * 8u) {
+                    if (TF_GCTL == 2 && i + 32u * 8u >= k) break;
+                    const float w0 = float(w[i]), w1 = float(w[i + 32u]), w2 = float(w[i + 64u]), w3 = float(w[i + 96u]);
+                    const float w4 = float(w[i + 128u]), w5 = float(w[i + 160u]), w6 = float(w[i + 192u]), w7 = float(w[i + 224u]);
+                    {
+                        float a = acc4.x;
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x0p[i]), w0);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x0p[i + 32u]), w1);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x0p[i + 64u]), w2);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x0p[i + 96u]), w3);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x0p[i + 128u]), w4);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x0p[i + 160u]), w5);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x0p[i + 192u]), w6);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x0p[i + 224u]), w7);
+                        acc4.x = a;
+                    }
+                    {
+                        float a = acc4.y;
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x1p[i]), w0);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x1p[i + 32u]), w1);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x1p[i + 64u]), w2);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x1p[i + 96u]), w3);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x1p[i + 128u]), w4);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x1p[i + 160u]), w5);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x1p[i + 192u]), w6);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x1p[i + 224u]), w7);
+                        acc4.y = a;
+                    }
+                    if (rn >= 3) {
+                        float a = acc4.z;
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x2p[i]), w0);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x2p[i + 32u]), w1);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x2p[i + 64u]), w2);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x2p[i + 96u]), w3);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x2p[i + 128u]), w4);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x2p[i + 160u]), w5);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x2p[i + 192u]), w6);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x2p[i + 224u]), w7);
+                        acc4.z = a;
+                    }
+                    if (rn >= 4) {
+                        float a = acc4.w;
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x3p[i]), w0);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x3p[i + 32u]), w1);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x3p[i + 64u]), w2);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x3p[i + 96u]), w3);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x3p[i + 128u]), w4);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x3p[i + 160u]), w5);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x3p[i + 192u]), w6);
+                        a = tf_dsv41_gstep(a, tf_dsv41_gx(x3p[i + 224u]), w7);
+                        acc4.w = a;
+                    }
+                }
+                for (; i < k; i += 32u) {
+                    if (TF_GCTL == 2 && i - lane + 32u >= k) break;
+                    const float wv = float(w[i]);
+                    acc4.x = tf_dsv41_gstep(acc4.x, tf_dsv41_gx(x0p[i]), wv);
+                    acc4.y = tf_dsv41_gstep(acc4.y, tf_dsv41_gx(x1p[i]), wv);
+                    if (rn >= 3) acc4.z = tf_dsv41_gstep(acc4.z, tf_dsv41_gx(x2p[i]), wv);
+                    if (rn >= 4) acc4.w = tf_dsv41_gstep(acc4.w, tf_dsv41_gx(x3p[i]), wv);
+                }
+                {
+                    float v = acc4.x;
+                    for (ushort q = 1; q < 32; q *= 2) v += simd_shuffle_xor(v, q);
+                    if (lane == 0) atomic_store_explicit((device atomic_uint*)(LOGITS + size_t(r0) * TF_DSV41_E + col), as_type<uint>(v), memory_order_relaxed);
+                }
+                {
+                    float v = acc4.y;
+                    for (ushort q = 1; q < 32; q *= 2) v += simd_shuffle_xor(v, q);
+                    if (lane == 0) atomic_store_explicit((device atomic_uint*)(LOGITS + size_t(r0 + 1) * TF_DSV41_E + col), as_type<uint>(v), memory_order_relaxed);
+                }
+                if (rn >= 3) {
+                    float v = acc4.z;
+                    for (ushort q = 1; q < 32; q *= 2) v += simd_shuffle_xor(v, q);
+                    if (lane == 0) atomic_store_explicit((device atomic_uint*)(LOGITS + size_t(r0 + 2) * TF_DSV41_E + col), as_type<uint>(v), memory_order_relaxed);
+                }
+                if (rn >= 4) {
+                    float v = acc4.w;
+                    for (ushort q = 1; q < 32; q *= 2) v += simd_shuffle_xor(v, q);
+                    if (lane == 0) atomic_store_explicit((device atomic_uint*)(LOGITS + size_t(r0 + 3) * TF_DSV41_E + col), as_type<uint>(v), memory_order_relaxed);
+                }
+                continue;
+            }
             float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             uint i = lane;
             for (; i + 32u * 7u < k; i += 32u * 8u) {
                 if (TF_GCTL == 2 && i + 32u * 8u >= k) break;
-                float wv[8];
-                #pragma unroll
-                for (uint u = 0; u < 8u; ++u) wv[u] = float(w[i + 32u * u]);
+                const float w0 = float(w[i]), w1 = float(w[i + 32u]), w2 = float(w[i + 64u]), w3 = float(w[i + 96u]);
+                const float w4 = float(w[i + 128u]), w5 = float(w[i + 160u]), w6 = float(w[i + 192u]), w7 = float(w[i + 224u]);
                 for (int r = 0; r < 8; ++r) {
                     if (r >= rn) break;
                     const device bfloat* x = X + ulong(r0 + r) * k;
-                    float xv[8];
-                    #pragma unroll
-                    for (uint u = 0; u < 8u; ++u) xv[u] = tf_dsv41_gx(x[i + 32u * u]);
-                    #pragma unroll
-                    for (uint u = 0; u < 8u; ++u) acc[r] = tf_dsv41_gstep(acc[r], xv[u], wv[u]);
+                    float a = acc[r];
+                    a = tf_dsv41_gstep(a, tf_dsv41_gx(x[i]), w0);
+                    a = tf_dsv41_gstep(a, tf_dsv41_gx(x[i + 32u]), w1);
+                    a = tf_dsv41_gstep(a, tf_dsv41_gx(x[i + 64u]), w2);
+                    a = tf_dsv41_gstep(a, tf_dsv41_gx(x[i + 96u]), w3);
+                    a = tf_dsv41_gstep(a, tf_dsv41_gx(x[i + 128u]), w4);
+                    a = tf_dsv41_gstep(a, tf_dsv41_gx(x[i + 160u]), w5);
+                    a = tf_dsv41_gstep(a, tf_dsv41_gx(x[i + 192u]), w6);
+                    a = tf_dsv41_gstep(a, tf_dsv41_gx(x[i + 224u]), w7);
+                    acc[r] = a;
                 }
             }
             for (; i < k; i += 32u) {

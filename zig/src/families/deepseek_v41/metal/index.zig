@@ -43,6 +43,8 @@ pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 
 pub const Pipelines = struct {
     score: mtl.Pipeline,
+    score_nax: ?mtl.Pipeline = null,
+    use_nax: bool = false,
     /// decode's few rows: eight simdgroups a group over one decoded query (the same bits)
     dec: mtl.Pipeline,
     /// `dec` over the rows of several slots, each over its slot's keys (segs.zig's table)
@@ -56,14 +58,23 @@ pub const Pipelines = struct {
     pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
         const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
         defer lib.deinit();
+        const score_nax: ?mtl.Pipeline = mtl.Pipeline.init(device, lib, "tf_dsv41_ix_scores_nax", false) catch null;
+        const ix_nax_env: bool = blk: {
+            const raw = std.c.getenv("TF_DSV41_IX_NAX") orelse break :blk true;
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+        };
         return .{
             .score = try mtl.Pipeline.init(device, lib, "tf_dsv41_ix_scores", false),
+            .score_nax = score_nax,
+            .use_nax = ix_nax_env and score_nax != null,
             .dec = try mtl.Pipeline.init(device, lib, "tf_dsv41_ix_scores_dec", false),
             .dec_segs = try mtl.Pipeline.init(device, lib, "tf_dsv41_ix_scores_dec_segs", false),
         };
     }
 
     pub fn deinit(p: *Pipelines) void {
+        if (p.score_nax) |sn| sn.deinit();
         p.score.deinit();
         p.dec.deinit();
         p.dec_segs.deinit();
@@ -103,6 +114,18 @@ pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, qs: Ref, w: Re
         .mask_stride = c.mask_stride,
         .w_scale = c.w_scale,
     };
+    if (p.use_nax and c.mask_stride == 0) {
+        e.setPipeline(p.score_nax.?);
+        e.setBuffer(q.buf, q.off, 0);
+        e.setBuffer(qs.buf, qs.off, 1);
+        e.setBuffer(w.buf, w.off, 2);
+        e.setBuffer(ik.buf, ik.off, 3);
+        e.setBuffer(s.buf, s.off, 4);
+        e.setBuffer(cm.buf, cm.off, 5);
+        e.setValue(args, 6);
+        e.dispatchGroups(mtl.Size.of((c.keys + 63) / 64, (c.rows + 31) / 32, 1), mtl.Size.of(128, 1, 1));
+        return;
+    }
     e.setPipeline(p.score);
     e.setBuffer(q.buf, q.off, 0);
     e.setBuffer(qs.buf, qs.off, 1);

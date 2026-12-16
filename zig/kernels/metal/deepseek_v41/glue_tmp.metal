@@ -113,6 +113,20 @@ kernel void tf_dsv41_g_rope(const device bfloat* X [[buffer(0)]], device bfloat*
   if (TF_CTL == 4 && g.x == a.pairs - 1u && g.y == a.heads - 1u) Y[at + 1u] = bfloat(1.0f);
 }
 
+// In-place tail-only RoPE (last 64 channels = 32 pairs only): skips copying the 448 untouched unroped channels!
+kernel void tf_dsv41_g_rope_tail_inplace(device bfloat* Y [[buffer(0)]],
+                                         const device int* P [[buffer(1)]], const device float* CS [[buffer(2)]],
+                                         constant TfGRopeArgs& a [[buffer(3)]], uint3 g [[thread_position_in_grid]]) {
+  if (g.x >= 32u || g.y >= a.heads) return;
+  const int pos = P[g.z];
+  if (pos < 0 || uint(pos) >= a.positions) return;
+  const ulong at = ulong(g.z) * a.row_stride + ulong(g.y) * a.head_stride + ulong(a.off) + 2u * g.x;
+  const float x0 = tf_g_in(float(Y[at])), x1 = tf_g_in(float(Y[at + 1]));
+  const float c = CS[ulong(pos) * 64u + g.x], s = CS[ulong(pos) * 64u + 32u + g.x];
+  Y[at] = bfloat(x0 * c + (TF_CTL == 2 ? x1 * s : -x1 * s));
+  Y[at + 1] = bfloat(x0 * s + x1 * c);
+}
+
 struct TfGFp4Args {
   uint blocks, in_stride, code_row, scale_row, scale_off, use_dest;
 };

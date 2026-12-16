@@ -112,7 +112,13 @@ template <uint PER>
     device const float* row = logits + ulong(j * a.rows + a.step) * a.vocab;
     float bs = -INFINITY, bz = -INFINITY;
     uint bi = TF_MK_NONE;
-    for (uint v0 = 4u * (tg.x * nsg + sg); v0 < a.vocab; v0 += stride) {
+    const uint n_steps = (a.vocab - 1u) / stride + 1u;
+    const uint base0 = 4u * (tg.x * nsg + sg);
+    for (uint si = 0u; si < n_steps; ++si) {
+      // Odd-step zig-zag traversal keeps recently read w2 rows resident in M5 SLC (0-ULP exact)
+      const uint idx = (a.step & 1u) != 0u ? (n_steps - 1u - si) : si;
+      const uint v0 = base0 + idx * stride;
+      if (v0 >= a.vocab) continue;
       const uint v = v0 + quad;
       const bool live = v < a.vocab;
       float h[N];
@@ -157,7 +163,13 @@ template <uint PER>
   float bs[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
   float bz[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
   uint bi[4] = {TF_MK_NONE, TF_MK_NONE, TF_MK_NONE, TF_MK_NONE};
-  for (uint v0 = 4u * (tg.x * nsg + sg); v0 < a.vocab; v0 += stride) {
+  const uint n_steps = (a.vocab - 1u) / stride + 1u;
+  const uint base0 = 4u * (tg.x * nsg + sg);
+  for (uint si = 0u; si < n_steps; ++si) {
+    // Odd-step zig-zag traversal keeps recently read w2 rows resident in M5 SLC (0-ULP exact)
+    const uint idx = (a.step & 1u) != 0u ? (n_steps - 1u - si) : si;
+    const uint v0 = base0 + idx * stride;
+    if (v0 >= a.vocab) continue;
     const uint v = v0 + quad;
     const bool live = v < a.vocab;
     float h[N];

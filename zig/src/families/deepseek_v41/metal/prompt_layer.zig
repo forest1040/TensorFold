@@ -45,6 +45,8 @@ pub const Px = struct {
     lora_on: bool = false,
     /// optional SiOQ v0.9.2 POP25 + SIOQHI01 DynaMoE runtime
     dynamoe: ?*sioq_dynamoe.DynaMoE = null,
+    /// optional per-stage GPU profiler (TF_DSV41_STAGE_PROF=1)
+    stage_prof: ?*StageProf = null,
 
     /// Position `pos`'s row of a buffer of `bytes` a row.
     pub fn at(x: *const Px, r: Ref, pos: u32, bytes: usize) Ref {
@@ -100,7 +102,24 @@ pub const Px = struct {
 /// The points a timing harness may cut a layer at; each is the end of the stage it names.
 pub const Stage = enum { none, attn_in, kv, q, ix_proj, ix_score, ix_select, core, out, ffn_in, route, xe_plan, xe_up, xe_down, experts, shared };
 
-fn cut(x: *const Px, st: Stage) !void {
+pub const StageProf = struct {
+    q: mtl.Queue,
+    ch: *@import("prompt_chunk.zig").Chunk,
+    prev_gpu_s: f64 = 0,
+    times_ms: [16]f64 = @splat(0),
+    post_ms: f64 = 0,
+};
+
+fn cut(x: *const Px, e: *mtl.ComputeEncoder, st: Stage) !void {
+    if (x.stage_prof) |sp| {
+        sp.ch.close();
+        try sp.ch.flush();
+        const now_s = sp.ch.gpuSeconds();
+        sp.times_ms[@intFromEnum(st)] += (now_s - sp.prev_gpu_s) * 1e3;
+        sp.prev_gpu_s = now_s;
+        sp.ch.open(sp.q);
+        e.* = sp.ch.e;
+    }
     if (x.stop == st) return error.Stopped;
 }
 
@@ -128,26 +147,40 @@ fn attnInput(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, io: I
 
 /// hc pre, attention, hc post, hc pre, MoE, hc post for rows [o, b); window keys for [k, b).
 pub fn encode(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, io: Io, rows: Rows) !void {
+    var ce = e;
+    return encodeMut(x, &ce, w, io, rows);
+}
+
+pub fn encodeMut(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, io: Io, rows: Rows) !void {
     const c = x.c;
     const s = x.s;
     const gp = &x.p.glue;
     const H = c.hidden;
     if (rows.k > rows.o or rows.o > x.b or rows.k < x.a or rows.k >= x.b) return error.BadRows;
     if (x.b > x.slot.limit or x.b > x.tables.positions) return error.PastLimit;
-    attnInput(x, e, w, io, rows.k);
-    try cut(x, .attn_in);
+    attnInput(x, e.*, w, io, rows.k);
+    try cut(x, e, .attn_in);
     try attention(x, e, w, rows);
     const o = rows.o;
     const n = x.b - o;
     if (n == 0) return;
-    cl.hcpost(x.p, e, x.at(s.aout, o, 2 * H), x.at(io.x, o, 8 * H), x.at(s.mix_a[1], o, 16), x.at(s.mix_a[2], o, 64), x.at(s.x1, o, 8 * H), n, H);
+    cl.hcpost(x.p, e.*, x.at(s.aout, o, 2 * H), x.at(io.x, o, 8 * H), x.at(s.mix_a[1], o, 16), x.at(s.mix_a[2], o, 64), x.at(s.x1, o, 8 * H), n, H);
     const mix = [3]Ref{ x.at(io.pre_out, o, 16), x.at(s.mix_f[1], o, 16), x.at(s.mix_f[2], o, 64) };
-    cl.hcmix(x.p, e, x.at(s.x1, o, 8 * H), w.hc_ffn, mix, n, hc(c));
-    cl.hcpre(x.p, e, x.at(s.x1, o, 8 * H), x.at(s.mix_a[0], o, 16), x.at(s.h2, o, 2 * H), n, H);
-    g.rmsnorm(gp, e, x.at(s.h2, o, 2 * H), w.ffn_norm, x.at(s.hn2, o, 2 * H), n, H, c.eps);
-    try cut(x, .ffn_in);
+    cl.hcmix(x.p, e.*, x.at(s.x1, o, 8 * H), w.hc_ffn, mix, n, hc(c));
+    cl.hcpre(x.p, e.*, x.at(s.x1, o, 8 * H), x.at(s.mix_a[0], o, 16), x.at(s.h2, o, 2 * H), n, H);
+    g.rmsnorm(gp, e.*, x.at(s.h2, o, 2 * H), w.ffn_norm, x.at(s.hn2, o, 2 * H), n, H, c.eps);
+    try cut(x, e, .ffn_in);
     try moe(x, e, w, o);
-    cl.hcpost(x.p, e, x.at(s.mout, o, 2 * H), x.at(s.x1, o, 8 * H), x.at(s.mix_f[1], o, 16), x.at(s.mix_f[2], o, 64), x.at(io.x_out, o, 8 * H), n, H);
+    cl.hcpost(x.p, e.*, x.at(s.mout, o, 2 * H), x.at(s.x1, o, 8 * H), x.at(s.mix_f[1], o, 16), x.at(s.mix_f[2], o, 64), x.at(io.x_out, o, 8 * H), n, H);
+    if (x.stage_prof) |sp| {
+        sp.ch.close();
+        try sp.ch.flush();
+        const now_s = sp.ch.gpuSeconds();
+        sp.post_ms += (now_s - sp.prev_gpu_s) * 1e3;
+        sp.prev_gpu_s = now_s;
+        sp.ch.open(sp.q);
+        e.* = sp.ch.e;
+    }
 }
 
 /// The KV source's publish for every chunk row: its attention input and compressor (pool rows and index keys).
@@ -159,7 +192,7 @@ pub fn publish(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, io:
 }
 
 /// q for rows [o, b), window keys for [k, b) through the linear window, compressor, indexer, attention, output.
-fn attention(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, rows: Rows) !void {
+fn attention(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, rows: Rows) !void {
     const c = x.c;
     const s = x.s;
     const gp = &x.p.glue;
@@ -172,31 +205,31 @@ fn attention(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, rows:
     const no = x.b - o;
     const table = x.table(l);
     const pos = x.s.rec.pos;
-    try cl.actqRows(x.p, e, x.at(s.hn, k, 2 * H), x.at(s.hq, k, 2 * H), nk, H);
+    try cl.actqRows(x.p, e.*, x.at(s.hn, k, 2 * H), x.at(s.hq, k, 2 * H), nk, H);
     // the window: the ring's positions before k, then the keys of [k, b), all at row back + t - a
     const region = &x.slot.regions[l];
     const nw = kv.windowSlots(c);
     const g0 = k -| back;
-    if (k > g0) g.scatter(gp, e, plus(whole(region.window), @as(usize, g0 % nw) * D * 2), s.lin, s.metaAt(s.rec.iota + back + g0 - x.a), k - g0, D * 2, 1);
-    try x.lin(e, x.at(s.hq, k, 2 * H), w, .wkv, x.at(s.kv, k, 2 * D), nk);
-    g.rmsnorm(gp, e, x.at(s.kv, k, 2 * D), w.kv_norm, x.at(s.kvn, k, 2 * D), nk, D, c.eps);
-    try g.rope(gp, e, x.at(s.kvn, k, 2 * D), x.at(s.kvr, k, 2 * D), x.rec(pos, k), table, nk, 1, D, @intCast(x.tables.positions));
+    if (k > g0) g.scatter(gp, e.*, plus(whole(region.window), @as(usize, g0 % nw) * D * 2), s.lin, s.metaAt(s.rec.iota + back + g0 - x.a), k - g0, D * 2, 1);
+    try x.lin(e.*, x.at(s.hq, k, 2 * H), w, .wkv, x.at(s.kv, k, 2 * D), nk);
+    g.rmsnorm(gp, e.*, x.at(s.kv, k, 2 * D), w.kv_norm, x.at(s.kvn, k, 2 * D), nk, D, c.eps);
+    try g.rope(gp, e.*, x.at(s.kvn, k, 2 * D), x.at(s.kvr, k, 2 * D), x.rec(pos, k), table, nk, 1, D, @intCast(x.tables.positions));
     const lin = plus(s.lin, @as(usize, back) * D * 2);
-    try cl.actqRows(x.p, e, x.at(s.kvr, k, 2 * D), x.at(lin, k, 2 * D), nk, D);
+    try cl.actqRows(x.p, e.*, x.at(s.kvr, k, 2 * D), x.at(lin, k, 2 * D), nk, D);
     // the last window slots' worth of keys into both mirror slots of the ring
     const m = @min(nk, nw);
-    g.scatter(gp, e, x.at(lin, x.b - m, 2 * D), whole(region.window), x.s.metaAt(s.rec.wdest + 2 * (x.b - m - x.a)), 2 * m, D * 2, 2);
+    g.scatter(gp, e.*, x.at(lin, x.b - m, 2 * D), whole(region.window), x.s.metaAt(s.rec.wdest + 2 * (x.b - m - x.a)), 2 * m, D * 2, 2);
     const ratio = c.compressRatio(l);
-    if (ratio > 0 and c.isKvSource(l) and rows.compress) try compress(x, e, w, ratio, k);
-    try cut(x, .kv);
+    if (ratio > 0 and c.isKvSource(l) and rows.compress) try compress(x, e.*, w, ratio, k);
+    try cut(x, e, .kv);
     if (no == 0) return;
     // q: wq_a, q_norm, wq_b and RoPE on each head's last 64 dims
-    try x.lin(e, x.at(s.hq, o, 2 * H), w, .wq_a, x.at(s.qa, o, 2 * c.q_lora), no);
-    try cl.normq(x.p, e, x.at(s.qa, o, 2 * c.q_lora), w.q_norm, x.at(s.qr, o, 2 * c.q_lora), x.at(s.qrq, o, 2 * c.q_lora), no, c.q_lora, c.eps);
+    try x.lin(e.*, x.at(s.hq, o, 2 * H), w, .wq_a, x.at(s.qa, o, 2 * c.q_lora), no);
+    try cl.normq(x.p, e.*, x.at(s.qa, o, 2 * c.q_lora), w.q_norm, x.at(s.qr, o, 2 * c.q_lora), x.at(s.qrq, o, 2 * c.q_lora), no, c.q_lora, c.eps);
     const QH = c.heads * D;
-    try x.lin(e, x.at(s.qrq, o, 2 * c.q_lora), w, .wq_b, x.at(s.q, o, 2 * QH), no);
-    try g.rope(gp, e, x.at(s.q, o, 2 * QH), x.at(s.qrope, o, 2 * QH), x.rec(pos, o), table, no, c.heads, D, @intCast(x.tables.positions));
-    try cut(x, .q);
+    try x.lin(e.*, x.at(s.qrq, o, 2 * c.q_lora), w, .wq_b, x.at(s.q, o, 2 * QH), no);
+    try g.rope(gp, e.*, x.at(s.q, o, 2 * QH), x.at(s.qrope, o, 2 * QH), x.rec(pos, o), table, no, c.heads, D, @intCast(x.tables.positions));
+    try cut(x, e, .q);
     if (ratio > 0 and c.isIndexSource(l)) try indexer(x, e, w, ratio, o);
     const src = x.slot.source(c, l);
     const b: attn.Bind = .{
@@ -211,11 +244,11 @@ fn attention(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, rows:
     };
     const call: attn.Call = .{ .rows = no, .heads = c.heads, .out = .bf16 };
     if (x.p.attn.sgmm_pipes) |*sp| {
-        try attn.sgmm.encodeSingle(sp, e, attn.sgmmBind(b), attn.sgmmCall(call));
+        try attn.sgmm.encodeSingle(sp, e.*, attn.sgmmBind(b), attn.sgmmCall(call));
     } else {
-        try attn.encodePrompt(&x.p.attn, e, b, call);
+        try attn.encodePrompt(&x.p.attn, e.*, b, call);
     }
-    try cut(x, .core);
+    try cut(x, e, .core);
     try output(x, e, w, o);
 }
 
@@ -259,19 +292,19 @@ fn compress(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, ratio:
 }
 
 /// The selection of rows [o, b): FP4 queries and weights, then scores, candidates and the top-512 a few rows at a time.
-fn indexer(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, ratio: u32, o: u32) !void {
+fn indexer(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, ratio: u32, o: u32) !void {
     const c = x.c;
     const s = x.s;
     const gp = &x.p.glue;
     const n = x.b - o;
     const IX = c.index_heads * c.index_dim;
-    try x.lin(e, x.at(s.qrq, o, 2 * c.q_lora), w, .ix_wq_b, x.at(s.ixq, o, 2 * IX), n);
-    try g.rope(gp, e, x.at(s.ixq, o, 2 * IX), x.at(s.ixqr, o, 2 * IX), x.rec(s.rec.pos, o), x.table(w.layer), n, c.index_heads, c.index_dim, @intCast(x.tables.positions));
-    cp.fp4pack(&x.p.compress, e, x.at(s.ixqr, o, 2 * IX), x.at(s.ixqc, o, IX / 2), x.at(s.ixqs, o, IX / 32), n, .{ .blocks = IX / 32, .in_stride = IX, .code_row = IX / 2, .scale_row = IX / 32 });
-    try x.mv(e, x.at(s.hn, o, 2 * c.hidden), w.ix_wp.?, x.at(s.ixw, o, 2 * c.index_heads), n, c.hidden, c.index_heads, false);
+    try x.lin(e.*, x.at(s.qrq, o, 2 * c.q_lora), w, .ix_wq_b, x.at(s.ixq, o, 2 * IX), n);
+    try g.rope(gp, e.*, x.at(s.ixq, o, 2 * IX), x.at(s.ixqr, o, 2 * IX), x.rec(s.rec.pos, o), x.table(w.layer), n, c.index_heads, c.index_dim, @intCast(x.tables.positions));
+    cp.fp4pack(&x.p.compress, e.*, x.at(s.ixqr, o, 2 * IX), x.at(s.ixqc, o, IX / 2), x.at(s.ixqs, o, IX / 32), n, .{ .blocks = IX / 32, .in_stride = IX, .code_row = IX / 2, .scale_row = IX / 32 });
+    try x.mv(e.*, x.at(s.hn, o, 2 * c.hidden), w.ix_wp.?, x.at(s.ixw, o, 2 * c.index_heads), n, c.hidden, c.index_heads, false);
     const src = x.slot.source(c, w.layer).?;
     const masked = c.usesCandidates(w.layer);
-    try cut(x, .ix_proj);
+    try cut(x, e, .ix_proj);
     var t = o;
     while (t < x.b) : (t += s.ix_rows) {
         const rows = @min(s.ix_rows, x.b - t);
@@ -280,48 +313,48 @@ fn indexer(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, ratio: 
         const vis = x.byRatio(s.rec.vis, ratio, t);
         const cmask = x.at(s.cmask, t, s.blocks);
         if (keys > 0) {
-            try ix.encode(&x.p.index, e, cv(ix.Ref, x.at(s.ixqc, t, IX / 2)), cv(ix.Ref, x.at(s.ixqs, t, IX / 32)), cv(ix.Ref, x.at(s.ixw, t, 2 * c.index_heads)), cv(ix.Ref, kv.keysRef(src)), cv(ix.Ref, s.scores), cv(ix.Ref, if (masked) cmask else s.scores), .{
+            try ix.encode(&x.p.index, e.*, cv(ix.Ref, x.at(s.ixqc, t, IX / 2)), cv(ix.Ref, x.at(s.ixqs, t, IX / 32)), cv(ix.Ref, x.at(s.ixw, t, 2 * c.index_heads)), cv(ix.Ref, kv.keysRef(src)), cv(ix.Ref, s.scores), cv(ix.Ref, if (masked) cmask else s.scores), .{
                 .rows = rows,
                 .keys = keys,
                 .start = t + 1,
                 .ratio = ratio,
                 .mask_stride = if (masked) s.blocks else 0,
             });
-            if (c.isCandidateSource(w.layer)) cand.encode(x.p.cand, e, s.scores, vis, s.bscore, cmask, rows, keys, s.blocks, c.candidate_blocks);
+            if (c.isCandidateSource(w.layer)) cand.encode(x.p.cand, e.*, s.scores, vis, s.bscore, cmask, rows, keys, s.blocks, c.candidate_blocks);
         }
-        if (x.stop != .ix_score) g.topk512(x.p.topk512, e, s.scores, vis, x.at(s.sel, t, 4 * attn.max_selected), rows, @max(keys, 1));
+        if (x.stop != .ix_score) g.topk512(x.p.topk512, e.*, s.scores, vis, x.at(s.sel, t, 4 * attn.max_selected), rows, @max(keys, 1));
     }
-    try cut(x, .ix_score);
-    try cut(x, .ix_select);
+    try cut(x, e, .ix_score);
+    try cut(x, e, .ix_select);
 }
 
 /// o [rows][heads][512] of rows [o, b) to aout: act_quant per group, wo_a group by group, act_quant, then wo_b.
-fn output(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !void {
+fn output(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !void {
     const c = x.c;
     const s = x.s;
     const R = x.b - o;
     const G = c.o_groups;
     const kg = c.heads / G * c.head_dim;
     const ol = c.o_lora;
-    try cl.actq(x.p, e, x.at(s.o, o, 2 * c.heads * c.head_dim), s.oq, .{ .k = kg, .nb = R, .na = G, .sa = kg, .sb = c.heads * c.head_dim, .ta = R * kg, .tb = kg });
+    try cl.actq(x.p, e.*, x.at(s.o, o, 2 * c.heads * c.head_dim), s.oq, .{ .k = kg, .nb = R, .na = G, .sa = kg, .sb = c.heads * c.head_dim, .ta = R * kg, .tb = kg });
     for (0..G) |gi| {
         const in = plus(s.oq, gi * R * kg * 2);
         const out = plus(s.oa, gi * R * ol * 2);
         // an EXL3 pack holds each group of wo_a as its own matrix
         if (w.x3) |*m| {
-            try x.x3Proj(e, m.m.wo_a[gi] orelse return error.MissingProjection, in, out, R, false);
+            try x.x3Proj(e.*, m.m.wo_a[gi] orelse return error.MissingProjection, in, out, R, false);
             continue;
         }
         const wg: weights.Fp8 = .{ .w = plus(w.wo_a.w, gi * ol * kg), .s = plus(w.wo_a.s, gi * ol / 32 * (kg / 32)), .k = kg, .n = ol };
-        try x.proj(e, in, wg, out, R);
+        try x.proj(e.*, in, wg, out, R);
     }
-    try cl.actq(x.p, e, s.oa, s.ob, .{ .k = ol, .nb = R, .na = G, .sa = R * ol, .sb = ol, .ta = ol, .tb = G * ol });
-    try x.lin(e, s.ob, w, .wo_b, x.at(s.aout, o, 2 * c.hidden), R);
-    try cut(x, .out);
+    try cl.actq(x.p, e.*, s.oa, s.ob, .{ .k = ol, .nb = R, .na = G, .sa = R * ol, .sb = ol, .ta = ol, .tb = G * ol });
+    try x.lin(e.*, s.ob, w, .wo_b, x.at(s.aout, o, 2 * c.hidden), R);
+    try cut(x, e, .out);
 }
 
 /// The MoE of rows [o, b): the route, the routed experts, the shared expert, the join.
-fn moe(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !void {
+fn moe(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !void {
     const c = x.c;
     const s = x.s;
     const R = x.b - o;
@@ -329,31 +362,31 @@ fn moe(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !vo
     const W = c.expert_width;
     const K = c.topk;
     const hn2 = x.at(s.hn2, o, 2 * H);
-    try x.mv(e, hn2, w.gate_w, x.at(s.logits, o, 4 * c.experts), R, H, c.experts, true);
-    g.route(x.p.route, e, .{ .logits = x.at(s.logits, o, 4 * c.experts), .bias = w.gate_b, .bias_vl = w.gate_bvl orelse w.gate_b, .image = x.at(s.image, o, 1), .picks = x.at(s.picks, o, 4 * K), .weights = x.at(s.wts, o, 4 * K) }, R, K, c.routed_scale);
-    try cut(x, .route);
+    try x.mv(e.*, hn2, w.gate_w, x.at(s.logits, o, 4 * c.experts), R, H, c.experts, true);
+    g.route(x.p.route, e.*, .{ .logits = x.at(s.logits, o, 4 * c.experts), .bias = w.gate_b, .bias_vl = w.gate_bvl orelse w.gate_b, .image = x.at(s.image, o, 1), .picks = x.at(s.picks, o, 4 * K), .weights = x.at(s.wts, o, 4 * K) }, R, K, c.routed_scale);
+    try cut(x, e, .route);
     const run_hot_moe = !w.has_pop25_moe or (if (x.dynamoe) |dm| (dm.has_hi and dm.mode != .off) else true);
-    if (run_hot_moe) ex.use(e, w.backing());
+    if (run_hot_moe) ex.use(e.*, w.backing());
     if (w.x3) |*m| return moeExl3(x, e, w.layer, m, o);
     const table: ex.Ref = .{ .buf = w.table };
     if (w.has_pop25_moe and x.dynamoe != null) {
         try expertsPop25Mma(x, e, w, o, table, x.dynamoe.?);
-    } else if (x.expert_loop) try expertsLoop(x, e, o, table) else try expertsMma(x, e, o, table);
-    try cut(x, .experts);
-    try cl.actqRows(x.p, e, hn2, x.at(s.hq2, o, 2 * H), R, H);
-    try x.proj(e, x.at(s.hq2, o, 2 * H), w.shared[0], x.at(s.sg, o, 2 * W), R);
-    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, w.layer, .shared_w1, x.at(s.hq2, o, 2 * H), x.at(s.sg, o, 2 * W), R, false, 0xFFFFFFFF, false);
-    try x.proj(e, x.at(s.hq2, o, 2 * H), w.shared[2], x.at(s.su, o, 2 * W), R);
-    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, w.layer, .shared_w3, x.at(s.hq2, o, 2 * H), x.at(s.su, o, 2 * W), R, false, 0xFFFFFFFF, false);
-    cl.swiglu(x.p, e, x.at(s.sg, o, 2 * W), x.at(s.su, o, 2 * W), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R * W, c.swiglu_limit);
-    try x.proj(e, x.at(s.sactq, o, 2 * W), w.shared[1], x.at(s.sout, o, 2 * H), R);
-    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, w.layer, .shared_w2, x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false, 0xFFFFFFFF, false);
-    cl.join(x.p, e, x.at(s.yr, o, 4 * H), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), R * H);
-    try cut(x, .shared);
+    } else if (x.expert_loop) try expertsLoop(x, e.*, o, table) else try expertsMma(x, e, o, table);
+    try cut(x, e, .experts);
+    try cl.actqRows(x.p, e.*, hn2, x.at(s.hq2, o, 2 * H), R, H);
+    try x.proj(e.*, x.at(s.hq2, o, 2 * H), w.shared[0], x.at(s.sg, o, 2 * W), R);
+    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e.*, w.layer, .shared_w1, x.at(s.hq2, o, 2 * H), x.at(s.sg, o, 2 * W), R, false, 0xFFFFFFFF, false);
+    try x.proj(e.*, x.at(s.hq2, o, 2 * H), w.shared[2], x.at(s.su, o, 2 * W), R);
+    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e.*, w.layer, .shared_w3, x.at(s.hq2, o, 2 * H), x.at(s.su, o, 2 * W), R, false, 0xFFFFFFFF, false);
+    cl.swiglu(x.p, e.*, x.at(s.sg, o, 2 * W), x.at(s.su, o, 2 * W), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R * W, c.swiglu_limit);
+    try x.proj(e.*, x.at(s.sactq, o, 2 * W), w.shared[1], x.at(s.sout, o, 2 * H), R);
+    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e.*, w.layer, .shared_w2, x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false, 0xFFFFFFFF, false);
+    cl.join(x.p, e.*, x.at(s.yr, o, 4 * H), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), R * H);
+    try cut(x, e, .shared);
 }
 
 /// The routed and shared experts of rows [o, b) on an EXL3 pack, 16 rows a launch: each reads act_quant(hn2).
-fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, layer: u32, m: *const weights.X3, o: u32) !void {
+fn moeExl3(x: *const Px, e: *mtl.ComputeEncoder, layer: u32, m: *const weights.X3, o: u32) !void {
     const c = x.c;
     const s = x.s;
     const R = x.b - o;
@@ -361,15 +394,15 @@ fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, layer: u32, m: *const weights.X3
     const W = c.expert_width;
     const K = c.topk;
     const p = if (x.p.x3) |*q| q else return error.Exl3PipelinesMissing;
-    try cl.actqRows(x.p, e, x.at(s.hn2, o, 2 * H), x.at(s.hq2, o, 2 * H), R, H);
+    try cl.actqRows(x.p, e.*, x.at(s.hn2, o, 2 * H), x.at(s.hq2, o, 2 * H), R, H);
     const sh = m.m.shared;
     if (p.tensorops_moe != null) {
         if (R >= 16 and pipelines.exl3.canTensorOpsMoE(p, m.experts, H, W, K, R)) {
-            try pipelines.exl3.gateUp(p, e, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
-            try x.x3Proj(e, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
+            try pipelines.exl3.gateUp(p, e.*, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
+            try x.x3Proj(e.*, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
             // one call: encodeMoE chunks rows by itself, so a short tail never re-enters the exact path
-            if (try pipelines.exl3.expertsTensorOps(p, e, x.at(s.hq2, o, 2 * H), m.experts, x.at(s.picks, o, 4 * K), x.at(s.wts, o, 4 * K), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), s.act, s.eout, R, H, W, K, c.swiglu_limit, true)) {
-                try cut(x, .shared);
+            if (try pipelines.exl3.expertsTensorOps(p, e.*, x.at(s.hq2, o, 2 * H), m.experts, x.at(s.picks, o, 4 * K), x.at(s.wts, o, 4 * K), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), s.act, s.eout, R, H, W, K, c.swiglu_limit, true)) {
+                try cut(x, e, .shared);
                 return;
             }
         }
@@ -378,25 +411,25 @@ fn moeExl3(x: *const Px, e: mtl.ComputeEncoder, layer: u32, m: *const weights.X3
     if (p.fast) |*fp| {
         const chunk_cap = pipelines.exl3.fastMaxRows(K);
         if (pipelines.exl3.canFastExperts(m.experts, H, W, K, @min(chunk_cap, R))) {
-            try pipelines.exl3.gateUp(p, e, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
-            try x.x3Proj(e, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
-            if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, layer, .shared_w2, x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false, 0xFFFFFFFF, false);
+            try pipelines.exl3.gateUp(p, e.*, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
+            try x.x3Proj(e.*, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
+            if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e.*, layer, .shared_w2, x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false, 0xFFFFFFFF, false);
             var t = o;
             while (t < x.b) : (t += chunk_cap) {
                 const rows = @min(chunk_cap, x.b - t);
-                try pipelines.exl3.expertsFast(fp, e, x.at(s.hq2, t, 2 * H), m.experts, x.at(s.picks, t, 4 * K), x.at(s.wts, t, 4 * K), x.at(s.sout, t, 2 * H), x.at(s.mout, t, 2 * H), s.x3, rows, H, W, K, c.swiglu_limit, true);
+                try pipelines.exl3.expertsFast(fp, e.*, x.at(s.hq2, t, 2 * H), m.experts, x.at(s.picks, t, 4 * K), x.at(s.wts, t, 4 * K), x.at(s.sout, t, 2 * H), x.at(s.mout, t, 2 * H), s.x3, rows, H, W, K, c.swiglu_limit, true);
             }
-            try cut(x, .shared);
+            try cut(x, e, .shared);
             return;
         }
     }
-    try exactExpertCalls(ExactExpert{ .x = x, .e = e, .m = m }, o, x.b, .{ .rows = 0, .k = H, .n = W, .experts = c.experts, .topk = K });
-    try cut(x, .experts);
-    try pipelines.exl3.gateUp(p, e, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
-    try x.x3Proj(e, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
-    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, layer, .shared_w2, x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false, 0xFFFFFFFF, false);
-    cl.join(x.p, e, x.at(s.yr, o, 4 * H), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), R * H);
-    try cut(x, .shared);
+    try exactExpertCalls(ExactExpert{ .x = x, .e = e.*, .m = m }, o, x.b, .{ .rows = 0, .k = H, .n = W, .experts = c.experts, .topk = K });
+    try cut(x, e, .experts);
+    try pipelines.exl3.gateUp(p, e.*, sh[0], sh[2], x.at(s.hq2, o, 2 * H), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R, c.swiglu_limit, s.x3);
+    try x.x3Proj(e.*, sh[1], x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false);
+    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e.*, layer, .shared_w2, x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false, 0xFFFFFFFF, false);
+    cl.join(x.p, e.*, x.at(s.yr, o, 4 * H), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), R * H);
+    try cut(x, e, .shared);
 }
 
 /// The production fallback's expert Calls; a recorder can consume the same calls without a device.
@@ -468,7 +501,7 @@ fn expertsLoop(x: *const Px, e: mtl.ComputeEncoder, o: u32, table: ex.Ref) !void
 }
 
 /// Routed experts of rows [o, b) in one grouped MXFP4 pass: plan, tiles, act_quant, gate and up, down, combine.
-fn expertsMma(x: *const Px, e: mtl.ComputeEncoder, o: u32, table: ex.Ref) !void {
+fn expertsMma(x: *const Px, e: *mtl.ComputeEncoder, o: u32, table: ex.Ref) !void {
     const c = x.c;
     const s = x.s;
     const H = c.hidden;
@@ -478,20 +511,20 @@ fn expertsMma(x: *const Px, e: mtl.ComputeEncoder, o: u32, table: ex.Ref) !void 
     try xm.check(call);
     const route: ex.Route = .{ .ids = cv(ex.Ref, x.at(s.picks, o, 4 * K)), .weights = cv(ex.Ref, x.at(s.wts, o, 4 * K)), .slots = cv(ex.Ref, s.plan[0]), .nslots = cv(ex.Ref, s.plan[1]), .pairs = cv(ex.Ref, s.plan[2]), .where = cv(ex.Ref, s.plan[3]) };
     const dcall: ex.Call = .{ .rows = R, .k = H, .n = c.expert_width, .experts = c.experts };
-    ex.plan(&x.p.experts, e, route, dcall);
+    ex.plan(&x.p.experts, e.*, route, dcall);
     const xp = &x.p.xmma;
-    xm.tiles(xp, e, route, cv(xm.Ref, s.xtiles));
-    xm.quant(xp, e, cv(xm.Ref, x.at(s.hn2, o, 2 * H)), cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), call);
-    try cut(x, .xe_plan);
-    xm.up(xp, e, cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
-    try cut(x, .xe_up);
-    xm.down(xp, e, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
-    try cut(x, .xe_down);
-    ex.combine(&x.p.experts, e, cv(ex.Ref, s.eout), route, cv(ex.Ref, s.ones), cv(ex.Ref, x.at(s.yr, o, 4 * H)), true, dcall);
+    xm.tiles(xp, e.*, route, cv(xm.Ref, s.xtiles));
+    xm.quant(xp, e.*, cv(xm.Ref, x.at(s.hn2, o, 2 * H)), cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), call);
+    try cut(x, e, .xe_plan);
+    xm.up(xp, e.*, cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
+    try cut(x, e, .xe_up);
+    xm.down(xp, e.*, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
+    try cut(x, e, .xe_down);
+    ex.combine(&x.p.experts, e.*, cv(ex.Ref, s.eout), route, cv(ex.Ref, s.ones), cv(ex.Ref, x.at(s.yr, o, 4 * H)), true, dcall);
 }
 
 /// Dual-tier prefill MoE: hot experts via native MXFP4 MMA (`table[e].w1p != 0`), cold experts via batched POP25/MMA (`table[e].w1p == 0`).
-fn expertsPop25Mma(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32, table: ex.Ref, dm: *sioq_dynamoe.DynaMoE) !void {
+fn expertsPop25Mma(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, o: u32, table: ex.Ref, dm: *sioq_dynamoe.DynaMoE) !void {
     const c = x.c;
     const s = x.s;
     const H = c.hidden;
@@ -504,21 +537,21 @@ fn expertsPop25Mma(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer,
     const route: ex.Route = .{ .ids = cv(ex.Ref, x.at(s.picks, o, 4 * K)), .weights = cv(ex.Ref, x.at(s.wts, o, 4 * K)), .slots = cv(ex.Ref, s.plan[0]), .nslots = cv(ex.Ref, s.plan[1]), .pairs = cv(ex.Ref, s.plan[2]), .where = cv(ex.Ref, s.plan[3]) };
     const dcall: ex.Call = .{ .rows = R, .k = H, .n = c.expert_width, .experts = c.experts };
     const hn2 = cv(ex.Ref, x.at(s.hn2, o, 2 * H));
-    ex.plan(&x.p.experts, e, route, dcall);
-    dm.encodeTally(e, w.layer, route.slots, route.nslots);
-    dm.useColdResources(e, w.layer);
+    ex.plan(&x.p.experts, e.*, route, dcall);
+    dm.encodeTally(e.*, w.layer, route.slots, route.nslots);
+    dm.useColdResources(e.*, w.layer);
     const xp = &x.p.xmma;
     if (run_hot) {
-        xm.tiles(xp, e, route, cv(xm.Ref, s.xtiles));
-        xm.quant(xp, e, cv(xm.Ref, x.at(s.hn2, o, 2 * H)), cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), call);
+        xm.tiles(xp, e.*, route, cv(xm.Ref, s.xtiles));
+        xm.quant(xp, e.*, cv(xm.Ref, x.at(s.hn2, o, 2 * H)), cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), call);
     }
-    if (dm.needsFwhtX(w.layer)) dm.encodeFwhtX(e, w.layer, hn2, R);
-    try cut(x, .xe_plan);
-    if (run_hot) xm.up(xp, e, cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
-    dm.encodeUp(e, w.layer, w.table, route, hn2, R, true);
-    try cut(x, .xe_up);
-    if (run_hot) xm.down(xp, e, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
-    dm.encodeDown(e, w.layer, w.table, route, cv(ex.Ref, s.eout), R, true);
-    try cut(x, .xe_down);
-    ex.combine(&x.p.experts, e, cv(ex.Ref, s.eout), route, cv(ex.Ref, s.ones), cv(ex.Ref, x.at(s.yr, o, 4 * H)), true, dcall);
+    if (dm.needsFwhtX(w.layer)) dm.encodeFwhtX(e.*, w.layer, hn2, R);
+    try cut(x, e, .xe_plan);
+    if (run_hot) xm.up(xp, e.*, cv(xm.Ref, s.xcodes), cv(xm.Ref, s.xscales), table, route, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.act), call);
+    dm.encodeUp(e.*, w.layer, w.table, route, hn2, R, true);
+    try cut(x, e, .xe_up);
+    if (run_hot) xm.down(xp, e.*, cv(xm.Ref, s.act), cv(xm.Ref, s.xdq), table, cv(xm.Ref, s.xtiles), cv(xm.Ref, s.eout), call);
+    dm.encodeDown(e.*, w.layer, w.table, route, cv(ex.Ref, s.eout), R, true);
+    try cut(x, e, .xe_down);
+    ex.combine(&x.p.experts, e.*, cv(ex.Ref, s.eout), route, cv(ex.Ref, s.ones), cv(ex.Ref, x.at(s.yr, o, 4 * H)), true, dcall);
 }

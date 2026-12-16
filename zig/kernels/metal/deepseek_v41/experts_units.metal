@@ -213,6 +213,7 @@ inline short2 xu_home(ushort l) {
   if (tg.y >= tiles[0].x) return;
   const uint4 tile = tiles[1 + tg.y];
   const ExpertPtrs w = table[tile.x];
+  if (w.w1p == nullptr) return;
   const short2 home = xu_home(lane);
   const uint hx = home.x, hy = home.y, m = sg >> 3, c = sg & 7;
   const uint K = a.K, G = K / 32, n0 = tg.x * 32, first = tile.y, nr = tile.z;
@@ -258,6 +259,7 @@ inline short2 xu_home(ushort l) {
   if (tg.y >= tiles[0].x) return;
   const uint4 tile = tiles[1 + tg.y];
   const ExpertPtrs w = table[tile.x];
+  if (w.w2p == nullptr) return;
   const short2 home = xu_home(lane);
   const uint hx = home.x, hy = home.y, c = sg & 7;
   const uint K = a.K, G = K / 32, n0 = tg.x * 64 + 32 * (sg >> 3), first = tile.y, nr = tile.z;

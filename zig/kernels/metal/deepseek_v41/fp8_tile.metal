@@ -1,5 +1,11 @@
 // DeepSeek V4.1 dense FP8, 2-16 BF16 rows on simdgroup MMA: 8 columns a group, K split over simdgroups, one tree.
 #include <metal_stdlib>
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define TF_FP8_TILE_HAS_NAX 1
+#else
+#define TF_FP8_TILE_HAS_NAX 0
+#endif
 using namespace metal;
 
 #ifndef TF_CTL
@@ -320,3 +326,148 @@ TF_TILE(1, 2, float, "tf_dsv41_fp8_tile_r8_c16_f32")
 TF_TILE(1, 2, bfloat, "tf_dsv41_fp8_tile_r8_c16_bf16")
 TF_TILE(2, 2, float, "tf_dsv41_fp8_tile_r16_c16_f32")
 TF_TILE(2, 2, bfloat, "tf_dsv41_fp8_tile_r16_c16_bf16")
+
+#if TF_FP8_TILE_HAS_NAX
+// Metal 4.1 NAX MXFP8 decode (R = 1..16, K % 64 == 0, N % 32 == 0): 4 SGs split K by 4 with 1-chunk software prefetch!
+// Grid: (N / 32, batch_n, 1), TG: (128, 1, 1), 8 KiB TG SRAM (4 TGs/core!), shared 32x32 block E8M0 scale!
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_fp8_nax_dec(
+    const device uchar* X0 [[buffer(0)]], const device uchar* W0 [[buffer(1)]],
+    const device uchar* S0 [[buffer(2)]], device uchar* Y0 [[buffer(3)]],
+    constant TfDsv41Fp8TileArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  using namespace mpp::tensor_ops;
+  threadgroup float tg_y[4][16][32]; // 8,192 B (4 TGs/core)
+
+  const device uint4* X4 = (const device uint4*)(X0 + long(tg.y) * a.xs);
+  const device uint4* W4 = (const device uint4*)(W0 + long(tg.y) * a.ws);
+  const device uchar* S  = S0 + long(tg.y) * a.ss;
+  device T* Y = (device T*)(Y0 + long(tg.y) * a.ys);
+
+  const uint n0 = tg.x * 32u;
+  const uint qid = lane >> 2u;
+  const uint fm = (qid & 4u) | ((lane >> 1u) & 3u); // 0..7
+  const uint f4 = (qid & 2u) | (lane & 1u);         // 0..3
+  const bool live0 = (fm < a.R);
+  const bool live1 = (fm + 8u < a.R);
+
+  const uint nch = a.K >> 6u;     // K / 64 chunks
+  const uint kw4 = a.K >> 4u;     // K / 16 uint4s per weight row
+  const uint xw4 = a.K >> 3u;     // K / 8  uint4s per bf16 activation row
+  const uint grps = a.K >> 5u;    // K / 32 groups per scale row
+
+  const device uint4* wr0 = W4 + ulong(n0 + fm +  0u) * ulong(kw4) + f4;
+  const device uint4* wr1 = W4 + ulong(n0 + fm +  8u) * ulong(kw4) + f4;
+  const device uint4* wr2 = W4 + ulong(n0 + fm + 16u) * ulong(kw4) + f4;
+  const device uint4* wr3 = W4 + ulong(n0 + fm + 24u) * ulong(kw4) + f4;
+  const device uchar* sr = S + ulong(tg.x) * ulong(grps) + (f4 >> 1u);
+  const device uint4* xr0 = X4 + ulong(live0 ? fm : 0u) * ulong(xw4) + f4 * 2u;
+  const device uint4* xr1 = X4 + ulong(live1 ? (fm + 8u) : 0u) * ulong(xw4) + f4 * 2u;
+
+  constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto ct_a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto ct_b = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto ct_c = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
+  #pragma clang loop unroll(full)
+  for (short i = 0; i < 16; ++i) ct_c[i] = 0.0f;
+  #pragma clang loop unroll(full)
+  for (short i = 0; i < 8; ++i) ct_a[i] = bfloat(0.0f);
+
+  if (sg < nch) {
+    uint c = sg;
+    uint4 q0 = wr0[ulong(c) * 4ul];
+    uint4 q1 = wr1[ulong(c) * 4ul];
+    uint4 q2 = wr2[ulong(c) * 4ul];
+    uint4 q3 = wr3[ulong(c) * 4ul];
+    uint e = uint(sr[ulong(c) * 2ul]);
+    uint4 x0a = live0 ? xr0[ulong(c) * 8ul]      : uint4(0u);
+    uint4 x0b = live0 ? xr0[ulong(c) * 8ul + 1u] : uint4(0u);
+    uint4 x1a = live1 ? xr1[ulong(c) * 8ul]      : uint4(0u);
+    uint4 x1b = live1 ? xr1[ulong(c) * 8ul + 1u] : uint4(0u);
+
+    for (; c < nch; c += 4u) {
+      const uint cn = c + 4u;
+      uint4 qn0 = uint4(0u), qn1 = uint4(0u), qn2 = uint4(0u), qn3 = uint4(0u);
+      uint en = 127u;
+      uint4 x0an = uint4(0u), x0bn = uint4(0u), x1an = uint4(0u), x1bn = uint4(0u);
+      if (cn < nch) {
+        qn0 = wr0[ulong(cn) * 4ul];
+        qn1 = wr1[ulong(cn) * 4ul];
+        qn2 = wr2[ulong(cn) * 4ul];
+        qn3 = wr3[ulong(cn) * 4ul];
+        en = uint(sr[ulong(cn) * 2ul]);
+        if (live0) { x0an = xr0[ulong(cn) * 8ul]; x0bn = xr0[ulong(cn) * 8ul + 1u]; }
+        if (live1) { x1an = xr1[ulong(cn) * 8ul]; x1bn = xr1[ulong(cn) * 8ul + 1u]; }
+      }
+      const float sc = as_type<float>(e == 0u ? 0x400000u : (e << 23u)) * 256.0f;
+      #define NAX_UNPACK_B(J, WVAL) do { \
+        const float2 lo = float2(as_type<half2>((((WVAL) << 7) & 0x3F803F80u) | (((WVAL) << 8) & 0x80008000u))) * sc; \
+        const float2 hi = float2(as_type<half2>((((WVAL) >> 1) & 0x3F803F80u) | ((WVAL) & 0x80008000u))) * sc; \
+        const uint p01 = (as_type<uint>(lo.x) >> 16) | (as_type<uint>(hi.x) & 0xFFFF0000u); \
+        const uint p23 = (as_type<uint>(lo.y) >> 16) | (as_type<uint>(hi.y) & 0xFFFF0000u); \
+        ct_b[4 * (J) + 0] = as_type<bfloat>(ushort(p01 & 0xFFFFu)); \
+        ct_b[4 * (J) + 1] = as_type<bfloat>(ushort(p01 >> 16)); \
+        ct_b[4 * (J) + 2] = as_type<bfloat>(ushort(p23 & 0xFFFFu)); \
+        ct_b[4 * (J) + 3] = as_type<bfloat>(ushort(p23 >> 16)); \
+      } while (0)
+      #pragma clang loop unroll(full)
+      for (int t = 0; t < 4; ++t) {
+        if (live0) {
+          const uint4 xx = (t < 2) ? x0a : x0b;
+          const uint2 xw = (t & 1) ? uint2(xx.z, xx.w) : uint2(xx.x, xx.y);
+          ct_a[0] = as_type<bfloat>(ushort(xw.x & 0xFFFFu));
+          ct_a[1] = as_type<bfloat>(ushort(xw.x >> 16));
+          ct_a[2] = as_type<bfloat>(ushort(xw.y & 0xFFFFu));
+          ct_a[3] = as_type<bfloat>(ushort(xw.y >> 16));
+        }
+        if (live1) {
+          const uint4 xx = (t < 2) ? x1a : x1b;
+          const uint2 xw = (t & 1) ? uint2(xx.z, xx.w) : uint2(xx.x, xx.y);
+          ct_a[4] = as_type<bfloat>(ushort(xw.x & 0xFFFFu));
+          ct_a[5] = as_type<bfloat>(ushort(xw.x >> 16));
+          ct_a[6] = as_type<bfloat>(ushort(xw.y & 0xFFFFu));
+          ct_a[7] = as_type<bfloat>(ushort(xw.y >> 16));
+        }
+        NAX_UNPACK_B(0, (t == 0) ? q0.x : (t == 1) ? q0.y : (t == 2) ? q0.z : q0.w);
+        NAX_UNPACK_B(1, (t == 0) ? q1.x : (t == 1) ? q1.y : (t == 2) ? q1.z : q1.w);
+        NAX_UNPACK_B(2, (t == 0) ? q2.x : (t == 1) ? q2.y : (t == 2) ? q2.z : q2.w);
+        NAX_UNPACK_B(3, (t == 0) ? q3.x : (t == 1) ? q3.y : (t == 2) ? q3.z : q3.w);
+        op.run(ct_a, ct_b, ct_c);
+      }
+      #undef NAX_UNPACK_B
+      if (cn < nch) {
+        q0 = qn0; q1 = qn1; q2 = qn2; q3 = qn3;
+        e = en; x0a = x0an; x0b = x0bn; x1a = x1an; x1b = x1bn;
+      }
+    }
+  }
+
+  const uint col0 = f4 * 4u;
+  if (live0) {
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+      tg_y[sg][fm][col0 + i]       = ct_c[i];
+      tg_y[sg][fm][col0 + 16u + i] = ct_c[8u + i];
+    }
+  }
+  if (live1) {
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+      tg_y[sg][fm + 8u][col0 + i]       = ct_c[4u + i];
+      tg_y[sg][fm + 8u][col0 + 16u + i] = ct_c[12u + i];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint r = sg; r < a.R; r += 4u) {
+    const float v = (tg_y[0][r][lane] + tg_y[1][r][lane]) + (tg_y[2][r][lane] + tg_y[3][r][lane]);
+    Y[ulong(r) * a.N + n0 + lane] = T(v);
+  }
+}
+
+template [[host_name("tf_dsv41_fp8_nax_dec_f32")]] [[kernel]] decltype(tf_dsv41_fp8_nax_dec<float>) tf_dsv41_fp8_nax_dec<float>;
+template [[host_name("tf_dsv41_fp8_nax_dec_bf16")]] [[kernel]] decltype(tf_dsv41_fp8_nax_dec<bfloat>) tf_dsv41_fp8_nax_dec<bfloat>;
+#endif

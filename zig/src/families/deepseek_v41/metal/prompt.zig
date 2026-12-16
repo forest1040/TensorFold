@@ -112,7 +112,14 @@ pub const Prompt = struct {
     /// each set's Engram row ids of every layer ([rows][cols], one hash pass a chunk), then the hashes' scratch
     ix: []i64 = &.{},
 
-    pub fn init(device: mtl.Device, c: *const Config, o: Opts, limit: u32) !Prompt {
+    pub fn init(device: mtl.Device, c: *const Config, o_in: Opts, limit: u32) !Prompt {
+        var o = o_in;
+        if (std.c.getenv("TF_DSV41_PROMPT_CHUNK")) |raw| {
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (std.fmt.parseInt(u32, s, 10)) |v| {
+                if (v >= 256 and v <= 16384 and (v % 64) == 0) o.chunk = v;
+            } else |_| {}
+        }
         const d = try check(c);
         if (o.chunk == 0 or o.head_rows == 0 or o.head_rows > keptOf(c, o) or o.taps_rows > c.window) return error.BadRows;
         if (c.layers > 64) return error.TooManyLayers;
@@ -247,10 +254,21 @@ pub const Prompt = struct {
     fn encoderPass(p: *Prompt, env: Env, slot: *const kv.Slot, tail: *const Tail, ch: *Chunk, a: u32, b: u32, late: ?Late) !void {
         const c = env.c;
         const rows = b - a;
-        const x = p.px(env, slot, a, b);
+        var x = p.px(env, slot, a, b);
         const bb = &p.b;
+        const do_stage_prof = std.c.getenv("TF_DSV41_STAGE_PROF") != null;
+        var sp: pl.StageProf = .{ .q = env.queue, .ch = ch };
+        var sp_l0: pl.StageProf = .{ .q = env.queue, .ch = ch };
+        var sp_l1: pl.StageProf = .{ .q = env.queue, .ch = ch };
+        var sp_l2: pl.StageProf = .{ .q = env.queue, .ch = ch };
         try g.embed(&env.p.glue, ch.e, env.model.top.embed, bb.ids, bb.streams[0], bb.pres[0], rows, c.hidden, c.vocab);
         if (p.images) |im| im.merge(ch.e, bb.streams[0], a, b);
+        if (do_stage_prof) {
+            ch.close();
+            try ch.flush();
+            sp.prev_gpu_s = ch.gpuSeconds();
+            ch.open(env.queue);
+        }
         var i: u32 = 0;
         var mark: usize = 0;
         while (i < p.d) : (i += 1) {
@@ -261,6 +279,12 @@ pub const Prompt = struct {
                 if (late) |l| {
                     if (l.m > 0 and li == firstEngram(c)) {
                         i = try p.runs(env, slot, ch, a, b, l, li, i);
+                        if (do_stage_prof) {
+                            ch.close();
+                            try ch.flush();
+                            sp.prev_gpu_s = ch.gpuSeconds();
+                            ch.open(env.queue);
+                        }
                         continue;
                     }
                     // the layers before run while this layer's rows are read and written
@@ -270,11 +294,44 @@ pub const Prompt = struct {
                 mark = ch.used();
                 try p.engram(&x, ch.e, w, li, bb.streams[at], 0, rows);
                 ch.spent(mark);
+                if (do_stage_prof) {
+                    ch.close();
+                    try ch.flush();
+                    sp.prev_gpu_s = ch.gpuSeconds();
+                    ch.open(env.queue);
+                }
             }
             try ch.room(env.queue);
             mark = ch.used();
-            try pl.encode(&x, ch.e, w, p.io(at), .{ .k = a, .o = a });
+            if (do_stage_prof) {
+                var lp: pl.StageProf = .{ .q = env.queue, .ch = ch, .prev_gpu_s = sp.prev_gpu_s };
+                x.stage_prof = &lp;
+                try pl.encodeMut(&x, &ch.e, w, p.io(at), .{ .k = a, .o = a });
+                x.stage_prof = null;
+                sp.prev_gpu_s = lp.prev_gpu_s;
+                for (0..16) |si| sp.times_ms[si] += lp.times_ms[si];
+                sp.post_ms += lp.post_ms;
+                if (i == 0) sp_l0 = lp;
+                if (i == 1) sp_l1 = lp;
+                if (i == 2) sp_l2 = lp;
+            } else {
+                try pl.encode(&x, ch.e, w, p.io(at), .{ .k = a, .o = a });
+            }
             ch.spent(mark);
+        }
+        if (do_stage_prof) {
+            const log = std.log.scoped(.dsv41);
+            const names = [_][]const u8{ "none", "attn_in", "kv", "q", "ix_proj", "ix_score", "ix_sel", "core", "out", "ffn_in", "route", "xe_plan", "xe_up", "xe_down", "experts", "shared" };
+            var sum_ms: f64 = sp.post_ms;
+            for (1..16) |si| sum_ms += sp.times_ms[si];
+            log.info("STAGE_PROF rows={d} [{d}..{d}) total_layers_gpu={d:.1}ms (post={d:.1}ms):", .{ rows, a, b, sum_ms, sp.post_ms });
+            for (1..16) |si| {
+                if (sp.times_ms[si] > 0.05 or sp_l0.times_ms[si] > 0.05 or sp_l1.times_ms[si] > 0.05 or sp_l2.times_ms[si] > 0.05) {
+                    log.info("  {s:<8}: ALL={d:7.1}ms ({d:4.1}%) | L0={d:5.1} | L1={d:5.1} | L2={d:5.1}", .{
+                        names[si], sp.times_ms[si], 100.0 * sp.times_ms[si] / @max(sum_ms, 0.001), sp_l0.times_ms[si], sp_l1.times_ms[si], sp_l2.times_ms[si],
+                    });
+                }
+            }
         }
         const e = ch.e;
         try pl.publish(&x, e, &env.model.layers[p.d], p.io(p.d % 2));

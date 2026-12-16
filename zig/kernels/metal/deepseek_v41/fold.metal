@@ -108,21 +108,28 @@ template <bool POST, bool XQ>
   const device float* p = PRE + r * 4u;
   const float p0 = p[0], p1 = p[TF_CTL == 2 ? 2 : 1], p2 = p[TF_CTL == 2 ? 1 : 2], p3 = p[3];
   for (uint i = t; i < a.dim; i += TF_O_TG) {
-    float v[4];
-    for (uint k = 0; k < 4; ++k) v[k] = tf_o_in(float(x[k * a.dim + i]));
+    float v0 = tf_o_in(float(x[i]));
+    float v1 = tf_o_in(float(x[a.dim + i]));
+    float v2 = tf_o_in(float(x[2u * a.dim + i]));
+    float v3 = tf_o_in(float(x[3u * a.dim + i]));
     if (POST) {
       const float b = tf_o_in(float(BR[ulong(r) * a.dim + i]));
       const device float* c = CB + r * 16u;
-      float o[4];
-      for (uint k = 0; k < 4; ++k) {
-        const float mm = ((c[k] * v[0] + c[4 + k] * v[1]) + c[8 + k] * v[2]) + c[12 + k] * v[3];
-        const bfloat ok = bfloat(PO[r * 4u + k] * b + mm);
-        X1[ulong(r) * 4u * a.dim + k * a.dim + i] = ok;
-        o[k] = float(ok);
-      }
-      for (uint k = 0; k < 4; ++k) v[k] = o[k];
+      const ulong x1base = ulong(r) * 4u * a.dim + i;
+      const bfloat ok0 = bfloat(PO[r * 4u + 0u] * b + (((c[0] * v0 + c[4] * v1) + c[8] * v2) + c[12] * v3));
+      const bfloat ok1 = bfloat(PO[r * 4u + 1u] * b + (((c[1] * v0 + c[5] * v1) + c[9] * v2) + c[13] * v3));
+      const bfloat ok2 = bfloat(PO[r * 4u + 2u] * b + (((c[2] * v0 + c[6] * v1) + c[10] * v2) + c[14] * v3));
+      const bfloat ok3 = bfloat(PO[r * 4u + 3u] * b + (((c[3] * v0 + c[7] * v1) + c[11] * v2) + c[15] * v3));
+      X1[x1base] = ok0;
+      X1[x1base + a.dim] = ok1;
+      X1[x1base + 2u * a.dim] = ok2;
+      X1[x1base + 3u * a.dim] = ok3;
+      v0 = float(ok0);
+      v1 = float(ok1);
+      v2 = float(ok2);
+      v3 = float(ok3);
     }
-    const float y = float(bfloat(((p0 * v[0] + p1 * v[1]) + p2 * v[2]) + p3 * v[3]));
+    const float y = float(bfloat(((p0 * v0 + p1 * v1) + p2 * v2) + p3 * v3));
     hs[i] = y;
     H[ulong(r) * a.dim + i] = bfloat(y);
   }
@@ -209,15 +216,16 @@ struct TfOCombNormArgs {
     const device bfloat* res = RES + ulong(r) * 4u * a.dim + i;
     const float r0 = tf_o_in(float(res[0])), r1 = tf_o_in(float(res[a.dim])), r2 = tf_o_in(float(res[2u * a.dim])),
                 r3 = tf_o_in(float(res[3u * a.dim]));
-    const float po[4] = {po0, po1, po2, po3};
-    float v[4];
-    for (uint k = 0; k < 4; ++k) {
-      const float mm = ((c[k] * r0 + c[4 + k] * r1) + c[8 + k] * r2) + c[12 + k] * r3;
-      const bfloat ok = bfloat(po[k] * b + mm);
-      Y[ulong(r) * 4u * a.dim + k * a.dim + i] = ok;
-      v[k] = float(ok);
-    }
-    const float y = float(bfloat(((p0 * v[0] + p1 * v[1]) + p2 * v[2]) + p3 * v[3]));
+    const ulong ybase = ulong(r) * 4u * a.dim + i;
+    const bfloat ok0 = bfloat(po0 * b + (((c[0] * r0 + c[4] * r1) + c[8] * r2) + c[12] * r3));
+    const bfloat ok1 = bfloat(po1 * b + (((c[1] * r0 + c[5] * r1) + c[9] * r2) + c[13] * r3));
+    const bfloat ok2 = bfloat(po2 * b + (((c[2] * r0 + c[6] * r1) + c[10] * r2) + c[14] * r3));
+    const bfloat ok3 = bfloat(po3 * b + (((c[3] * r0 + c[7] * r1) + c[11] * r2) + c[15] * r3));
+    Y[ybase] = ok0;
+    Y[ybase + a.dim] = ok1;
+    Y[ybase + 2u * a.dim] = ok2;
+    Y[ybase + 3u * a.dim] = ok3;
+    const float y = float(bfloat(((p0 * float(ok0) + p1 * float(ok1)) + p2 * float(ok2)) + p3 * float(ok3)));
     hs[i] = y;
     H[at] = bfloat(y);
   }
@@ -265,62 +273,85 @@ inline float tf_fp4_e8m0(uchar e) {
   return as_type<float>((uint(e) + 14u) << 23u);
 }
 
-// Split-K 5-SG (160T/TG, 1 K-group/lane, ZERO g-loop!) MXFP4 head matching fp8_rows Kind.e (NB=2) & Kind.d (NB=1) at 0.53x DRAM!
-template <uint RT, uint NB>
-[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_mxfp4_head_sk(
+// Split-K 5-SG (160T/TG, 1 K-group/lane, ZERO g-loop, ZERO stack allocas!) MXFP4 head for RT=5, NB=2.
+__attribute__((always_inline)) inline void tf_fp4_head_accum8(
+    const device bfloat* X, uint K, uint R, uint xoff,
+    uint u0, float sc0, uint u1, float sc1,
+    thread float4& a0_lo, thread float& a0_4,
+    thread float4& a1_lo, thread float& a1_4) {
+  float4 w0_lo, w0_hi, w1_lo, w1_hi;
+  tf_fp4_word8(u0, w0_lo, w0_hi);
+  w0_lo *= sc0;
+  w0_hi *= sc0;
+  tf_fp4_word8(u1, w1_lo, w1_hi);
+  w1_lo *= sc1;
+  w1_hi *= sc1;
+  {
+    const device bfloat4* xp = (const device bfloat4*)(X + xoff);
+    const float4 x0 = float4(xp[0]), x1 = float4(xp[1]);
+    a0_lo.x += dot(w0_lo, x0) + dot(w0_hi, x1);
+    a1_lo.x += dot(w1_lo, x0) + dot(w1_hi, x1);
+  }
+  if (1u < R) {
+    const device bfloat4* xp = (const device bfloat4*)(X + ulong(K) + xoff);
+    const float4 x0 = float4(xp[0]), x1 = float4(xp[1]);
+    a0_lo.y += dot(w0_lo, x0) + dot(w0_hi, x1);
+    a1_lo.y += dot(w1_lo, x0) + dot(w1_hi, x1);
+  }
+  if (2u < R) {
+    const device bfloat4* xp = (const device bfloat4*)(X + 2ul * K + xoff);
+    const float4 x0 = float4(xp[0]), x1 = float4(xp[1]);
+    a0_lo.z += dot(w0_lo, x0) + dot(w0_hi, x1);
+    a1_lo.z += dot(w1_lo, x0) + dot(w1_hi, x1);
+  }
+  if (3u < R) {
+    const device bfloat4* xp = (const device bfloat4*)(X + 3ul * K + xoff);
+    const float4 x0 = float4(xp[0]), x1 = float4(xp[1]);
+    a0_lo.w += dot(w0_lo, x0) + dot(w0_hi, x1);
+    a1_lo.w += dot(w1_lo, x0) + dot(w1_hi, x1);
+  }
+  if (4u < R) {
+    const device bfloat4* xp = (const device bfloat4*)(X + 4ul * K + xoff);
+    const float4 x0 = float4(xp[0]), x1 = float4(xp[1]);
+    a0_4 += dot(w0_lo, x0) + dot(w0_hi, x1);
+    a1_4 += dot(w1_lo, x0) + dot(w1_hi, x1);
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_mxfp4_head_r5(
     const device bfloat* X [[buffer(0)]], const device uchar* W [[buffer(1)]],
     const device uchar* S [[buffer(2)]], device float* Y [[buffer(3)]],
     constant TfFp4HeadArgs& a [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
     uint tile [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint nsg [[simdgroups_per_threadgroup]]) {
+  constexpr uint RT = 5u;
+  constexpr uint NB = 2u;
   threadgroup float roots[8 * NB * RT];
   const uint n0 = tg * NB;
   if (n0 >= a.N) return;
   const uint G = a.groups;
   const uint g = tile * 32u + lane;
-  float acc[NB][RT];
-  #pragma unroll
-  for (uint nb = 0u; nb < NB; ++nb)
-    #pragma unroll
-    for (uint r = 0u; r < RT; ++r) acc[nb][r] = 0.0f;
+  float4 a0_lo = float4(0.0f), a1_lo = float4(0.0f);
+  float a0_4 = 0.0f, a1_4 = 0.0f;
 
   if (g < G) {
-    uint4 raw[NB];
-    float sc[NB];
-    #pragma unroll
-    for (uint nb = 0u; nb < NB; ++nb) {
-      const uint n = min(n0 + nb, a.N - 1u);
-      raw[nb] = ((const device uint4*)(W + ulong(n) * (a.K >> 1u)))[g];
-      sc[nb] = tf_fp4_e8m0(S[ulong(n) * G + g]);
-    }
-    #pragma unroll
-    for (uint q = 0u; q < 4u; ++q) {
-      float4 w_lo[NB], w_hi[NB];
-      #pragma unroll
-      for (uint nb = 0u; nb < NB; ++nb) {
-        tf_fp4_word8(raw[nb][q], w_lo[nb], w_hi[nb]);
-        w_lo[nb] *= sc[nb];
-        w_hi[nb] *= sc[nb];
-      }
-      const uint xoff = (g << 5u) + (q << 3u);
-      #pragma unroll
-      for (uint r = 0u; r < RT; ++r) {
-        if (r < a.R) {
-          const device bfloat4* xp = (const device bfloat4*)(X + ulong(r) * a.K + xoff);
-          const float4 x0 = float4(xp[0]), x1 = float4(xp[1]);
-          #pragma unroll
-          for (uint nb = 0u; nb < NB; ++nb) acc[nb][r] += dot(w_lo[nb], x0) + dot(w_hi[nb], x1);
-        }
-      }
-    }
+    const uint n1 = min(n0 + 1u, a.N - 1u);
+    const uint4 raw0 = ((const device uint4*)(W + ulong(n0) * (a.K >> 1u)))[g];
+    const uint4 raw1 = ((const device uint4*)(W + ulong(n1) * (a.K >> 1u)))[g];
+    const float sc0 = tf_fp4_e8m0(S[ulong(n0) * G + g]);
+    const float sc1 = tf_fp4_e8m0(S[ulong(n1) * G + g]);
+    const uint g32 = g << 5u;
+    tf_fp4_head_accum8(X, a.K, a.R, g32,       raw0.x, sc0, raw1.x, sc1, a0_lo, a0_4, a1_lo, a1_4);
+    tf_fp4_head_accum8(X, a.K, a.R, g32 + 8u,  raw0.y, sc0, raw1.y, sc1, a0_lo, a0_4, a1_lo, a1_4);
+    tf_fp4_head_accum8(X, a.K, a.R, g32 + 16u, raw0.z, sc0, raw1.z, sc1, a0_lo, a0_4, a1_lo, a1_4);
+    tf_fp4_head_accum8(X, a.K, a.R, g32 + 24u, raw0.w, sc0, raw1.w, sc1, a0_lo, a0_4, a1_lo, a1_4);
   }
-  #pragma unroll
-  for (uint nb = 0u; nb < NB; ++nb) {
-    #pragma unroll
-    for (uint r = 0u; r < RT; ++r) {
-      const float v = simd_sum(acc[nb][r]);
-      if (lane == 0u) roots[(tile * NB + nb) * RT + r] = v;
-    }
+  const uint b0 = (tile * NB) * RT;
+  const float v00 = simd_sum(a0_lo.x), v01 = simd_sum(a0_lo.y), v02 = simd_sum(a0_lo.z), v03 = simd_sum(a0_lo.w), v04 = simd_sum(a0_4);
+  const float v10 = simd_sum(a1_lo.x), v11 = simd_sum(a1_lo.y), v12 = simd_sum(a1_lo.z), v13 = simd_sum(a1_lo.w), v14 = simd_sum(a1_4);
+  if (lane == 0u) {
+    roots[b0 + 0u] = v00; roots[b0 + 1u] = v01; roots[b0 + 2u] = v02; roots[b0 + 3u] = v03; roots[b0 + 4u] = v04;
+    roots[b0 + 5u] = v10; roots[b0 + 6u] = v11; roots[b0 + 7u] = v12; roots[b0 + 8u] = v13; roots[b0 + 9u] = v14;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint o = tile; o < NB * RT; o += nsg) {
@@ -330,8 +361,6 @@ template <uint RT, uint NB>
     if (lane == 0u) Y[ulong(r) * a.N + n0 + nb] = v;
   }
 }
-
-template [[host_name("tf_dsv41_mxfp4_head_r5")]] [[kernel]] decltype(tf_dsv41_mxfp4_head_sk<5, 2>) tf_dsv41_mxfp4_head_sk<5, 2>;
 
 // Hardware simdgroup_matrix<half, 8, 8> MMA MXFP4 head for R = 6..16 (16x32 tile, 128T = 4 SGs, 0.53x DRAM of fp8_tile!)
 [[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_mxfp4_head_mma(
