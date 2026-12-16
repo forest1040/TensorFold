@@ -98,6 +98,7 @@ pub fn runForSwitch(
         return .failed;
     };
     p.input.id = id;
+    applyDomainHeaders(conn, &p.input);
     p.input.adapter_id = adapter_id;
     p.input.adapter_digest = adapter_digest;
     p.input.preempt_capture = cap;
@@ -348,6 +349,21 @@ fn parsePrediction(a: Allocator, raw: ?Value) []const []const u8 {
     }
 }
 
+/// Parses optional SiOQ-DynaMoE domain-hint headers from `cc-router` (`X-SiOQ-Domain*`).
+fn applyDomainHeaders(conn: *Conn, input: *chat.Input) void {
+    const proto = @import("core").sioq_dynamoe_proto;
+    if (conn.header("x-sioq-domain")) |v| {
+        const trimmed = std.mem.trim(u8, v, " \t\r\n");
+        if (trimmed.len > 0 and trimmed.len <= 32) input.domain_hint = trimmed;
+    }
+    if (conn.header("x-sioq-domain-id")) |v| {
+        input.domain_id = proto.parseDomainIdHeader(v);
+    }
+    if (conn.header("x-sioq-domain-sketch")) |v| {
+        input.domain_sketch = proto.decodeSketchHeader(v);
+    }
+}
+
 /// The chat or completion reply to ``raw`` (already decoded), written to ``out``.
 pub fn run(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw: Value) void {
     runNamed(srv, a, out, gone, is_chat, raw, null, true, false);
@@ -378,6 +394,7 @@ pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool,
     defer usage.deinit();
     if (srv.config.slide_forget and srv.info.pocket_usage) p.input.usage = &usage;
     p.input.id = id;
+    applyDomainHeaders(gone.conn, &p.input);
     if (srv.info.folded_memory) p.input.learns = @import("auth_scope.zig").learnsFrom(gone.conn.key_scopes); // --slide
     // held until the reply is written: POST /v1/requests/{id}/cancel finds the request by each id its client gets
     var asked: cancel_ids.Entry = .{ .owner = gone.conn.key_digest };

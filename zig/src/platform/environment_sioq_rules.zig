@@ -17,6 +17,11 @@ pub const rules = [_]Rule{
     .{ .name = "TF_SIOQ_SWITCH_PIN_MODEL", .scope = .common, .kind = .path, .forms = "optional model alias or directory pinned against switch eviction" },
     .{ .name = "TF_SIOQ_RESIDENCY_SLOTS", .scope = .common, .kind = .u32, .min = 1, .max = 4, .forms = "max co-resident .sioq model slots (1..4; default 3 on Linux CUDA, 1 on 256 GB Mac, 2 on 512 GB Mac)" },
     .{ .name = "TF_SWITCH_CROSS_FAMILY", .scope = .common, .kind = .flag, .forms = "0 or 1 (1 enables cross-family & cross-tokenizer SiOQ switching; default 1)" },
+    .{ .name = "TF_SSE_PACE", .scope = .common, .kind = .toggle, .forms = "0, 1, true or false (bounded adaptive SSE token pacer for smooth streaming; default 1)" },
+    .{ .name = "TF_SSE_PACE_MIN_MS", .scope = .common, .kind = .real, .forms = "a finite minimum inter-token pace floor in ms (default 6.0)" },
+    .{ .name = "TF_SSE_PACE_MAX_MS", .scope = .common, .kind = .real, .forms = "a finite maximum inter-token pace ceiling in ms (default 24.0)" },
+    .{ .name = "TF_SSE_PACE_HOLD_MS", .scope = .common, .kind = .real, .forms = "a finite maximum per-burst hold budget in ms (default 35.0)" },
+    .{ .name = "TF_QWEN4_PREFILL_DECODE_ROWS", .scope = .common, .kind = .u64, .forms = "a whole row count capping Qwen4 prefill chunks while decoders are active (0 disables; default 256)" },
 
     .{ .name = "TF_FLASHNEXT_CUDA_DRAFT_VOCAB", .scope = .flashnext, .kind = .u32, .forms = "a whole draft vocabulary size cap (0 keeps full target vocabulary)" },
     .{ .name = "TF_FLASHNEXT_DENSE_E2M3", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Tensor Core E2M3 dense/HC/lm_head projections on sm_121a; default 0)" },

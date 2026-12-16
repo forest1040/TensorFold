@@ -84,6 +84,10 @@ pub const Request = struct {
     lora_active: bool = false,
     /// R3 W1: multi-adapter bank slot index (0 = base model, 1..16 = active adapter slot).
     adapter_id: u8 = 0,
+    /// SiOQ-DynaMoE Phase 3 domain-hint metadata propagated from upstream router (X-SiOQ-Domain*).
+    domain_hint: []const u8 = "",
+    domain_id: u32 = 0,
+    domain_sketch: ?[64]f32 = null,
     handoff: ?@import("lane_export.zig").Handoff = null, // kv_transfer_params.mcdma_handoff (#1594 step 2b)
     /// A streamed reply's tokens its client has not read yet (the server's mailbox counts them); null: not watched.
     unread: ?*const std.atomic.Value(u32) = null,

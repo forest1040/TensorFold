@@ -24,6 +24,14 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         tap_reach: usize = 0,
         vision: ?VisionHook = null,
         pens: L.penalty_rows.Entries = .{},
+        /// TF_QWEN4_PREFILL_DECODE_ROWS (0 disables; default 256): cap prefill chunk rows while another lane is decoding.
+        decode_rows: usize = 256,
+        fn decodeRowsEnv() usize {
+            const raw = std.c.getenv("TF_QWEN4_PREFILL_DECODE_ROWS") orelse return 256;
+            const v = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (v.len == 0) return 256;
+            return std.fmt.parseInt(usize, v, 10) catch 256;
+        }
         pub fn init(a: std.mem.Allocator, e: *E, d: *D) !Self {
             const lanes = try a.alloc(Lane, e.o.streams);
             @memset(lanes, .{});
@@ -31,7 +39,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             var h = modelKeyHash(e.config_text, identity);
             if (@hasDecl(E, "loopModeKey")) e.loopModeKey(&h);
             if (@hasField(E, "hc_cascade")) if (e.hc_cascade) |*rt| @import("hc_cascade_forward.zig").modeKey(rt, &h);
-            return .{ .a = a, .e = e, .d = d, .lanes = lanes, .key = h.finalResult() };
+            return .{ .a = a, .e = e, .d = d, .lanes = lanes, .key = h.finalResult(), .decode_rows = decodeRowsEnv() };
         }
         pub fn deinitDrained(l: *Self) void {
             l.pens.deinit(l.a);
@@ -132,8 +140,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         fn prefill(p: *anyopaque, s: *L.Stream) !void {
             while (!try step(p, s, 0)) {}
         }
-        /// One prompt-pass chunk of the engine's own window. `_: u32` keeps that window's grid.
-        fn step(p: *anyopaque, s: *L.Stream, _: u32) !bool {
+        /// One prompt-pass chunk of the engine's own window, capped beside active decoders to bound decode stalls.
+        fn step(p: *anyopaque, s: *L.Stream, max_rows: u32) !bool {
             const l = self(p);
             const lane = l.find(s) catch try l.acquire(s);
             if (s.isCancelled()) {
@@ -145,7 +153,17 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 return error.Yielded;
             }
             if (lane.filled == s.prompt_len) return true;
-            const step_win = if (s.images.len > 0) @min(@as(usize, 256), @import("native_admission.zig").prefillWindow(l.e.o)) else @import("native_admission.zig").prefillWindow(l.e.o);
+            var step_win = if (s.images.len > 0) @min(@as(usize, 256), @import("native_admission.zig").prefillWindow(l.e.o)) else @import("native_admission.zig").prefillWindow(l.e.o);
+            if (max_rows > 0) {
+                step_win = @min(step_win, @as(usize, max_rows));
+            } else if (l.decode_rows > 0) {
+                var decoding = false;
+                for (l.lanes) |other| if (other.stream) |os| if (os != s and other.filled == os.prompt_len) {
+                    decoding = true;
+                    break;
+                };
+                if (decoding) step_win = @min(step_win, l.decode_rows);
+            }
             var end = @min(s.prompt_len, lane.filled + step_win);
             for (s.chunks) |cut| if (cut > lane.filled) {
                 end = @min(end, cut);

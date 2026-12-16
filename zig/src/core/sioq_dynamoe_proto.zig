@@ -173,6 +173,36 @@ pub fn computeTextSketch(text: []const u8) [SKETCH_DIM]f32 {
     return vec;
 }
 
+/// Decodes a `cc-router` `X-SiOQ-Domain-Sketch` header (88-char standard base64 of 64 signed `int8`
+/// values quantized as `round(v_i * 127)`) into a unit-normalized `SKETCH_DIM` f32 vector.
+/// Returns `null` on malformed input or near-zero vector (fail-closed).
+pub fn decodeSketchHeader(b64_raw: []const u8) ?[SKETCH_DIM]f32 {
+    const b64 = std.mem.trim(u8, b64_raw, " \t\r\n");
+    if (b64.len == 0 or b64.len > 128) return null;
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return null;
+    if (dec_len != SKETCH_DIM) return null;
+    var raw: [SKETCH_DIM]u8 = undefined;
+    std.base64.standard.Decoder.decode(&raw, b64) catch return null;
+    var vec: [SKETCH_DIM]f32 = undefined;
+    var norm2: f32 = 0.0;
+    for (0..SKETCH_DIM) |i| {
+        const q: i8 = @bitCast(raw[i]);
+        const v: f32 = @as(f32, @floatFromInt(q)) / 127.0;
+        vec[i] = v;
+        norm2 += v * v;
+    }
+    if (norm2 <= 1e-12) return null;
+    normalizeSketch(&vec);
+    return vec;
+}
+
+/// Parses an 8-hex-digit `X-SiOQ-Domain-Id` header into a non-zero u32 bucket ID (fail-closed).
+pub fn parseDomainIdHeader(raw_id: []const u8) u32 {
+    const s = std.mem.trim(u8, raw_id, " \t\r\n");
+    if (s.len == 0 or s.len > 8) return 0;
+    return std.fmt.parseInt(u32, s, 16) catch 0;
+}
+
 pub fn normalizeSketch(vec: *[SKETCH_DIM]f32) void {
     var norm2: f32 = 0.0;
     for (vec) |v| norm2 += v * v;
@@ -540,4 +570,22 @@ test "SIQPROF2 prototype clustering, switching, and CRC32C roundtrip" {
     // Corrupt 1 byte -> fail closed
     blob[blob.len - 1] ^= 0x5A;
     try std.testing.expect(!bank2.deserialize(blob));
+}
+
+test "sioq_dynamoe_proto: decodeSketchHeader round-trips int8 base64 sketch and rejects malformed input" {
+    const orig = computeTextSketch("fn main() { const x = 42; return x + 1; }");
+    var qbytes: [SKETCH_DIM]u8 = undefined;
+    for (0..SKETCH_DIM) |i| {
+        const clamped = std.math.clamp(@round(orig[i] * 127.0), -127.0, 127.0);
+        const qi: i8 = @intFromFloat(clamped);
+        qbytes[i] = @bitCast(qi);
+    }
+    var b64_buf: [128]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&b64_buf, &qbytes);
+    const decoded = decodeSketchHeader(encoded) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(cosineSim(&orig, &decoded) > 0.995);
+    try std.testing.expect(decodeSketchHeader("") == null);
+    try std.testing.expect(decodeSketchHeader("not-valid-base64!!!") == null);
+    try std.testing.expectEqual(@as(u32, 0xdeadbeef), parseDomainIdHeader("deadbeef"));
+    try std.testing.expectEqual(@as(u32, 0), parseDomainIdHeader("zzzz"));
 }

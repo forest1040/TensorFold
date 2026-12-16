@@ -66,6 +66,10 @@ pub const Input = struct {
     /// R3 W1: resolved multi-adapter bank slot (0 = base, 1..16 = adapter) and immutable content digest (N3 KV salt).
     adapter_id: u8 = 0,
     adapter_digest: [32]u8 = @splat(0),
+    /// SiOQ-DynaMoE Phase 3 domain-hint metadata parsed from X-SiOQ-Domain* HTTP headers.
+    domain_hint: []const u8 = "",
+    domain_id: u32 = 0,
+    domain_sketch: ?[64]f32 = null,
     /// ``/v1/completions``' ``prompt_logprobs``: rows for the prompt with this many alternatives; null: not asked.
     prompt_logprobs: ?u8 = null,
     /// The prompt cache's salt (cache_salt.zig): a hash, 0 for none; states kept under one salt serve only that salt.
@@ -499,6 +503,9 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
     request.salted = effective_salt != 0;
     request.cache_salt = effective_salt;
     request.keep_s = input.keep_seconds;
+    request.domain_hint = input.domain_hint;
+    request.domain_id = input.domain_id;
+    request.domain_sketch = input.domain_sketch;
     var handoff_why: []const u8 = ""; // kv_transfer_params.mcdma_handoff: the state is exported, one token drawn
     request.handoff = @import("handoff_param.zig").parse(f, &handoff_why) catch return cx.refuse(handoff_why);
     if (request.handoff != null and input.max_tokens != null and input.max_tokens.? > 1)

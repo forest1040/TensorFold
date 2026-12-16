@@ -95,6 +95,10 @@ pub const Generation = struct {
     deadline_ns: ?i96 = null, // "deadline_s": when the server ends the reply itself
     deadline_hit: bool = false, // it did: the engine was cancelled there; what it gave before its end still lands
     message_starts: []const u32 = &.{}, // exact rendered offsets, independent of stepped prefill
+    /// Adaptive SSE pacer state (TF_SSE_PACE=1; 0078): EMA of step_ms/burst_size, bounded per-burst hold.
+    pace_ema_ms: f64 = 16.0,
+    pace_last_ns: ?i96 = null,
+    pace_started: bool = false,
 
     fn eos(g: *const Generation, t: u32) bool {
         return g.grammar.ends(g.ignore_eos, g.ends, t);
@@ -283,6 +287,7 @@ pub const Generation = struct {
             m.mutex.lockUncancelable(m.io);
             var chunk: ?[]u32 = null;
             var ended = false;
+            var has_more_now = false;
             if (g.chunk_index < m.chunks.items.len) {
                 const end = m.chunks.items[g.chunk_index];
                 chunk = g.a.dupe(u32, m.tokens.items[g.consumed..end]) catch |e| {
@@ -296,6 +301,7 @@ pub const Generation = struct {
                 };
                 g.chunk_index += 1;
                 g.consumed = end;
+                has_more_now = g.chunk_index < m.chunks.items.len or m.finished;
             } else if (m.finished) {
                 ended = true;
             } else {
@@ -343,8 +349,64 @@ pub const Generation = struct {
                 }) g.wrote_ns = now;
             }
             const tokens = chunk orelse continue;
-            if (g.reason == null) try g.commit(tokens);
-            _ = m.unread.fetchSub(@intCast(tokens.len), .monotonic); // written out: the lane host may run it again
+            var unread_left: u32 = @intCast(tokens.len);
+            defer if (unread_left > 0) {
+                _ = m.unread.fetchSub(unread_left, .monotonic); // written out: the lane host may run it again
+            };
+            if (g.reason == null) {
+                const pcfg = g.srv.pace;
+                const now_p = nowNs(g.srv.io);
+                if (g.pace_last_ns) |prev| {
+                    const step_ms = std.math.clamp(@as(f64, @floatFromInt(@max(0, now_p - prev))) / 1e6, 5.0, 200.0);
+                    const per_tok = step_ms / @as(f64, @floatFromInt(tokens.len));
+                    g.pace_ema_ms = std.math.clamp(0.75 * g.pace_ema_ms + 0.25 * per_tok, pcfg.min_ms, pcfg.max_ms);
+                }
+                g.pace_last_ns = now_p;
+                const can_pace = pcfg.enabled and !has_more_now and tokens.len > 1 and g.sink != null and g.sink.?.tokens == null and
+                    g.liveRows() == null and g.srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(g.srv);
+                if (can_pace) {
+                    var delay_ms = std.math.clamp(g.pace_ema_ms, pcfg.min_ms, pcfg.max_ms);
+                    if (tokens.len >= 6) delay_ms *= 0.5; // fast drain on large copy/spec bursts
+                    delay_ms = @min(delay_ms, pcfg.hold_ms / @as(f64, @floatFromInt(tokens.len - 1)));
+                    const delay_ns: i64 = @intFromFloat(delay_ms * 1e6);
+                    for (tokens, 0..) |tok, ti| {
+                        if (g.reason != null) break;
+                        const prev_c = g.streamed.text.items.len;
+                        const prev_r = g.streamed_reasoning.text.items.len;
+                        const prev_tool = if (g.calls) |cc| cc.streamed else false;
+                        const was_started = g.pace_started;
+                        try g.commit(&.{tok});
+                        _ = m.unread.fetchSub(1, .monotonic);
+                        unread_left -= 1;
+                        const now_tool = if (g.calls) |cc| cc.streamed else false;
+                        const emitted = g.streamed.text.items.len > prev_c or g.streamed_reasoning.text.items.len > prev_r or (now_tool and !prev_tool);
+                        if (emitted) g.pace_started = true;
+                        // Immediate flush on first visible token, tool-call start, completion, non-visible token, or last token
+                        if (ti + 1 >= tokens.len or !emitted or !was_started or (now_tool and !prev_tool) or g.streaming_done or g.reason != null or delay_ns <= 0) continue;
+                        m.mutex.lockUncancelable(m.io);
+                        const has_more = g.chunk_index < m.chunks.items.len or m.finished;
+                        if (!has_more) {
+                            m.cond.waitTimeout(m.io, &m.mutex, .{ .duration = .{ .raw = .fromNanoseconds(delay_ns), .clock = .awake } }) catch {};
+                        }
+                        m.mutex.unlock(m.io);
+                        if (gone.check()) {
+                            g.cancel();
+                            return error.Cancelled;
+                        }
+                        // SiOQ-Switch cooperative preemption: never wait out a burst hold when scheduler requests preemption
+                        if (g.preempt) |px| if (!g.preempt_sent and !g.cancel_sent and g.reason == null and px.load(.acquire)) {
+                            g.srv.engine.cancel(g.id);
+                            g.preempt_sent = true;
+                            break;
+                        };
+                    }
+                } else {
+                    try g.commit(tokens);
+                    if (g.streamed.text.items.len > 0 or g.streamed_reasoning.text.items.len > 0 or (g.calls != null and g.calls.?.streamed)) {
+                        g.pace_started = true;
+                    }
+                }
+            }
         }
     }
 

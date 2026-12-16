@@ -155,8 +155,43 @@ pub const Server = struct {
     /// Recall's record (--recall), which GET and DELETE /v1/recall read and empty; main opens and closes it.
     recall: ?*api.recall_store.Store = null,
     witness: ?*@import("witness.zig").State = null, // serve owns GET /v1/execution/witness state; null: off
+    /// Cached SSE pacer config loaded once at Server.init (TF_SSE_PACE*, 0078).
+    pace: PaceConfig = .{},
     /// --vision-image-cache-mib's prepared images; null when the flag is off.
     image_cache: ?*@import("image_cache.zig").Cache = null,
+
+    /// Cached adaptive SSE pacer settings (TF_SSE_PACE*, 0078); read once at server init.
+    pub const PaceConfig = struct {
+        enabled: bool = true,
+        min_ms: f64 = 6.0,
+        max_ms: f64 = 24.0,
+        hold_ms: f64 = 35.0,
+
+        fn envFlag(name: [*:0]const u8, default: bool) bool {
+            const raw = std.c.getenv(name) orelse return default;
+            const v = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (v.len == 0) return default;
+            if (std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "off")) return false;
+            if (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "on")) return true;
+            return default;
+        }
+
+        fn envFloat(name: [*:0]const u8, default: f64) f64 {
+            const raw = std.c.getenv(name) orelse return default;
+            const v = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (v.len == 0) return default;
+            const x = std.fmt.parseFloat(f64, v) catch return default;
+            return if (std.math.isFinite(x)) x else default;
+        }
+
+        pub fn fromEnv() PaceConfig {
+            const on = envFlag("TF_SSE_PACE", true);
+            const min_ms = @max(1.0, envFloat("TF_SSE_PACE_MIN_MS", 6.0));
+            const max_ms = @max(min_ms, envFloat("TF_SSE_PACE_MAX_MS", 24.0));
+            const hold_ms = @max(0.0, envFloat("TF_SSE_PACE_HOLD_MS", 35.0));
+            return .{ .enabled = on, .min_ms = min_ms, .max_ms = max_ms, .hold_ms = hold_ms };
+        }
+    };
     /// Reads what the template and tokenizer decide once: late system role, think markers, efforts, the forced close.
     pub fn media(srv: *const Server) @import("messages.zig").Media {
         return @import("input_types.zig").media(srv);
@@ -193,6 +228,7 @@ pub const Server = struct {
         slide = .{ .gpa = gpa, .io = io, .path = null, .arena = .init(gpa), .model_arena = .init(gpa) }; // moved to srv
         errdefer srv.deinit(); // a later step's failure stops the keepalive before the caller closes the engine
         srv.config.tool_id_key = null; // its key is zeroed: `tool_ids` is the one copy
+        srv.pace = PaceConfig.fromEnv();
         try srv.video_jobs.setLimits(config);
         srv.prompt_memo.describe(text.ctx, text.templateParts()); // the prompt memo's template set, once per model
         if (config.vision_image_cache_mib > 0) srv.image_cache = try @import("image_cache.zig").Cache.create(gpa, io, @as(usize, config.vision_image_cache_mib) << 20);
