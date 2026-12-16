@@ -79,6 +79,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             k: usize,
             codes: []u8,
             scales: []u8,
+            fp6_split_4_2: bool = false,
 
             pub fn deinit(self: *E2m3, a: std.mem.Allocator) void {
                 a.free(self.codes);
@@ -110,7 +111,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const k = try std.math.mul(usize, s.dim(1), 32);
             if (k % 64 != 0 or row_bytes != (k / 4) * 3 or s.bytes.len != try std.math.mul(usize, n, k / 32))
                 return error.UnexpectedTensor;
-            return .{ .n = n, .k = k, .codes = codes, .scales = try a.dupe(u8, s.bytes) };
+            return .{ .n = n, .k = k, .codes = codes, .scales = try a.dupe(u8, s.bytes), .fp6_split_4_2 = w.fp6_split_4_2 };
         }
 
         pub fn readStitchedE2m3(a: std.mem.Allocator, store: anytype, prefix: []const u8, names: []const []const u8) !E2m3 {
@@ -120,13 +121,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             defer for (parts[0..held]) |*part| part.deinit(a);
             var n: usize = 0;
             var k: usize = 0;
+            var split_flag: bool = false;
             var buf: [512]u8 = undefined;
             for (names) |name| {
                 parts[held] = try readE2m3(a, store, try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, name }));
                 held += 1;
                 const part = parts[held - 1];
-                if (k != 0 and k != part.k) return error.UnexpectedTensor;
-                k = part.k;
+                if (k != 0) {
+                    if (k != part.k or split_flag != part.fp6_split_4_2) return error.UnexpectedTensor;
+                } else {
+                    k = part.k;
+                    split_flag = part.fp6_split_4_2;
+                }
                 n = try std.math.add(usize, n, part.n);
             }
             const row_bytes = (k / 4) * 3;
@@ -139,7 +145,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 @memcpy(scales[row * (k / 32) ..][0..part.scales.len], part.scales);
                 row += part.n;
             }
-            return .{ .n = n, .k = k, .codes = codes, .scales = scales };
+            return .{ .n = n, .k = k, .codes = codes, .scales = scales, .fp6_split_4_2 = split_flag };
         }
 
         pub fn cutE2m3(a: std.mem.Allocator, v: E2m3, cut: Cut, axis: Axis) !E2m3 {
@@ -163,11 +169,20 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     @memcpy(scales, v.scales[cut.from * (v.k / 32) ..][0 .. w * (v.k / 32)]);
                 },
                 .cols => for (0..v.n) |r| {
-                    @memcpy(codes[r * out_row_bytes ..][0..out_row_bytes], v.codes[r * row_bytes + (cut.from / 4) * 3 ..][0..out_row_bytes]);
+                    if (v.fp6_split_4_2) {
+                        const in_lo = r * row_bytes;
+                        const in_hi = in_lo + v.k / 2;
+                        const out_lo = r * out_row_bytes;
+                        const out_hi = out_lo + w / 2;
+                        @memcpy(codes[out_lo..][0 .. w / 2], v.codes[in_lo + cut.from / 2 ..][0 .. w / 2]);
+                        @memcpy(codes[out_hi..][0 .. w / 4], v.codes[in_hi + cut.from / 4 ..][0 .. w / 4]);
+                    } else {
+                        @memcpy(codes[r * out_row_bytes ..][0..out_row_bytes], v.codes[r * row_bytes + (cut.from / 4) * 3 ..][0..out_row_bytes]);
+                    }
                     @memcpy(scales[r * (w / 32) ..][0 .. w / 32], v.scales[r * (v.k / 32) + cut.from / 32 ..][0 .. w / 32]);
                 },
             }
-            return .{ .n = rows, .k = cols, .codes = codes, .scales = scales };
+            return .{ .n = rows, .k = cols, .codes = codes, .scales = scales, .fp6_split_4_2 = v.fp6_split_4_2 };
         }
 
         pub fn stitchCutE2m3(a: std.mem.Allocator, store: anytype, prefix: []const u8, parts: []const []const u8, ranges: []const Ranges, n: usize, k: usize) !E2m3 {
@@ -180,19 +195,25 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var buf: [512]u8 = undefined;
             var cat: usize = 0;
             var sat: usize = 0;
+            var split_flag: ?bool = null;
             for (parts, ranges) |name, kept| {
                 var v = try readE2m3(a, store, try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, name }));
                 defer v.deinit(a);
                 if (v.k != k) return error.UnexpectedTensor;
+                if (split_flag) |sf| {
+                    if (sf != v.fp6_split_4_2) return error.UnexpectedTensor;
+                } else {
+                    split_flag = v.fp6_split_4_2;
+                }
                 cat += try copyRanges(codes[cat..], v.codes, row_bytes, kept);
                 sat += try copyRanges(scales[sat..], v.scales, k / 32, kept);
             }
             if (cat != codes.len or sat != scales.len) return error.UnexpectedTensor;
-            return .{ .n = n, .k = k, .codes = codes, .scales = scales };
+            return .{ .n = n, .k = k, .codes = codes, .scales = scales, .fp6_split_4_2 = split_flag orelse false };
         }
 
         fn uploadE2m3(a: std.mem.Allocator, d: *const cuda.Driver, value: E2m3) !wt.Q4 {
-            return projection.e2m3(a, d, .{ .dtype = .u8, .rank = 2, .shape = .{ value.n, (value.k / 4) * 3, 1, 1, 1 }, .bytes = value.codes }, .{ .dtype = .u8, .rank = 2, .shape = .{ value.n, value.k / 32, 1, 1, 1 }, .bytes = value.scales });
+            return projection.e2m3(a, d, .{ .dtype = .u8, .rank = 2, .shape = .{ value.n, (value.k / 4) * 3, 1, 1, 1 }, .bytes = value.codes, .fp6_split_4_2 = value.fp6_split_4_2 }, .{ .dtype = .u8, .rank = 2, .shape = .{ value.n, value.k / 32, 1, 1, 1 }, .bytes = value.scales });
         }
 
         pub const Nvfp4 = struct {
@@ -786,7 +807,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         var v = try readE2m3(a, store, prefix);
                         defer v.deinit(a);
                         if (v.n != n or v.k != k) return error.UnexpectedTensor;
-                        return projection.dequantE2m3Bf16(a, v.codes, v.scales, n, k, ids);
+                        return projection.dequantE2m3Bf16(a, v.codes, v.scales, n, k, ids, v.fp6_split_4_2);
                     }
                     var v = try readNvfp4(a, store, prefix);
                     defer v.deinit(a);

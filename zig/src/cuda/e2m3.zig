@@ -184,6 +184,47 @@ pub fn packFromSioqRowMajor(out: []u8, raw_sioq: []const u8, n: usize, k: usize)
     }
 }
 
+/// Pack SiOQ v0.9.6 row-planar split 4+2 E2M3 codes ([lo4 (k/2) | hi2 (k/4)] per row) into qmmf tile layout.
+pub fn packFromSioqSplit42(out: []u8, raw_split: []const u8, n: usize, k: usize) void {
+    const npad = padded(n);
+    const kg = k / qmmf.group;
+    const lo_bytes = k / 2;
+    const row_bytes = (k / 4) * 3;
+    std.debug.assert(k % qmmf.group == 0 and out.len == npad * k * 3 / 4 and raw_split.len == n * row_bytes);
+    const out_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, out));
+    for (0..npad / 64) |t| {
+        for (0..kg) |g| {
+            const tile_base = (t * kg + g) * (8 * 96);
+            for (0..8) |a| {
+                const a_base = tile_base + a * 96;
+                for (0..32) |lane| {
+                    const row = t * 64 + a * 8 + lane / 4;
+                    var c: [16]u8 = @splat(0);
+                    if (row < n) {
+                        const row_base = row * row_bytes;
+                        const lo = raw_split[row_base .. row_base + lo_bytes];
+                        const hi = raw_split[row_base + lo_bytes .. row_base + row_bytes];
+                        const col_base = g * qmmf.group;
+                        inline for (0..2) |h| {
+                            inline for (0..8) |b| {
+                                const col = col_base + h * 32 + kin(lane, b);
+                                const lb = lo[col >> 1];
+                                const lo4: u8 = if ((col & 1) == 0) (lb & 0x0F) else (lb >> 4);
+                                const hi2: u8 = (hi[col >> 2] >> @intCast((col & 3) * 2)) & 0x03;
+                                c[h * 8 + b] = lo4 | (hi2 << 4);
+                            }
+                        }
+                    }
+                    const ws = pack16Codes(c);
+                    out_u32[a_base + lane] = ws[0];
+                    out_u32[a_base + 32 + lane] = ws[1];
+                    out_u32[a_base + 64 + lane] = ws[2];
+                }
+            }
+        }
+    }
+}
+
 /// Quantize a row-major MXFP8 projection ([n, k] E4M3 + [n, k/32] UE8M0) directly to packed qmmf E2M3 + UE8M0.
 pub fn quantizeMxfp8ToTiles(
     gpa: std.mem.Allocator,
@@ -442,4 +483,27 @@ test "e2m3 encode/decode roundtrips all 64 exact codes and packs tiles cleanly" 
     defer a.free(packed_from_sioq);
     packFromSioqRowMajor(packed_from_sioq, raw_sioq, n, k);
     try std.testing.expectEqualSlices(u8, packed_tiles, packed_from_sioq);
+
+    // Pack into SiOQ v0.9.6 split 4+2 planar layout and verify packFromSioqSplit42 matches byte-for-byte!
+    const raw_split = try a.alloc(u8, n * (k / 4) * 3);
+    defer a.free(raw_split);
+    const lo_bytes = k / 2;
+    const row_bytes = (k / 4) * 3;
+    for (0..n) |r| {
+        const lo = raw_split[r * row_bytes .. r * row_bytes + lo_bytes];
+        const hi = raw_split[r * row_bytes + lo_bytes .. (r + 1) * row_bytes];
+        for (0..k / 4) |g4| {
+            const c0 = codes6[r * k + g4 * 4 + 0];
+            const c1 = codes6[r * k + g4 * 4 + 1];
+            const c2 = codes6[r * k + g4 * 4 + 2];
+            const c3 = codes6[r * k + g4 * 4 + 3];
+            lo[g4 * 2 + 0] = (c0 & 0x0F) | ((c1 & 0x0F) << 4);
+            lo[g4 * 2 + 1] = (c2 & 0x0F) | ((c3 & 0x0F) << 4);
+            hi[g4] = ((c0 >> 4) & 3) | (((c1 >> 4) & 3) << 2) | (((c2 >> 4) & 3) << 4) | (((c3 >> 4) & 3) << 6);
+        }
+    }
+    const packed_from_split = try a.alloc(u8, packedCodeBytes(n, k));
+    defer a.free(packed_from_split);
+    packFromSioqSplit42(packed_from_split, raw_split, n, k);
+    try std.testing.expectEqualSlices(u8, packed_tiles, packed_from_split);
 }

@@ -152,6 +152,14 @@ pub const E2M3Experts = struct {
         return (bits24 >> sub) & 0x3F;
     }
 
+    inline fn readCode6Split42(raw: []const u8, row_off: usize, lo_bytes: usize, col: usize) u32 {
+        const lb: u32 = raw[row_off + (col >> 1)];
+        const lo4: u32 = if ((col & 1) == 0) (lb & 0x0F) else (lb >> 4);
+        const hb: u32 = raw[row_off + lo_bytes + (col >> 2)];
+        const hi2: u32 = (hb >> @intCast((col & 3) * 2)) & 0x03;
+        return lo4 | (hi2 << 4);
+    }
+
     inline fn pack16Codes(c: [16]u32) [3]u32 {
         const w0: u32 = c[0] | (c[1] << 6) | (c[2] << 12) | (c[3] << 18) | (c[4] << 24) | ((c[5] & 0x3) << 30);
         const w1: u32 = (c[5] >> 2) | (c[6] << 4) | (c[7] << 10) | (c[8] << 16) | (c[9] << 22) | ((c[10] & 0xF) << 28);
@@ -159,9 +167,10 @@ pub const E2M3Experts = struct {
         return .{ w0, w1, w2 };
     }
 
-    /// Pack SiOQ row-major FP6 E2M3 ([n, k*3/4] U8, 3B/4 wts) and UE8M0 scales ([n, k/32] U8) into [n/32][k/32][parts][200] u32.
-    fn packPart(out: []u32, parts: usize, part: usize, raw_codes: []const u8, scales: []const u8, n: usize, k: usize) void {
+    /// Pack SiOQ row-major or v0.9.6 split 4+2 FP6 E2M3 ([n, k*3/4] U8) and UE8M0 scales ([n, k/32] U8) into [n/32][k/32][parts][200] u32.
+    fn packPartMode(out: []u32, parts: usize, part: usize, raw_codes: []const u8, scales: []const u8, n: usize, k: usize, comptime split_4_2: bool) void {
         const kg = k / 32;
+        const lo_bytes = k / 2;
         const row_bytes = (k / 4) * 3;
         std.debug.assert(n % cols == 0 and k % 32 == 0 and part < parts);
         std.debug.assert(out.len == (n / cols) * kg * parts * words);
@@ -178,7 +187,10 @@ pub const E2M3Experts = struct {
                         const row_off = row * row_bytes;
                         for (0..2) |h| for (0..4) |q| {
                             const col = g * 32 + h * 16 + t * 4 + q;
-                            c[jj * 8 + h * 4 + q] = readCode6(raw_codes, row_off, col);
+                            c[jj * 8 + h * 4 + q] = if (split_4_2)
+                                readCode6Split42(raw_codes, row_off, lo_bytes, col)
+                            else
+                                readCode6(raw_codes, row_off, col);
                         };
                     }
                     const ws = pack16Codes(c);
@@ -196,12 +208,21 @@ pub const E2M3Experts = struct {
     }
 
     pub fn packOne(out: []u32, raw_codes: []const u8, scales: []const u8, n: usize, k: usize) void {
-        packPart(out, 1, 0, raw_codes, scales, n, k);
+        packPartMode(out, 1, 0, raw_codes, scales, n, k, false);
+    }
+
+    pub fn packOneSplit42(out: []u32, raw_codes: []const u8, scales: []const u8, n: usize, k: usize) void {
+        packPartMode(out, 1, 0, raw_codes, scales, n, k, true);
     }
 
     pub fn packGateUp(out: []u32, gate: [2][]const u8, up: [2][]const u8, n: usize, k: usize) void {
-        packPart(out, 2, 0, gate[0], gate[1], n, k);
-        packPart(out, 2, 1, up[0], up[1], n, k);
+        packPartMode(out, 2, 0, gate[0], gate[1], n, k, false);
+        packPartMode(out, 2, 1, up[0], up[1], n, k, false);
+    }
+
+    pub fn packGateUpSplit42(out: []u32, gate: [2][]const u8, up: [2][]const u8, n: usize, k: usize) void {
+        packPartMode(out, 2, 0, gate[0], gate[1], n, k, true);
+        packPartMode(out, 2, 1, up[0], up[1], n, k, true);
     }
 };
 
@@ -229,4 +250,28 @@ test "E2M3Experts packOne places every 6-bit code and UE8M0 scale where experts_
     // Scale for t=2, j=3, c=1 -> row = 24 + 4 + 1 = 29, g=1
     const sc = std.mem.sliceAsBytes(block[192..200]);
     try std.testing.expectEqual(scales[29 * 2 + 1], sc[(2 * 4 + 3) * 2 + 1]);
+
+    // Convert raw to split 4+2 and verify packOneSplit42 matches packOne bit-for-bit!
+    const raw_split = try gpa.alloc(u8, n * row_bytes);
+    defer gpa.free(raw_split);
+    const lo_bytes = k / 2;
+    for (0..n) |r| {
+        const sp = raw[r * row_bytes ..][0..row_bytes];
+        const lo = raw_split[r * row_bytes ..][0..lo_bytes];
+        const hi = raw_split[r * row_bytes + lo_bytes ..][0 .. k / 4];
+        for (0..k / 4) |g4| {
+            const b24: u32 = @as(u32, sp[g4 * 3]) | (@as(u32, sp[g4 * 3 + 1]) << 8) | (@as(u32, sp[g4 * 3 + 2]) << 16);
+            const c0: u8 = @truncate(b24 & 0x3F);
+            const c1: u8 = @truncate((b24 >> 6) & 0x3F);
+            const c2: u8 = @truncate((b24 >> 12) & 0x3F);
+            const c3: u8 = @truncate((b24 >> 18) & 0x3F);
+            lo[g4 * 2 + 0] = (c0 & 0x0F) | ((c1 & 0x0F) << 4);
+            lo[g4 * 2 + 1] = (c2 & 0x0F) | ((c3 & 0x0F) << 4);
+            hi[g4] = ((c0 >> 4) & 3) | (((c1 >> 4) & 3) << 2) | (((c2 >> 4) & 3) << 4) | (((c3 >> 4) & 3) << 6);
+        }
+    }
+    const out_split = try gpa.alloc(u32, (n / 32) * (k / 32) * E2M3Experts.words);
+    defer gpa.free(out_split);
+    E2M3Experts.packOneSplit42(out_split, raw_split, scales, n, k);
+    try std.testing.expectEqualSlices(u32, out, out_split);
 }

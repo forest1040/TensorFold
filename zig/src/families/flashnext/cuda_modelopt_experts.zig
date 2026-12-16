@@ -245,6 +245,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 us: []const u8,
                 dc: []const u8,
                 ds: []const u8,
+                g_split: bool,
+                u_split: bool,
+                d_split: bool,
             };
             const views = try a.alloc(View, count);
             defer a.free(views);
@@ -263,7 +266,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (!gw.is(.u8, &.{ width, up_row_bytes }) or !gs.is(.u8, &.{ width, dims / 32 })) return error.UnexpectedTensor;
                 if (!uw.is(.u8, &.{ width, up_row_bytes }) or !us.is(.u8, &.{ width, dims / 32 })) return error.UnexpectedTensor;
                 if (!dw.is(.u8, &.{ dims, down_row_bytes }) or !ds.is(.u8, &.{ dims, width / 32 })) return error.UnexpectedTensor;
-                views[i] = .{ .gc = gw.bytes, .gs = gs.bytes, .uc = uw.bytes, .us = us.bytes, .dc = dw.bytes, .ds = ds.bytes };
+                views[i] = .{
+                    .gc = gw.bytes,
+                    .gs = gs.bytes,
+                    .uc = uw.bytes,
+                    .us = us.bytes,
+                    .dc = dw.bytes,
+                    .ds = ds.bytes,
+                    .g_split = gw.fp6_split_4_2,
+                    .u_split = uw.fp6_split_4_2,
+                    .d_split = dw.fp6_split_4_2,
+                };
             }
 
             var up = try cuda.DeviceBuffer.alloc(d, up_total);
@@ -285,8 +298,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 fn run(w: *@This()) void {
                     for (w.lo..w.hi) |i| {
                         const v = w.views[i];
-                        E2.packGateUp(w.up_out[i * w.up_words ..][0..w.up_words], .{ v.gc, v.gs }, .{ v.uc, v.us }, w.width, w.dims);
-                        E2.packOne(w.down_out[i * w.down_words ..][0..w.down_words], v.dc, v.ds, w.dims, w.width);
+                        if (v.g_split and v.u_split) {
+                            E2.packGateUpSplit42(w.up_out[i * w.up_words ..][0..w.up_words], .{ v.gc, v.gs }, .{ v.uc, v.us }, w.width, w.dims);
+                        } else {
+                            E2.packGateUp(w.up_out[i * w.up_words ..][0..w.up_words], .{ v.gc, v.gs }, .{ v.uc, v.us }, w.width, w.dims);
+                        }
+                        if (v.d_split) {
+                            E2.packOneSplit42(w.down_out[i * w.down_words ..][0..w.down_words], v.dc, v.ds, w.dims, w.width);
+                        } else {
+                            E2.packOne(w.down_out[i * w.down_words ..][0..w.down_words], v.dc, v.ds, w.dims, w.width);
+                        }
                     }
                 }
             };

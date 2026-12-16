@@ -439,7 +439,8 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
             const is_new = self.lanes.getPtr(s) == null;
             if (is_new and self.kv.waits(s.prompt().len + s.max_new, self.lanes.count())) return false;
             if (is_new) {
-                if (self.engine.dynamoe) |dm| dm.onPrePrefill(self.stream, s.prompt());
+                const has_prefix_hit = (s.reuse.saved != null) or (self.kv.share and s.cached > 0);
+                if (self.engine.dynamoe) |dm| dm.onPrePrefill(self.stream, s.prompt(), self.lanes.count() + 1, has_prefix_hit);
             }
             const l = if (self.lanes.getPtr(s)) |x| (if (x.filled != null) x else try self.open(s)) else try self.open(s);
             return self.step(s, l, 0);

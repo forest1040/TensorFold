@@ -303,10 +303,15 @@ pub fn e2m3(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safetens
     const scales = try gpa.alloc(u8, cuda.e2m3.padded(n) * (k / 32));
     defer gpa.free(scales);
     if (cuda.kernels.built_sm != null and cuda.kernels.built_sm.? == 70) {
+        if (w.fp6_split_4_2) return error.UnsupportedQuantization;
         cuda.e2m3.packFromSioqQpn6(codes, w.bytes, n, k);
         cuda.e2m3.packScalesQpn6(scales, s.bytes, n, k);
     } else {
-        cuda.e2m3.packFromSioqRowMajor(codes, w.bytes, n, k);
+        if (w.fp6_split_4_2) {
+            cuda.e2m3.packFromSioqSplit42(codes, w.bytes, n, k);
+        } else {
+            cuda.e2m3.packFromSioqRowMajor(codes, w.bytes, n, k);
+        }
         cuda.e2m3.packScales(scales, s.bytes, n, k);
     }
     var p = Projection.empty(driver);
@@ -374,11 +379,12 @@ pub fn dequantMicroBf16(a: std.mem.Allocator, codes: []const u8, scales: []const
     return out;
 }
 
-/// Dequantize all or selected rows of a pre-packed SiOQ row-major E2M3 projection into BF16 u16s.
-pub fn dequantE2m3Bf16(a: std.mem.Allocator, codes: []const u8, scales: []const u8, n: usize, k: usize, ids: ?[]const u32) ![]u16 {
+/// Dequantize all or selected rows of a pre-packed SiOQ row-major or v0.9.6 split 4+2 E2M3 projection into BF16 u16s.
+pub fn dequantE2m3Bf16(a: std.mem.Allocator, codes: []const u8, scales: []const u8, n: usize, k: usize, ids: ?[]const u32, fp6_split_4_2: bool) ![]u16 {
     const out_rows = if (ids) |s| s.len else n;
     const out = try a.alloc(u16, try std.math.mul(usize, out_rows, k));
     errdefer a.free(out);
+    const lo_bytes = k / 2;
     const row_bytes = (k / 4) * 3;
     const sg = k / 32;
     for (0..out_rows) |oi| {
@@ -387,14 +393,29 @@ pub fn dequantE2m3Bf16(a: std.mem.Allocator, codes: []const u8, scales: []const 
         const crow = codes[ri * row_bytes ..][0..row_bytes];
         const srow = scales[ri * sg ..][0..sg];
         const dst = out[oi * k ..][0..k];
-        for (0..sg) |g| {
-            const sc = ue8m0(srow[g]);
-            for (0..8) |q| {
-                const bp = g * 24 + q * 3;
-                const bits24: u32 = @as(u32, crow[bp]) | (@as(u32, crow[bp + 1]) << 8) | (@as(u32, crow[bp + 2]) << 16);
-                inline for (0..4) |sub| {
-                    const c6: u8 = @truncate((bits24 >> @intCast(sub * 6)) & 0x3F);
-                    dst[g * 32 + q * 4 + sub] = core.quant.convert.bf16(cuda.e2m3.decodeE2m3(c6) * sc);
+        if (fp6_split_4_2) {
+            const lo = crow[0..lo_bytes];
+            const hi = crow[lo_bytes..row_bytes];
+            for (0..sg) |g| {
+                const sc = ue8m0(srow[g]);
+                for (0..32) |j| {
+                    const col = g * 32 + j;
+                    const lb = lo[col >> 1];
+                    const lo4: u8 = if ((col & 1) == 0) (lb & 0x0F) else (lb >> 4);
+                    const hi2: u8 = (hi[col >> 2] >> @intCast((col & 3) * 2)) & 0x03;
+                    dst[col] = core.quant.convert.bf16(cuda.e2m3.decodeE2m3(lo4 | (hi2 << 4)) * sc);
+                }
+            }
+        } else {
+            for (0..sg) |g| {
+                const sc = ue8m0(srow[g]);
+                for (0..8) |q| {
+                    const bp = g * 24 + q * 3;
+                    const bits24: u32 = @as(u32, crow[bp]) | (@as(u32, crow[bp + 1]) << 8) | (@as(u32, crow[bp + 2]) << 16);
+                    inline for (0..4) |sub| {
+                        const c6: u8 = @truncate((bits24 >> @intCast(sub * 6)) & 0x3F);
+                        dst[g * 32 + q * 4 + sub] = core.quant.convert.bf16(cuda.e2m3.decodeE2m3(c6) * sc);
+                    }
                 }
             }
         }

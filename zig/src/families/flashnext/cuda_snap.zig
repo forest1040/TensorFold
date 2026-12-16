@@ -64,10 +64,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             dflash_buf: ?cuda.DeviceBuffer = null,
             dflash_from: u64 = 0,
             dflash_end: u64 = 0,
-            /// SiOQ-DynaMoE hot-expert epoch, H_P hot-bitset, and T_P 2-bit touched-mass sketch (prevents cross-epoch KV drift!).
+            /// SiOQ-DynaMoE hot-expert epoch, H_P hot-bitset, T_P touched-mass sketch & <=1 KiB prefix manifest.
             dynamoe_epoch: u64 = 0,
             dynamoe_bits: ?[]u64 = null,
             dynamoe_touched: ?[]u8 = null,
+            dynamoe_prefix_manifest: ?[]@import("core").sioq_dynamoe_proto.PrefixExpertEntry = null,
         };
 
         /// Where a kept state's pieces sit in its buffer (move's order).
@@ -267,6 +268,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             cuda.completion.drain(stream.d, stream, "a snapshot drop did not drain");
             if (snap.dynamoe_bits) |bits| gpa.free(bits);
             if (snap.dynamoe_touched) |t| gpa.free(t);
+            if (snap.dynamoe_prefix_manifest) |m| gpa.free(m);
             if (snap.dflash_buf) |*b| b.free();
             snap.buf.free();
             gpa.destroy(snap);

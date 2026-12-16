@@ -51,6 +51,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             dynamoe_epoch: u64 = 0,
             dynamoe_bits: ?[]u64 = null,
             dynamoe_touched: ?[]u8 = null,
+            dynamoe_prefix_manifest: ?[]@import("core").sioq_dynamoe_proto.PrefixExpertEntry = null,
         };
 
         /// What the store's save and restore are handed: the stream, and the state a resume puts in as its lane opens.
@@ -144,7 +145,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     // a drafter's lane resumes with the rings kept beside the state, never with stale ones
                     if (l.dflash != null and kept.ring.len == 0) return error.KeptStateMismatch;
                     if (self.engine.dynamoe) |dm| {
-                        if (!dm.checkSnap(kept.dynamoe_epoch, kept.dynamoe_bits, kept.dynamoe_touched)) {
+                        if (!dm.checkOrRescueSnap(self.stream, kept.dynamoe_epoch, kept.dynamoe_bits, kept.dynamoe_touched, kept.dynamoe_prefix_manifest, kept.at, self.lanes.count())) {
                             s.reuse_failed = true;
                             return;
                         }
@@ -217,6 +218,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a kept state's drop did not drain");
                     if (kept.dynamoe_bits) |bits| self.gpa.free(bits);
                     if (kept.dynamoe_touched) |t| self.gpa.free(t);
+                    if (kept.dynamoe_prefix_manifest) |m| self.gpa.free(m);
                     kp.dropBlob(self.gpa, &self.kv.pool.?.pool, &kept.ids);
                     kp.dropBlob(self.gpa, &self.kv.pool.?.pool, &kept.ring);
                     self.gpa.destroy(kept);

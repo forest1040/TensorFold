@@ -80,6 +80,7 @@ fn projection(r: *Rig, lane: *cuda.qmmf.Lane, mode: Mode) !void {
                 else => unreachable,
             };
         },
+        .e2m3 => unreachable,
     }
     const x = try a.alloc(u16, m * ldx);
     @memset(x, 0x7fc0);
@@ -111,6 +112,7 @@ fn projection(r: *Rig, lane: *cuda.qmmf.Lane, mode: Mode) !void {
                     const byte = codes[col * (k / 2) + i / 2];
                     break :blk core.quant.nvfp4.e2m1(if (i % 2 == 0) byte & 15 else byte >> 4) * core.quant.fp8.e4m3(scales[col * (k / 16) + i / 16]) * global;
                 },
+                .e2m3 => unreachable,
             };
             const v = bf(x[row * ldx + i]) * weight;
             sum += v;

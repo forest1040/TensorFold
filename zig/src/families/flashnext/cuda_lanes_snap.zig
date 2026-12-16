@@ -40,7 +40,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     for (if (shared) l.shared.marks else s.reuse.marks) |m| if (m > at and m < stop0) {
                         if (inpass and n < parts.max_marks) {
                             if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), self.head != null and l.draft != null, l.seq.heads)) |p| {
-                                if (self.engine.dynamoe) |dm| dm.stampSnap(self.gpa, p);
                                 l.prepared[n] = p;
                                 marks[n] = .{ .at = m, .base = p.buf.ptr };
                                 n += 1;
@@ -63,6 +62,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const mtp_d = if (self.head != null) (if (l.draft) |*d| d else null) else null;
                     for (l.prepared[0..marks.len]) |p| try snap.finish(self.stream, &l.seq, mtp_d, p.?);
                     try self.stream.synchronize();
+                    if (self.engine.dynamoe) |dm| for (l.prepared[0..marks.len]) |p| dm.stampSnap(self.gpa, p.?);
                     if (s.reuse.hook) |k| for (marks) |m| k.at(k.ptr, s, @intCast(m.at));
                 }
 
@@ -129,7 +129,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const mtp_d = if (self.head != null) (if (l.draft) |*d| d else null) else null;
                     if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= len) {
                         s.reuse_failed = true;
-                    } else if (self.engine.dynamoe != null and !self.engine.dynamoe.?.checkSnap(kept.dynamoe_epoch, kept.dynamoe_bits, kept.dynamoe_touched)) {
+                    } else if (self.engine.dynamoe != null and !self.engine.dynamoe.?.checkOrRescueSnap(self.stream, kept.dynamoe_epoch, kept.dynamoe_bits, kept.dynamoe_touched, kept.dynamoe_prefix_manifest, kept.at, self.lanes.count())) {
                         s.reuse_failed = true;
                     } else if (l.dflash != null and (kept.dflash_buf == null or kept.dflash_end != kept.at)) {
                         s.reuse_failed = true;
@@ -156,7 +156,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const s: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
                     const l = try self.lane(s);
                     const kept: *snap.Snap = @ptrCast(@alignCast(saved));
-                    if (self.engine.dynamoe) |dm| if (!dm.checkSnap(kept.dynamoe_epoch, kept.dynamoe_bits, kept.dynamoe_touched)) return error.NoHeadState;
+                    if (self.engine.dynamoe) |dm| if (!dm.checkOrRescueSnap(self.stream, kept.dynamoe_epoch, kept.dynamoe_bits, kept.dynamoe_touched, kept.dynamoe_prefix_manifest, kept.at, self.lanes.count())) return error.NoHeadState;
                     const mtp_d = if (self.head != null) (if (l.draft) |*d| d else null) else null;
                     if (l.dflash != null and (kept.dflash_buf == null or kept.dflash_end != kept.at)) return error.NoHeadState;
                     if (self.ranks) |r| try r.restore(&l.seq, mtp_d, kept) else try snap.restore(self.stream, &l.seq, mtp_d, kept);

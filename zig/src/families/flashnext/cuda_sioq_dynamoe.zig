@@ -20,6 +20,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const posix = std.posix;
         const core = @import("core");
         const sioq = core.sioq_loader;
+        const proto = core.sioq_dynamoe_proto;
         const cuda = @import("cuda");
         const wt = @import("cuda_prompt_wt.zig").NS(S);
         const E2 = cuda.experts.E2M3Experts;
@@ -97,7 +98,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             dn_bytes: usize,
             expert_stride: usize,
             companion_kind: u8 = 0,
-            hot_tier: u32 = @intFromEnum(sioq.Tier.fp6_e2m3),
 
             // Policy & controller knobs
             mode: Mode,
@@ -183,6 +183,27 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             lease_horizon: u64 = 64,
             verify_steps_accum: u64 = 0,
 
+            // Pillar 1: Soft-LRU dual-clock staleness tracking
+            last_touch_step: []u64, // [L][E]
+            last_touch_ns: []u64, // [L][E]
+            lru_cfg: proto.SoftLruConfig = .{},
+
+            // Pillar 2: SIQPROF2 domain prototype bank, bounded Pre-L0 burst & Shift-Boost
+            proto_bank: proto.ProtoBank,
+            last_prompt_sketch: [proto.SKETCH_DIM]f32 = @splat(0.0),
+            has_last_prompt_sketch: bool = false,
+            prefill_budget_ms: u64 = 0,
+            recent_hit_rates: [8]f32 = @splat(0.0),
+            recent_hit_count: usize = 0,
+            recent_hit_pos: usize = 0,
+            shift_boost_waves: u32 = 0,
+
+            // Pillar 3: Prefix-cache warm-suffix pre-load & coherent KV rescue
+            prefix_preload_enabled: bool = true,
+            prefix_rescue_max_ms: u64 = 25,
+            asym_overlap_enabled: bool = false,
+            avg_ms_per_expert: f64 = 0.14,
+
             // Elastic CUDA VMM backing (optional TF_SIOQ_DYNAMOE_VMM=1, constant VA_pool = 0 graph recapture!)
             vmm_up: ?cuda.arena.Vmm = null,
             vmm_dn: ?cuda.arena.Vmm = null,
@@ -222,6 +243,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             boundary_stall_ns: u64 = 0,
             wave_dma_ns_total: u64 = 0,
             wave_dma_ns_max: u64 = 0,
+            soft_lru_evictions: u64 = 0,
+            proto_switch_hits: u64 = 0,
+            shift_boosts: u64 = 0,
+            pre_prefill_burst_commits: u64 = 0,
+            prefix_preloads: u64 = 0,
+            prefix_rescues: u64 = 0,
+            prefix_rescue_ns_total: u64 = 0,
             history: std.ArrayListUnmanaged(WindowSample) = .empty,
             stats_path: ?[]u8 = null,
             hist_path: ?[]u8 = null,
@@ -263,7 +291,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 var expert_stride = std.mem.alignForward(usize, up_bytes + dn_bytes, LEGACY_HEADER_BYTES);
                 var data_offset: usize = LEGACY_HEADER_BYTES;
                 var companion_kind: u8 = 0;
-                var hot_tier: u32 = @intFromEnum(sioq.Tier.fp6_e2m3);
                 var comp_fd: posix.fd_t = -1;
                 var rdma_lib: ?std.DynLib = null;
                 var rdma_handle: ?*anyopaque = null;
@@ -295,13 +322,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         var hdr_buf: [256]u8 = undefined;
                         if (read_fn(h, 0, &hdr_buf, 256) != 0) return error.BadSioqCompanion;
                         var vh = std.mem.bytesAsValue(sioq.HiCompanionHeader, &hdr_buf).*;
-                        if (vh.magic != sioq.HI_COMPANION_MAGIC or vh.version_major != sioq.HI_HEADER_VERSION or vh.header_bytes != @sizeOf(sioq.HiCompanionHeader) or (vh.flags & sioq.HI_FLAG_SEALED) == 0)
+                        if (vh.magic != HI_MAGIC or vh.version_major != sioq.HI_HEADER_VERSION or vh.header_bytes != 256 or (vh.flags & sioq.HI_FLAG_SEALED) == 0)
                             return error.BadSioqCompanion;
                         const stored_crc = vh.header_crc32;
                         vh.header_crc32 = 0;
                         if (sioq.crc32c(std.mem.asBytes(&vh), 0) != stored_crc) return error.BadSioqCompanion;
-                        if (vh.companion_kind > @intFromEnum(sioq.HiCompanionKind.rm13_halfbit)) return error.BadSioqCompanion;
-                        if (std.enums.fromInt(sioq.Tier, vh.hot_tier) == null) return error.BadSioqCompanion;
                         if (vh.num_moe_layers != n_layers or vh.num_experts != n_experts or vh.hidden_dim != dims or vh.moe_inter_dim != width)
                             return error.BadSioqCompanion;
                         rdma_lib = lib;
@@ -313,9 +338,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         dn_bytes = @intCast(vh.dn_bytes);
                         expert_stride = @intCast(vh.expert_stride);
                         companion_kind = @intCast(vh.companion_kind);
-                        hot_tier = vh.hot_tier;
-                        std.log.info("sioq-dynamoe: connected ConnectX-7 RoCEv2 disaggregated companion {s} ({d:.2} GiB, kind={d}, hot_tier={d}, stride={d})", .{
-                            std.mem.span(peer_raw), @as(f64, @floatFromInt(rem_bytes)) / (1024.0 * 1024.0 * 1024.0), companion_kind, hot_tier, expert_stride,
+                        std.log.info("sioq-dynamoe: connected ConnectX-7 RoCEv2 disaggregated companion {s} ({d:.2} GiB, kind={d}, stride={d})", .{
+                            std.mem.span(peer_raw), @as(f64, @floatFromInt(rem_bytes)) / (1024.0 * 1024.0 * 1024.0), companion_kind, expert_stride,
                         });
                     } else {
                         const comp_raw = std.c.getenv("TF_SIOQ_DYNAMOE_COMPANION") orelse return error.UnsupportedOption;
@@ -332,15 +356,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         dn_bytes = opened.dn_bytes;
                         expert_stride = opened.expert_stride;
                         companion_kind = opened.companion_kind;
-                        hot_tier = opened.hot_tier;
                     }
-                    // For Option B (+2b refinement plane: 0.75 MiB/e) or v0.9.3 RM(1,3) (+0.50 bpw plane), scale default slot budget!
-                    if (explicit_slots == null and mode != .all_hot) {
-                        if (companion_kind == @intFromEnum(sioq.HiCompanionKind.refinement_plane)) {
-                            slots = @min(n_experts, 119);
-                        } else if (companion_kind == @intFromEnum(sioq.HiCompanionKind.rm13_halfbit)) {
-                            slots = @min(n_experts, 192);
-                        }
+                    // For Option B (+2b refinement plane: 0.75 MiB/e), default to 119 slots/L in the same +3.48 GiB budget!
+                    if (companion_kind == 1 and explicit_slots == null and mode != .all_hot) {
+                        slots = @min(n_experts, 119);
                     }
                 }
                 errdefer {
@@ -351,11 +370,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     if (comp_fd >= 0) _ = std.c.close(comp_fd);
                 }
 
-                const is_ref_or_rm13 = (companion_kind == @intFromEnum(sioq.HiCompanionKind.refinement_plane) or
-                    companion_kind == @intFromEnum(sioq.HiCompanionKind.rm13_halfbit));
                 const sync_mode = parseEnvUsize("TF_SIOQ_DYNAMOE_SYNC", 0) != 0;
                 const active_budget = n_layers * slots;
-                const default_staging: usize = if (mode == .adaptive and !sync_mode and slots > 0) (if (is_ref_or_rm13) @as(usize, 64) else 48) else 0;
+                const default_staging: usize = if (mode == .adaptive and !sync_mode and slots > 0) (if (companion_kind == 1) @as(usize, 64) else 48) else 0;
                 const staging_global: usize = if (mode == .adaptive and !sync_mode and slots > 0)
                     @min(parseEnvUsize("TF_SIOQ_DYNAMOE_STAGING", default_staging), 65535 -| active_budget)
                 else
@@ -364,11 +381,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (total_phys > 65535) return error.UnsupportedOption;
 
                 const default_kmax: usize = if (mode == .adaptive and slots > 0)
-                    @min(n_experts, @max(slots, if (companion_kind == @intFromEnum(sioq.HiCompanionKind.rm13_halfbit)) @as(usize, 224) else if (companion_kind == @intFromEnum(sioq.HiCompanionKind.refinement_plane)) @as(usize, 192) else 96))
+                    @min(n_experts, @max(slots, if (companion_kind == 1) @as(usize, 192) else 96))
                 else
                     @max(1, slots);
                 const max_layer_slots: usize = @min(@min(n_experts, 256), @max(@max(1, slots), parseEnvUsize("TF_SIOQ_DYNAMOE_KMAX", default_kmax)));
-                const k_min: usize = @min(slots, parseEnvUsize("TF_SIOQ_DYNAMOE_KMIN", @min(slots, if (companion_kind == @intFromEnum(sioq.HiCompanionKind.rm13_halfbit)) @as(usize, 32) else if (companion_kind == @intFromEnum(sioq.HiCompanionKind.refinement_plane)) @as(usize, 24) else 8)));
+                const k_min: usize = @min(slots, parseEnvUsize("TF_SIOQ_DYNAMOE_KMIN", @min(slots, if (companion_kind == 1) @as(usize, 24) else 8)));
                 const max_dk_per_wave: usize = @max(1, parseEnvUsize("TF_SIOQ_DYNAMOE_MAX_DK", 6));
                 const pinned_frac: f32 = std.math.clamp(parseEnvF32("TF_SIOQ_DYNAMOE_PIN_FRAC", 0.25), 0.0, 0.80);
 
@@ -566,6 +583,25 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const lane_lease_enabled = parseEnvBool("TF_SIOQ_DYNAMOE_LANE_LEASE", true);
                 const lease_horizon = parseEnvUsize("TF_SIOQ_DYNAMOE_LEASE_HORIZON", 64);
 
+                const init_ns = proto.monotonicNs();
+                const last_touch_step = try gpa.alloc(u64, total_e);
+                @memset(last_touch_step, 0);
+                const last_touch_ns = try gpa.alloc(u64, total_e);
+                @memset(last_touch_ns, init_ns);
+                const lru_cfg: proto.SoftLruConfig = .{
+                    .tau_steps = parseEnvF32("TF_SIOQ_DYNAMOE_LRU_STEPS", 256.0),
+                    .tau_sec = parseEnvF32("TF_SIOQ_DYNAMOE_LRU_SEC", 180.0),
+                    .stale_steps = @intCast(parseEnvUsize("TF_SIOQ_DYNAMOE_STALE_STEPS", 512)),
+                    .stale_sec = @floatCast(parseEnvF32("TF_SIOQ_DYNAMOE_STALE_SEC", 300.0)),
+                };
+                const proto_k = parseEnvUsize("TF_SIOQ_DYNAMOE_PROTO_K", proto.DEFAULT_PROTO_K);
+                const proto_bank = try proto.ProtoBank.init(gpa, n_layers, n_experts, proto_k);
+                const default_budget_ms: usize = if (companion_kind == 1) 12 else 0;
+                const prefill_budget_ms: u64 = @intCast(parseEnvUsize("TF_SIOQ_DYNAMOE_PREFILL_BUDGET_MS", default_budget_ms));
+                const prefix_preload_enabled = parseEnvBool("TF_SIOQ_DYNAMOE_PREFIX_PRELOAD", true);
+                const prefix_rescue_max_ms: u64 = @intCast(parseEnvUsize("TF_SIOQ_DYNAMOE_PREFIX_RESCUE_MS", 25));
+                const asym_overlap_enabled = parseEnvBool("TF_SIOQ_DYNAMOE_ASYM_OVERLAP", false);
+
                 const wpl = (n_experts + 63) / 64;
                 const active_bits = try gpa.alloc(u64, n_layers * wpl);
                 @memset(active_bits, 0);
@@ -603,7 +639,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .dn_bytes = dn_bytes,
                     .expert_stride = expert_stride,
                     .companion_kind = companion_kind,
-                    .hot_tier = hot_tier,
                     .mode = mode,
                     .commit_policy = commit_policy,
                     .sync_mode = sync_mode,
@@ -658,6 +693,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .lease_until = lease_until,
                     .lane_lease_enabled = lane_lease_enabled,
                     .lease_horizon = @intCast(lease_horizon),
+                    .last_touch_step = last_touch_step,
+                    .last_touch_ns = last_touch_ns,
+                    .lru_cfg = lru_cfg,
+                    .proto_bank = proto_bank,
+                    .prefill_budget_ms = prefill_budget_ms,
+                    .prefix_preload_enabled = prefix_preload_enabled,
+                    .prefix_rescue_max_ms = prefix_rescue_max_ms,
+                    .asym_overlap_enabled = asym_overlap_enabled,
                     .vmm_up = vmm_up,
                     .vmm_dn = vmm_dn,
                     .vmm_up_mapped = vmm_up_mapped,
@@ -741,6 +784,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (self.profile_path) |p| self.gpa.free(p);
                 if (self.sketch_path) |p| self.gpa.free(p);
                 self.gpa.free(self.active_bits);
+                self.proto_bank.deinit();
+                self.gpa.free(self.last_touch_ns);
+                self.gpa.free(self.last_touch_step);
                 self.gpa.free(self.lease_until);
                 self.gpa.free(self.sketch_counts);
                 self.gpa.free(self.last_window_touched);
@@ -798,15 +844,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             pub fn isRefinementPlane(self: *const DynaMoe) bool {
-                return self.companion_kind == @intFromEnum(sioq.HiCompanionKind.refinement_plane);
-            }
-
-            pub fn isRm13Halfbit(self: *const DynaMoe) bool {
-                return self.companion_kind == @intFromEnum(sioq.HiCompanionKind.rm13_halfbit);
-            }
-
-            pub fn isHsq4Hot(self: *const DynaMoe) bool {
-                return self.hot_tier == @intFromEnum(sioq.Tier.hsq4);
+                return self.companion_kind == 1;
             }
 
             pub fn layerSlotMapPtr(self: *const DynaMoe, layer: usize) u64 {
@@ -919,24 +957,71 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 };
             }
 
-            /// Stamps a prompt-cache snapshot (or Held share state) with current epoch, active bitset `H_P`, & touched bitset `T_P`.
+            /// Stamps a prompt-cache snapshot (or Held share state) with current epoch, `H_P`, `T_P`, & `<=1 KiB` prefix manifest.
             pub fn stampSnap(self: *const DynaMoe, gpa: std.mem.Allocator, snap: anytype) void {
                 snap.dynamoe_epoch = self.epoch;
                 if (self.active_budget == 0) {
                     snap.dynamoe_bits = null;
                     snap.dynamoe_touched = null;
+                    if (@hasField(@TypeOf(snap.*), "dynamoe_prefix_manifest")) {
+                        snap.dynamoe_prefix_manifest = null;
+                    }
                     return;
                 }
                 if (snap.dynamoe_bits) |old| gpa.free(old);
                 snap.dynamoe_bits = gpa.dupe(u64, self.active_bits) catch null;
+
+                // Read live GPU d_hist (e.g. 40 KiB) after synchronized forward so P_A gets its exact touched set & manifest!
+                const total_e = self.n_layers * self.n_experts;
+                var live_hist: ?[]u32 = null;
+                defer if (live_hist) |lh| gpa.free(lh);
+                var has_live_hist = false;
+                if (gpa.alloc(u32, total_e)) |lh| {
+                    if (self.d.api.cuMemcpyDtoH_v2(lh.ptr, self.d_hist.ptr, total_e * 4) == 0) {
+                        for (lh) |v| {
+                            if (v != 0) {
+                                has_live_hist = true;
+                                break;
+                            }
+                        }
+                        if (has_live_hist) live_hist = lh else gpa.free(lh);
+                    } else {
+                        gpa.free(lh);
+                    }
+                } else |_| {}
+
                 if (snap.dynamoe_touched) |old| gpa.free(old);
-                snap.dynamoe_touched = gpa.dupe(u8, self.last_window_touched) catch null;
+                if (live_hist) |lh| {
+                    if (gpa.alloc(u8, self.last_window_touched.len)) |tbuf| {
+                        @memset(tbuf, 0);
+                        for (0..total_e) |idx| {
+                            if (lh[idx] != 0) tbuf[idx >> 3] |= @as(u8, 1) << @intCast(idx & 7);
+                        }
+                        snap.dynamoe_touched = tbuf;
+                    } else |_| {
+                        snap.dynamoe_touched = gpa.dupe(u8, self.last_window_touched) catch null;
+                    }
+                } else {
+                    snap.dynamoe_touched = gpa.dupe(u8, self.last_window_touched) catch null;
+                }
+                const hist_src: []const u32 = if (live_hist) |lh| lh else self.h_hist_pin;
+                if (@hasField(@TypeOf(snap.*), "dynamoe_prefix_manifest")) {
+                    if (snap.dynamoe_prefix_manifest) |old| gpa.free(old);
+                    snap.dynamoe_prefix_manifest = proto.buildPrefixManifestFromHist(
+                        gpa,
+                        self.n_layers,
+                        self.n_experts,
+                        hist_src,
+                        self.h_slot_map,
+                        proto.PREFIX_MANIFEST_MAX,
+                    ) catch null;
+                }
                 // Per-lane soft-lease RCU protection: protect touched hot experts so multi-turn KV survives co-tenant shifts!
                 if (self.lane_lease_enabled) {
                     const until = self.updates + self.lease_horizon;
-                    const total_e = self.n_layers * self.n_experts;
+                    const t_src: []const u8 = snap.dynamoe_touched orelse self.last_window_touched;
                     for (0..total_e) |idx| {
-                        if (((self.last_window_touched[idx >> 3] >> @intCast(idx & 7)) & 1) == 0) continue;
+                        if (((t_src[idx >> 3] >> @intCast(idx & 7)) & 1) == 0) continue;
                         if (self.h_slot_map[idx] >= 0 and until > self.lease_until[idx]) {
                             self.lease_until[idx] = until;
                         }
@@ -944,33 +1029,29 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
             }
 
-            /// `(T_P, H_P)` touched-expert prompt-cache coherence check (D7 fix: no `total == 0` false-accept!).
-            pub fn checkSnap(self: *DynaMoe, snap_epoch: u64, snap_bits: ?[]const u64, snap_touched: ?[]const u8) bool {
-                if (self.active_budget == 0 or snap_epoch == 0) {
-                    self.cache_hits_accepted += 1;
-                    return true;
+            const OverlapReport = struct {
+                ok: bool,
+                touched_tot: u64 = 0,
+                touched_same: u64 = 0,
+                hot_to_cold: u64 = 0,
+                cold_to_hot: u64 = 0,
+            };
+
+            fn evalSnapOverlap(self: *const DynaMoe, snap_epoch: u64, snap_bits: ?[]const u64, snap_touched: ?[]const u8) OverlapReport {
+                if (self.active_budget == 0 or snap_epoch == 0 or snap_epoch == self.epoch) {
+                    return .{ .ok = true };
                 }
-                if (snap_epoch == self.epoch) {
-                    self.cache_hits_accepted += 1;
-                    return true;
-                }
-                const bits = snap_bits orelse {
-                    self.cache_hits_rejected_drift += 1;
-                    return false;
-                };
-                if (bits.len != self.active_bits.len) {
-                    self.cache_hits_rejected_drift += 1;
-                    return false;
-                }
-                // Preferred path: touched-expert coherence (only experts touched during the prompt matter!).
+                const bits = snap_bits orelse return .{ .ok = false };
+                if (bits.len != self.active_bits.len) return .{ .ok = false };
                 if (snap_touched) |t_bytes| {
                     if (t_bytes.len == self.last_window_touched.len) {
                         var touched_tot: u64 = 0;
                         var touched_same: u64 = 0;
+                        var h2c: u64 = 0;
+                        var c2h: u64 = 0;
                         const total_e = self.n_layers * self.n_experts;
                         for (0..total_e) |idx| {
-                            const tb = (t_bytes[idx >> 3] >> @intCast(idx & 7)) & 1;
-                            if (tb == 0) continue;
+                            if (((t_bytes[idx >> 3] >> @intCast(idx & 7)) & 1) == 0) continue;
                             touched_tot += 1;
                             const l = idx / self.n_experts;
                             const e = idx % self.n_experts;
@@ -978,35 +1059,247 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                             const sh: u6 = @intCast(e & 63);
                             const was_hot = (bits[wi] >> sh) & 1;
                             const now_hot = (self.active_bits[wi] >> sh) & 1;
-                            if (was_hot == now_hot) touched_same += 1;
+                            if (was_hot == now_hot) {
+                                touched_same += 1;
+                            } else if (was_hot == 1 and now_hot == 0) {
+                                h2c += 1;
+                            } else {
+                                c2h += 1;
+                                if (self.asym_overlap_enabled) touched_same += 1;
+                            }
                         }
                         if (touched_tot > 0) {
                             const ratio = @as(f32, @floatFromInt(touched_same)) / @as(f32, @floatFromInt(touched_tot));
-                            if (ratio >= self.cache_overlap_min) {
-                                self.cache_hits_accepted += 1;
-                                return true;
-                            }
-                            self.cache_hits_rejected_drift += 1;
-                            return false;
+                            return .{
+                                .ok = ratio >= self.cache_overlap_min,
+                                .touched_tot = touched_tot,
+                                .touched_same = touched_same,
+                                .hot_to_cold = h2c,
+                                .cold_to_hot = c2h,
+                            };
                         }
                     }
                 }
-                // Fallback: full active-bitset overlap (D7 fix: if total == 0 across epochs, reject!)
                 var inter: u64 = 0;
                 var total: u64 = 0;
                 for (bits, self.active_bits) |a, b| {
                     inter += @popCount(a & b);
                     total += @popCount(a);
                 }
-                if (total == 0) {
-                    self.cache_hits_rejected_drift += 1;
-                    return false;
-                }
+                if (total == 0) return .{ .ok = false };
                 const ratio = @as(f32, @floatFromInt(inter)) / @as(f32, @floatFromInt(total));
-                if (ratio >= self.cache_overlap_min) {
+                return .{ .ok = ratio >= self.cache_overlap_min };
+            }
+
+            /// `(T_P, H_P)` touched-expert prompt-cache coherence check (D7 fix: no `total == 0` false-accept!).
+            pub fn checkSnap(self: *DynaMoe, snap_epoch: u64, snap_bits: ?[]const u64, snap_touched: ?[]const u8) bool {
+                const rep = self.evalSnapOverlap(snap_epoch, snap_bits, snap_touched);
+                if (rep.ok) {
                     self.cache_hits_accepted += 1;
                     return true;
                 }
+                self.cache_hits_rejected_drift += 1;
+                return false;
+            }
+
+            fn waitPendingDmaMs(self: *DynaMoe, budget_ms: u64) bool {
+                if (!self.pending_copy) return true;
+                if (self.dma_done.load(.acquire)) return true;
+                if (budget_ms == 0) return false;
+                const deadline = proto.monotonicNs() + budget_ms * 1_000_000;
+                while (!self.dma_done.load(.acquire)) {
+                    if (proto.monotonicNs() >= deadline) return false;
+                    var req: std.c.timespec = .{ .sec = 0, .nsec = 250_000 };
+                    _ = std.c.nanosleep(&req, null);
+                }
+                return true;
+            }
+
+            fn renewPrefixLeases(self: *DynaMoe, manifest: ?[]const proto.PrefixExpertEntry, snap_touched: ?[]const u8) void {
+                const now_ns = proto.monotonicNs();
+                const until = self.updates + self.lease_horizon;
+                if (manifest) |m| {
+                    for (m) |ent| {
+                        const l: usize = ent.layer;
+                        const e: usize = ent.expert;
+                        if (l >= self.n_layers or e >= self.n_experts) continue;
+                        const idx = l * self.n_experts + e;
+                        self.last_touch_step[idx] = self.updates;
+                        self.last_touch_ns[idx] = now_ns;
+                        if (self.lane_lease_enabled and self.h_slot_map[idx] >= 0 and until > self.lease_until[idx]) {
+                            self.lease_until[idx] = until;
+                        }
+                    }
+                    return;
+                }
+                if (snap_touched) |t_bytes| {
+                    if (t_bytes.len == self.last_window_touched.len) {
+                        const total_e = self.n_layers * self.n_experts;
+                        for (0..total_e) |idx| {
+                            if (((t_bytes[idx >> 3] >> @intCast(idx & 7)) & 1) == 0) continue;
+                            self.last_touch_step[idx] = self.updates;
+                            self.last_touch_ns[idx] = now_ns;
+                            if (self.lane_lease_enabled and self.h_slot_map[idx] >= 0 and until > self.lease_until[idx]) {
+                                self.lease_until[idx] = until;
+                            }
+                        }
+                    }
+                }
+            }
+
+            /// Pillar 3: Path 1 (accepted prefix warm-suffix pre-load & lease renewal) +
+            /// Path 2 (coherent KV rescue of drifted prefix snapshots via bounded NVMe pre-load before KV restore).
+            pub fn checkOrRescueSnap(
+                self: *DynaMoe,
+                stream: cuda.Stream,
+                snap_epoch: u64,
+                snap_bits: ?[]const u64,
+                snap_touched: ?[]const u8,
+                manifest: ?[]const proto.PrefixExpertEntry,
+                prefix_len: usize,
+                active_lanes: usize,
+            ) bool {
+                const rep = self.evalSnapOverlap(snap_epoch, snap_bits, snap_touched);
+                if (rep.ok) {
+                    self.cache_hits_accepted += 1;
+                    if (self.prefix_preload_enabled and self.active_budget > 0) {
+                        self.renewPrefixLeases(manifest, snap_touched);
+                        // Path 1: Queue async warm-suffix pre-load for high-mass cold experts in manifest
+                        if (manifest) |m| {
+                            if (self.pending_copy and self.dma_done.load(.acquire)) {
+                                _ = self.commitPendingAsync(stream) catch false;
+                            }
+                            if (self.mode == .adaptive and self.commit_policy != .frozen_static and self.staging_global > 0 and !self.sync_mode and !self.pending_copy) {
+                                var targets: [96]usize = undefined;
+                                var nt: usize = 0;
+                                for (m) |ent| {
+                                    if (nt >= targets.len) break;
+                                    const l: usize = ent.layer;
+                                    const e: usize = ent.expert;
+                                    if (l >= self.n_layers or e >= self.n_experts) continue;
+                                    const idx = l * self.n_experts + e;
+                                    if (self.h_slot_map[idx] < 0) {
+                                        targets[nt] = idx;
+                                        nt += 1;
+                                    }
+                                }
+                                if (nt > 0) {
+                                    const launched = self.launchTargetedWave(targets[0..nt], active_lanes, false) catch 0;
+                                    if (launched > 0) self.prefix_preloads += 1;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+
+                // Path 2: Coherent KV Rescue — only when adaptive, allowed, and hot->cold restores can reach overlap_min!
+                if (self.prefix_rescue_max_ms > 0 and self.mode == .adaptive and self.commit_policy != .frozen_static and
+                    self.staging_global > 0 and !self.sync_mode and rep.touched_tot > 0 and rep.hot_to_cold > 0)
+                blk_rescue: {
+                    const need_same: u64 = @intFromFloat(@ceil(@as(f64, @floatFromInt(rep.touched_tot)) * @as(f64, self.cache_overlap_min)));
+                    if (rep.touched_same >= need_same) break :blk_rescue;
+                    const need_k: usize = @intCast(need_same - rep.touched_same);
+                    // Gate 1: Restoring hot->cold experts alone must be able to reach overlap_min
+                    if (need_k > rep.hot_to_cold) break :blk_rescue;
+                    const max_rescue = @min(self.staging_global * 4, 512);
+                    if (need_k > max_rescue) break :blk_rescue;
+
+                    // Gate 2: Cost-Benefit Gate (t_rescue <= RESCUE_MAX_MS and < 0.25 * t_reprefill)
+                    const est_rescue_ms: f64 = @as(f64, @floatFromInt(need_k)) * @max(0.05, self.avg_ms_per_expert);
+                    // Conservative prefill speed estimate (~4-12 tok/ms on 20-35B MoE -> 0.08 ms/tok)
+                    const est_reprefill_ms: f64 = @max(10.0, @as(f64, @floatFromInt(prefix_len)) * 0.08);
+                    if (est_rescue_ms > @as(f64, @floatFromInt(self.prefix_rescue_max_ms)) or est_rescue_ms >= 0.25 * est_reprefill_ms) {
+                        break :blk_rescue;
+                    }
+
+                    // Drain any in-flight wave briefly before launching rescue
+                    if (self.pending_copy) {
+                        if (!self.waitPendingDmaMs(5)) break :blk_rescue;
+                        _ = self.commitPendingAsync(stream) catch break :blk_rescue;
+                        // Re-check in case the committed wave already satisfied overlap!
+                        if (self.evalSnapOverlap(snap_epoch, snap_bits, snap_touched).ok) {
+                            self.cache_hits_accepted += 1;
+                            self.renewPrefixLeases(manifest, snap_touched);
+                            return true;
+                        }
+                    }
+
+                    // Build ranked missing hot set M_miss = { (l,e) in T_P : H_P=1 and H_now=0 }
+                    const bits = snap_bits orelse break :blk_rescue;
+                    const t_bytes = snap_touched orelse break :blk_rescue;
+                    var miss_targets: [512]usize = undefined;
+                    var nm: usize = 0;
+
+                    // First add missing hot experts from mass-ranked manifest (highest mass_q9 first!)
+                    if (manifest) |m| {
+                        for (m) |ent| {
+                            if (nm >= need_k or nm >= miss_targets.len) break;
+                            if (ent.was_hot == 0) continue;
+                            const l: usize = ent.layer;
+                            const e: usize = ent.expert;
+                            if (l >= self.n_layers or e >= self.n_experts) continue;
+                            const idx = l * self.n_experts + e;
+                            if (((t_bytes[idx >> 3] >> @intCast(idx & 7)) & 1) == 0) continue;
+                            if (self.h_slot_map[idx] >= 0) continue;
+                            const wi = l * self.words_per_layer + (e >> 6);
+                            const sh: u6 = @intCast(e & 63);
+                            if (((bits[wi] >> sh) & 1) == 0) continue;
+                            miss_targets[nm] = idx;
+                            nm += 1;
+                        }
+                    }
+                    // Fill remainder from T_P & H_P & ~H_now if manifest had fewer than need_k
+                    if (nm < need_k) {
+                        const total_e = self.n_layers * self.n_experts;
+                        for (0..total_e) |idx| {
+                            if (nm >= need_k or nm >= miss_targets.len) break;
+                            if (((t_bytes[idx >> 3] >> @intCast(idx & 7)) & 1) == 0) continue;
+                            if (self.h_slot_map[idx] >= 0) continue;
+                            const l = idx / self.n_experts;
+                            const e = idx % self.n_experts;
+                            const wi = l * self.words_per_layer + (e >> 6);
+                            const sh: u6 = @intCast(e & 63);
+                            if (((bits[wi] >> sh) & 1) == 0) continue;
+                            var dup = false;
+                            for (miss_targets[0..nm]) |prev| if (prev == idx) {
+                                dup = true;
+                                break;
+                            };
+                            if (dup) continue;
+                            miss_targets[nm] = idx;
+                            nm += 1;
+                        }
+                    }
+                    if (nm < need_k) break :blk_rescue;
+
+                    const t0 = proto.monotonicNs();
+                    const deadline_ns = t0 + self.prefix_rescue_max_ms * 1_000_000;
+                    var offset: usize = 0;
+                    var waves_run: usize = 0;
+                    while (offset < need_k and waves_run < 4) : (waves_run += 1) {
+                        const now_ns = proto.monotonicNs();
+                        if (now_ns >= deadline_ns) break :blk_rescue;
+                        const rem_ms = @max(@as(u64, 1), (deadline_ns - now_ns + 999_999) / 1_000_000);
+                        const batch = @min(need_k - offset, self.staging_global);
+                        // Gate 3: Strictly require unleased victims (never steal leased slots at c >= 2!)
+                        const launched = self.launchTargetedWave(miss_targets[offset .. offset + batch], active_lanes, true) catch break :blk_rescue;
+                        if (launched < batch) break :blk_rescue;
+                        if (!self.waitPendingDmaMs(rem_ms)) break :blk_rescue;
+                        const committed = self.commitPendingAsync(stream) catch break :blk_rescue;
+                        if (!committed) break :blk_rescue;
+                        offset += launched;
+                        if (self.evalSnapOverlap(snap_epoch, snap_bits, snap_touched).ok) {
+                            const dt = proto.monotonicNs() -| t0;
+                            self.prefix_rescues += 1;
+                            self.prefix_rescue_ns_total += dt;
+                            self.cache_hits_accepted += 1;
+                            self.renewPrefixLeases(manifest, snap_touched);
+                            return true;
+                        }
+                    }
+                }
+
                 self.cache_hits_rejected_drift += 1;
                 return false;
             }
@@ -1275,6 +1568,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     self.slot_owner[ng] = @intCast(ne);
                     self.slot_loc[ng] = @intCast(dloc);
                     self.slot_born[ng] = now_u;
+                    self.last_touch_step[dl * self.n_experts + ne] = self.updates;
+                    self.last_touch_ns[dl * self.n_experts + ne] = proto.monotonicNs();
                     self.h_slot_map[dl * self.n_experts + ne] = @as(i32, @intCast((dloc << 16) | ng));
                     self.h_local_to_gslot[dl * self.max_layer_slots + dloc] = @intCast(ng);
                     self.setActiveBit(dl, ne, true);
@@ -1283,6 +1578,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
 
                 if (self.pending_swaps.items.len > 0) {
+                    if (wave_ns > 0) {
+                        const per_e_ms = (@as(f64, @floatFromInt(wave_ns)) / 1e6) / @as(f64, @floatFromInt(self.pending_swaps.items.len));
+                        self.avg_ms_per_expert = 0.75 * self.avg_ms_per_expert + 0.25 * std.math.clamp(per_e_ms, 0.02, 10.0);
+                    }
                     const map_bytes = std.mem.sliceAsBytes(self.h_slot_map);
                     const l2g_bytes = std.mem.sliceAsBytes(self.h_local_to_gslot);
                     try self.d.check(self.d.api.cuMemcpyHtoDAsync_v2(self.d_slot_map.ptr, map_bytes.ptr, map_bytes.len, stream.handle), "dynamoe flip map");
@@ -1320,7 +1619,192 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 return @floatCast(std.math.clamp(h / max_h, 0.0, 1.0));
             }
 
-            /// Launches an asynchronous background DMA wave using Controller v2 Global Cross-Layer Knapsack!
+            /// Targeted asynchronous DMA wave for `SIQPROF2` Pre-L0 bursts, Path 1 prefix pre-loads, and Path 2 KV rescues.
+            /// Prioritizes `.free` budget slots and unleased Soft-LRU victims (never steals actively leased slots at `c >= 2`).
+            fn launchTargetedWave(self: *DynaMoe, targets: []const usize, active_lanes: usize, require_all: bool) !usize {
+                if (targets.len == 0 or self.pending_copy or self.staging_global == 0 or self.dma_thread == null) return 0;
+                if (self.dma_busy.load(.acquire)) return 0;
+
+                self.reclaimRetiredSlots();
+                self.pending_swaps.clearRetainingCapacity();
+
+                var free_gslots: [256]usize = undefined;
+                var n_free: usize = 0;
+                for (0..self.total_phys) |g| {
+                    if (self.slot_state[g] == .free) {
+                        if (n_free < free_gslots.len) {
+                            free_gslots[n_free] = g;
+                            n_free += 1;
+                        }
+                    }
+                }
+                if (n_free == 0) {
+                    self.rcu_retire_waits += 1;
+                    return 0;
+                }
+                if (require_all and n_free < targets.len) return 0;
+
+                const wave_cap = @min(n_free, targets.len);
+                const now_ns = proto.monotonicNs();
+                const protect_leases = self.lane_lease_enabled and (active_lanes >= 2 or require_all);
+
+                var claimed_cand = try self.gpa.alloc(bool, self.n_layers * self.n_experts);
+                defer self.gpa.free(claimed_cand);
+                @memset(claimed_cand, false);
+
+                var claimed_victim = try self.gpa.alloc(bool, self.total_phys);
+                defer self.gpa.free(claimed_victim);
+                @memset(claimed_victim, false);
+
+                var sim_k = try self.gpa.alloc(usize, self.n_layers);
+                defer self.gpa.free(sim_k);
+                @memcpy(sim_k, self.layer_active_cnt);
+
+                var claimed_loc = try self.gpa.alloc(bool, self.n_layers * self.max_layer_slots);
+                defer self.gpa.free(claimed_loc);
+                const sentinel: i32 = @intCast(self.total_phys);
+                for (0..self.n_layers * self.max_layer_slots) |i| {
+                    claimed_loc[i] = (self.h_local_to_gslot[i] != sentinel);
+                }
+
+                var total_active: usize = 0;
+                for (sim_k) |k| total_active += k;
+
+                var free_used: usize = 0;
+                for (targets) |idx| {
+                    if (free_used >= wave_cap) break;
+                    if (idx >= self.h_slot_map.len or self.h_slot_map[idx] >= 0 or claimed_cand[idx]) continue;
+                    const dl = idx / self.n_experts;
+                    const ne = idx % self.n_experts;
+
+                    // 1) Fill empty active budget without eviction if room exists
+                    if (total_active < self.active_budget and sim_k[dl] < self.max_layer_slots) {
+                        var free_loc: ?usize = null;
+                        for (0..self.max_layer_slots) |loc| {
+                            if (!claimed_loc[dl * self.max_layer_slots + loc]) {
+                                free_loc = loc;
+                                break;
+                            }
+                        }
+                        if (free_loc) |dloc| {
+                            const ng = free_gslots[free_used];
+                            free_used += 1;
+                            self.slot_state[ng] = .staging;
+                            claimed_cand[idx] = true;
+                            claimed_loc[dl * self.max_layer_slots + dloc] = true;
+                            sim_k[dl] += 1;
+                            total_active += 1;
+                            try self.pending_swaps.append(self.gpa, .{
+                                .dst_layer = @intCast(dl),
+                                .new_expert = @intCast(ne),
+                                .new_gslot = @intCast(ng),
+                                .dst_loc = @intCast(dloc),
+                                .src_layer = -1,
+                                .old_gslot = -1,
+                                .old_expert = -1,
+                                .old_loc = -1,
+                            });
+                            continue;
+                        }
+                    }
+
+                    // 2) Pick coldest unleased soft-LRU victim (intra-layer first, else cross-layer donor)
+                    var best_vg: ?usize = null;
+                    var best_sc: f32 = std.math.inf(f32);
+                    var best_is_cross = false;
+                    var best_stale = false;
+                    var dl_free_loc: ?usize = null;
+                    if (sim_k[dl] < self.max_layer_slots) {
+                        for (0..self.max_layer_slots) |loc| {
+                            if (!claimed_loc[dl * self.max_layer_slots + loc]) {
+                                dl_free_loc = loc;
+                                break;
+                            }
+                        }
+                    }
+
+                    for (0..self.total_phys) |g| {
+                        if (self.slot_state[g] != .active or claimed_victim[g]) continue;
+                        const sl: usize = @intCast(self.slot_layer[g]);
+                        const oe: usize = @intCast(self.slot_owner[g]);
+                        const v_idx = sl * self.n_experts + oe;
+                        const is_leased = self.lane_lease_enabled and self.updates < self.lease_until[v_idx];
+                        if (protect_leases and is_leased) continue;
+                        if (sl != dl and (dl_free_loc == null or sim_k[sl] <= self.k_min)) continue;
+
+                        const idle_steps = self.updates -| self.last_touch_step[v_idx];
+                        const idle_ns = now_ns -| self.last_touch_ns[v_idx];
+                        const stale = !is_leased and proto.isStale(idle_steps, idle_ns, self.lru_cfg);
+                        var sc = self.expertScore(v_idx) * proto.staleMult(idle_steps, idle_ns, self.lru_cfg);
+                        if (is_leased) sc *= 2.5;
+                        if (stale) sc *= 0.25; // strongly prefer soft-LRU stale victims
+                        if (sl != dl) sc *= 1.15;
+                        if (sc < best_sc) {
+                            best_sc = sc;
+                            best_vg = g;
+                            best_is_cross = (sl != dl);
+                            best_stale = stale;
+                        }
+                    }
+
+                    const vg = best_vg orelse {
+                        if (require_all) {
+                            for (self.pending_swaps.items) |ps| self.slot_state[ps.new_gslot] = .free;
+                            self.pending_swaps.clearRetainingCapacity();
+                            return 0;
+                        }
+                        continue;
+                    };
+                    const sl: usize = @intCast(self.slot_layer[vg]);
+                    const oe: usize = @intCast(self.slot_owner[vg]);
+                    const oloc: usize = @intCast(self.slot_loc[vg]);
+                    const dloc: usize = if (best_is_cross) dl_free_loc.? else oloc;
+                    const ng = free_gslots[free_used];
+                    free_used += 1;
+                    self.slot_state[ng] = .staging;
+                    claimed_cand[idx] = true;
+                    claimed_victim[vg] = true;
+                    if (best_stale) self.soft_lru_evictions += 1;
+                    if (best_is_cross) {
+                        claimed_loc[dl * self.max_layer_slots + dloc] = true;
+                        sim_k[dl] += 1;
+                        sim_k[sl] -= 1;
+                    }
+                    try self.pending_swaps.append(self.gpa, .{
+                        .dst_layer = @intCast(dl),
+                        .new_expert = @intCast(ne),
+                        .new_gslot = @intCast(ng),
+                        .dst_loc = @intCast(dloc),
+                        .src_layer = @intCast(sl),
+                        .old_gslot = @intCast(vg),
+                        .old_expert = @intCast(oe),
+                        .old_loc = @intCast(oloc),
+                    });
+                }
+
+                if (require_all and self.pending_swaps.items.len < targets.len) {
+                    for (self.pending_swaps.items) |ps| self.slot_state[ps.new_gslot] = .free;
+                    self.pending_swaps.clearRetainingCapacity();
+                    return 0;
+                }
+
+                const launched = self.pending_swaps.items.len;
+                if (launched > 0) {
+                    self.dma_err.store(0, .release);
+                    self.dma_done.store(false, .release);
+                    self.dma_busy.store(true, .release);
+                    self.pending_copy = true;
+                    self.dma_mu.lockUncancelable(self.io);
+                    self.dma_has_work = true;
+                    self.dma_mu.unlock(self.io);
+                    self.dma_cv.signal(self.io);
+                    self.async_waves_launched += 1;
+                }
+                return launched;
+            }
+
+            /// Launches an asynchronous background DMA wave using Controller v2 Global Cross-Layer Knapsack
+            /// + Soft-LRU Dual-Clock Staleness & Shift-Boost relaxation!
             fn launchAsyncWave(self: *DynaMoe) !void {
                 if (self.pending_copy or self.staging_global == 0 or self.dma_thread == null) return;
                 if (self.dma_busy.load(.acquire)) return;
@@ -1344,12 +1828,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     return;
                 }
 
-                const wave_cap = @min(n_free, self.max_wave_swaps);
+                const shift_active = self.shift_boost_waves > 0;
+                const effective_max_swaps = if (shift_active) @max(self.max_wave_swaps, 96) else self.max_wave_swaps;
+                const wave_cap = @min(n_free, effective_max_swaps);
                 const now_u: u32 = @truncate(self.updates);
+                const now_ns = proto.monotonicNs();
                 const h_norm = self.computeNormalizedEntropy();
-                const ent_mult: f32 = if (h_norm > 0.85) 1.39 else 1.0;
-                const hyst_intra = self.hysteresis_intra * ent_mult;
-                const hyst_cross = self.hysteresis_cross * ent_mult;
+                const ent_mult: f32 = if (shift_active) 1.0 else if (h_norm > 0.85) 1.39 else 1.0;
+                const hyst_intra: f32 = if (shift_active) 1.05 else self.hysteresis_intra * ent_mult;
+                const hyst_cross: f32 = if (shift_active) 1.12 else self.hysteresis_cross * ent_mult;
+                if (shift_active) self.shift_boost_waves -= 1;
 
                 // Track per-wave mutations cleanly without touching live tables until commit
                 var claimed_cand = try self.gpa.alloc(bool, self.n_layers * self.n_experts);
@@ -1463,11 +1951,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         }
                     }
 
-                    // 3) Compare best intra-layer victim vs best cross-layer donor victim!
+                    // 3) Compare best intra-layer victim vs best cross-layer donor victim (with Soft-LRU staleness + zero-hysteresis stale tier)!
                     var best_intra_g: ?usize = null;
                     var best_intra_sc: f32 = std.math.inf(f32);
+                    var best_intra_stale = false;
                     var best_cross_g: ?usize = null;
                     var best_cross_sc: f32 = std.math.inf(f32);
+                    var best_cross_stale = false;
 
                     const can_grow_dl = (sim_k[dl] < self.max_layer_slots and dk_pos[dl] < self.max_dk_per_wave);
                     var dl_free_loc: ?usize = null;
@@ -1486,44 +1976,57 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         const sl: usize = @intCast(self.slot_layer[g]);
                         const oe: usize = @intCast(self.slot_owner[g]);
                         const v_idx = sl * self.n_experts + oe;
-                        var sc = self.expertScore(v_idx);
-                        if (self.lane_lease_enabled and self.updates < self.lease_until[v_idx]) {
+                        const is_leased = self.lane_lease_enabled and self.updates < self.lease_until[v_idx];
+                        const is_pinned = self.ewma_slow[v_idx] >= pin_thresh[sl];
+                        const idle_steps = self.updates -| self.last_touch_step[v_idx];
+                        const idle_ns = now_ns -| self.last_touch_ns[v_idx];
+                        const stale = !is_leased and !is_pinned and proto.isStale(idle_steps, idle_ns, self.lru_cfg);
+                        var sc = self.expertScore(v_idx) * proto.staleMult(idle_steps, idle_ns, self.lru_cfg);
+                        if (is_leased) {
                             sc *= 2.5;
                         }
                         if (sl == dl) {
                             if (sc < best_intra_sc) {
                                 best_intra_sc = sc;
                                 best_intra_g = g;
+                                best_intra_stale = stale;
                             }
                         } else if (dl_free_loc != null and sim_k[sl] > self.k_min and dk_neg[sl] < self.max_dk_per_wave) {
                             // Protect 25% slow-EWMA shared backbone from cross-layer theft!
-                            if (self.ewma_slow[sl * self.n_experts + oe] >= pin_thresh[sl]) continue;
+                            if (is_pinned) continue;
                             if (sc < best_cross_sc) {
                                 best_cross_sc = sc;
                                 best_cross_g = g;
+                                best_cross_stale = stale;
                             }
                         }
                     }
 
-                    // Pick whichever swap delivers the larger net gain (respecting intra 1.15x vs cross 1.25x hysteresis)
-                    const intra_ok = best_intra_g != null and best_c_score > best_intra_sc * hyst_intra;
-                    const cross_ok = best_cross_g != null and best_c_score > best_cross_sc * hyst_cross;
+                    // Zero-hysteresis stale tier (1.0x) vs normal hysteresis (1.15x intra / 1.25x cross)
+                    const eff_hyst_intra: f32 = if (best_intra_stale) 1.0 else hyst_intra;
+                    const eff_hyst_cross: f32 = if (best_cross_stale) 1.0 else hyst_cross;
+                    const intra_ok = best_intra_g != null and best_c_score > best_intra_sc * eff_hyst_intra;
+                    const cross_ok = best_cross_g != null and best_c_score > best_cross_sc * eff_hyst_cross;
 
                     var chosen_vg: ?usize = null;
                     var is_cross = false;
+                    var chosen_stale = false;
                     if (intra_ok and cross_ok) {
-                        // Prefer cross-layer transfer only when donor is strictly colder than intra victim by ratio margin
-                        if (best_cross_sc * (hyst_cross / hyst_intra) < best_intra_sc) {
+                        if (best_cross_sc * (eff_hyst_cross / eff_hyst_intra) < best_intra_sc) {
                             chosen_vg = best_cross_g;
                             is_cross = true;
+                            chosen_stale = best_cross_stale;
                         } else {
                             chosen_vg = best_intra_g;
+                            chosen_stale = best_intra_stale;
                         }
                     } else if (intra_ok) {
                         chosen_vg = best_intra_g;
+                        chosen_stale = best_intra_stale;
                     } else if (cross_ok) {
                         chosen_vg = best_cross_g;
                         is_cross = true;
+                        chosen_stale = best_cross_stale;
                     }
 
                     const vg = chosen_vg orelse {
@@ -1532,6 +2035,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         misses += 1;
                         continue;
                     };
+                    if (chosen_stale) self.soft_lru_evictions += 1;
 
                     const sl: usize = @intCast(self.slot_layer[vg]);
                     const oe: usize = @intCast(self.slot_owner[vg]);
@@ -1623,6 +2127,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const alpha_slow = 1.0 - @exp(-dt_tokens / @max(1.0, self.tau_slow));
                 const inv_dt = 1.0 / (dt_tokens * 4096.0);
 
+                const now_ns = proto.monotonicNs();
                 @memset(self.last_window_touched, 0);
                 const total_e = self.n_layers * self.n_experts;
                 for (0..total_e) |idx| {
@@ -1633,8 +2138,25 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     self.ewma_slow[idx] = (1.0 - alpha_slow) * self.ewma_slow[idx] + alpha_slow * rate;
                     if (qmass > 0) {
                         self.last_window_touched[idx >> 3] |= @as(u8, 1) << @intCast(idx & 7);
+                        self.last_touch_step[idx] = self.updates;
+                        self.last_touch_ns[idx] = now_ns;
                     }
                 }
+
+                // Unseen-category Shift Detector: if window hit rate drops < 0.50x rolling 8-window mean, trigger Shift-Boost!
+                const cur_hr: f32 = @as(f32, @floatFromInt(hot_hits)) / @as(f32, @floatFromInt(routed));
+                if (self.recent_hit_count >= 3) {
+                    var sum_hr: f32 = 0.0;
+                    for (0..self.recent_hit_count) |i| sum_hr += self.recent_hit_rates[i];
+                    const mean_hr = sum_hr / @as(f32, @floatFromInt(self.recent_hit_count));
+                    if (mean_hr > 0.20 and cur_hr < 0.50 * mean_hr) {
+                        self.shift_boost_waves = 2;
+                        self.shift_boosts += 1;
+                    }
+                }
+                self.recent_hit_rates[self.recent_hit_pos] = cur_hr;
+                self.recent_hit_pos = (self.recent_hit_pos + 1) % self.recent_hit_rates.len;
+                if (self.recent_hit_count < self.recent_hit_rates.len) self.recent_hit_count += 1;
                 return true;
             }
 
@@ -1698,7 +2220,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
 
                 if (prompt_tokens) |pt| {
-                    if (ingested) self.updateTokenSketch(pt);
+                    if (ingested) {
+                        self.updateTokenSketch(pt);
+                        const sk = if (self.has_last_prompt_sketch) self.last_prompt_sketch else proto.computeTokenSketch(pt);
+                        _ = self.proto_bank.updateFromScores(&sk, self.ewma_fast, self.ewma_slow, self.sens, proto.monotonicNs());
+                    }
                     self.applyTokenSketchHint(pt);
                 }
 
@@ -1798,11 +2324,62 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
             }
 
-            /// Seam 0 (Pre-L0): runs <10 us CPU bigram sketch on incoming prompt tokens & fires Wave-0 DMA before Layer 0!
-            pub fn onPrePrefill(self: *DynaMoe, stream: cuda.Stream, prompt_tokens: []const u32) void {
-                if (self.mode != .adaptive or self.active_budget == 0 or self.commit_policy == .frozen_static) return;
+            /// Seam 0 (Pre-L0): `<10 us` 64-dim `SIQPROF2` domain prototype matching + bounded Pre-L0 burst commit (`c == 1`)!
+            /// When `has_prefix_hit` is true, prefers the exact prefix manifest (Pillar 3) over heuristic sketching.
+            pub fn onPrePrefill(self: *DynaMoe, stream: cuda.Stream, prompt_tokens: []const u32, active_lanes: usize, has_prefix_hit: bool) void {
                 if (prompt_tokens.len < 4) return;
+                self.last_prompt_sketch = proto.computeTokenSketch(prompt_tokens);
+                self.has_last_prompt_sketch = true;
+                if (has_prefix_hit) return;
+                if (self.mode != .adaptive or self.active_budget == 0 or self.commit_policy == .frozen_static or (self.freeze_at > 0 and self.updates >= self.freeze_at)) return;
+
+                // Drain any completed prior boundary wave (or wait briefly within budget) so Pre-L0 burst can fire!
+                if (self.pending_copy) {
+                    if (self.dma_done.load(.acquire) or (self.prefill_budget_ms > 0 and active_lanes <= 1 and self.waitPendingDmaMs(@min(self.prefill_budget_ms, 4)))) {
+                        _ = self.commitPendingAsync(stream) catch false;
+                    }
+                }
                 const before_waves = self.async_waves_launched;
+                if (self.proto_bank.match(&self.last_prompt_sketch)) |m| {
+                    if (m.switched) {
+                        self.proto_switch_hits += 1;
+                        self.proto_bank.active_proto = @intCast(m.idx);
+                    }
+                    const slot = &self.proto_bank.slots[m.idx];
+                    if (self.staging_global > 0 and !self.sync_mode and !self.pending_copy) {
+                        var targets: [96]usize = undefined;
+                        var nt: usize = 0;
+                        const max_burst = @min(targets.len, @min(self.staging_global, 96));
+                        for (slot.top_experts[0..@min(slot.top_len, proto.PROTO_TOP_M)]) |ent| {
+                            if (nt >= max_burst) break;
+                            const l: usize = ent.layer;
+                            const e: usize = ent.expert;
+                            if (l >= self.n_layers or e >= self.n_experts) continue;
+                            const idx = l * self.n_experts + e;
+                            if (self.h_slot_map[idx] < 0) {
+                                targets[nt] = idx;
+                                nt += 1;
+                            }
+                        }
+                        if (nt > 0) {
+                            const launched = self.launchTargetedWave(targets[0..nt], active_lanes, false) catch 0;
+                            if (launched > 0) {
+                                self.pre_prefill_waves += 1;
+                                // Phase A: Bounded Pre-L0 Burst Commit at c == 1 (zero mid-prefill epoch mixing!)
+                                if (self.prefill_budget_ms > 0 and active_lanes <= 1 and self.pending_copy) {
+                                    if (self.waitPendingDmaMs(self.prefill_budget_ms)) {
+                                        if (self.commitPendingAsync(stream) catch false) {
+                                            self.pre_prefill_burst_commits += 1;
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // Fallback to legacy bigram sketch if no SIQPROF2 prototype matched yet
                 self.applyTokenSketchHint(prompt_tokens);
                 if (self.staging_global > 0 and !self.sync_mode and !self.pending_copy) {
                     self.launchAsyncWave() catch {};
@@ -1810,7 +2387,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         self.pre_prefill_waves += 1;
                     }
                 }
-                _ = stream;
             }
 
             /// Elastic CUDA VMM tail-slab shrink/grow verification at constant VA_pool (zero CUDA Graph recapture!).
@@ -1855,6 +2431,25 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 defer _ = std.c.close(fd);
                 var hdr: [16]u8 = undefined;
                 if (std.c.read(fd, &hdr, hdr.len) != hdr.len) return;
+                if (std.mem.eql(u8, hdr[0..8], "SIQPROF2")) {
+                    // Read entire SIQPROF2 file and CRC32C-verify via ProtoBank
+                    const max_sz = @sizeOf(proto.ProtoFileHeader) + proto.MAX_PROTO_K * @sizeOf(proto.ProtoSlot);
+                    var raw = self.gpa.alloc(u8, max_sz) catch return;
+                    defer self.gpa.free(raw);
+                    @memcpy(raw[0..16], &hdr);
+                    var total: usize = 16;
+                    while (total < raw.len) {
+                        const n = std.c.read(fd, raw[total..].ptr, raw.len - total);
+                        if (n <= 0) break;
+                        total += @intCast(n);
+                    }
+                    if (self.proto_bank.deserialize(raw[0..total])) {
+                        std.log.info("sioq-dynamoe: loaded verified SIQPROF2 domain bank {s} (protos={d}/{d})", .{ path, self.proto_bank.used_k, self.proto_bank.max_k });
+                    } else {
+                        std.log.warn("sioq-dynamoe: SIQPROF2 CRC/dim mismatch in {s}", .{path});
+                    }
+                    return;
+                }
                 if (!std.mem.eql(u8, hdr[0..8], "SIQPROF1")) return;
                 const sk_bytes = std.mem.sliceAsBytes(self.sketch_counts);
                 const ew_bytes = std.mem.sliceAsBytes(self.ewma_slow);
@@ -1883,6 +2478,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             fn writeSketchBank(self: *const DynaMoe, path: []const u8) !void {
+                if (self.proto_bank.used_k > 0) {
+                    const blob = try self.proto_bank.serialize(self.gpa);
+                    defer self.gpa.free(blob);
+                    try writeAllFile(path, blob);
+                    return;
+                }
                 const sk_bytes = std.mem.sliceAsBytes(self.sketch_counts);
                 const ew_bytes = std.mem.sliceAsBytes(self.ewma_slow);
                 var crc = sioq.crc32c(sk_bytes, 0);
@@ -2062,11 +2663,23 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         self.async_waves_committed,
                     },
                 );
+                const avg_rescue_ms = if (self.prefix_rescues > 0)
+                    (@as(f64, @floatFromInt(self.prefix_rescue_ns_total)) / 1e6) / @as(f64, @floatFromInt(self.prefix_rescues))
+                else
+                    0.0;
                 try out.print(
                     self.gpa,
-                    "\"pre_prefill_waves\":{d},\"dma_errors\":{d},\"rcu_retire_waits\":{d},\"wave_dma_ms_avg\":{d:.2},\"wave_dma_ms_max\":{d:.2},\"cache_hits_accepted\":{d},\"cache_hits_rejected_drift\":{d},\"boundary_stall_ms\":{d:.2},\"vmm_enabled\":{},\"vmm_mapped_mib\":{d:.2},\"vmm_shrinks\":{d},\"vmm_grows\":{d},\"vmm_shrink_us\":{d:.1},\"vmm_grow_us\":{d:.1},\"rdma_enabled\":{},\"rdma_reads\":{d},\"windows\":[",
+                    "\"pre_prefill_waves\":{d},\"pre_prefill_burst_commits\":{d},\"soft_lru_evictions\":{d},\"proto_switch_hits\":{d},\"proto_used_k\":{d},\"shift_boosts\":{d},\"prefix_preloads\":{d},\"prefix_rescues\":{d},\"prefix_rescue_ms_avg\":{d:.2},\"dma_errors\":{d},\"rcu_retire_waits\":{d},\"wave_dma_ms_avg\":{d:.2},\"wave_dma_ms_max\":{d:.2},\"cache_hits_accepted\":{d},\"cache_hits_rejected_drift\":{d},\"boundary_stall_ms\":{d:.2},\"vmm_enabled\":{},\"vmm_mapped_mib\":{d:.2},\"vmm_shrinks\":{d},\"vmm_grows\":{d},\"vmm_shrink_us\":{d:.1},\"vmm_grow_us\":{d:.1},\"rdma_enabled\":{},\"rdma_reads\":{d},\"windows\":[",
                     .{
                         self.pre_prefill_waves,
+                        self.pre_prefill_burst_commits,
+                        self.soft_lru_evictions,
+                        self.proto_switch_hits,
+                        self.proto_bank.used_k,
+                        self.shift_boosts,
+                        self.prefix_preloads,
+                        self.prefix_rescues,
+                        avg_rescue_ms,
                         self.dma_errors,
                         self.rcu_retire_waits,
                         avg_wave_ms,
@@ -2122,7 +2735,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             dn_bytes: usize,
             expert_stride: usize,
             companion_kind: u8,
-            hot_tier: u32,
         };
 
         fn openCompanion(path: []const u8, n_layers: usize, n_experts: usize, dims: usize, width: usize, expected_up: usize, expected_dn: usize) !OpenedCompanion {
@@ -2135,15 +2747,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             // Check v1.0 256-byte header first (header_bytes == 256 && version_major == 1 && payload_align_bytes >= 65536)
             if (n == 256) {
                 var v10 = std.mem.bytesAsValue(sioq.HiCompanionHeader, &buf).*;
-                if (v10.magic == sioq.HI_COMPANION_MAGIC and v10.version_major == sioq.HI_HEADER_VERSION and v10.header_bytes == @sizeOf(sioq.HiCompanionHeader) and v10.payload_align_bytes >= V10_HEADER_BYTES and (v10.flags & sioq.HI_FLAG_SEALED) != 0) {
+                if (v10.magic == HI_MAGIC and v10.version_major == sioq.HI_HEADER_VERSION and v10.header_bytes == 256 and v10.payload_align_bytes >= V10_HEADER_BYTES and (v10.flags & sioq.HI_FLAG_SEALED) != 0) {
                     const stored_crc = v10.header_crc32;
                     v10.header_crc32 = 0;
                     if (sioq.crc32c(std.mem.asBytes(&v10), 0) == stored_crc) {
-                        if (v10.companion_kind > @intFromEnum(sioq.HiCompanionKind.rm13_halfbit)) return error.BadSioqCompanion;
-                        if (std.enums.fromInt(sioq.Tier, v10.hot_tier) == null) return error.BadSioqCompanion;
                         if (v10.num_moe_layers != n_layers or v10.num_experts != n_experts or v10.hidden_dim != dims or v10.moe_inter_dim != width)
                             return error.BadSioqCompanion;
-                        std.log.info("sioq-dynamoe: opened verified SIOQHI01 v0.9.3 companion (kind={d}, hot_tier={d}, stride={d})", .{ v10.companion_kind, v10.hot_tier, v10.expert_stride });
+                        std.log.info("sioq-dynamoe: opened verified SIOQHI01 v0.9.2 companion (kind={d}, stride={d})", .{ v10.companion_kind, v10.expert_stride });
                         return .{
                             .fd = fd,
                             .data_offset = @intCast(v10.payload_offset),
@@ -2151,7 +2761,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                             .dn_bytes = @intCast(v10.dn_bytes),
                             .expert_stride = @intCast(v10.expert_stride),
                             .companion_kind = @intCast(v10.companion_kind),
-                            .hot_tier = v10.hot_tier,
                         };
                     }
                 }
@@ -2170,7 +2779,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 .dn_bytes = @intCast(leg.dn_bytes),
                 .expert_stride = @intCast(leg.expert_stride),
                 .companion_kind = 0,
-                .hot_tier = @intFromEnum(sioq.Tier.fp6_e2m3),
             };
         }
 
