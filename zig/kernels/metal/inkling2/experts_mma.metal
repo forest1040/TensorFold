@@ -230,7 +230,7 @@ inline uint ink2_simd_match(uint raw, bool valid, uint nbits) {
     device uint* members [[buffer(2)]], constant Ink2MmaGroupArgs& a [[buffer(3)]],
     uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup uint sg_cnt[2048];
+  threadgroup uint sg_cnt[3072];
   const uint E = a.experts;
   for (uint i = t; i < 8u * E; i += 256u) sg_cnt[i] = 0u;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -239,7 +239,7 @@ inline uint ink2_simd_match(uint raw, bool valid, uint nbits) {
   const uint lo = min(sg * span, a.pairs);
   const uint hi = min(lo + span, a.pairs);
   const uint below = (1u << lane) - 1u;
-  const uint nbits = (E <= 128u) ? 7u : 8u;
+  const uint nbits = (E <= 128u) ? 7u : (E <= 256u) ? 8u : 9u;
 
   for (uint i0 = lo; i0 < hi; i0 += 32u) {
     const uint i = i0 + lane;
@@ -250,14 +250,14 @@ inline uint ink2_simd_match(uint raw, bool valid, uint nbits) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (t < E) {
+  for (uint e = t; e < E; e += 256u) {
     uint offset = 0u;
     for (uint s = 0u; s < 8u; ++s) {
-      const uint c = sg_cnt[s * E + t];
-      sg_cnt[s * E + t] = offset;
+      const uint c = sg_cnt[s * E + e];
+      sg_cnt[s * E + e] = offset;
       offset += c;
     }
-    counts[t] = min(offset, a.cap);
+    counts[e] = min(offset, a.cap);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 

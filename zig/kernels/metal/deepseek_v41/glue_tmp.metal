@@ -113,6 +113,20 @@ kernel void tf_dsv41_g_rope(const device bfloat* X [[buffer(0)]], device bfloat*
   if (TF_CTL == 4 && g.x == a.pairs - 1u && g.y == a.heads - 1u) Y[at + 1u] = bfloat(1.0f);
 }
 
+// In-place tail-only RoPE (last 64 channels = 32 pairs only): skips copying the 448 untouched unroped channels!
+kernel void tf_dsv41_g_rope_tail_inplace(device bfloat* Y [[buffer(0)]],
+                                         const device int* P [[buffer(1)]], const device float* CS [[buffer(2)]],
+                                         constant TfGRopeArgs& a [[buffer(3)]], uint3 g [[thread_position_in_grid]]) {
+  if (g.x >= 32u || g.y >= a.heads) return;
+  const int pos = P[g.z];
+  if (pos < 0 || uint(pos) >= a.positions) return;
+  const ulong at = ulong(g.z) * a.row_stride + ulong(g.y) * a.head_stride + ulong(a.off) + 2u * g.x;
+  const float x0 = tf_g_in(float(Y[at])), x1 = tf_g_in(float(Y[at + 1]));
+  const float c = CS[ulong(pos) * 64u + g.x], s = CS[ulong(pos) * 64u + 32u + g.x];
+  Y[at] = bfloat(x0 * c + (TF_CTL == 2 ? x1 * s : -x1 * s));
+  Y[at + 1] = bfloat(x0 * s + x1 * c);
+}
+
 struct TfGFp4Args {
   uint blocks, in_stride, code_row, scale_row, scale_off, use_dest;
 };
@@ -268,8 +282,10 @@ kernel void tf_dsv41_g_hcmix(const device bfloat* X [[buffer(0)]], const device 
   if (t != 0) return;
   float c[4][4];
   for (uint j = 0; j < 4; ++j) {
-    PRE[r * 4 + j] = precise::divide(1.0f, 1.0f + precise::exp(-(mix[j] * SCALE[0] + BASE[j]))) + a.hc_eps;
-    POST[r * 4 + j] = a.alpha * precise::divide(1.0f, 1.0f + precise::exp(-(mix[4 + j] * SCALE[1] + BASE[4 + j])));
+    const float zp = mix[j] * SCALE[0] + BASE[j];
+    const float zo = mix[4 + j] * SCALE[1] + BASE[4 + j];
+    PRE[r * 4 + j] = precise::divide(1.0f, 1.0f + precise::exp(-(isnan(zp) ? zp : clamp(zp, -30.0f, 30.0f)))) + a.hc_eps;
+    POST[r * 4 + j] = a.alpha * precise::divide(1.0f, 1.0f + precise::exp(-(isnan(zo) ? zo : clamp(zo, -30.0f, 30.0f))));
     for (uint k = 0; k < 4; ++k) c[j][k] = mix[8 + 4 * j + k] * SCALE[2] + BASE[8 + 4 * j + k];
   }
   for (uint j = 0; j < 4; ++j) {
@@ -371,4 +387,64 @@ kernel void tf_dsv41_g_hcmean(const device bfloat* X [[buffer(0)]], device bfloa
   const float s = tf_g_run(((tf_g_in(float(x[0])) + tf_g_in(float(x[a.dim]))) + tf_g_in(float(x[2u * a.dim])))) + (TF_CTL == 2 ? 0.0f : tf_g_in(float(x[3u * a.dim])));
   Y[ulong(g.y) * a.stride + g.x] = bfloat(s * 0.25f);
   if (TF_CTL == 4 && g.x == 0 && g.y == a.rows - 1u) Y[ulong(a.rows) * a.stride] = bfloat(1.0f);
+}
+
+struct TfGGatherKvArgs {
+  uint words, rows, k;
+};
+
+// P10: Gather selected compressed KV rows from pool P using SEL[rows][k] into contiguous OUT[rows * k][words]
+// and emit identity-remapped indices GSEL[idx] = SEL[idx] < 0 ? -1 : int(idx) (0-ULP exact, reused across `.reuse` layers).
+kernel void tf_dsv41_g_gather_kv(const device uint* P [[buffer(0)]], const device int* SEL [[buffer(1)]],
+                                 device uint* OUT [[buffer(2)]], device int* GSEL [[buffer(3)]],
+                                 constant TfGGatherKvArgs& a [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+  const uint total = a.rows * a.k;
+  if (g.x >= a.words || g.y >= total) return;
+  const int idx = SEL[g.y];
+  if (g.x == 0) GSEL[g.y] = idx < 0 ? -1 : int(g.y);
+  if (idx >= 0) OUT[ulong(g.y) * a.words + g.x] = P[ulong(idx) * a.words + g.x];
+}
+
+struct TfGGatherKvQ5Args {
+  uint blocks, row_bytes, sink_rows, rows, k, use_mean;
+};
+
+// P16 opt-in: Gather & unpack selected Q5-Hadamard compressed KV rows (with Sink-4 exact BF16 bypass and optional
+// SIQKVMN1 per-channel mean restoration) into contiguous BF16 OUT[rows * k][dim] + identity GSEL[rows * k].
+// Grid: threadgroups = (blocks, rows * k, 1), threadsPerThreadgroup = (32, 1, 1).
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_g_gather_kv_q5(
+    const device uchar* P [[buffer(0)]], const device bfloat* SINK [[buffer(1)]], const device int* SEL [[buffer(2)]],
+    device bfloat* OUT [[buffer(3)]], device int* GSEL [[buffer(4)]], const device float* MU [[buffer(5)]],
+    constant TfGGatherKvQ5Args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint total = a.rows * a.k;
+  if (tg.x >= a.blocks || tg.y >= total) return;
+  const int idx = SEL[tg.y];
+  if (tg.x == 0u && lane == 0u) GSEL[tg.y] = idx < 0 ? -1 : int(tg.y);
+  if (idx < 0) return;
+  const uint dim = a.blocks * 32u;
+  const uint col = tg.x * 32u + lane;
+  if (uint(idx) < a.sink_rows) {
+    OUT[ulong(tg.y) * dim + col] = SINK[ulong(idx) * dim + col];
+    return;
+  }
+  const device uchar* src = P + ulong(idx) * a.row_bytes;
+  const float sc = float(((const device half*)src)[tg.x]);
+  const device uint* cptr = (const device uint*)(src + a.blocks * 2u) + tg.x * 5u;
+  const uint bit = lane * 5u;
+  const uint w = bit >> 5u;
+  const uint sh = bit & 31u;
+  uint q = (cptr[w] >> sh) & 31u;
+  if (sh > 27u) q |= (cptr[w + 1u] << (32u - sh)) & 31u;
+  float v = float(int(q) - 16) * sc;
+  // Inverse orthonormal Walsh-Hadamard H_32 (self-inverse)
+  for (ushort s = 1; s < 32; s <<= 1) {
+    const float o = simd_shuffle_xor(v, s);
+    v = ((lane & s) == 0u) ? (v + o) : (o - v);
+  }
+  v *= 0.17677669529663688f; // 1 / sqrt(32)
+  const float rsign = (((0x6A09E667u >> lane) & 1u) != 0u) ? 1.0f : -1.0f;
+  v *= rsign;
+  if (a.use_mean != 0u) v += MU[col];
+  OUT[ulong(tg.y) * dim + col] = bfloat(v);
 }

@@ -14,7 +14,7 @@ pub const max_cbs = 16;
 const max_samples = 1 << 15;
 /// Rounds between summaries in the log.
 pub const report_every = 4096;
-const row_buckets = [_][]const u8{ "1", "2", "3-4", "5-8", "9-16" };
+const row_buckets = [_][]const u8{ "1", "2", "3-4", "5-8", "9-16", "17-32", "33-64" };
 
 /// A GPU span in seconds as ns; zero for a negative or non-finite span, and capped so the cast cannot trap.
 pub fn secondsNs(s: f64) u64 {
@@ -130,7 +130,7 @@ pub const RoundProf = struct {
     since: u64 = 0,
     /// rounds between summaries; each one starts a new window
     every: u64 = report_every,
-    groups: [17][row_buckets.len][2]?*Group = @splat(@splat(@splat(null))),
+    groups: [65][row_buckets.len][2]?*Group = @splat(@splat(@splat(null))),
     cb_gpu: [max_cbs]Series = @splat(.{}),
     cb_wall: [max_cbs]Series = @splat(.{}),
     ev: [nevent]Series = @splat(.{}),
@@ -166,7 +166,7 @@ pub const RoundProf = struct {
     }
 
     pub fn rowBucket(rows: u32) usize {
-        return if (rows <= 2) rows -| 1 else if (rows <= 4) 2 else if (rows <= 8) 3 else 4;
+        return if (rows <= 2) rows -| 1 else if (rows <= 4) 2 else if (rows <= 8) 3 else if (rows <= 16) 4 else if (rows <= 32) 5 else 6;
     }
 
     fn add(p: *RoundProf, r: *const Round) void {
@@ -190,7 +190,7 @@ pub const RoundProf = struct {
 
     /// The shape's group, made on first use; null when it cannot be allocated (the round is then not booked).
     fn group(p: *RoundProf, r: *const Round) ?*Group {
-        const slot = &p.groups[@min(r.slots, 16)][rowBucket(r.rows)][@intFromBool(r.drafted)];
+        const slot = &p.groups[@min(r.slots, 64)][rowBucket(r.rows)][@intFromBool(r.drafted)];
         if (slot.* == null) {
             const g = p.a.create(Group) catch return null;
             g.* = .{};

@@ -15,32 +15,39 @@ pub const topk_slices = 16;
 /// Maximum top-K candidates per row supported by the GPU top-K extractor and single-TG chain.
 pub const max_topk = 256;
 const simdgroups = 8;
-/// Rows of a launch (the drafter's 16).
-const R = 16;
+/// Rows of a launch (matches pipelines.max_rows).
+const R = @import("pipelines.zig").max_rows;
 
 pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 const Args = extern struct { vocab: u32, rows: u32, step: u32, parts: u32, dim: u32, asks: u32, topk: u32 };
 
 pub const Pipelines = struct {
     z: mtl.Pipeline,
+    z_q4_m256: mtl.Pipeline,
     pick: mtl.Pipeline,
+    pick_folded: mtl.Pipeline,
     hid: mtl.Pipeline,
     topk_part: mtl.Pipeline,
     topk_merge: mtl.Pipeline,
     chain_topk: mtl.Pipeline,
 
-    /// The kernels of a head of `rank` (`takes`): shared-w2 multi-ask + 2-stage radix top-K + single-TG chain.
+    /// The kernels of a head of `rank` (`takes`): shared-w2 multi-ask + Q4_M256 folded + 2-stage radix top-K + single-TG chain.
     pub fn load(device: mtl.Device, rank: u32) !Pipelines {
         if (!takes(rank)) return error.MarkovRank;
         const lib = try mtl.Library.fromSource(device, sources.dsv41.keyed ++ sources.dsv41.markov, mtl.CompileOptions.mlx());
         defer lib.deinit();
         var zb: [32]u8 = undefined;
+        var zqb: [40]u8 = undefined;
         var pb: [32]u8 = undefined;
         var cb: [40]u8 = undefined;
         const z = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&zb, "tf_dsv41_markov_z_{d}", .{rank / 32}), false);
         errdefer z.deinit();
+        const z_q4_m256 = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&zqb, "tf_dsv41_markov_z_q4_m256_{d}", .{rank / 32}), false);
+        errdefer z_q4_m256.deinit();
         const pick = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&pb, "tf_dsv41_markov_pick_{d}", .{rank / 32}), false);
         errdefer pick.deinit();
+        const pick_folded = try mtl.Pipeline.init(device, lib, "tf_dsv41_markov_pick_folded", false);
+        errdefer pick_folded.deinit();
         const hid = try mtl.Pipeline.init(device, lib, "tf_dsv41_markov_hid", false);
         errdefer hid.deinit();
         const topk_part = try mtl.Pipeline.init(device, lib, "tf_dsv41_markov_topk_part", false);
@@ -48,12 +55,14 @@ pub const Pipelines = struct {
         const topk_merge = try mtl.Pipeline.init(device, lib, "tf_dsv41_markov_topk_merge", false);
         errdefer topk_merge.deinit();
         const chain_topk = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&cb, "tf_dsv41_markov_chain_topk_{d}", .{rank / 32}), false);
-        return .{ .z = z, .pick = pick, .hid = hid, .topk_part = topk_part, .topk_merge = topk_merge, .chain_topk = chain_topk };
+        return .{ .z = z, .z_q4_m256 = z_q4_m256, .pick = pick, .pick_folded = pick_folded, .hid = hid, .topk_part = topk_part, .topk_merge = topk_merge, .chain_topk = chain_topk };
     }
 
     pub fn deinit(p: *Pipelines) void {
         p.z.deinit();
+        p.z_q4_m256.deinit();
         p.pick.deinit();
+        p.pick_folded.deinit();
         p.hid.deinit();
         p.topk_part.deinit();
         p.topk_merge.deinit();
@@ -61,22 +70,50 @@ pub const Pipelines = struct {
     }
 };
 
-/// The heads on the device in one buffer: markov_embed and markov_head (bf16 [vocab][rank]), conf_w (f32 [dim + rank]).
+/// The heads on the device in one buffer: markov_embed and markov_head (bf16 [vocab][rank]), conf_w (f32 [dim + rank]),
+/// plus optional L2/SLC-resident Q4_M256 compressed `w2` (`TF_DSV41_MARKOV_Q4_M256=1`, ~16.3 MiB vs 66.2 MiB BF16).
 pub const Tables = struct {
     buf: mtl.Buffer,
     w2: usize,
     cw: usize,
+    w2_q4: usize = 0,
+    w2_q4_params: usize = 0,
+    q4_m256: bool = false,
 
     pub fn init(device: mtl.Device, w1: []const u16, w2: []const u16, cw: []const f32) !Tables {
+        return initWithRank(device, w1, w2, cw, 0);
+    }
+
+    pub fn initWithRank(device: mtl.Device, w1: []const u16, w2: []const u16, cw: []const f32, rank: u32) !Tables {
         if (w1.len != w2.len) return error.MarkovShape;
         const at2 = std.mem.alignForward(usize, 2 * w1.len, 256);
         const atc = std.mem.alignForward(usize, at2 + 2 * w2.len, 256);
-        const buf = try device.buffer(atc + 4 * cw.len, mtl.ResourceOptions.shared);
+        const use_q4 = rank > 0 and (rank % 32 == 0) and (w2.len % rank == 0) and host.p2_head_markov.markovQ4M256Enabled();
+        if (!use_q4) {
+            const buf = try device.buffer(atc + 4 * cw.len, mtl.ResourceOptions.shared);
+            const m = buf.contents();
+            @memcpy(m[0 .. 2 * w1.len], std.mem.sliceAsBytes(w1));
+            @memcpy(m[at2..][0 .. 2 * w2.len], std.mem.sliceAsBytes(w2));
+            @memcpy(m[atc..][0 .. 4 * cw.len], std.mem.sliceAsBytes(cw));
+            return .{ .buf = buf, .w2 = at2, .cw = atc };
+        }
+        const vocab = w2.len / rank;
+        const q4_codes_bytes = vocab * (rank / 2);
+        const q4_params_bytes = vocab * @sizeOf(host.p2_head_markov.Q4M256RowParam);
+        const at_q4 = std.mem.alignForward(usize, atc + 4 * cw.len, 256);
+        const at_q4p = std.mem.alignForward(usize, at_q4 + q4_codes_bytes, 256);
+        const buf = try device.buffer(at_q4p + q4_params_bytes, mtl.ResourceOptions.shared);
         const m = buf.contents();
         @memcpy(m[0 .. 2 * w1.len], std.mem.sliceAsBytes(w1));
         @memcpy(m[at2..][0 .. 2 * w2.len], std.mem.sliceAsBytes(w2));
         @memcpy(m[atc..][0 .. 4 * cw.len], std.mem.sliceAsBytes(cw));
-        return .{ .buf = buf, .w2 = at2, .cw = atc };
+        const q4_params: []host.p2_head_markov.Q4M256RowParam = @alignCast(std.mem.bytesAsSlice(host.p2_head_markov.Q4M256RowParam, m[at_q4p..][0..q4_params_bytes]));
+        host.p2_head_markov.quantizeMarkovQ4M256(w2, vocab, rank, m[at_q4..][0..q4_codes_bytes], q4_params);
+        std.log.info("dsv41 metal markov: Q4_M256 folded w2 enabled ({d:.2} MiB vs {d:.2} MiB BF16)", .{
+            @as(f64, @floatFromInt(q4_codes_bytes + q4_params_bytes)) / (1024.0 * 1024.0),
+            @as(f64, @floatFromInt(2 * w2.len)) / (1024.0 * 1024.0),
+        });
+        return .{ .buf = buf, .w2 = at2, .cw = atc, .w2_q4 = at_q4, .w2_q4_params = at_q4p, .q4_m256 = true };
     }
 
     pub fn deinit(t: *Tables) void {
@@ -158,7 +195,7 @@ pub const Chain = struct {
     pub fn init(device: mtl.Device, m: host.dspark.Markov, topk: u32) !Chain {
         var p = try Pipelines.load(device, m.rank);
         errdefer p.deinit();
-        var t = try Tables.init(device, m.w1, m.w2, m.conf.?);
+        var t = try Tables.initWithRank(device, m.w1, m.w2, m.conf.?, m.rank);
         errdefer t.deinit();
         return .{ .p = p, .t = t, .o = try Out.init(device), .topk = topk };
     }
@@ -195,31 +232,59 @@ pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, t: *const Tables, o: *
     for (0..rows) |i| {
         a.step = @intCast(i);
         e.barrier();
-        e.setPipeline(p.z);
-        e.setValue(a, 0);
-        e.setBuffer(logits.buf, logits.off, 1);
-        e.setBuffer(t.buf, 0, 2);
-        e.setBuffer(t.buf, t.w2, 3);
-        e.setBuffer(ids.buf, ids.off, 4);
-        e.setBuffer(o.buf, Out.drafts_at, 5);
-        e.setBuffer(o.buf, Out.ps_at, 6);
-        e.setBuffer(o.buf, Out.pz_at, 7);
-        e.setBuffer(o.buf, Out.pid_at, 8);
-        e.setBuffer(o.buf, Out.asks_at, 9);
-        e.dispatchGroups(mtl.Size.of(parts, y_groups, 1), mtl.Size.of(32 * simdgroups, 1, 1));
-        e.barrier();
-        e.setPipeline(p.pick);
-        e.setValue(a, 0);
-        e.setBuffer(o.buf, Out.ps_at, 1);
-        e.setBuffer(o.buf, Out.pz_at, 2);
-        e.setBuffer(o.buf, Out.pid_at, 3);
-        e.setBuffer(t.buf, 0, 4);
-        e.setBuffer(t.buf, t.cw, 5);
-        e.setBuffer(o.buf, Out.hid_at, 6);
-        e.setBuffer(ids.buf, ids.off, 7);
-        e.setBuffer(o.buf, Out.drafts_at, 8);
-        e.setBuffer(o.buf, Out.conf_at, 9);
-        e.dispatchGroups(mtl.Size.of(asks, 1, 1), mtl.Size.of(32, 1, 1));
+        if (t.q4_m256) {
+            e.setPipeline(p.z_q4_m256);
+            e.setValue(a, 0);
+            e.setBuffer(logits.buf, logits.off, 1);
+            e.setBuffer(t.buf, 0, 2);
+            e.setBuffer(t.buf, t.w2_q4, 3);
+            e.setBuffer(t.buf, t.w2_q4_params, 4);
+            e.setBuffer(ids.buf, ids.off, 5);
+            e.setBuffer(o.buf, Out.drafts_at, 6);
+            e.setBuffer(o.buf, Out.ps_at, 7);
+            e.setBuffer(o.buf, Out.pz_at, 8);
+            e.setBuffer(o.buf, Out.pid_at, 9);
+            e.setBuffer(o.buf, Out.asks_at, 10);
+            e.setBuffer(t.buf, t.cw, 11);
+            e.setBuffer(o.buf, Out.hid_at, 12);
+            e.setBuffer(o.buf, Out.conf_at, 13);
+            e.dispatchGroups(mtl.Size.of(parts, y_groups, 1), mtl.Size.of(32 * simdgroups, 1, 1));
+            e.barrier();
+            e.setPipeline(p.pick_folded);
+            e.setValue(a, 0);
+            e.setBuffer(o.buf, Out.ps_at, 1);
+            e.setBuffer(o.buf, Out.pz_at, 2);
+            e.setBuffer(o.buf, Out.pid_at, 3);
+            e.setBuffer(ids.buf, ids.off, 4);
+            e.setBuffer(o.buf, Out.drafts_at, 5);
+            e.dispatchGroups(mtl.Size.of(asks, 1, 1), mtl.Size.of(32, 1, 1));
+        } else {
+            e.setPipeline(p.z);
+            e.setValue(a, 0);
+            e.setBuffer(logits.buf, logits.off, 1);
+            e.setBuffer(t.buf, 0, 2);
+            e.setBuffer(t.buf, t.w2, 3);
+            e.setBuffer(ids.buf, ids.off, 4);
+            e.setBuffer(o.buf, Out.drafts_at, 5);
+            e.setBuffer(o.buf, Out.ps_at, 6);
+            e.setBuffer(o.buf, Out.pz_at, 7);
+            e.setBuffer(o.buf, Out.pid_at, 8);
+            e.setBuffer(o.buf, Out.asks_at, 9);
+            e.dispatchGroups(mtl.Size.of(parts, y_groups, 1), mtl.Size.of(32 * simdgroups, 1, 1));
+            e.barrier();
+            e.setPipeline(p.pick);
+            e.setValue(a, 0);
+            e.setBuffer(o.buf, Out.ps_at, 1);
+            e.setBuffer(o.buf, Out.pz_at, 2);
+            e.setBuffer(o.buf, Out.pid_at, 3);
+            e.setBuffer(t.buf, 0, 4);
+            e.setBuffer(t.buf, t.cw, 5);
+            e.setBuffer(o.buf, Out.hid_at, 6);
+            e.setBuffer(ids.buf, ids.off, 7);
+            e.setBuffer(o.buf, Out.drafts_at, 8);
+            e.setBuffer(o.buf, Out.conf_at, 9);
+            e.dispatchGroups(mtl.Size.of(asks, 1, 1), mtl.Size.of(32, 1, 1));
+        }
     }
 }
 

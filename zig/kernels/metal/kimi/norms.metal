@@ -2,6 +2,7 @@
 #include "kimi_common.h"
 
 constant constexpr uint TG = 256;
+constant constexpr uint RES_TG = 1024;
 constant constexpr uint MAXE = 10;
 
 // Threadgroup sum of one value a thread, in a fixed order: simd_sum, then the simdgroups' sums in index order.
@@ -20,68 +21,163 @@ struct ResArgs {
   float eps;
 };
 
-constant constexpr uint RES_DELTA = 1, RES_PREFIX = 2, RES_APPEND = 4;
+constant constexpr uint RES_DELTA = 1, RES_PREFIX = 2, RES_APPEND = 4, RES_DELTA2 = 8;
 
 // prefix = bf16(prefix + delta) (or delta), attention residual over [blocks, prefix], then KimiRMSNorm into out.
+// 1024 threads/TG (7 elems/thread for D=7168), register-cached pv[7], optional fused delta2 (up + sh), sg==0 reduction.
 kernel void k3_res_norm(device bfloat* P [[buffer(0)]], device const bfloat* delta [[buffer(1)]],
                         device bfloat* B [[buffer(2)]], device const bfloat* w_norm [[buffer(3)]],
                         device const bfloat* w_proj [[buffer(4)]], device const bfloat* w_out [[buffer(5)]],
                         device bfloat* out [[buffer(6)]], constant ResArgs& a [[buffer(7)]],
+                        device const bfloat* delta2 [[buffer(8)]],
                         uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float part[TG / 32];
+  threadgroup float part_sq[MAXE][RES_TG / 32];
+  threadgroup float part_dot[MAXE][RES_TG / 32];
+  threadgroup float prob_tg[MAXE];
   const uint D = a.D, nb = a.blocks;
-  device bfloat* p = P + row * D;
-  device const bfloat* d = delta + row * D;
-  const uint plane = a.rows * D;
+  device bfloat* p = P + ulong(row) * D;
+  device const bfloat* d = delta + ulong(row) * D;
+  device const bfloat* d2 = delta2 + ulong(row) * D;
+  const ulong plane = ulong(a.rows) * D;
   float sq[MAXE], dot[MAXE];
   for (uint e = 0; e <= nb; ++e) sq[e] = dot[e] = 0.0f;
-  for (uint i = t; i < D; i += TG) {
+  float pv[(7168 + RES_TG - 1) / RES_TG];
+  uint n = 0;
+  for (uint i = t; i < D; i += RES_TG, ++n) {
     float v = (a.flags & RES_PREFIX) ? float(p[i]) : 0.0f;
-    if (a.flags & RES_DELTA) v = (a.flags & RES_PREFIX) ? float(bfloat(v + float(d[i]))) : float(d[i]);
+    if (a.flags & RES_DELTA) {
+      const float dv = (a.flags & RES_DELTA2) ? float(bfloat(float(d[i]) + float(d2[i]))) : float(d[i]);
+      v = (a.flags & RES_PREFIX) ? float(bfloat(v + dv)) : dv;
+    }
     p[i] = bfloat(v);
+    pv[n] = v;
     if (nb == 0) continue;
     const float sw = float(w_norm[i]) * float(w_proj[i]);
     for (uint e = 0; e < nb; ++e) {
-      const float b = float(B[e * plane + row * D + i]);
+      const float b = float(B[e * plane + ulong(row) * D + i]);
       sq[e] = fma(b, b, sq[e]);
       dot[e] = fma(b, sw, dot[e]);
     }
     sq[nb] = fma(v, v, sq[nb]);
     dot[nb] = fma(v, sw, dot[nb]);
   }
-  float prob[MAXE];
   if (nb > 0) {
-    float m = -INFINITY;
     for (uint e = 0; e <= nb; ++e) {
-      const float var = k3_tg_sum(sq[e], part, sg, lane) / float(D);
-      prob[e] = k3_tg_sum(dot[e], part, sg, lane) * precise::rsqrt(var + a.eps);
-      m = max(m, prob[e]);
+      const float s_sq = simd_sum(sq[e]);
+      const float s_dt = simd_sum(dot[e]);
+      if (lane == 0) {
+        part_sq[e][sg] = s_sq;
+        part_dot[e][sg] = s_dt;
+      }
     }
-    float z = 0.0f;
-    for (uint e = 0; e <= nb; ++e) {
-      prob[e] = precise::exp(prob[e] - m);
-      z += prob[e];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float m = -INFINITY;
+      float pr[MAXE];
+      for (uint e = 0; e <= nb; ++e) {
+        const float t_sq = simd_sum(part_sq[e][lane]);
+        const float t_dt = simd_sum(part_dot[e][lane]);
+        pr[e] = t_dt * precise::rsqrt(t_sq / float(D) + a.eps);
+        m = max(m, pr[e]);
+      }
+      float z = 0.0f;
+      for (uint e = 0; e <= nb; ++e) {
+        pr[e] = precise::exp(pr[e] - m);
+        z += pr[e];
+      }
+      if (lane == 0) {
+        for (uint e = 0; e <= nb; ++e) prob_tg[e] = pr[e] / z;
+      }
     }
-    for (uint e = 0; e <= nb; ++e) prob[e] /= z;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  float hs[(7168 + TG - 1) / TG];
+  float hs[(7168 + RES_TG - 1) / RES_TG];
   float ss = 0.0f;
-  uint n = 0;
-  for (uint i = t; i < D; i += TG, ++n) {
-    float h = float(p[i]);
+  n = 0;
+  for (uint i = t; i < D; i += RES_TG, ++n) {
+    float h = pv[n];
     if (nb > 0) {
       float acc = 0.0f;
-      for (uint e = 0; e < nb; ++e) acc = fma(prob[e], float(B[e * plane + row * D + i]), acc);
-      h = float(bfloat(fma(prob[nb], h, acc)));
+      for (uint e = 0; e < nb; ++e) acc = fma(prob_tg[e], float(B[e * plane + ulong(row) * D + i]), acc);
+      h = float(bfloat(fma(prob_tg[nb], h, acc)));
     }
-    if (a.flags & RES_APPEND) B[nb * plane + row * D + i] = p[i];
+    if (a.flags & RES_APPEND) B[nb * plane + ulong(row) * D + i] = bfloat(pv[n]);
     hs[n] = h;
     ss = fma(h, h, ss);
   }
-  const float r = precise::rsqrt(k3_tg_sum(ss, part, sg, lane) / float(D) + a.eps);
+  const float s_ss = simd_sum(ss);
+  if (lane == 0) part_sq[0][sg] = s_ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const float total_ss = simd_sum(part_sq[0][lane]);
+    if (lane == 0) prob_tg[0] = precise::rsqrt(total_ss / float(D) + a.eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float r = prob_tg[0];
   n = 0;
-  for (uint i = t; i < D; i += TG, ++n) out[row * D + i] = bfloat(float(w_out[i]) * float(bfloat(hs[n] * r)));
+  for (uint i = t; i < D; i += RES_TG, ++n) out[ulong(row) * D + i] = bfloat(float(w_out[i]) * float(bfloat(hs[n] * r)));
+}
+
+struct CombineNormArgs {
+  uint N, topk, per_group, group0, ngroups;
+  float eps;
+};
+
+// Fused routed expert combine + KimiRMSNorm (eliminates 92 full-GPU barriers + ysum DRAM round-trip!).
+// Grid: (rows, 1, 1), TG: (1024, 1, 1) -> 2 elements/thread for N=2048.
+kernel void k3_xp_combine_norm(
+    device const bfloat* out     [[buffer(0)]],
+    device const uint*   where   [[buffer(1)]],
+    device const float*  weights [[buffer(2)]],
+    device const uint*   ids     [[buffer(3)]],
+    device const bfloat* w_norm  [[buffer(4)]],
+    device bfloat*       ynorm   [[buffer(5)]],
+    constant CombineNormArgs& a  [[buffer(6)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint t    [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part_ss[RES_TG / 32];
+  threadgroup float r_tg[1];
+  threadgroup uint pos[32], grp[32];
+  threadgroup float wt[32];
+  const uint tk = a.topk;
+  if (t < tk) {
+    pos[t] = where[row * tk + t];
+    grp[t] = ids[row * tk + t] / a.per_group - a.group0;
+    wt[t]  = weights[row * tk + t];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float ys[(4096 + RES_TG - 1) / RES_TG];
+  float ss = 0.0f;
+  uint n = 0;
+  for (uint ch = t; ch < a.N; ch += RES_TG, ++n) {
+    float p[8];
+    for (uint i = 0; i < 8; ++i) p[i] = 0.0f;
+    for (uint k = 0; k < tk; ++k) {
+      if (pos[k] == 0xFFFFFFFFu) continue;
+      p[grp[k]] = fma(wt[k], float(out[ulong(pos[k]) * a.N + ch]), p[grp[k]]);
+    }
+    for (uint w = a.ngroups; w > 1; w /= 2)
+      for (uint i = 0; i < w / 2; ++i) p[i] = p[2 * i] + p[2 * i + 1];
+    const float y = float(bfloat(p[0]));
+    ys[n] = y;
+    ss = fma(y, y, ss);
+  }
+  const float s_ss = simd_sum(ss);
+  if (lane == 0) part_ss[sg] = s_ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const float total_ss = simd_sum(part_ss[lane]);
+    if (lane == 0) r_tg[0] = precise::rsqrt(total_ss / float(a.N) + a.eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float r = r_tg[0];
+  n = 0;
+  for (uint ch = t; ch < a.N; ch += RES_TG, ++n) {
+    ynorm[ulong(row) * a.N + ch] = bfloat(float(w_norm[ch]) * float(bfloat(ys[n] * r)));
+  }
 }
 
 struct NormArgs {

@@ -32,7 +32,8 @@ pub const Pipelines = struct {
     whole: [kinds][whole_tiers.len][2]mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
-        return loadSource(device, sources.dsv41.fp8_rows);
+        const m3_opt = @import("sys").environment.read(bool, "TF_DSV41_M3_OPT", true) catch true;
+        return loadSource(device, if (m3_opt) "#define TF_DSV41_M3_OPT 1\n" ++ sources.dsv41.fp8_rows else sources.dsv41.fp8_rows);
     }
 
     /// The same kernels from other text: the contract's planted controls prefix a TF_CTL define.

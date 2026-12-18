@@ -19,7 +19,9 @@ pub fn chip(_: Allocator) ?[]const u8 {
 
 /// Slot precedence: a stage link is one seat; a fixed --parallel wins; else TF_DSV41_SLOTS may override.
 pub fn resolveSlots(stage_link_set: bool, lanes_fixed: bool, lanes: u32, env_slots: ?u32) u32 {
-    return pkg.serve.resolveSlots(stage_link_set, lanes_fixed, lanes, env_slots);
+    if (stage_link_set) return 1;
+    const asked = if (!lanes_fixed) env_slots orelse lanes else lanes;
+    return @max(1, @min(asked, pkg.pipelines.max_rows));
 }
 
 /// The engine for `o.dir`, or null with `problem` set (the native_engines contract).

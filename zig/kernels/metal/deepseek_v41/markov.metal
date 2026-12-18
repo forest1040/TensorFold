@@ -112,7 +112,13 @@ template <uint PER>
     device const float* row = logits + ulong(j * a.rows + a.step) * a.vocab;
     float bs = -INFINITY, bz = -INFINITY;
     uint bi = TF_MK_NONE;
-    for (uint v0 = 4u * (tg.x * nsg + sg); v0 < a.vocab; v0 += stride) {
+    const uint n_steps = (a.vocab - 1u) / stride + 1u;
+    const uint base0 = 4u * (tg.x * nsg + sg);
+    for (uint si = 0u; si < n_steps; ++si) {
+      // Odd-step zig-zag traversal keeps recently read w2 rows resident in M5 SLC (0-ULP exact)
+      const uint idx = (a.step & 1u) != 0u ? (n_steps - 1u - si) : si;
+      const uint v0 = base0 + idx * stride;
+      if (v0 >= a.vocab) continue;
       const uint v = v0 + quad;
       const bool live = v < a.vocab;
       float h[N];
@@ -157,7 +163,13 @@ template <uint PER>
   float bs[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
   float bz[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
   uint bi[4] = {TF_MK_NONE, TF_MK_NONE, TF_MK_NONE, TF_MK_NONE};
-  for (uint v0 = 4u * (tg.x * nsg + sg); v0 < a.vocab; v0 += stride) {
+  const uint n_steps = (a.vocab - 1u) / stride + 1u;
+  const uint base0 = 4u * (tg.x * nsg + sg);
+  for (uint si = 0u; si < n_steps; ++si) {
+    // Odd-step zig-zag traversal keeps recently read w2 rows resident in M5 SLC (0-ULP exact)
+    const uint idx = (a.step & 1u) != 0u ? (n_steps - 1u - si) : si;
+    const uint v0 = base0 + idx * stride;
+    if (v0 >= a.vocab) continue;
     const uint v = v0 + quad;
     const bool live = v < a.vocab;
     float h[N];
@@ -237,4 +249,156 @@ template <uint PER>
   if (sg != 0u) return;
   s = simd_sum(lane < nsg ? ts[lane] : 0.0f);
   if (lane == 0u) hid[r] = s;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wave 1 P2: L2/SLC-Resident Q4_M256 Folded Markov (`16.3 MiB` vs `66.2 MiB` BF16!)
+// Asymmetric 4-bit [0..15] per row with half2 (scale, min) + algebraic S_w1 fold + folded confidence!
+// ------------------------------------------------------------------------------------------------
+
+struct TfMarkovQ4Param {
+  half scale;
+  half min;
+};
+
+template <uint PER>
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_markov_z_q4_m256(
+    constant TfMarkovArgs& a [[buffer(0)]], device const float* logits [[buffer(1)]],
+    device const ushort* w1 [[buffer(2)]], device const uchar* w2_q4 [[buffer(3)]],
+    device const TfMarkovQ4Param* w2_p [[buffer(4)]], device const uint* ids [[buffer(5)]],
+    device const uint* drafts [[buffer(6)]], device float* part_s [[buffer(7)]],
+    device float* part_z [[buffer(8)]], device uint* part_id [[buffer(9)]],
+    device const TfMarkovAsk* asks [[buffer(10)]], device const float* cw [[buffer(11)]],
+    device const float* hid [[buffer(12)]], device float* conf [[buffer(13)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]]) {
+  constexpr uint N = 4u * PER;
+  constexpr uint RANK = 32u * PER;
+  constexpr uint HALF_R = RANK >> 1u;
+  constexpr uint N_BYTES = N >> 1u;
+  threadgroup float ts[32];
+  threadgroup float tz[32];
+  threadgroup uint ti[32];
+  threadgroup float te[4][RANK];
+  threadgroup float s_w1_sum[4];
+
+  const uint j0 = tg.y * 4u;
+  const uint nj = min(4u, a.asks - j0);
+  const uint sub = lane % 8u, quad = lane / 8u;
+  const uint stride = 4u * a.parts * nsg;
+
+  TfMarkovAsk ks[4];
+  ulong bases[4];
+  for (uint q = 0u; q < nj; ++q) {
+    const uint j = j0 + q;
+    ks[q] = asks[j];
+    bases[q] = tf_key_base(ks[q].seed, ks[q].pos0 + a.step);
+    const uint prev = tf_mk_prev(a, ids, drafts, j);
+    if (tid < RANK) te[q][tid] = tf_mk_bf16(w1[ulong(prev) * RANK + tid]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Precompute S_w1 = sum(w1[prev]) for algebraic Q4_M256 dot fold AND fold confidence dot in tg.x == 0!
+  if (sg < nj) {
+    float sw = 0.0f;
+    float sc = 0.0f;
+    for (uint i = lane; i < RANK; i += 32u) {
+      const float e = te[sg][i];
+      sw += e;
+      if (tg.x == 0u) sc = fma(e, cw[a.dim + i], sc);
+    }
+    sw = simd_sum(sw);
+    if (lane == 0u) s_w1_sum[sg] = sw;
+    if (tg.x == 0u) {
+      sc = simd_sum(sc);
+      if (lane == 0u) {
+        const uint row_idx = (j0 + sg) * a.rows + a.step;
+        conf[row_idx] = 1.0f / (1.0f + precise::exp(-(hid[row_idx] + sc)));
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float bs[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  float bz[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  uint bi[4] = {TF_MK_NONE, TF_MK_NONE, TF_MK_NONE, TF_MK_NONE};
+  const uint n_steps = (a.vocab - 1u) / stride + 1u;
+  const uint base0 = 4u * (tg.x * nsg + sg);
+  for (uint si = 0u; si < n_steps; ++si) {
+    const uint idx = (a.step & 1u) != 0u ? (n_steps - 1u - si) : si;
+    const uint v0 = base0 + idx * stride;
+    if (v0 >= a.vocab) continue;
+    const uint v = v0 + quad;
+    const bool live = v < a.vocab;
+    const uint v_safe = live ? v : v0;
+    const device uchar* qp = w2_q4 + ulong(v_safe) * HALF_R + sub * N_BYTES;
+    const TfMarkovQ4Param pr = w2_p[v_safe];
+    const float sc_row = float(pr.scale);
+    const float mn_row = float(pr.min);
+    uchar raw_b[N_BYTES];
+    if (N_BYTES == 16u) {
+      const uint4 qv = *(const device uint4*)qp;
+      *(thread uint4*)raw_b = qv;
+    } else {
+      for (uint bi_i = 0u; bi_i < N_BYTES; ++bi_i) raw_b[bi_i] = qp[bi_i];
+    }
+    for (uint q = 0u; q < nj; ++q) {
+      float s = 0.0f;
+      for (uint bi_i = 0u; bi_i < N_BYTES; ++bi_i) {
+        const uchar b = raw_b[bi_i];
+        s = fma(te[q][sub * N + 2u * bi_i], float(b & 0xFu), s);
+        s = fma(te[q][sub * N + 2u * bi_i + 1u], float(b >> 4u), s);
+      }
+      for (ushort m = 1u; m < 8u; m <<= 1u) s += simd_shuffle_xor(s, m);
+      if (sub == 0u && live) {
+        const float bias = fma(sc_row, s, mn_row * s_w1_sum[q]);
+        const float z = logits[ulong((j0 + q) * a.rows + a.step) * a.vocab + v] + bias;
+        tf_key_beats(bs[q], bz[q], bi[q],
+                     ks[q].sampled != 0u ? z / ks[q].t + tf_key_gumbel(tf_key_mix(bases[q] ^ ulong(v))) : z, z, v);
+      }
+    }
+  }
+  for (uint q = 0u; q < nj; ++q) {
+    float s0 = bs[q], z0 = bz[q];
+    uint i0 = bi[q];
+    for (ushort off = 16u; off > 0u; off >>= 1u)
+      tf_key_beats(s0, z0, i0, simd_shuffle_down(s0, off), simd_shuffle_down(z0, off), simd_shuffle_down(i0, off));
+    if (lane == 0u) { ts[sg] = s0; tz[sg] = z0; ti[sg] = i0; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      s0 = lane < nsg ? ts[lane] : -INFINITY;
+      z0 = lane < nsg ? tz[lane] : -INFINITY;
+      i0 = lane < nsg ? ti[lane] : TF_MK_NONE;
+      for (ushort off = 16u; off > 0u; off >>= 1u)
+        tf_key_beats(s0, z0, i0, simd_shuffle_down(s0, off), simd_shuffle_down(z0, off), simd_shuffle_down(i0, off));
+      if (lane == 0u) {
+        const uint j = j0 + q;
+        part_s[j * a.parts + tg.x] = s0;
+        part_z[j * a.parts + tg.x] = z0;
+        part_id[j * a.parts + tg.x] = i0;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// Folded pick: confidence was already computed inside tf_dsv41_markov_z_q4_m256 (0 extra w1/cw reads!).
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_markov_pick_folded(
+    constant TfMarkovArgs& a [[buffer(0)]], device const float* part_s [[buffer(1)]],
+    device const float* part_z [[buffer(2)]], device const uint* part_id [[buffer(3)]],
+    device const uint* ids [[buffer(4)]], device uint* drafts [[buffer(5)]],
+    uint j [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  float bs = -INFINITY, bz = -INFINITY;
+  uint bi = TF_MK_NONE;
+  for (uint p = lane; p < a.parts; p += 32u) {
+    const uint at = j * a.parts + p;
+    tf_key_beats(bs, bz, bi, part_s[at], part_z[at], part_id[at]);
+  }
+  for (ushort off = 16u; off > 0u; off >>= 1u)
+    tf_key_beats(bs, bz, bi, simd_shuffle_down(bs, off), simd_shuffle_down(bz, off), simd_shuffle_down(bi, off));
+  if (lane == 0u) {
+    const uint prev = tf_mk_prev(a, ids, drafts, j);
+    drafts[j * a.rows + a.step] = bi == TF_MK_NONE ? prev : bi;
+  }
 }

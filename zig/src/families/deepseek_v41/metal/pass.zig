@@ -20,7 +20,7 @@ pub const Pass = struct {
     passes: u64 = 0,
     ingests: u64 = 0,
     begun: Begun = .none,
-    asks: [16]dspark.Ask = undefined,
+    asks: [64]dspark.Ask = undefined,
     n_asks: usize = 0,
 
     pub fn pass(p: *Pass) iface.Pass {
@@ -70,7 +70,7 @@ pub const Pass = struct {
         if (asks.len > p.asks.len or out.len != asks.len) return error.TooManySlots;
         for (asks, out, p.asks[0..asks.len], ys[0..asks.len]) |a, o, *x, *y| {
             x.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .params = a.params };
-            y.* = .{ .drafts = o.drafts, .conf = o.conf, .cand = o.cand, .base = o.base };
+            y.* = .{ .drafts = o.drafts, .conf = o.conf, .margin = o.margin, .emc = o.emc, .cand = o.cand, .base = o.base };
         }
         p.n_asks = asks.len;
     }
@@ -78,11 +78,12 @@ pub const Pass = struct {
     fn propose(ptr: *anyopaque, asks: []const iface.Ask, out: []iface.Proposal) anyerror!void {
         const p = self(ptr);
         if (p.begun != .none) return error.PassBegun;
-        var ys: [16]dspark.Proposal = undefined;
+        var ys: [64]dspark.Proposal = undefined;
         try p.convert(asks, out, &ys);
         try p.chainDone();
         p.passes += 1;
         try p.x.propose(p.asks[0..asks.len], ys[0..asks.len]);
+        if (p.early) |e| e.noteProposals(p.asks[0..asks.len], ys[0..asks.len]);
     }
 
     /// The lanes' speculative pass: the chain queued behind its window, else queued now (one launch), else at collect.
@@ -105,21 +106,31 @@ pub const Pass = struct {
         const p = self(ptr);
         const how = p.begun;
         p.begun = .none;
-        var ys: [16]dspark.Proposal = undefined;
+        var ys: [64]dspark.Proposal = undefined;
         if (out.len != p.n_asks) return error.BadOutput;
-        for (out, ys[0..out.len]) |o, *y| y.* = .{ .drafts = o.drafts, .conf = o.conf, .cand = o.cand, .base = o.base };
+        for (out, ys[0..out.len]) |o, *y| y.* = .{ .drafts = o.drafts, .conf = o.conf, .margin = o.margin, .emc = o.emc, .cand = o.cand, .base = o.base };
         const asks = p.asks[0..p.n_asks];
         switch (how) {
             .none => return error.NothingBegun,
-            .queued => return p.x.collect(ys[0..out.len]),
-            .later => return p.x.propose(asks, ys[0..out.len]),
+            .queued => {
+                try p.x.collect(ys[0..out.len]);
+                if (p.early) |e| e.noteProposals(asks, ys[0..out.len]);
+                return;
+            },
+            .later => {
+                try p.x.propose(asks, ys[0..out.len]);
+                if (p.early) |e| e.noteProposals(asks, ys[0..out.len]);
+                return;
+            },
             .chain => {
                 const e = p.early.?;
                 try e.testDrain();
                 // a chain settled since (the target drained it): its rows are the host's now, the pass runs here
                 if (e.chain != null and e.chain.?.begun) return e.collect(ys[0..out.len]);
                 try p.chainDone();
-                return p.x.propose(asks, ys[0..out.len]);
+                try p.x.propose(asks, ys[0..out.len]);
+                e.noteProposals(asks, ys[0..out.len]);
+                return;
             },
         }
     }
@@ -132,6 +143,7 @@ pub const Pass = struct {
     fn reset(ptr: *anyopaque, slot: u32) void {
         const p = self(ptr);
         drain(p) catch |err| std.log.err("dsv41 drafter: queued work failed before a reset ({t})", .{err});
+        if (p.early) |e| e.resetSlot(slot);
         p.x.reset(slot);
     }
 

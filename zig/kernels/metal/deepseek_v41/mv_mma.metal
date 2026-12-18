@@ -1,5 +1,11 @@
-// DeepSeek V4.1 prompt matvecs on simdgroup MMA: bit-equal to mv.metal (32 K%32 chains, then 5-step tree).
+// DeepSeek V4.1 prompt matvecs on simdgroup MMA + Metal 4.1 NAX BF16xBF16->FP32 GEMM (lm_head / gate / comp).
 #include <metal_stdlib>
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define TF_MV_MMA_HAS_NAX 1
+#else
+#define TF_MV_MMA_HAS_NAX 0
+#endif
 using namespace metal;
 #pragma clang fp contract(off)
 
@@ -178,3 +184,155 @@ template <typename T>
 
 template [[host_name("tf_dsv41_mv_mma_f32")]] [[kernel]] decltype(tf_dsv41_mv_mma<float>) tf_dsv41_mv_mma<float>;
 template [[host_name("tf_dsv41_mv_mma_bf16")]] [[kernel]] decltype(tf_dsv41_mv_mma<bfloat>) tf_dsv41_mv_mma<bfloat>;
+
+#if TF_MV_MMA_HAS_NAX
+// Metal 4.1 NAX BF16xBF16->FP32 GEMM: zero-TG-SRAM fast path for full tiles, safe zero-padded TG X staging for partial rows!
+template <uint BM, typename T>
+[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_mv_nax(
+    const device bfloat* X [[buffer(0)]], const device bfloat* Wt [[buffer(1)]], device T* Y [[buffer(2)]],
+    constant TfDsv41MvMmaArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  using namespace mpp::tensor_ops;
+  threadgroup bfloat sx[BM * 32u];
+  const uint n0 = tg.x * 64u;
+  const uint r0 = tg.y * BM;
+  if (n0 + 64u > a.n || r0 >= a.rows) return;
+  constexpr auto d_mac =
+      matmul2d_descriptor(int(BM), 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d_mac, execution_simdgroups<4>> op;
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> wt((device bfloat*)(Wt + ulong(n0) * a.k),
+                                                                dextents<int32_t, 2>(int(a.k), 64));
+  auto ws0 = wt.slice<32, 64>(0, 0);
+  if (r0 + BM <= a.rows) {
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> xt((device bfloat*)(X + ulong(r0) * a.k),
+                                                                  dextents<int32_t, 2>(int(a.k), int(BM)));
+    auto xs0 = xt.slice<32, int(BM)>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(xs0)>, metal::remove_addrspace_t<decltype(ws0)>, float>();
+    const int cap = acc.get_capacity();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cap; ++i) acc[i] = 0.0f;
+    for (uint k0 = 0u; k0 + 32u <= a.k; k0 += 32u) {
+      auto xs = xt.slice<32, int(BM)>(int(k0), 0);
+      auto ws = wt.slice<32, 64>(int(k0), 0);
+      op.run(xs, ws, acc);
+    }
+    if constexpr (is_same_v<T, float>) {
+      tensor<device float, dextents<int32_t, 2>, tensor_inline> yt(Y + ulong(r0) * a.n + n0,
+                                                                   dextents<int32_t, 2>(int(a.n), int(BM)));
+      acc.store(yt);
+      return;
+    }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cap; ++i) {
+      if (acc.is_valid_element(i)) {
+        auto idx = acc.get_multidimensional_index(i);
+        Y[ulong(r0 + uint(idx[1])) * a.n + n0 + uint(idx[0])] = T(acc[i]);
+      }
+    }
+  } else {
+    // Partial row tile (e.g. R=8 DSpark verify or prompt tail): zero-pad OOB rows in TG memory (zero OOB reads!).
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> xs_tg(sx, dextents<int32_t, 2>(32, int(BM)));
+    auto acc = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(xs_tg)>, metal::remove_addrspace_t<decltype(ws0)>, float>();
+    const int cap = acc.get_capacity();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cap; ++i) acc[i] = 0.0f;
+    constexpr uint ELEMS = BM * 32u;
+    for (uint k0 = 0u; k0 + 32u <= a.k; k0 += 32u) {
+      for (uint e = tid * 4u; e < ELEMS; e += 512u) {
+        const uint xr = e >> 5u, xc = e & 31u;
+        if (r0 + xr < a.rows) {
+          *(threadgroup bfloat4*)(sx + e) = *(const device bfloat4*)(X + ulong(r0 + xr) * a.k + k0 + xc);
+        } else {
+          *(threadgroup bfloat4*)(sx + e) = bfloat4(bfloat(0.0f));
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      auto ws = wt.slice<32, 64>(int(k0), 0);
+      op.run(xs_tg, ws, acc);
+      if (k0 + 64u <= a.k) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cap; ++i) {
+      if (acc.is_valid_element(i)) {
+        auto idx = acc.get_multidimensional_index(i);
+        const uint rr = r0 + uint(idx[1]), cc = n0 + uint(idx[0]);
+        if (rr < a.rows && cc < a.n) Y[ulong(rr) * a.n + cc] = T(acc[i]);
+      }
+    }
+  }
+}
+
+template [[host_name("tf_dsv41_mv_nax_r16_f32")]]  [[kernel]] decltype(tf_dsv41_mv_nax<16u, float>)  tf_dsv41_mv_nax<16u, float>;
+template [[host_name("tf_dsv41_mv_nax_r32_f32")]]  [[kernel]] decltype(tf_dsv41_mv_nax<32u, float>)  tf_dsv41_mv_nax<32u, float>;
+template [[host_name("tf_dsv41_mv_nax_r64_f32")]]  [[kernel]] decltype(tf_dsv41_mv_nax<64u, float>)  tf_dsv41_mv_nax<64u, float>;
+template [[host_name("tf_dsv41_mv_nax_r16_bf16")]] [[kernel]] decltype(tf_dsv41_mv_nax<16u, bfloat>) tf_dsv41_mv_nax<16u, bfloat>;
+template [[host_name("tf_dsv41_mv_nax_r32_bf16")]] [[kernel]] decltype(tf_dsv41_mv_nax<32u, bfloat>) tf_dsv41_mv_nax<32u, bfloat>;
+template [[host_name("tf_dsv41_mv_nax_r64_bf16")]] [[kernel]] decltype(tf_dsv41_mv_nax<64u, bfloat>) tf_dsv41_mv_nax<64u, bfloat>;
+
+// Mem-fed 16x32x32 single-SG NAX GEMM for small-N router projections (N=384 -> 12 TGs vs 6, zero TG SRAM on full tiles).
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_mv_nax_r16n32_f32(
+    const device bfloat* X [[buffer(0)]], const device bfloat* Wt [[buffer(1)]], device float* Y [[buffer(2)]],
+    constant TfDsv41MvMmaArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  using namespace mpp::tensor_ops;
+  threadgroup bfloat sx[16u * 32u];
+  const uint n0 = tg.x * 32u;
+  const uint r0 = tg.y * 16u;
+  if (n0 + 32u > a.n || r0 >= a.rows) return;
+  constexpr auto d_mac =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d_mac, execution_simdgroup> op;
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> wt((device bfloat*)(Wt + ulong(n0) * a.k),
+                                                                dextents<int32_t, 2>(int(a.k), 32));
+  auto ws0 = wt.slice<32, 32>(0, 0);
+  if (r0 + 16u <= a.rows) {
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> xt((device bfloat*)(X + ulong(r0) * a.k),
+                                                                  dextents<int32_t, 2>(int(a.k), 16));
+    auto xs0 = xt.slice<32, 16>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(xs0)>, metal::remove_addrspace_t<decltype(ws0)>, float>();
+    const int cap = acc.get_capacity();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cap; ++i) acc[i] = 0.0f;
+    for (uint k0 = 0u; k0 + 32u <= a.k; k0 += 32u) {
+      auto xs = xt.slice<32, 16>(int(k0), 0);
+      auto ws = wt.slice<32, 32>(int(k0), 0);
+      op.run(xs, ws, acc);
+    }
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> yt(Y + ulong(r0) * a.n + n0,
+                                                                 dextents<int32_t, 2>(int(a.n), 16));
+    acc.store(yt);
+    return;
+  }
+  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> xs_tg(sx, dextents<int32_t, 2>(32, 16));
+  auto acc = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(xs_tg)>, metal::remove_addrspace_t<decltype(ws0)>, float>();
+  const int cap = acc.get_capacity();
+  #pragma clang loop unroll(full)
+  for (int i = 0; i < cap; ++i) acc[i] = 0.0f;
+  for (uint k0 = 0u; k0 + 32u <= a.k; k0 += 32u) {
+    for (uint e = lane * 4u; e < 16u * 32u; e += 128u) {
+      const uint xr = e >> 5u, xc = e & 31u;
+      if (r0 + xr < a.rows) {
+        *(threadgroup bfloat4*)(sx + e) = *(const device bfloat4*)(X + ulong(r0 + xr) * a.k + k0 + xc);
+      } else {
+        *(threadgroup bfloat4*)(sx + e) = bfloat4(bfloat(0.0f));
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto ws = wt.slice<32, 32>(int(k0), 0);
+    op.run(xs_tg, ws, acc);
+    if (k0 + 64u <= a.k) simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  #pragma clang loop unroll(full)
+  for (int i = 0; i < cap; ++i) {
+    if (acc.is_valid_element(i)) {
+      auto idx = acc.get_multidimensional_index(i);
+      const uint rr = r0 + uint(idx[1]), cc = n0 + uint(idx[0]);
+      if (rr < a.rows && cc < a.n) Y[ulong(rr) * a.n + cc] = acc[i];
+    }
+  }
+}
+#endif

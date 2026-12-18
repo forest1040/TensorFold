@@ -5,6 +5,8 @@ const host = @import("dsv41");
 const weights = @import("weights.zig");
 const mapped = @import("mapped.zig");
 const forward = @import("forward.zig");
+const kv = @import("kv.zig");
+const sioq_dynamoe = @import("sioq_dynamoe.zig");
 
 pub const Map = mapped.Map;
 
@@ -49,6 +51,10 @@ pub const Model = struct {
     top: weights.Top,
     layers: []weights.Layer,
     first_layer: u32 = 0,
+    /// optional SiOQ v0.9.2 POP25 cold + SIOQHI01 DynaMoE hot-expert runtime
+    dynamoe: ?*sioq_dynamoe.DynaMoE = null,
+    /// optional P16 SIQKVMN1 per-channel KV means `[layers][head_dim] f32` (null: 0-ULP no-op)
+    kv_mean: ?mtl.Buffer = null,
     /// null when the weights exceed the load limit: they are then not kept wired between requests
     resident: ?mtl.resident.Resident,
 
@@ -74,11 +80,20 @@ pub const Model = struct {
         }
         var top = try weights.loadTopFrom(a, io, device, pack, c, &map);
         errdefer top.deinit();
+        const dynamoe: ?*sioq_dynamoe.DynaMoE = if (first_layer == 0 and sioq_dynamoe.hasPop25Pack(a, io, pack.dir))
+            try sioq_dynamoe.DynaMoE.open(a, io, device, pack.dir, c, layers)
+        else
+            null;
+        errdefer if (dynamoe) |dm| dm.deinit();
+        const kv_mean: ?mtl.Buffer = if (first_layer == 0) kv.loadKvChannelMean(a, device, pack.dir, c) else null;
+        errdefer if (kv_mean) |km| km.deinit();
         var bufs: std.ArrayList(mtl.Buffer) = .empty;
         defer bufs.deinit(a);
         try map.buffers(a, &bufs);
         for (layers) |l| try bufs.appendSlice(a, &.{ l.arena, l.table });
         try bufs.append(a, top.arena);
+        if (dynamoe) |dm| try dm.collectBuffers(a, &bufs);
+        if (kv_mean) |km| try bufs.append(a, km);
         var weights_bytes: u64 = 0;
         for (bufs.items) |b| weights_bytes += @as(u64, b.length());
         const effective = if (limit) |l| l else safeResidencyLimit(device.maxWorkingSet(), mtl.ResidencySet.totalRam(), weights_bytes);
@@ -89,13 +104,15 @@ pub const Model = struct {
             std.log.warn("dsv41 weights: {d:.1} GiB exceed this Mac's safe residency limit; weights stay unwired", .{gib(weights_bytes)});
             break :blk null;
         };
-        m.* = .{ .a = a, .map = map, .top = top, .layers = layers, .first_layer = first_layer, .resident = resident };
+        m.* = .{ .a = a, .map = map, .top = top, .layers = layers, .first_layer = first_layer, .dynamoe = dynamoe, .kv_mean = kv_mean, .resident = resident };
         return m;
     }
 
     /// Releases the residency set, the layers' and top's buffers, then the mapping.
     pub fn deinit(m: *Model) void {
         if (m.resident) |*r| r.deinit();
+        if (m.kv_mean) |km| km.deinit();
+        if (m.dynamoe) |dm| dm.deinit();
         for (m.layers) |*l| l.deinit();
         m.top.deinit();
         m.map.deinit();
@@ -105,7 +122,7 @@ pub const Model = struct {
 
     /// The forward's view of the weights.
     pub fn view(m: *const Model) forward.Model {
-        return .{ .top = &m.top, .layers = m.layers, .first_layer = m.first_layer };
+        return .{ .top = &m.top, .layers = m.layers, .first_layer = m.first_layer, .dynamoe = m.dynamoe, .kv_mean = m.kv_mean };
     }
 
     pub fn report(m: *const Model) Report {

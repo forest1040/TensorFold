@@ -190,3 +190,62 @@ inline int tf_route_pick_at(const device float* LOGITS, const device float* BIAS
     atomic_store_explicit(CNT, uint(n1), memory_order_relaxed);
   }
 }
+
+// GLM's single-device indexed projections consume just the selected IDs and weights.
+[[kernel]] void gx_route_picks_only(const device float* logits [[buffer(0)]],
+                                   const device float* bias [[buffer(1)]],
+                                   constant float& scale [[buffer(2)]],
+                                   device int* ids [[buffer(3)]], device float* weights [[buffer(4)]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint3 group [[threadgroup_position_in_grid]]) {
+    int picks[TF_TOPK];
+    float scores[TF_TOPK];
+    tf_route_picks(logits, bias, int(group.x), lane, TF_TOPK, picks, scores);
+    if (lane == 0) {
+        for (int i = 0; i < TF_TOPK; ++i) ids[group.x * TF_TOPK + i] = picks[i];
+        tf_route_weights(scores, scale, weights + group.x * TF_TOPK);
+    }
+}
+
+#if TF_TOPK == 8 && TF_E == 256 && TF_K == 6144
+// The GLM-5.3 verifier uses up to four rows of eight distinct picks. One SIMD
+// selects each row, then a single SIMD builds a reusable membership record per owner.
+[[kernel]] void gx_route_owner_records(const device float* logits [[buffer(0)]],
+        const device float* bias [[buffer(1)]], constant float& scale [[buffer(2)]],
+        device int* ids [[buffer(3)]], device float* weights [[buffer(4)]],
+        device uint2* records [[buffer(5)]], device uint* grid [[buffer(6)]],
+        constant uint& layout [[buffer(7)]], uint lane [[thread_index_in_simdgroup]],
+        uint row [[simdgroup_index_in_threadgroup]], uint rows [[simdgroups_per_threadgroup]]) {
+    threadgroup uint selected[32];
+    int picks[TF_TOPK];
+    float scores[TF_TOPK];
+    tf_route_picks(logits, bias, row, lane, 8, picks, scores);
+    if (lane < 8) {
+        selected[row * 8 + lane] = picks[lane];
+        ids[row * 8 + lane] = picks[lane];
+    }
+    if (lane == 0) tf_route_weights(scores, scale, weights + row * 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row != 0) return;
+
+    const uint slots = rows * 8;
+    const uint expert = lane < slots ? selected[lane] : 0xffffffffu;
+    uint mask = 0;
+    for (uint s = 0; s < slots; ++s)
+        mask |= simd_shuffle(expert, ushort(s)) == expert ? (1u << s) : 0u;
+    const bool owner = mask != 0 && ctz(mask) == lane;
+    if (layout == 1) {
+        if (lane < slots) records[lane] = uint2(expert, owner ? mask : 0u);
+        return;
+    }
+    const uint at = simd_prefix_exclusive_sum(uint(owner));
+    const uint count = simd_sum(uint(owner));
+    if (owner) records[at] = uint2(expert, mask);
+    if (lane >= count && lane < slots) records[lane] = uint2(0);
+    // 2,048 gate/up outputs and 6,144 down outputs, eight columns per threadgroup.
+    if (layout == 3 && lane == 0) {
+        grid[0] = 256; grid[1] = count; grid[2] = 1;
+        grid[3] = 768; grid[4] = count; grid[5] = 1;
+    }
+}
+#endif

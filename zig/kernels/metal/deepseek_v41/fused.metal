@@ -72,8 +72,13 @@ struct TfFHcArgs {
   float dot = p[m * TF_F_SG];
   for (uint k = 1; k < TF_F_SG; ++k) dot += p[m * TF_F_SG + k];
   const float mix = dot * inv;
-  if (L < 4) PRE[r * 4 + L] = precise::divide(1.0f, 1.0f + precise::exp(-(mix * SCALE[0] + BASE[L]))) + a.hc_eps;
-  else if (L < 8) POST[r * 4 + L - 4] = a.alpha * precise::divide(1.0f, 1.0f + precise::exp(-(mix * SCALE[1] + BASE[L])));
+  if (L < 4) {
+    const float z = mix * SCALE[0] + BASE[L];
+    PRE[r * 4 + L] = precise::divide(1.0f, 1.0f + precise::exp(-(isnan(z) ? z : clamp(z, -30.0f, 30.0f)))) + a.hc_eps;
+  } else if (L < 8) {
+    const float z = mix * SCALE[1] + BASE[L];
+    POST[r * 4 + L - 4] = a.alpha * precise::divide(1.0f, 1.0f + precise::exp(-(isnan(z) ? z : clamp(z, -30.0f, 30.0f))));
+  }
   const ushort q = (L >= 8 && L < 24) ? L - 8 : 0;
   const ushort rj = 8 + (q & ~ushort(3)), ck = 8 + (q & 3);
   float c = mix * SCALE[2] + BASE[8 + q];

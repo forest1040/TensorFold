@@ -30,6 +30,7 @@ pub const Scratch = struct {
     buf: mtl.Buffer = undefined,
     keys: u32 = 0,
     blocks: u32 = 0,
+    chunks: u32 = 0,
     h: Ref = undefined,
     hn: Ref = undefined,
     hq: Ref = undefined,
@@ -58,6 +59,8 @@ pub const Scratch = struct {
     scores: Ref = undefined,
     bscore: Ref = undefined,
     cmask: Ref = undefined,
+    /// each row's chunk bounds of its index scores [rows][chunks] u32 (topk_bounded.zig)
+    bounds: Ref = undefined,
     sel: Ref = undefined,
     o: Ref = undefined,
     oq: Ref = undefined,
@@ -100,6 +103,9 @@ pub const Scratch = struct {
     segs: Ref = undefined,
     /// Split-K partials for opt-in Metal 3.2 simdgroup_matrix CSA2 attention ([16][heads][514] fp32)
     sgmm_parts: Ref = undefined,
+    /// P10: SLC-resident gathered compressed KV ([16][512][head_dim] bf16 = 8 MiB) & identity remap ([16][512] i32 = 32 KiB)
+    kv_gather: Ref = undefined,
+    kv_gsel: Ref = undefined,
     /// an EXL3 pack's launch scratch (rotated rows, then fp32 sums), last so a launch past it fails its bounds check
     x3: Ref = undefined,
 
@@ -137,19 +143,24 @@ pub const Scratch = struct {
         const P: usize = R * c.topk;
         s.keys = limit;
         s.blocks = std.mem.alignForward(u32, (limit + 7) / 8, 4);
+        s.chunks = pipelines.topk_bounded.chunksOf(limit);
         inline for (.{ "h", "hn", "hq", "aout", "h2", "hn2", "hq2", "sout", "mout" }) |f| @field(s, f) = L.take(s, &off, R * H * 2);
         inline for (.{ "qa", "qr", "qrq" }) |f| @field(s, f) = L.take(s, &off, R * QL * 2);
-        inline for (.{ "q", "qrope", "o", "oq" }) |f| @field(s, f) = L.take(s, &off, R * QH * 2);
+        inline for (.{ "q", "o", "oq" }) |f| @field(s, f) = L.take(s, &off, R * QH * 2);
+        s.qrope = s.q;
         inline for (.{ "kv", "kvn", "kvr", "kvq", "lat", "latn", "latr" }) |f| @field(s, f) = L.take(s, &off, R * D * 2);
         inline for (.{ "cf", "cg" }) |f| @field(s, f) = L.take(s, &off, R * D * 4);
-        inline for (.{ "ik", "ikn", "ikr" }) |f| @field(s, f) = L.take(s, &off, R * c.index_dim * 2);
-        inline for (.{ "ixq", "ixqr" }) |f| @field(s, f) = L.take(s, &off, R * IX * 2);
+        inline for (.{ "ik", "ikn" }) |f| @field(s, f) = L.take(s, &off, R * c.index_dim * 2);
+        s.ikr = s.ikn;
+        s.ixq = L.take(s, &off, R * IX * 2);
+        s.ixqr = s.ixq;
         s.ixqc = L.take(s, &off, R * IX / 2);
         s.ixqs = L.take(s, &off, R * IX / 32);
         s.ixw = L.take(s, &off, R * c.index_heads * 2);
         s.scores = L.take(s, &off, R * @as(usize, s.keys) * 4);
         s.bscore = L.take(s, &off, R * @as(usize, s.blocks) * 4);
         s.cmask = L.take(s, &off, R * @as(usize, s.blocks));
+        s.bounds = L.take(s, &off, R * @as(usize, s.chunks) * 4);
         s.sel = L.take(s, &off, R * attn.max_selected * 4);
         s.oa = L.take(s, &off, R * @as(usize, c.o_groups) * c.o_lora * 2);
         s.ob = L.take(s, &off, R * @as(usize, c.o_groups) * c.o_lora * 2);
@@ -159,7 +170,7 @@ pub const Scratch = struct {
         s.logits = L.take(s, &off, R * @as(usize, c.experts) * 4);
         inline for (.{ "picks", "wts", "ones" }) |f| @field(s, f) = L.take(s, &off, P * 4);
         s.image = L.take(s, &off, R);
-        for (&s.plan, [4]usize{ 12 * P, 4, 4 * P, 4 * P }) |*m, n| m.* = L.take(s, &off, n);
+        for (&s.plan, [4]usize{ 12 * P, 80, 4 * P, 4 * P }) |*m, n| m.* = L.take(s, &off, n);
         s.xq = L.take(s, &off, R * H * 2);
         s.xqs = L.take(s, &off, R * H / 8);
         s.act = L.take(s, &off, P * W * 2);
@@ -173,6 +184,8 @@ pub const Scratch = struct {
         s.meta = L.take(s, &off, Meta.ints * 4);
         s.segs = L.take(s, &off, @as(usize, c.layers) * R * seg_bytes);
         s.sgmm_parts = L.take(s, &off, attn.sgmm.scratchBytes(c.heads));
+        s.kv_gather = L.take(s, &off, R * attn.max_selected * D * 2);
+        s.kv_gsel = L.take(s, &off, R * attn.max_selected * 4);
         s.x3 = L.take(s, &off, try pipelines.exl3.scratchBytes(c));
         return off;
     }

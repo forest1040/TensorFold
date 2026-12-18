@@ -36,8 +36,8 @@ pub const Taps = struct { buf: mtl.Buffer, off: usize = 0, rows: u32 };
 /// One slot of a pass: its anchor (the pending token) at `start` and the keyed draft parameters.
 pub const Ask = struct { slot: u32, anchor: u32, start: u64, params: Params };
 
-/// One slot's results: `block` drafts and confidences; `cand` and `base` (candidate ids, base logits) for trees.
-pub const Proposal = struct { drafts: []u32, conf: []f32, cand: ?[]i32 = null, base: ?[]f32 = null };
+/// One slot's results: `block` drafts and confidences; optional coupled-Gumbel margins & EMC proposals; `cand` and `base` (candidate ids, base logits) for trees.
+pub const Proposal = struct { drafts: []u32, conf: []f32, margin: ?[]f32 = null, emc: ?[]host.iface.EmcProposal = null, cand: ?[]i32 = null, base: ?[]f32 = null };
 
 /// A launch prepared for a group of asks: its rows (`n` an ask) and their positions; the records in the plan buffer.
 pub const Launch = struct {
@@ -103,13 +103,44 @@ pub const Pass = struct {
     begun: ?Begun = null,
     /// chains on the GPU (Options.gpu_chain, with a confidence head of a rank the kernels take)
     mk: ?mkv.Chain = null,
+    /// TF_DSV41_DSPARK_FUSE_STAGES (default on; =0 disables): cross-stage combpost + next_attn_norm fusion across DSpark MTP stages.
+    fuse_stages: bool = true,
+
+    fn envBool(name: [*:0]const u8, default: bool) bool {
+        const raw = std.c.getenv(name) orelse return default;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (s.len == 0) return default;
+        if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) return false;
+        return true;
+    }
 
     pub fn init(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, c: *const Config, p: *const pipelines.Pipelines, s: *const scratch.Scratch, tables: *const rope.Tables, top: *const weights.Top, w: *const Weights, opt: Options) !*Pass {
         if (c.mtp_layers == 0 or p.route_dspark == null or w.stages.len != c.mtp_layers) return error.NoDspark;
         if (opt.slots == 0 or c.dspark_block == 0 or c.dspark_block > R or opt.candidates == 0) return error.Slots;
         const x = try a.create(Pass);
         errdefer a.destroy(x);
-        x.* = .{ .a = a, .c = c, .p = p, .s = s, .tables = tables, .top = top, .w = w, .device = device, .queue = queue, .opt = opt, .b = undefined, .plan = undefined, .quant = undefined, .ib = undefined, .rings = undefined, .runs = undefined, .adapt = undefined, .undo = undefined, .noslot = .{ .regions = &.{}, .limit = 0, .a = a } };
+        x.* = .{
+            .a = a,
+            .c = c,
+            .p = p,
+            .s = s,
+            .tables = tables,
+            .top = top,
+            .w = w,
+            .device = device,
+            .queue = queue,
+            .opt = opt,
+            .b = undefined,
+            .plan = undefined,
+            .quant = undefined,
+            .ib = undefined,
+            .rings = undefined,
+            .runs = undefined,
+            .adapt = undefined,
+            .undo = undefined,
+            .noslot = .{ .regions = &.{}, .limit = 0, .a = a },
+            .fuse_stages = envBool("TF_DSV41_DSPARK_FUSE_STAGES", true),
+        };
         x.b = try forward.Bufs.init(device, c);
         errdefer x.b.deinit();
         x.plan = try plan_.Plan.init(device);
@@ -183,7 +214,7 @@ pub const Pass = struct {
 
     /// The launch context of `rows` rows (the drafter reads its own rings, so no slot and no first position).
     pub fn ctx(x: *const Pass, rows: u32) Ctx {
-        return .{ .c = x.c, .p = x.p, .s = x.s, .slot = &x.noslot, .tables = x.tables, .p0 = 0, .rows = rows };
+        return .{ .c = x.c, .p = x.p, .s = x.s, .slot = &x.noslot, .tables = x.tables, .p0 = 0, .rows = rows, .is_dspark = true };
     }
 
     /// The heads the family's chain and trees read.
@@ -201,10 +232,11 @@ pub const Pass = struct {
         return x.adapt.blockOf(slot, x.opt.narrow, x.c.dspark_block);
     }
 
-    /// The drafts a pass makes for these asks: the least of their slots'.
+    /// The drafts a pass makes for these asks: the least of their slots', capped to fit R=16 in one launch.
     pub fn blockFor(x: *const Pass, asks: []const Ask) u32 {
         var n = x.c.dspark_block;
         for (asks) |a| n = @min(n, x.blockOf(a.slot));
+        if (asks.len > 0) n = @min(n, @max(1, R / @as(u32, @intCast(asks.len))));
         return n;
     }
 
@@ -338,6 +370,13 @@ pub const Pass = struct {
         return st.ingestConcurrent(&cx, e, x.w, &x.ib, .{ .buf = taps.buf, .off = taps.off }, x.rings, p, d);
     }
 
+    /// Batched multi-slot ingest for `early.zig`: streams `main_proj` (78.6 MB) and `wkv` ONCE for all `G` slots!
+    pub fn encodeIngestBatch(x: *const Pass, e: mtl.ComputeEncoder, pieces: []const st.IngestPiece, total_rows: u32) !void {
+        const cx = x.ctx(total_rows);
+        const refs = x.plan.ingestRefs();
+        return st.ingestBatch(&cx, e, x.w, &x.ib, pieces, x.rings, refs.pos, refs.dest);
+    }
+
     /// The ingest's encoders for `n` rows of `taps` (from its first row) with the plan's ingest rows.
     pub fn encodeIngest(x: *const Pass, e: mtl.ComputeEncoder, taps: Taps, n: u32) !void {
         return x.encodeIngestAt(e, taps, 0, n);
@@ -356,9 +395,10 @@ pub const Pass = struct {
         return m.topk > 0 or !x.needsTopK(p);
     }
 
-    /// The most slots a launch carries (rows are limited to 16).
+    /// The most slots a launch carries (rows are limited to R = 16; blockFor caps drafts per slot to R / asks.len).
     pub fn group(x: *const Pass) u32 {
-        return @max(1, R / x.c.dspark_block);
+        _ = x;
+        return R;
     }
 
     /// The plan and the block ids of a launch for these asks (at most `group`, distinct slots).
@@ -423,7 +463,20 @@ pub const Pass = struct {
     pub fn encodeAll(x: *const Pass, e: mtl.ComputeEncoder, l: *const Launch) !void {
         try x.encodeEmbed(e, l);
         e.barrier();
-        for (0..x.w.stages.len) |i| try x.encodeStage(e, l, i);
+        const can_fuse = x.fuse_stages and layer.wide(x.c.hidden) and l.rows >= 5;
+        for (0..x.w.stages.len) |i| {
+            if (can_fuse) {
+                const pre_done = i > 0 and x.w.stages[i - 1].x3 == null and x.w.stages[i].x3 == null;
+                const next_attn_norm: ?Ref = if (i + 1 < x.w.stages.len and x.w.stages[i].x3 == null and x.w.stages[i + 1].x3 == null)
+                    x.w.stages[i + 1].attn_norm
+                else
+                    null;
+                const cx = x.ctx(l.rows);
+                try st.stageFused(&cx, e, &x.w.stages[i], x.io(i), x.rings[i], x.rowsOf(l), pre_done, next_attn_norm);
+            } else {
+                try x.encodeStage(e, l, i);
+            }
+        }
         try x.encodeHead(e, l);
         if (!l.gpu) return;
         const m = &(x.mk orelse return error.NoGpuChain);

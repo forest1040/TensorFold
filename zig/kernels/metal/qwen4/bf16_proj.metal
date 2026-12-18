@@ -64,46 +64,70 @@ inline bfloat q4_bf16_post(float x, uint act_mode, uint streams) {
     if (lane == 0u) { Y[a.col_off + j0] = q4_bf16_post(s0, a.act_mode, a.streams); if (has1) Y[a.col_off + j1] = q4_bf16_post(s1, a.act_mode, a.streams); }
 }
 
+#define Q4_BF16_ACC_ROW(IDX, ACC, WA, WB, OFF) do { \
+    const uint rr = FULL ? (IDX) : min(uint(IDX), active - 1u); \
+    const uint4 xv = *(const device uint4*)(X + ulong(base + rr) * a.k + (OFF)); \
+    ACC += dot(WA, float4(as_type<bfloat4>(xv.xy))) + dot(WB, float4(as_type<bfloat4>(xv.zw))); \
+} while (0)
+
+#define Q4_BF16_ACC_STEP(WA, WB, OFF) do { \
+    Q4_BF16_ACC_ROW(0u, a0.x, WA, WB, OFF); \
+    if constexpr (ROWS >= 4u) { \
+        Q4_BF16_ACC_ROW(1u, a0.y, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(2u, a0.z, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(3u, a0.w, WA, WB, OFF); \
+    } \
+    if constexpr (ROWS >= 8u) { \
+        Q4_BF16_ACC_ROW(4u, a1.x, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(5u, a1.y, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(6u, a1.z, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(7u, a1.w, WA, WB, OFF); \
+    } \
+    if constexpr (ROWS >= 16u) { \
+        Q4_BF16_ACC_ROW(8u, a2.x, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(9u, a2.y, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(10u, a2.z, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(11u, a2.w, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(12u, a3.x, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(13u, a3.y, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(14u, a3.z, WA, WB, OFF); \
+        Q4_BF16_ACC_ROW(15u, a3.w, WA, WB, OFF); \
+    } \
+} while (0)
+
 template <uint ROWS, bool FULL>
-inline void q4_bf16_gemv_chunk(
+__attribute__((always_inline)) inline void q4_bf16_gemv_chunk(
     const device bfloat* X, const device bfloat* w, constant Qwen4Bf16Args& a, device bfloat* Y,
     uint j, uint lane, uint base, uint active
 ) {
-    float acc[ROWS];
-    #pragma unroll
-    for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0f;
+    float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
     uint i = 8u * lane;
     if constexpr (ROWS <= 8u) {
         for (; i + 256u < a.k; i += 512u) {
             const uint4 wva = *(const device uint4*)(w + i), wvb = *(const device uint4*)(w + i + 256u);
             const float4 wa0 = float4(as_type<bfloat4>(wva.xy)), wb0 = float4(as_type<bfloat4>(wva.zw));
             const float4 wa1 = float4(as_type<bfloat4>(wvb.xy)), wb1 = float4(as_type<bfloat4>(wvb.zw));
-            #pragma unroll
-            for (uint r = 0u; r < ROWS; ++r) {
-                const uint4 xv = *(const device uint4*)(X + ulong(base + (FULL ? r : min(r, active - 1u))) * a.k + i);
-                acc[r] += dot(wa0, float4(as_type<bfloat4>(xv.xy))) + dot(wb0, float4(as_type<bfloat4>(xv.zw)));
-            }
-            #pragma unroll
-            for (uint r = 0u; r < ROWS; ++r) {
-                const uint4 xv = *(const device uint4*)(X + ulong(base + (FULL ? r : min(r, active - 1u))) * a.k + i + 256u);
-                acc[r] += dot(wa1, float4(as_type<bfloat4>(xv.xy))) + dot(wb1, float4(as_type<bfloat4>(xv.zw)));
-            }
+            Q4_BF16_ACC_STEP(wa0, wb0, i);
+            Q4_BF16_ACC_STEP(wa1, wb1, i + 256u);
         }
     }
     for (; i < a.k; i += 256u) {
         const uint4 wv = *(const device uint4*)(w + i);
         const float4 wa = float4(as_type<bfloat4>(wv.xy)), wb = float4(as_type<bfloat4>(wv.zw));
-        #pragma unroll
-        for (uint r = 0u; r < ROWS; ++r) {
-            const uint4 xv = *(const device uint4*)(X + ulong(base + (FULL ? r : min(r, active - 1u))) * a.k + i);
-            acc[r] += dot(wa, float4(as_type<bfloat4>(xv.xy))) + dot(wb, float4(as_type<bfloat4>(xv.zw)));
-        }
+        Q4_BF16_ACC_STEP(wa, wb, i);
     }
-    #pragma unroll
-    for (uint r = 0u; r < ROWS; ++r) {
-        const float s = simd_sum(acc[r]);
-        if (lane == 0u && r < active) Y[ulong(base + r) * a.ldy + a.col_off + j] = q4_bf16_post(s, a.act_mode, a.streams);
+    #define Q4_BF16_GEMV_ST(IDX, ACC) do { \
+        const float s = simd_sum(ACC); \
+        if (lane == 0u && (FULL || (IDX) < active)) Y[ulong(base + (IDX)) * a.ldy + a.col_off + j] = q4_bf16_post(s, a.act_mode, a.streams); \
+    } while (0)
+    Q4_BF16_GEMV_ST(0u, a0.x);
+    if constexpr (ROWS >= 4u) { Q4_BF16_GEMV_ST(1u, a0.y); Q4_BF16_GEMV_ST(2u, a0.z); Q4_BF16_GEMV_ST(3u, a0.w); }
+    if constexpr (ROWS >= 8u) { Q4_BF16_GEMV_ST(4u, a1.x); Q4_BF16_GEMV_ST(5u, a1.y); Q4_BF16_GEMV_ST(6u, a1.z); Q4_BF16_GEMV_ST(7u, a1.w); }
+    if constexpr (ROWS >= 16u) {
+        Q4_BF16_GEMV_ST(8u, a2.x); Q4_BF16_GEMV_ST(9u, a2.y); Q4_BF16_GEMV_ST(10u, a2.z); Q4_BF16_GEMV_ST(11u, a2.w);
+        Q4_BF16_GEMV_ST(12u, a3.x); Q4_BF16_GEMV_ST(13u, a3.y); Q4_BF16_GEMV_ST(14u, a3.z); Q4_BF16_GEMV_ST(15u, a3.w);
     }
+    #undef Q4_BF16_GEMV_ST
 }
 
 template <uint ROWS>
@@ -133,48 +157,47 @@ Q4_BF16_GEMV_KERNEL(qwen4_bf16_gemv_r4, 4u)
 Q4_BF16_GEMV_KERNEL(qwen4_bf16_gemv_r8, 8u)
 Q4_BF16_GEMV_KERNEL(qwen4_bf16_gemv_r16, 16u)
 
-// K-split GEMV for small-N / large-K projections (HC down/inject, router, shared gate/up): 1 col/TG, 4 SGs split K.
+// K-split GEMV for small-N / large-K projections (HC down/inject, router, shared gate/up): 1 col/TG, 4 SGs split K (0-alloca!).
 template <uint ROWS, bool FULL>
-inline void q4_bf16_ksplit_chunk(
+__attribute__((always_inline)) inline void q4_bf16_ksplit_chunk(
     const device bfloat* X, const device bfloat* w, Qwen4Bf16Args a, device bfloat* Y,
     uint j, uint sg, uint lane, uint tid, uint base, uint active, threadgroup float (&part)[4][ROWS]
 ) {
-    float acc[ROWS];
-    #pragma unroll
-    for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0f;
+    float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
     uint i = 8u * tid;
     if constexpr (ROWS == 1u) {
         for (; i + 1024u < a.k; i += 2048u) {
             const uint4 wa = *(const device uint4*)(w + i), wb = *(const device uint4*)(w + i + 1024u);
             const uint4 xa = *(const device uint4*)(X + ulong(base) * a.k + i);
             const uint4 xb = *(const device uint4*)(X + ulong(base) * a.k + i + 1024u);
-            acc[0] += dot(float4(as_type<bfloat4>(wa.xy)), float4(as_type<bfloat4>(xa.xy)))
-                    + dot(float4(as_type<bfloat4>(wa.zw)), float4(as_type<bfloat4>(xa.zw)));
-            acc[0] += dot(float4(as_type<bfloat4>(wb.xy)), float4(as_type<bfloat4>(xb.xy)))
-                    + dot(float4(as_type<bfloat4>(wb.zw)), float4(as_type<bfloat4>(xb.zw)));
+            a0.x += dot(float4(as_type<bfloat4>(wa.xy)), float4(as_type<bfloat4>(xa.xy)))
+                  + dot(float4(as_type<bfloat4>(wa.zw)), float4(as_type<bfloat4>(xa.zw)));
+            a0.x += dot(float4(as_type<bfloat4>(wb.xy)), float4(as_type<bfloat4>(xb.xy)))
+                  + dot(float4(as_type<bfloat4>(wb.zw)), float4(as_type<bfloat4>(xb.zw)));
         }
     }
     for (; i < a.k; i += 1024u) {
         const uint4 wv = *(const device uint4*)(w + i);
         const float4 w0 = float4(as_type<bfloat4>(wv.xy)), w1 = float4(as_type<bfloat4>(wv.zw));
-        #pragma unroll
-        for (uint r = 0u; r < ROWS; ++r) {
-            const uint rr = FULL ? r : min(r, active - 1u);
-            const uint4 xv = *(const device uint4*)(X + ulong(base + rr) * a.k + i);
-            acc[r] += dot(w0, float4(as_type<bfloat4>(xv.xy))) + dot(w1, float4(as_type<bfloat4>(xv.zw)));
-        }
+        Q4_BF16_ACC_STEP(w0, w1, i);
     }
-    #pragma unroll
-    for (uint r = 0u; r < ROWS; ++r) {
-        const float s = simd_sum(acc[r]);
-        if (lane == 0u) part[sg][r] = s;
+    #define Q4_BF16_KS_ST(IDX, ACC) do { const float s = simd_sum(ACC); if (lane == 0u) part[sg][IDX] = s; } while (0)
+    Q4_BF16_KS_ST(0u, a0.x);
+    if constexpr (ROWS >= 4u) { Q4_BF16_KS_ST(1u, a0.y); Q4_BF16_KS_ST(2u, a0.z); Q4_BF16_KS_ST(3u, a0.w); }
+    if constexpr (ROWS >= 8u) { Q4_BF16_KS_ST(4u, a1.x); Q4_BF16_KS_ST(5u, a1.y); Q4_BF16_KS_ST(6u, a1.z); Q4_BF16_KS_ST(7u, a1.w); }
+    if constexpr (ROWS >= 16u) {
+        Q4_BF16_KS_ST(8u, a2.x); Q4_BF16_KS_ST(9u, a2.y); Q4_BF16_KS_ST(10u, a2.z); Q4_BF16_KS_ST(11u, a2.w);
+        Q4_BF16_KS_ST(12u, a3.x); Q4_BF16_KS_ST(13u, a3.y); Q4_BF16_KS_ST(14u, a3.z); Q4_BF16_KS_ST(15u, a3.w);
     }
+    #undef Q4_BF16_KS_ST
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u && lane < active) {
         const float total = part[0][lane] + part[1][lane] + part[2][lane] + part[3][lane];
         Y[ulong(base + lane) * a.ldy + a.col_off + j] = q4_bf16_post(total, a.act_mode, a.streams);
     }
 }
+#undef Q4_BF16_ACC_STEP
+#undef Q4_BF16_ACC_ROW
 
 template <uint ROWS>
 inline void q4_bf16_ksplit_multi(
@@ -347,15 +370,17 @@ inline void q4_hc_up_mix_chunk(
     }
 }
 
-inline float4 q4_hc_up_row(const thread bfloat4 (&wa)[4], const thread bfloat4 (&wb)[4], const device bfloat* xr) {
+__attribute__((always_inline)) inline float4 q4_hc_up_row4(
+    bfloat4 wa0, bfloat4 wb0, bfloat4 wa1, bfloat4 wb1,
+    bfloat4 wa2, bfloat4 wb2, bfloat4 wa3, bfloat4 wb3, const device bfloat* xr) {
     const uint4 xv = *(const device uint4*)xr;
     const float4 x0 = float4(as_type<bfloat4>(xv.xy)), x1 = float4(as_type<bfloat4>(xv.zw));
-    return float4(simd_sum(dot(float4(wa[0]), x0) + dot(float4(wb[0]), x1)), simd_sum(dot(float4(wa[1]), x0) + dot(float4(wb[1]), x1)),
-                  simd_sum(dot(float4(wa[2]), x0) + dot(float4(wb[2]), x1)), simd_sum(dot(float4(wa[3]), x0) + dot(float4(wb[3]), x1)));
+    return float4(simd_sum(dot(float4(wa0), x0) + dot(float4(wb0), x1)), simd_sum(dot(float4(wa1), x0) + dot(float4(wb1), x1)),
+                  simd_sum(dot(float4(wa2), x0) + dot(float4(wb2), x1)), simd_sum(dot(float4(wa3), x0) + dot(float4(wb3), x1)));
 }
 
 template <uint ROWS>
-inline void q4_hc_up_mix_multi(
+__attribute__((always_inline)) inline void q4_hc_up_mix_multi(
     const device bfloat* LOW, const device bfloat* W, const device bfloat* NORMED, device bfloat* MIXED,
     constant Qwen4HcUpMixArgs& a, uint tg, uint sg, uint lane
 ) {
@@ -364,22 +389,30 @@ inline void q4_hc_up_mix_multi(
     if (a.k == 256u && a.streams == 4u) {
         const uint i = 8u * lane;
         const ulong wide = 4ul * a.hidden;
-        bfloat4 wa[4], wb[4];
-        #pragma unroll
-        for (uint s = 0u; s < 4u; ++s) { const uint4 wv = *(const device uint4*)(W + ulong(s * a.hidden + d) * 256u + i); wa[s] = as_type<bfloat4>(wv.xy); wb[s] = as_type<bfloat4>(wv.zw); }
+        const uint4 wv0 = *(const device uint4*)(W + ulong(0u * a.hidden + d) * 256u + i);
+        const uint4 wv1 = *(const device uint4*)(W + ulong(1u * a.hidden + d) * 256u + i);
+        const uint4 wv2 = *(const device uint4*)(W + ulong(2u * a.hidden + d) * 256u + i);
+        const uint4 wv3 = *(const device uint4*)(W + ulong(3u * a.hidden + d) * 256u + i);
+        const bfloat4 wa0 = as_type<bfloat4>(wv0.xy), wb0 = as_type<bfloat4>(wv0.zw);
+        const bfloat4 wa1 = as_type<bfloat4>(wv1.xy), wb1 = as_type<bfloat4>(wv1.zw);
+        const bfloat4 wa2 = as_type<bfloat4>(wv2.xy), wb2 = as_type<bfloat4>(wv2.zw);
+        const bfloat4 wa3 = as_type<bfloat4>(wv3.xy), wb3 = as_type<bfloat4>(wv3.zw);
         for (uint base = 0u; base < a.rows; base += ROWS) {
             const uint active = min(ROWS, a.rows - base);
             float4 my_u = float4(0.0f);
             if (active == ROWS) {
                 #pragma unroll
-                for (uint r = 0u; r < ROWS; ++r) { const float4 u4 = q4_hc_up_row(wa, wb, LOW + ulong(base + r) * 256u + i); if (lane == r) my_u = u4; }
+                for (uint r = 0u; r < ROWS; ++r) { const float4 u4 = q4_hc_up_row4(wa0, wb0, wa1, wb1, wa2, wb2, wa3, wb3, LOW + ulong(base + r) * 256u + i); if (lane == r) my_u = u4; }
             } else {
-                for (uint r = 0u; r < active; ++r) { const float4 u4 = q4_hc_up_row(wa, wb, LOW + ulong(base + r) * 256u + i); if (lane == r) my_u = u4; }
+                for (uint r = 0u; r < active; ++r) { const float4 u4 = q4_hc_up_row4(wa0, wb0, wa1, wb1, wa2, wb2, wa3, wb3, LOW + ulong(base + r) * 256u + i); if (lane == r) my_u = u4; }
             }
             if (lane < active) {
+                const ulong nb = ulong(base + lane) * wide + d;
                 float tot = 0.0f;
-                #pragma unroll
-                for (uint s = 0u; s < 4u; ++s) tot += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(my_u[s])))))) * float(NORMED[ulong(base + lane) * wide + ulong(s) * a.hidden + d])));
+                tot += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(my_u.x)))))) * float(NORMED[nb + 0ul * a.hidden])));
+                tot += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(my_u.y)))))) * float(NORMED[nb + 1ul * a.hidden])));
+                tot += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(my_u.z)))))) * float(NORMED[nb + 2ul * a.hidden])));
+                tot += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(my_u.w)))))) * float(NORMED[nb + 3ul * a.hidden])));
                 MIXED[ulong(base + lane) * a.hidden + d] = bfloat(tot * 0.25f);
             }
         }
@@ -400,7 +433,7 @@ inline void q4_hc_up_mix_multi(
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     q4_hc_up_mix_multi<ROWS>(LOW, W, NORMED, MIXED, a, tg, sg, lane); \
 }
-// Fast rows=1 HC up-mix: 4 SGs x 2 cols/SG, keeps LOW[0..255] in registers and pipelines all 4 streams.
+// Fast rows=1 HC up-mix: 4 SGs x 2 cols/SG, keeps LOW[0..255] in registers and pipelines all 4 streams (0-alloca!).
 [[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_hc_up_mix_r1(
     const device bfloat* LOW [[buffer(0)]], const device bfloat* W [[buffer(1)]],
     const device bfloat* NORMED [[buffer(2)]], device bfloat* MIXED [[buffer(3)]],
@@ -414,23 +447,22 @@ inline void q4_hc_up_mix_multi(
         const uint i = 8u * lane;
         const uint4 xv = *(const device uint4*)(LOW + i);
         const float4 x0 = float4(as_type<bfloat4>(xv.xy)), x1 = float4(as_type<bfloat4>(xv.zw));
-        float a0[4], a1[4];
-        #pragma unroll
-        for (uint s = 0u; s < 4u; ++s) {
-            const uint4 w0v = *(const device uint4*)(W + ulong(s * a.hidden + d0) * 256u + i);
-            const uint4 w1v = has1 ? *(const device uint4*)(W + ulong(s * a.hidden + d1) * 256u + i) : uint4(0u);
-            a0[s] = dot(float4(as_type<bfloat4>(w0v.xy)), x0) + dot(float4(as_type<bfloat4>(w0v.zw)), x1);
-            a1[s] = has1 ? (dot(float4(as_type<bfloat4>(w1v.xy)), x0) + dot(float4(as_type<bfloat4>(w1v.zw)), x1)) : 0.0f;
-        }
         float t0 = 0.0f, t1 = 0.0f;
-        #pragma unroll
-        for (uint s = 0u; s < 4u; ++s) {
-            const float u0 = simd_sum(a0[s]), u1 = simd_sum(a1[s]);
-            if (lane == 0u) {
-                t0 += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(u0)))))) * float(NORMED[ulong(s) * a.hidden + d0])));
-                if (has1) t1 += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(u1)))))) * float(NORMED[ulong(s) * a.hidden + d1])));
-            }
-        }
+        #define Q4_HC_UP_R1_S(S) do { \
+            const uint4 w0v = *(const device uint4*)(W + ulong((S) * a.hidden + d0) * 256u + i); \
+            const uint4 w1v = has1 ? *(const device uint4*)(W + ulong((S) * a.hidden + d1) * 256u + i) : uint4(0u); \
+            const float u0 = simd_sum(dot(float4(as_type<bfloat4>(w0v.xy)), x0) + dot(float4(as_type<bfloat4>(w0v.zw)), x1)); \
+            const float u1 = has1 ? simd_sum(dot(float4(as_type<bfloat4>(w1v.xy)), x0) + dot(float4(as_type<bfloat4>(w1v.zw)), x1)) : 0.0f; \
+            if (lane == 0u) { \
+                t0 += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(u0)))))) * float(NORMED[ulong(S) * a.hidden + d0]))); \
+                if (has1) t1 += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(u1)))))) * float(NORMED[ulong(S) * a.hidden + d1]))); \
+            } \
+        } while (0)
+        Q4_HC_UP_R1_S(0u);
+        Q4_HC_UP_R1_S(1u);
+        Q4_HC_UP_R1_S(2u);
+        Q4_HC_UP_R1_S(3u);
+        #undef Q4_HC_UP_R1_S
         if (lane == 0u) { MIXED[d0] = bfloat(t0 * 0.25f); if (has1) MIXED[d1] = bfloat(t1 * 0.25f); }
         return;
     }

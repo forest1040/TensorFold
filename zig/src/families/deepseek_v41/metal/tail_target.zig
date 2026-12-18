@@ -182,10 +182,11 @@ pub fn windowGroup(t: anytype, fs: *FrontState, group: []const iface.Segment, ch
     const c = t.env.c;
     const V: usize = c.vocab;
     const n: u32 = @intCast(g.tokens.len);
+    const phys_start = g.start + s.alias_delta;
     if (!s.live) return error.SlotNotLive;
-    if (g.start != s.hist.items.len) return error.PositionMismatch;
+    if (phys_start != s.hist.items.len) return error.PositionMismatch;
     if (n == 0 or n > R or g.draws.len != n or out.len < n) return error.BadRows;
-    if (g.start + n > s.kv.limit) return error.PastLimit;
+    if (phys_start + n > s.kv.limit) return error.PastLimit;
     if (g.parents) |ps| for (ps, 0..) |q, r| if (q != @as(i32, @intCast(r)) - 1) return error.TreeWindow;
     for (g.tokens) |id| if (id >= c.vocab) return error.BadToken;
 
@@ -195,7 +196,7 @@ pub fn windowGroup(t: anytype, fs: *FrontState, group: []const iface.Segment, ch
     if (s.open) t.commitTaps(s, s.rows);
     s.whole = false;
 
-    const pos: u32 = @intCast(g.start);
+    const pos: u32 = @intCast(phys_start);
     const want_cand = pos + n > 16384;
     const t0: f64 = if (fs.timing) mtl.clock.seconds() else 0;
     const win = try fs.client.window(pos, g.tokens, want_cand);
@@ -226,7 +227,7 @@ pub fn windowGroup(t: anytype, fs: *FrontState, group: []const iface.Segment, ch
     if (keyed) try picks.keyed(lg[0 .. n * V], g.draws, g.sampling.?, t.pick_vals, t.pick_ids, out[0..n]) else {
         for (0..n) |r| out[r] = try pick.choose(t, lg[r * V ..][0..V], g.draws[r], g.sampling);
     }
-    s.base = g.start;
+    s.base = phys_start;
     s.rows = n;
     s.open = true;
     s.after_prompt = false;

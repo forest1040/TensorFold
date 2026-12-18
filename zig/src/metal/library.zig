@@ -13,6 +13,125 @@ pub const Error = error{ LibraryLoad, NoFunction, PipelineBuild };
 
 var timeline_on: std.atomic.Value(u8) = .init(2);
 
+extern "c" fn mkdir(path: [*:0]const u8, mode: c_uint) c_int;
+extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
+extern "c" fn getpid() c_int;
+extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
+
+/// Process-global MTLBinaryArchive disk cache for compiled Metal compute PSOs (TF_METAL_PSO_CACHE=0 disables).
+const PsoArchive = struct {
+    var lock_state: std.atomic.Value(u32) = .init(0);
+    var initialized: bool = false;
+    var enabled: bool = false;
+    var archive: ?Id = null;
+    var path_buf: [512]u8 = undefined;
+    var path_len: usize = 0;
+    var pending_adds: u32 = 0;
+
+    fn lock() void {
+        while (lock_state.swap(1, .acquire) != 0) std.atomic.spinLoopHint();
+    }
+    fn unlock() void {
+        lock_state.store(0, .release);
+    }
+
+    fn cacheEnabled() bool {
+        const raw = std.c.getenv("TF_METAL_PSO_CACHE") orelse return true;
+        const s = std.mem.span(raw);
+        return !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false"));
+    }
+
+    fn ensureInit(device: Device) ?Id {
+        if (initialized) return archive;
+        initialized = true;
+        enabled = cacheEnabled();
+        if (!enabled) return null;
+        const home_c = std.c.getenv("HOME") orelse return null;
+        const home = std.mem.span(home_c);
+        var dir1: [512]u8 = undefined;
+        const d1 = std.fmt.bufPrint(dir1[0 .. dir1.len - 1], "{s}/.cache", .{home}) catch return null;
+        dir1[d1.len] = 0;
+        _ = mkdir(@ptrCast(&dir1), 0o755);
+        var dir2: [512]u8 = undefined;
+        const d2 = std.fmt.bufPrint(dir2[0 .. dir2.len - 1], "{s}/.cache/tensorfold", .{home}) catch return null;
+        dir2[d2.len] = 0;
+        _ = mkdir(@ptrCast(&dir2), 0o755);
+        const os = objc.osVersion();
+        const gen = device.generation();
+        const full = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/.cache/tensorfold/pso_v1_g{d}_os{d}_{d}.metallib", .{ home, gen, os.major, os.minor }) catch return null;
+        path_buf[full.len] = 0;
+        path_len = full.len;
+
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        const bdesc = objc.msg(Id, objc.msg(Id, objc.class("MTLBinaryArchiveDescriptor"), "alloc", .{}), "init", .{});
+        defer objc.release(bdesc);
+
+        // Try loading existing archive from disk first; fall back to fresh empty archive if missing or stale.
+        const pstr = objc.string(path_buf[0..path_len]);
+        defer objc.release(pstr);
+        const url = objc.msg(Id, objc.class("NSURL"), "fileURLWithPath:", .{pstr});
+        objc.msg(void, bdesc, "setUrl:", .{url});
+        var err: ?Id = null;
+        var arch = objc.msg(?Id, device.id, "newBinaryArchiveWithDescriptor:error:", .{ bdesc, &err });
+        if (arch == null) {
+            objc.msg(void, bdesc, "setUrl:", .{@as(?Id, null)});
+            err = null;
+            arch = objc.msg(?Id, device.id, "newBinaryArchiveWithDescriptor:error:", .{ bdesc, &err });
+        }
+        archive = arch;
+        if (archive != null) _ = atexit(&flushAtExit);
+        return archive;
+    }
+
+    fn flushLocked() void {
+        const arch = archive orelse return;
+        if (pending_adds == 0 or path_len == 0) return;
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        var tmp_buf: [560]u8 = undefined;
+        const tmp = std.fmt.bufPrint(tmp_buf[0 .. tmp_buf.len - 1], "{s}.tmp.{d}", .{ path_buf[0..path_len], getpid() }) catch return;
+        tmp_buf[tmp.len] = 0;
+        const tstr = objc.string(tmp);
+        defer objc.release(tstr);
+        const url = objc.msg(Id, objc.class("NSURL"), "fileURLWithPath:", .{tstr});
+        var err: ?Id = null;
+        if (objc.msg(bool, arch, "serializeToURL:error:", .{ url, &err })) {
+            _ = rename(@ptrCast(&tmp_buf), @ptrCast(&path_buf));
+            pending_adds = 0;
+        }
+    }
+
+    fn flushAtExit() callconv(.c) void {
+        lock();
+        defer unlock();
+        flushLocked();
+    }
+
+    fn attach(device: Device, pipe_desc: Id) ?Id {
+        lock();
+        defer unlock();
+        const arch = ensureInit(device) orelse return null;
+        var obj: [1]Id = .{arch};
+        const arr = objc.msg(Id, objc.msg(Id, objc.class("NSArray"), "alloc", .{}), "initWithObjects:count:", .{ &obj, @as(usize, 1) });
+        defer objc.release(arr);
+        objc.msg(void, pipe_desc, "setBinaryArchives:", .{arr});
+        return arch;
+    }
+
+    fn record(arch: Id, pipe_desc: Id) void {
+        lock();
+        defer unlock();
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        var err: ?Id = null;
+        if (objc.msg(bool, arch, "addComputePipelineFunctionsWithDescriptor:error:", .{ pipe_desc, &err })) {
+            pending_adds += 1;
+            if (pending_adds >= 16) flushLocked();
+        }
+    }
+};
+
 /// TF_METAL4_TIMELINE set above 0, read once.
 fn timelineOn() bool {
     const v = timeline_on.load(.monotonic);
@@ -188,6 +307,8 @@ pub const Pipeline = struct {
             defer objc.release(label);
             objc.msg(void, desc, "setLabel:", .{label});
         }
+        // Attach process-global MTLBinaryArchive PSO disk cache (skips AIR->AGX recompile on warm starts)
+        const pso_arch = PsoArchive.attach(device, desc);
         const id = objc.msg(?Id, device.id, "newComputePipelineStateWithDescriptor:options:reflection:error:", .{ desc, @as(usize, 0), @as(?*anyopaque, null), &err });
         const resolved = id orelse {
             if (capture) {
@@ -199,6 +320,7 @@ pub const Pipeline = struct {
             }
             return error.PipelineBuild;
         };
+        if (pso_arch) |arch| PsoArchive.record(arch, desc);
         built.reportPipeline(name, indirect);
         return .{ .id = resolved };
     }

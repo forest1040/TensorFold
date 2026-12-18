@@ -61,18 +61,28 @@ pub const exl3_fixture = @import("exl3_fixture.zig");
 pub const tail_input = @import("tail_input.zig");
 pub const tail_target = @import("tail_target.zig");
 pub const shared_nax_funnel = @import("shared_nax_funnel.zig");
+pub const sioq_dynamoe = @import("sioq_dynamoe.zig");
 
 test {
     _ = fsr;
+    _ = sioq_dynamoe;
     _ = @import("ssd_macro_test.zig");
     _ = @import("published_admission_test.zig");
     _ = @import("shared_nax_funnel_test.zig");
     _ = tail_input;
     std.testing.refAllDecls(@This());
     _ = ctx;
+    _ = kv;
+    _ = moe;
+    _ = early;
     _ = forward;
     _ = prompt;
+    _ = prompt_layer;
+    _ = @import("prompt_chunk.zig");
     _ = prompt_scratch;
+    _ = pipelines.fp8_tile;
+    _ = pipelines.fp8_mma;
+    _ = pipelines.fold;
     _ = dspark;
     _ = dspark_plan;
     _ = pass;
@@ -85,7 +95,10 @@ test {
     _ = pool;
     _ = pool_bufs;
     _ = model_weights;
+    _ = snapshots;
+    _ = @import("lora.zig");
     _ = serve;
+    _ = pipelines.topk_bounded;
 }
 
 test {

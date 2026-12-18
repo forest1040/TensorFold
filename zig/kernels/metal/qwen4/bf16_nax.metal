@@ -305,4 +305,255 @@ inline bfloat q4_bnax_swiglu(float gv_in, float uv_in) {
     }
 }
 
+// High-occupancy compact decode-batch BF16 NAX GEMM template (prevents TG under-occupancy at rows=16..127 on 80-core M5 Ultra).
+template <int BM, int BN, int NSG>
+__attribute__((always_inline)) inline void q4_bf16_nax_gemm_compact_impl(
+    const device bfloat* X,
+    const device bfloat* W,
+    device bfloat* Y,
+    constant Qwen4Bf16NaxArgs& a,
+    uint2 tg_in,
+    uint2 tgs
+) {
+    const uint2 tg = (tgs.y >= 4u) ? q4_swizzle_tg(tg_in, tgs, 4u) : tg_in;
+    const uint m0 = tg.y * uint(BM);
+    const uint n0 = tg.x * uint(BN);
+    if (m0 >= a.rows || n0 >= a.n) return;
+
+    using namespace mpp::tensor_ops;
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA(
+        const_cast<device bfloat*>(X), dextents<int32_t, 2>(int(a.k), int(a.rows)));
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(
+        const_cast<device bfloat*>(W), dextents<int32_t, 2>(int(a.k), int(a.n)));
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, dynamic_length_v<int>, false, true, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+    auto sA = tA.slice(0, int(m0));
+    auto sB = tB.slice(0, int(n0));
+    auto acc = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    op.run(sA, sB, acc);
+
+    const uint act_mode = a.act_mode, streams = a.streams;
+    const ulong ldy = ulong(a.ldy), col_off = ulong(a.col_off);
+    const bool interior = (m0 + uint(BM) <= a.rows) && (n0 + uint(BN) <= a.n);
+    if (act_mode == 0u && interior) {
+        device bfloat* Yb = Y + ulong(m0) * ldy + col_off + n0;
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                const auto idx = acc.get_multidimensional_index(i);
+                Yb[ulong(idx[1]) * ldy + uint(idx[0])] = bfloat(acc[i]);
+            }
+        }
+        return;
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            const auto idx = acc.get_multidimensional_index(i);
+            const uint r = m0 + uint(idx[1]);
+            const uint c = n0 + uint(idx[0]);
+            if (r < a.rows && c < a.n) Y[ulong(r) * ldy + col_off + c] = q4_bnax_post(acc[i], act_mode, streams);
+        }
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_bf16_nax_gemm_m16n32(
+    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    device bfloat* Y [[buffer(2)]], constant Qwen4Bf16NaxArgs& a [[buffer(3)]],
+    uint2 tg_in [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]]
+) { q4_bf16_nax_gemm_compact_impl<16, 32, 1>(X, W, Y, a, tg_in, tgs); }
+
+[[kernel, max_total_threads_per_threadgroup(64)]] void qwen4_bf16_nax_gemm_m32n32(
+    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    device bfloat* Y [[buffer(2)]], constant Qwen4Bf16NaxArgs& a [[buffer(3)]],
+    uint2 tg_in [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]]
+) { q4_bf16_nax_gemm_compact_impl<32, 32, 2>(X, W, Y, a, tg_in, tgs); }
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_bf16_nax_gemm_m64n32(
+    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    device bfloat* Y [[buffer(2)]], constant Qwen4Bf16NaxArgs& a [[buffer(3)]],
+    uint2 tg_in [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]]
+) { q4_bf16_nax_gemm_compact_impl<64, 32, 4>(X, W, Y, a, tg_in, tgs); }
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_bf16_nax_gemm_m16n128(
+    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    device bfloat* Y [[buffer(2)]], constant Qwen4Bf16NaxArgs& a [[buffer(3)]],
+    uint2 tg_in [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]]
+) { q4_bf16_nax_gemm_compact_impl<16, 128, 4>(X, W, Y, a, tg_in, tgs); }
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_bf16_nax_gemm_m32n128(
+    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    device bfloat* Y [[buffer(2)]], constant Qwen4Bf16NaxArgs& a [[buffer(3)]],
+    uint2 tg_in [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]]
+) { q4_bf16_nax_gemm_compact_impl<32, 128, 4>(X, W, Y, a, tg_in, tgs); }
+
+// Compact decode-batch fused shared gate + up + SwiGLU (BM=16, BN=16, 1 SG = 32 threads: 8-16x more TGs at N=512).
+[[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_bf16_gu_swiglu_nax_m16n16(
+    const device bfloat* X [[buffer(0)]],
+    const device bfloat* Wg [[buffer(1)]],
+    const device bfloat* Wu [[buffer(2)]],
+    device bfloat* ACT [[buffer(3)]],
+    constant Qwen4Bf16NaxArgs& a [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    constexpr int BM = 16, BN = 16;
+    const uint m0 = tg.y * uint(BM);
+    const uint n0 = tg.x * uint(BN);
+    if (m0 >= a.rows || n0 >= a.n) return;
+
+    using namespace mpp::tensor_ops;
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA(
+        const_cast<device bfloat*>(X), dextents<int32_t, 2>(int(a.k), int(a.rows)));
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tBg(
+        const_cast<device bfloat*>(Wg), dextents<int32_t, 2>(int(a.k), int(a.n)));
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tBu(
+        const_cast<device bfloat*>(Wu), dextents<int32_t, 2>(int(a.k), int(a.n)));
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, dynamic_length_v<int>, false, true, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto sA = tA.slice(0, int(m0));
+    auto sBg = tBg.slice(0, int(n0));
+    auto sBu = tBu.slice(0, int(n0));
+    auto gg = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sBg), float>();
+    auto uu = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sBu), float>();
+    op.run(sA, sBg, gg);
+    op.run(sA, sBu, uu);
+
+    const ulong ldy = ulong(a.ldy);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < gg.get_capacity(); ++i) {
+        if (gg.is_valid_element(i)) {
+            const auto idx = gg.get_multidimensional_index(i);
+            const uint r = m0 + uint(idx[1]);
+            const uint c = n0 + uint(idx[0]);
+            if (r < a.rows && c < a.n) ACT[ulong(r) * ldy + c] = q4_bnax_swiglu(gg[i], uu[i]);
+        }
+    }
+}
+
+// Compact decode-batch fused HC down + inject (BM=16, BN=16, 1 SG = 32 threads: 7-14x more TGs at N=256).
+[[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_hc_down_inject_nax_m16n16(
+    const device bfloat* X [[buffer(0)]],
+    const device bfloat* W_down [[buffer(1)]],
+    const device bfloat* W_inj [[buffer(2)]],
+    device bfloat* Y_down [[buffer(3)]],
+    device bfloat* Y_inj [[buffer(4)]],
+    constant Qwen4HcDownInjectNaxArgs& a [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    constexpr int BM = 16, BN = 16;
+    const uint n_down_blocks = (a.n_down + uint(BN) - 1u) / uint(BN);
+    const bool is_inj = (tg.x >= n_down_blocks);
+    const uint m0 = tg.y * uint(BM);
+    const uint n0 = is_inj ? 0u : (tg.x * uint(BN));
+    const uint n_lim = is_inj ? a.n_inj : a.n_down;
+    if (m0 >= a.rows || n0 >= n_lim) return;
+    const device bfloat* W = is_inj ? W_inj : W_down;
+    device bfloat* Y = is_inj ? Y_inj : Y_down;
+    const ulong ldy = ulong(is_inj ? a.ldy_inj : a.ldy_down);
+    const uint act_mode = is_inj ? 2u : 1u;
+
+    using namespace mpp::tensor_ops;
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA(
+        const_cast<device bfloat*>(X), dextents<int32_t, 2>(int(a.k), int(a.rows)));
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(
+        const_cast<device bfloat*>(W), dextents<int32_t, 2>(int(a.k), int(n_lim)));
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, dynamic_length_v<int>, false, true, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto sA = tA.slice(0, int(m0));
+    auto sB = tB.slice(0, int(n0));
+    auto acc = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    op.run(sA, sB, acc);
+
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            const auto idx = acc.get_multidimensional_index(i);
+            const uint r = m0 + uint(idx[1]);
+            const uint c = n0 + uint(idx[0]);
+            if (r < a.rows && c < n_lim) Y[ulong(r) * ldy + c] = q4_bnax_post(acc[i], act_mode, a.streams);
+        }
+    }
+}
+
+// Compact decode-batch fused HC up-projection + stream sigmoid mix template (1x weight read at rows=16/32/64).
+template <int BM, int BN, int NSG>
+__attribute__((always_inline)) inline void q4_hc_up_mix_nax_compact_impl(
+    const device bfloat* LOW,
+    const device bfloat* W,
+    const device bfloat* NORMED,
+    device bfloat* MIXED,
+    constant Qwen4HcUpMixNaxArgs& a,
+    uint2 tg
+) {
+    const uint m0 = tg.y * uint(BM);
+    const uint n0 = tg.x * uint(BN);
+    if (m0 >= a.rows || n0 >= a.hidden) return;
+
+    using namespace mpp::tensor_ops;
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA(
+        const_cast<device bfloat*>(LOW), dextents<int32_t, 2>(int(a.k), int(a.rows)));
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, dynamic_length_v<int>, false, true, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+    auto sA = tA.slice(0, int(m0));
+    const ulong wide = ulong(a.streams) * a.hidden;
+
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tBp(
+        const_cast<device bfloat*>(W), dextents<int32_t, 2>(int(a.k), int(a.hidden)));
+    auto sBp = tBp.slice(0, int(n0));
+    auto u0 = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sBp), float>();
+    float tot[16];
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < u0.get_capacity(); ++i) tot[i] = 0.0f;
+    for (uint s = 0u; s < a.streams; ++s) {
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tBs(
+            const_cast<device bfloat*>(W + ulong(s * a.hidden) * a.k), dextents<int32_t, 2>(int(a.k), int(a.hidden)));
+        auto sBs = tBs.slice(0, int(n0));
+        op.run(sA, sBs, u0);
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < u0.get_capacity(); ++i) {
+            if (u0.is_valid_element(i)) {
+                const auto idx = u0.get_multidimensional_index(i);
+                const uint r = m0 + uint(idx[1]);
+                const uint c = n0 + uint(idx[0]);
+                if (r < a.rows && c < a.hidden) {
+                    const float sig = float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(u0[i]))))));
+                    tot[i] += float(bfloat(sig * float(NORMED[ulong(r) * wide + ulong(s) * a.hidden + c])));
+                }
+            }
+        }
+    }
+    const float inv_s = 1.0f / float(a.streams);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < u0.get_capacity(); ++i) {
+        if (u0.is_valid_element(i)) {
+            const auto idx = u0.get_multidimensional_index(i);
+            const uint r = m0 + uint(idx[1]);
+            const uint c = n0 + uint(idx[0]);
+            if (r < a.rows && c < a.hidden) MIXED[ulong(r) * a.hidden + c] = bfloat(tot[i] * inv_s);
+        }
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_hc_up_mix_nax_m16n32(
+    const device bfloat* LOW [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    const device bfloat* NORMED [[buffer(2)]], device bfloat* MIXED [[buffer(3)]],
+    constant Qwen4HcUpMixNaxArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]]
+) { q4_hc_up_mix_nax_compact_impl<16, 32, 1>(LOW, W, NORMED, MIXED, a, tg); }
+
+[[kernel, max_total_threads_per_threadgroup(64)]] void qwen4_hc_up_mix_nax_m32n32(
+    const device bfloat* LOW [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    const device bfloat* NORMED [[buffer(2)]], device bfloat* MIXED [[buffer(3)]],
+    constant Qwen4HcUpMixNaxArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]]
+) { q4_hc_up_mix_nax_compact_impl<32, 32, 2>(LOW, W, NORMED, MIXED, a, tg); }
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_hc_up_mix_nax_m64n32(
+    const device bfloat* LOW [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    const device bfloat* NORMED [[buffer(2)]], device bfloat* MIXED [[buffer(3)]],
+    constant Qwen4HcUpMixNaxArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]]
+) { q4_hc_up_mix_nax_compact_impl<64, 32, 4>(LOW, W, NORMED, MIXED, a, tg); }
+
 #endif

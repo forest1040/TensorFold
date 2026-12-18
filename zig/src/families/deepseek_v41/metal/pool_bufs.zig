@@ -7,10 +7,11 @@ const pool = @import("pool.zig");
 
 /// Bytes a block of positions takes across every KV source's latents and index keys.
 pub fn bytesPerBlock(c: *const Config) u64 {
+    const row_bytes: u64 = kv.poolRowBytes(c);
     var n: u64 = 0;
     var l: u32 = 0;
     while (l < c.layers) : (l += 1) if (c.isKvSource(l)) {
-        n += rowsPerBlock(c, l) * (@as(u64, c.head_dim) * 2 + kv.index_key_bytes);
+        n += rowsPerBlock(c, l) * (row_bytes + kv.index_key_bytes);
     };
     return n;
 }
@@ -24,7 +25,7 @@ fn rowsPerBlock(c: *const Config, layer: u32) u64 {
 fn spans(c: *const Config, layer: u32, first: u32, blocks: u32) [2][2]usize {
     const r0: usize = @intCast(first * rowsPerBlock(c, layer));
     const n: usize = @intCast(blocks * rowsPerBlock(c, layer));
-    const d: usize = @as(usize, c.head_dim) * 2;
+    const d: usize = kv.poolRowBytes(c);
     return .{ .{ r0 * d, n * d }, .{ r0 * kv.index_key_bytes, n * kv.index_key_bytes } };
 }
 
@@ -121,4 +122,12 @@ test "a block's rows start 256-byte aligned in every pooled buffer at the releas
     };
     // three ratio-2 sources and one ratio-1 source: 3 x 546 + 1092 bytes a position
     try std.testing.expectEqual(@as(u64, 2730 * pool.block), bytesPerBlock(&c));
+    // P16 opt-in Hadamard Q5 KV: 352 B/row latent + 68 B index = 420 B -> 2.5 x 420 = 1050 B/pos (-61.5% total KV!)
+    kv.setQ5OverrideForTest(true);
+    defer kv.setQ5OverrideForTest(null);
+    l = 0;
+    while (l < c.layers) : (l += 1) if (c.isKvSource(l)) {
+        for (spans(&c, l, 1, 1)) |s| try std.testing.expectEqual(@as(usize, 0), s[0] % 256);
+    };
+    try std.testing.expectEqual(@as(u64, 1050 * pool.block), bytesPerBlock(&c));
 }

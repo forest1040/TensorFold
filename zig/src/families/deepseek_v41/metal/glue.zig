@@ -7,11 +7,11 @@ pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 const tg = 256;
 
 pub const names = [_][:0]const u8{
-    "tf_dsv41_g_rmsnorm", "tf_dsv41_g_rope",    "tf_dsv41_g_fp4pack", "tf_dsv41_g_fp4rt",
-    "tf_dsv41_g_pool2",   "tf_dsv41_g_cand",    "tf_dsv41_g_hcmix",   "tf_dsv41_g_hcpre",
-    "tf_dsv41_g_hcpost",  "tf_dsv41_g_scatter", "tf_dsv41_g_embed",   "tf_dsv41_g_hcmean",
+    "tf_dsv41_g_rmsnorm", "tf_dsv41_g_rope",  "tf_dsv41_g_rope_tail_inplace", "tf_dsv41_g_fp4pack",   "tf_dsv41_g_fp4rt",
+    "tf_dsv41_g_pool2",   "tf_dsv41_g_cand",  "tf_dsv41_g_hcmix",             "tf_dsv41_g_hcpre",     "tf_dsv41_g_hcpost",
+    "tf_dsv41_g_scatter", "tf_dsv41_g_embed", "tf_dsv41_g_hcmean",            "tf_dsv41_g_gather_kv", "tf_dsv41_g_gather_kv_q5",
 };
-const Kind = enum { rmsnorm, rope, fp4pack, fp4rt, pool2, cand, hcmix, hcpre, hcpost, scatter, embed, hcmean };
+const Kind = enum { rmsnorm, rope, rope_tail_inplace, fp4pack, fp4rt, pool2, cand, hcmix, hcpre, hcpost, scatter, embed, hcmean, gather_kv, gather_kv_q5 };
 
 /// The glue kernels by name.
 pub const Pipelines = struct {
@@ -59,6 +59,13 @@ pub const Strides = struct { k: u32, nb: u32, na: u32 = 1, sa: u32 = 0, sb: u32,
 /// Rows of `heads` heads of `head` dims, copied with the last 64 dims of each head rotated at the row's position.
 pub fn rope(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, y: Ref, pos: Ref, table: Ref, rows: u32, heads: u32, head: u32, positions: u32) !void {
     try checkRope(heads, head, positions);
+    if (x.buf.id == y.buf.id and x.off == y.off) {
+        e.setPipeline(p.of(.rope_tail_inplace));
+        bind(e, &.{ y, pos, table });
+        e.setValue([6]u32{ 32, heads, head, heads * head, head - 64, positions }, 3);
+        grid(e, 32, heads, rows);
+        return;
+    }
     e.setPipeline(p.of(.rope));
     bind(e, &.{ x, y, pos, table });
     e.setValue([6]u32{ head / 2, heads, head, heads * head, head - 64, positions }, 4);
@@ -142,6 +149,26 @@ pub fn hcmean(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, y: Ref, rows: 
     grid(e, dim, rows, 1);
 }
 
+/// P10: Gather selected compressed KV rows [rows][k] (each `words` u32s = head_dim/2) from `pool` into contiguous `out`
+/// and write identity-remapped indices `gsel` (reused across all `.reuse` layers in the index group, 0-ULP exact).
+pub fn gatherKv(p: *const Pipelines, e: mtl.ComputeEncoder, pool: Ref, sel: Ref, out: Ref, gsel: Ref, rows: u32, k: u32, words: u32) void {
+    e.setPipeline(p.of(.gather_kv));
+    bind(e, &.{ pool, sel, out, gsel });
+    e.setValue([3]u32{ words, rows, k }, 4);
+    grid(e, words, @as(usize, rows) * k, 1);
+}
+
+/// P16 opt-in: Gather & unpack Q5-Hadamard compressed KV rows (with Sink-4 exact BF16 and optional SIQKVMN1 mean)
+/// into contiguous BF16 `out` and identity-remapped `gsel` (reused across `.reuse` layers).
+pub fn gatherKvQ5(p: *const Pipelines, e: mtl.ComputeEncoder, pool: Ref, sink: Ref, sel: Ref, out: Ref, gsel: Ref, mu: ?Ref, rows: u32, k: u32, dim: u32, sink_rows: u32) void {
+    const blocks = dim / 32;
+    const row_bytes = blocks * 22;
+    e.setPipeline(p.of(.gather_kv_q5));
+    bind(e, &.{ pool, sink, sel, out, gsel, mu orelse pool });
+    e.setValue([6]u32{ blocks, row_bytes, sink_rows, rows, k, @intFromBool(mu != null) }, 6);
+    e.dispatchGroups(mtl.Size.of(blocks, @as(usize, rows) * k, 1), mtl.Size.of(32, 1, 1));
+}
+
 /// The MoE route: logits [rows][E] fp32, bias [E] (bias_vl beside it), image [rows] bytes; picks and weights [rows][k].
 pub const Route = struct { logits: Ref, bias: Ref, bias_vl: Ref, image: Ref, picks: Ref, weights: Ref };
 
@@ -179,6 +206,25 @@ pub fn gatePlan256Split(rows: u32) struct { per: u32, row_groups: u32 } {
 
 /// The 256-thread gate matvec, route and experts' plan in one launch (`1 <= rows <= 64`, `experts <= 512`).
 pub fn gatePlan256(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32) void {
+    gatePlan256Impl(pipe, e, r, plan, x, gate, sync, rows, k, experts, topk, scale, 0, 0);
+}
+
+/// Sentinel `up_gx` telling `tf_dsv41_route_gate_plan_256` to return right after writing `picks` and `weights`
+/// (skipping expert-order sorting and indirect dispatch compaction for unsorted small-batch MoE).
+pub const gate_plan_skip_sort: u32 = 0xFFFFFFFF;
+
+/// Same as `gatePlan256`, additionally partitioning `slots` into `[0..total_1)` (`n==1`) and `[total_1..total_s)` (`n>=2`)
+/// and writing 4 `MTLDispatchThreadgroupsIndirectArguments` structs at `plan[1]` byte offsets 16, 32, 48, 64.
+pub fn gatePlan256Indirect(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32, up_gx: u32, down_gx: u32) void {
+    gatePlan256Impl(pipe, e, r, plan, x, gate, sync, rows, k, experts, topk, scale, up_gx, down_gx);
+}
+
+/// Fused 256-thread gate matvec + route top-k only, skipping expert sorting/compaction (for `upUnsorted`/`downUnsorted`).
+pub fn gatePlan256RouteOnly(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32) void {
+    gatePlan256Impl(pipe, e, r, plan, x, gate, sync, rows, k, experts, topk, scale, gate_plan_skip_sort, 0);
+}
+
+fn gatePlan256Impl(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32, up_gx: u32, down_gx: u32) void {
     std.debug.assert(rows > 0 and rows <= 64 and experts <= 512);
     e.setPipeline(pipe);
     bind(e, &.{ r.logits, r.bias, r.bias_vl, r.image });
@@ -186,7 +232,7 @@ pub fn gatePlan256(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4
     for ([_]Ref{ r.picks, r.weights, plan[0], plan[1], plan[2], plan[3], x, gate }, 5..) |b, i| e.setBuffer(b.buf, b.off, i);
     const split = gatePlan256Split(rows);
     std.debug.assert(split.row_groups * split.per >= rows and (split.row_groups - 1) * split.per < rows);
-    e.setValue([2]u32{ k, split.per }, 13);
+    e.setValue([4]u32{ k, split.per, up_gx, down_gx }, 13);
     e.setBuffer(sync.buf, sync.off, 14);
     e.dispatchGroups(mtl.Size.of((experts + 7) / 8 * split.row_groups, 1, 1), mtl.Size.of(256, 1, 1));
 }

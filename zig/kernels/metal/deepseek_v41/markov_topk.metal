@@ -418,6 +418,7 @@ template <uint PER>
 
 #define TF_MK(PER) \
   template [[host_name("tf_dsv41_markov_z_" #PER)]] [[kernel]] decltype(tf_dsv41_markov_z<PER>) tf_dsv41_markov_z<PER>; \
+  template [[host_name("tf_dsv41_markov_z_q4_m256_" #PER)]] [[kernel]] decltype(tf_dsv41_markov_z_q4_m256<PER>) tf_dsv41_markov_z_q4_m256<PER>; \
   template [[host_name("tf_dsv41_markov_pick_" #PER)]] [[kernel]] decltype(tf_dsv41_markov_pick<PER>) tf_dsv41_markov_pick<PER>; \
   template [[host_name("tf_dsv41_markov_chain_topk_" #PER)]] [[kernel]] decltype(tf_dsv41_markov_chain_topk<PER>) tf_dsv41_markov_chain_topk<PER>;
 TF_MK(1)

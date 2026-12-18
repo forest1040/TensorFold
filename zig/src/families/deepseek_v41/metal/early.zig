@@ -13,7 +13,7 @@ const iface = host.iface;
 const attn = pipelines.attn;
 const R = pipelines.max_rows;
 const Plan = plan_.Plan;
-const slot_plan_ints = 68;
+const slot_plan_ints = 4 * R + 4;
 pub const raced = picks_.raced;
 pub const supported = picks_.supported;
 
@@ -45,12 +45,16 @@ const ChainSlot = struct {
     deferred: ?u32 = null,
     /// the pass ask the lanes began for this slot
     ask: ?dspark.Ask = null,
+    /// effective draft temperature staged for this slot when `ch.gpu` is active
+    staged_temp: f64 = 0.0,
 };
 
 /// A chain queued behind a window: its slots, its command buffer, and what the lanes asked of it since.
 const Chain = struct {
     slots: [R]ChainSlot = undefined,
     n_slots: usize = 0,
+    /// number of asks matched in `begin(asks)` (1 .. n_slots; supports subset match when a slot finishes mid-batch)
+    n_asks: usize = 0,
     /// maps caller's `begin(asks)` index k -> `slots[idx]`
     ask_order: [R]u8 = @splat(0),
     begun: bool = false,
@@ -76,6 +80,8 @@ pub const Early = struct {
     n_armed: usize = 0,
     chain: ?Chain = null,
     draft_temp_scale: f64 = 1.0,
+    draft_temp_adapt: bool = false,
+    conf_ema: []?f64 = &.{},
     stats: Stats = .{},
     /// tests: every this many chains (0: none) the GPU swaps slot 0's acc 0 and 1, so the chain is dropped
     skew_every: u32 = 0,
@@ -94,6 +100,7 @@ pub const Early = struct {
 
     pub fn init(a: std.mem.Allocator, x: *dspark.Pass) !*Early {
         const draft_temp_scale = try host.dspark.draftTempScale();
+        const draft_temp_adapt = try host.dspark.draftTempAdapt();
         var picks = try picks_.Picks.init(x.device);
         errdefer picks.deinit();
         const state = try x.device.buffer(state_bytes, mtl.ResourceOptions.shared);
@@ -102,13 +109,25 @@ pub const Early = struct {
         const plans = try x.device.buffer(plans_bytes, mtl.ResourceOptions.shared);
         errdefer plans.deinit();
         @memset(plans.contents()[0..plans_bytes], 0);
+        const conf_ema = try a.alloc(?f64, x.runs.len);
+        errdefer a.free(conf_ema);
+        @memset(conf_ema, null);
         if (x.resident) |set| {
             set.add(state);
             set.add(plans);
             set.commit();
         }
         const e = try a.create(Early);
-        e.* = .{ .a = a, .x = x, .picks = picks, .state = state, .plans = plans, .draft_temp_scale = draft_temp_scale };
+        e.* = .{
+            .a = a,
+            .x = x,
+            .picks = picks,
+            .state = state,
+            .plans = plans,
+            .draft_temp_scale = draft_temp_scale,
+            .draft_temp_adapt = draft_temp_adapt,
+            .conf_ema = conf_ema,
+        };
         return e;
     }
 
@@ -117,7 +136,27 @@ pub const Early = struct {
         e.picks.deinit();
         e.state.deinit();
         e.plans.deinit();
+        if (e.conf_ema.len > 0) e.a.free(e.conf_ema);
         e.a.destroy(e);
+    }
+
+    /// Effective per-slot draft temperature scale matching `draft/lanes.zig` (`TF_DSV41_DRAFT_TEMP_ADAPT`).
+    pub fn scaleFor(e: *const Early, slot: u32) f64 {
+        const ema = if (slot < e.conf_ema.len) e.conf_ema[slot] else null;
+        return host.dspark.adaptiveScale(e.draft_temp_scale, e.draft_temp_adapt, ema);
+    }
+
+    pub fn resetSlot(e: *Early, slot: u32) void {
+        if (slot < e.conf_ema.len) e.conf_ema[slot] = null;
+    }
+
+    pub fn noteProposals(e: *Early, asks: []const dspark.Ask, props: []const dspark.Proposal) void {
+        if (!e.draft_temp_adapt) return;
+        for (asks, props) |a, pr| {
+            if (a.slot < e.conf_ema.len) {
+                e.conf_ema[a.slot] = host.dspark.updateConfEma(e.conf_ema[a.slot], pr.conf);
+            }
+        }
     }
 
     // the window ---------------------------------------------------------------------------------------------------
@@ -155,16 +194,18 @@ pub const Early = struct {
             if (!matched or g.slot >= x.runs.len) return;
             for (group[0..j]) |prev| if (prev.slot == g.slot) return;
             if (!picks_.supported(g.sampling, c.vocab)) return;
+            if (g.masks.len > 0) return;
             if (g.draws.len != n or n == 0 or n > c.dspark_block + 1 or total_rows + n > R) return;
             B = @min(B, x.blockOf(g.slot));
             const keyed = if (g.sampling) |s| s.temperature > 0 else false;
             any_keyed = any_keyed or keyed;
-            const p = host.dspark.Params.ofScaled(g.sampling, 0, e.draft_temp_scale);
+            const p = host.dspark.Params.ofScaled(g.sampling, 0, e.scaleFor(g.slot));
             gpu = gpu and x.drawsOnGpu(p);
             any_topk = any_topk or x.needsTopK(p);
-            ch.slots[j] = .{ .slot = g.slot, .start = g.start, .rows = n, .r0 = total_rows, .taps = taps[j] };
+            ch.slots[j] = .{ .slot = g.slot, .start = g.start, .rows = n, .r0 = total_rows, .taps = taps[j], .staged_temp = p.temperature };
             total_rows += n;
         }
+        B = @min(B, @max(1, R / @as(u32, @intCast(G))));
         if (G * B > R) return;
         for (group) |g| if (g.start + g.tokens.len + B > x.tables.positions) return;
         ch.block = B;
@@ -205,7 +246,7 @@ pub const Early = struct {
             }
             const pos_base = g.start + 2;
             slot_descs[j] = .{ .r0 = cs.r0, .n = n, .block = B, .skew = @intFromBool(skew and j == 0), .pos_lo = @truncate(pos_base), .pos_hi = @truncate(pos_base >> 32) };
-            if (ch.gpu) x.mk.?.writeAsk(j, host.dspark.Params.ofScaled(g.sampling, 0, e.draft_temp_scale));
+            if (ch.gpu) x.mk.?.writeAsk(j, host.dspark.Params.ofScaled(g.sampling, 0, e.scaleFor(g.slot)));
             for (0..n) |acc| {
                 const m = all_plans[(j * R + acc) * slot_plan_ints ..][0..slot_plan_ints];
                 for (0..n) |r| {
@@ -254,9 +295,18 @@ pub const Early = struct {
         if (ch.gpu) ce.setBuffer(x.mk.?.o.buf, mkv.Out.asks_at, 8) else ce.setBuffer(e.state, result_at, 8);
         ce.dispatchGroups(mtl.Size.of(G, 1, 1), mtl.Size.of(64, 1, 1));
         ce.barrier();
-        for (ch.slots[0..ch.n_slots], 0..) |cs, j| {
-            if (j > 0) ce.barrier();
+        if (ch.n_slots == 1) {
+            const cs = ch.slots[0];
             x.encodeIngestAt(ce, .{ .buf = cs.taps, .rows = cs.rows }, cs.r0, cs.rows) catch |err| {
+                ce.end();
+                return err;
+            };
+        } else {
+            var pieces: [R]@import("dspark_stage.zig").IngestPiece = undefined;
+            for (ch.slots[0..ch.n_slots], 0..) |cs, j| {
+                pieces[j] = .{ .taps = .{ .buf = cs.taps, .off = 0 }, .r0 = cs.r0, .rows = cs.rows };
+            }
+            x.encodeIngestBatch(ce, pieces[0..ch.n_slots], total_rows) catch |err| {
                 ce.end();
                 return err;
             };
@@ -284,10 +334,10 @@ pub const Early = struct {
         return false;
     }
 
-    /// The lanes begin the pass after the deferred rows: matches our queued chain's slots 1-to-1 (true), else not ours.
+    /// The lanes begin the pass after the deferred rows: matches a non-empty subset (up to 1-to-1) of our queued chain's slots.
     pub fn begin(e: *Early, asks: []const iface.Ask) bool {
         const ch = &(e.chain orelse return false);
-        if (asks.len != ch.n_slots or ch.begun) return false;
+        if (asks.len == 0 or asks.len > ch.n_slots or ch.begun) return false;
         var seen: [R]bool = @splat(false);
         for (asks, 0..) |k, ai| {
             var found: ?usize = null;
@@ -307,14 +357,15 @@ pub const Early = struct {
             const idx = ch.ask_order[ai];
             ch.slots[idx].ask = .{ .slot = k.slot, .anchor = k.anchor, .start = k.start, .params = k.params };
         }
+        ch.n_asks = asks.len;
         ch.begun = true;
         return true;
     }
 
-    /// The begun pass's results: the chain's when every slot's picks matched the host, else exact host fallback.
+    /// The begun pass's results: the chain's when every asked slot's picks matched the host, else per-slot partial accept.
     pub fn collect(e: *Early, out: []dspark.Proposal) !void {
         const ch = e.chain orelse return error.NothingBegun;
-        if (!ch.begun or out.len != ch.n_slots) return error.NothingBegun;
+        if (!ch.begun or out.len != ch.n_asks) return error.NothingBegun;
         e.chain = null;
         var got: [R]Got = undefined;
         try e.wait(ch, got[0..ch.n_slots]);
@@ -322,14 +373,19 @@ pub const Early = struct {
             got[0].bonus +%= 1;
             e.stats.forced += 1;
         }
-        var all_ok = true;
-        for (ch.slots[0..ch.n_slots], got[0..ch.n_slots]) |cs, g| {
-            if (g.acc + 1 != cs.deferred.? or g.bonus != cs.ask.?.anchor) {
-                all_ok = false;
-                break;
+        var matched: [R]bool = @splat(false);
+        var ok_count: usize = 0;
+        for (0..ch.n_asks) |k| {
+            const idx = ch.ask_order[k];
+            const cs = ch.slots[idx];
+            const g = got[idx];
+            const temp_ok = !ch.gpu or !e.draft_temp_adapt or cs.staged_temp == cs.ask.?.params.temperature;
+            if (g.acc + 1 == cs.deferred.? and g.bonus == cs.ask.?.anchor and temp_ok) {
+                matched[idx] = true;
+                ok_count += 1;
             }
         }
-        if (all_ok) {
+        if (ok_count == ch.n_asks and ch.n_asks == ch.n_slots) {
             var asks_grp: [R]dspark.Ask = undefined;
             var props_grp: [R]dspark.Proposal = undefined;
             for (ch.slots[0..ch.n_slots]) |cs| e.keepSlot(cs, cs.deferred.?);
@@ -340,17 +396,129 @@ pub const Early = struct {
             }
             const l: dspark.Launch = .{ .rows = @as(u32, @intCast(ch.n_slots)) * ch.block, .n = ch.block, .asks = asks_grp[0..ch.n_slots], .gpu = ch.gpu, .use_topk = ch.use_topk };
             try e.x.finish(&l, props_grp[0..ch.n_slots]);
+            e.noteProposals(asks_grp[0..ch.n_slots], props_grp[0..ch.n_slots]);
             e.stats.used += 1;
             return;
         }
-        e.stats.dropped += 1;
-        for (ch.slots[0..ch.n_slots], got[0..ch.n_slots]) |cs, g| {
-            const m = cs.deferred.?;
-            if (g.acc + 1 == m) e.keepSlot(cs, m) else try e.replaceSlot(cs, m);
+        // Per-slot partial accept (and subset match): keep matched slots' completed GPU proposals & only re-propose mismatched!
+        const reuse_partial = ok_count > 0 and ch.gpu;
+        if (reuse_partial and ok_count == ch.n_asks) e.stats.used += 1 else e.stats.dropped += 1;
+        if (reuse_partial) {
+            var asks_grp: [R]dspark.Ask = undefined;
+            var props_grp: [R]dspark.Proposal = undefined;
+            var dummy_toks: [R]u32 = undefined;
+            var dummy_conf: [R]f32 = undefined;
+            const B = e.x.c.dspark_block;
+            const dummy_prop: dspark.Proposal = .{ .drafts = dummy_toks[0..B], .conf = dummy_conf[0..B] };
+            const fallback_params = ch.slots[ch.ask_order[0]].ask.?.params;
+            for (ch.slots[0..ch.n_slots], 0..) |cs, idx| {
+                asks_grp[idx] = cs.ask orelse .{ .slot = cs.slot, .anchor = 0, .start = cs.start, .params = fallback_params };
+                props_grp[idx] = dummy_prop;
+            }
+            for (0..ch.n_asks) |k| {
+                const idx = ch.ask_order[k];
+                props_grp[idx] = out[k];
+            }
+            const l_full: dspark.Launch = .{ .rows = @as(u32, @intCast(ch.n_slots)) * ch.block, .n = ch.block, .asks = asks_grp[0..ch.n_slots], .gpu = ch.gpu, .use_topk = ch.use_topk };
+            try e.x.finish(&l_full, props_grp[0..ch.n_slots]);
+            for (0..ch.n_asks) |k| {
+                const idx = ch.ask_order[k];
+                if (matched[idx]) e.noteProposals(&.{asks_grp[idx]}, &.{out[k]});
+            }
         }
-        var caller_asks: [R]dspark.Ask = undefined;
-        for (0..ch.n_slots) |k| caller_asks[k] = ch.slots[ch.ask_order[k]].ask.?;
-        try e.x.propose(caller_asks[0..ch.n_slots], out);
+        var reingest_pieces: [R]@import("dspark_stage.zig").IngestPiece = undefined;
+        var reingest_slots: [R]ChainSlot = undefined;
+        var reingest_m: [R]u32 = undefined;
+        var n_reingest: usize = 0;
+        var reingest_rows: u32 = 0;
+        for (ch.slots[0..ch.n_slots], got[0..ch.n_slots]) |cs, g| {
+            if (cs.deferred) |m| {
+                if (g.acc + 1 == m) {
+                    e.keepSlot(cs, m);
+                } else {
+                    try e.x.restoreUndo(cs.slot, cs.start);
+                    reingest_pieces[n_reingest] = .{ .taps = .{ .buf = cs.taps, .off = 0 }, .r0 = reingest_rows, .rows = m };
+                    reingest_slots[n_reingest] = cs;
+                    reingest_m[n_reingest] = m;
+                    reingest_rows += m;
+                    n_reingest += 1;
+                }
+            } else {
+                try e.x.restoreUndo(cs.slot, cs.start);
+            }
+        }
+        var miss_asks: [R]dspark.Ask = undefined;
+        var miss_out: [R]dspark.Proposal = undefined;
+        var n_miss: usize = 0;
+        for (0..ch.n_asks) |k| {
+            const idx = ch.ask_order[k];
+            if (ok_count > 0 and ch.gpu and matched[idx]) continue;
+            miss_asks[n_miss] = ch.slots[idx].ask.?;
+            miss_out[n_miss] = out[k];
+            n_miss += 1;
+        }
+        if (n_reingest > 0 and n_miss > 0) {
+            try e.x.settle();
+            const pm = e.x.plan.ints32();
+            for (0..n_reingest) |i| {
+                const cs = reingest_slots[i];
+                const m = reingest_m[i];
+                const r0 = reingest_pieces[i].r0;
+                for (0..m) |r| {
+                    pm[Plan.ipos + r0 + r] = @intCast(cs.start + r);
+                    pm[Plan.idest + r0 + r] = @intCast(plan_.ringRow(e.x.c, cs.slot, cs.start + r));
+                }
+                e.x.runs[cs.slot].land(cs.start, m);
+            }
+            const l = try e.x.prepare(miss_asks[0..n_miss]);
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            const t0 = if (e.x.prof) |p| p.clock() else 0;
+            const cb = e.x.queue.commandBuffer();
+            const ce = cb.compute(.concurrent);
+            var enc_err: ?anyerror = null;
+            if (n_reingest == 1) {
+                e.x.encodeIngestAt(ce, .{ .buf = reingest_slots[0].taps, .rows = reingest_slots[0].rows }, 0, reingest_m[0]) catch |err| {
+                    enc_err = err;
+                };
+            } else {
+                e.x.encodeIngestBatch(ce, reingest_pieces[0..n_reingest], reingest_rows) catch |err| {
+                    enc_err = err;
+                };
+            }
+            if (enc_err == null) {
+                ce.barrier();
+                e.x.encodeAll(ce, &l) catch |err| {
+                    enc_err = err;
+                };
+            }
+            ce.end();
+            if (enc_err) |err| return err;
+            cb.commit();
+            cb.wait();
+            if (e.x.prof) |p| {
+                p.event(.propose_wall, p.clock() -| t0);
+                p.event(.propose_gpu, round_prof.secondsNs(cb.gpuSeconds()));
+            }
+            if (cb.failure()) |msg| {
+                std.debug.print("dsv41 early recover failed: {s}\n", .{msg});
+                return error.CommandBufferFailed;
+            }
+            try e.x.finish(&l, miss_out[0..n_miss]);
+            e.noteProposals(miss_asks[0..n_miss], miss_out[0..n_miss]);
+        } else {
+            for (0..n_reingest) |i| {
+                const cs = reingest_slots[i];
+                const m = reingest_m[i];
+                var rows_buf: [R]u32 = undefined;
+                for (rows_buf[0..m], 0..) |*r, ri| r.* = @intCast(ri);
+                try e.x.ingest(cs.slot, cs.start, .{ .buf = cs.taps, .rows = cs.rows }, rows_buf[0..m]);
+            }
+            if (n_miss > 0) {
+                try e.x.propose(miss_asks[0..n_miss], miss_out[0..n_miss]);
+                e.noteProposals(miss_asks[0..n_miss], miss_out[0..n_miss]);
+            }
+        }
     }
 
     /// Tests (`drain_every`): a begun chain drained before its collect, as the target's work would drain it.
@@ -413,3 +581,34 @@ pub const Early = struct {
         return std.fmt.bufPrint(buf, "drafts behind the verify: {d} queued ({d} keyed, {d} multi), {d} used, {d} dropped; {d} drafter ring rows put back", .{ s.queued, s.keyed, s.multi, s.used, s.dropped, e.x.undo.restored }) catch buf[0..0];
     }
 };
+
+test "dsv41 early: respects TF_DSV41_DRAFT_TEMP_ADAPT per-slot EMA temperature scaling" {
+    const t = std.testing;
+    var emas = [_]?f64{ null, null };
+    var e: Early = undefined;
+    e.draft_temp_scale = 0.7;
+    e.draft_temp_adapt = false;
+    e.conf_ema = &emas;
+
+    // Static mode: ignores conf_ema
+    try t.expectEqual(@as(f64, 0.7), e.scaleFor(0));
+    var toks = [_]u32{ 1, 2 };
+    var hi_conf = [_]f32{ 0.90, 0.90 };
+    const asks = [_]dspark.Ask{.{ .slot = 0, .anchor = 1, .start = 0, .params = host.dspark.Params.ofScaled(null, 0, 1.0) }};
+    const props = [_]dspark.Proposal{.{ .drafts = &toks, .conf = &hi_conf }};
+    e.noteProposals(&asks, &props);
+    try t.expectEqual(@as(?f64, null), emas[0]);
+    try t.expectEqual(@as(f64, 0.7), e.scaleFor(0));
+
+    // Adaptive mode: relaxes high-confidence slot 0 to 1.0 while keeping untouched slot 1 at 0.7
+    e.draft_temp_adapt = true;
+    e.noteProposals(&asks, &props);
+    try t.expectApproxEqAbs(@as(f64, 0.90), emas[0].?, 1e-6);
+    try t.expectEqual(@as(f64, 1.0), e.scaleFor(0));
+    try t.expectEqual(@as(f64, 0.7), e.scaleFor(1));
+
+    // Resetting slot clears its EMA back to base scale
+    e.resetSlot(0);
+    try t.expectEqual(@as(?f64, null), emas[0]);
+    try t.expectEqual(@as(f64, 0.7), e.scaleFor(0));
+}

@@ -192,16 +192,8 @@ pub const MappedFile = struct {
     pub const FirstTouchReport = first_touch.Report;
 
     pub fn open(path: [*:0]const u8) !MappedFile {
-        const fd = platform.c.open(path, .{ .ACCMODE = .RDONLY });
-        if (fd < 0) return error.OpenFailed;
-        defer _ = platform.c.close(fd);
-        const end = platform.c.lseek(fd, 0, platform.c.SEEK.END);
-        if (end <= 0) return error.EmptyFile;
-        const size: usize = @intCast(end);
-        const page = std.heap.pageSize();
-        const len = (size + page - 1) / page * page;
-        const bytes = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
-        return .{ .bytes = bytes, .size = size };
+        const acq = try @import("sioq_standby.zig").acquire(path, false);
+        return .{ .bytes = acq.bytes, .size = acq.file_len };
     }
 
     /// Touch synchronously; the caller keeps the file mapped and untruncated until return.
@@ -210,6 +202,6 @@ pub const MappedFile = struct {
     }
 
     pub fn deinit(self: MappedFile) void {
-        std.posix.munmap(self.bytes);
+        @import("sioq_standby.zig").release(self.bytes);
     }
 };

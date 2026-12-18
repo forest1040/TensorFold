@@ -348,6 +348,14 @@ pub const ComputeEncoder = struct {
         objc.msg(void, self.id, "memoryBarrierWithScope:", .{types.BarrierScope.buffers});
     }
 
+    pub fn barrierBuffers(self: ComputeEncoder, buffers: []const Buffer) void {
+        if (self.slot()) |s| return s.barrier(self.id);
+        var resources: [8]Id = undefined;
+        if (buffers.len == 0 or buffers.len > resources.len) return self.barrier();
+        for (buffers, 0..) |buffer, i| resources[i] = buffer.id;
+        objc.msg(void, self.id, "memoryBarrierWithResources:count:", .{ &resources, buffers.len });
+    }
+
     /// Declare a resource used through indirect commands or argument buffers (on Metal 4: it joins the residency set).
     pub fn useResource(self: ComputeEncoder, buffer: Buffer, usage: usize) void {
         if (self.slot()) |s| {
