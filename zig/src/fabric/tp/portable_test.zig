@@ -9,6 +9,8 @@ test {
     _ = @import("stage_test.zig");
     _ = @import("stage_hip_test.zig");
     _ = @import("roce_guard.zig");
+    _ = @import("roce_direct_mr.zig");
+    _ = @import("hybrid.zig");
     _ = @import("bootstrap.zig");
     _ = @import("fate_test.zig");
     _ = @import("sealed_test.zig");

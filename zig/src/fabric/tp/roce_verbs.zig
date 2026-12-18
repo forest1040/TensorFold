@@ -6,6 +6,7 @@ const abi = verbs.abi;
 const Verbs = verbs.Verbs;
 const guard = @import("roce_guard.zig");
 const sock = @import("sock.zig");
+const PathMtu = @import("roce_direct_mr.zig").PathMtu;
 
 pub const max_hcas = guard.max_hcas;
 /// Work requests a queue pair holds; at most a quarter outstanding (two requests a stripe).
@@ -248,9 +249,13 @@ pub const VerbsWire = struct {
         }
         var a: abi.QpAttr = .{ .qp_state = abi.qps_init, .port_num = 1, .qp_access_flags = abi.access_remote_write };
         if (api.ibv_modify_qp(qp, &a, abi.mask.state | abi.mask.pkey_index | abi.mask.port | abi.mask.access_flags) != 0) return error.VerbsFailed;
-        w.hcas[w.n_hca] = .{ .ctx = ctx, .pd = pd, .mr = mr, .cq = cq, .qp = qp, .gid_index = gi, .gid = gid.raw, .mtu = @intCast(port.active_mtu), .lid = port.lid };
+        const active_mtu = PathMtu.fromEnum(port.active_mtu) catch {
+            log.warn("tp roce: {s} port 1 reported invalid active_mtu {d}", .{ name, port.active_mtu });
+            return error.VerbsFailed;
+        };
+        w.hcas[w.n_hca] = .{ .ctx = ctx, .pd = pd, .mr = mr, .cq = cq, .qp = qp, .gid_index = gi, .gid = gid.raw, .mtu = @backingInt(active_mtu), .lid = port.lid };
         w.n_hca += 1;
-        log.info("[tensorfold] tp roce: {s} GID {d} ({d}.{d}.{d}.{d}), MTU enum {d}", .{ name, gi, gid.raw[12], gid.raw[13], gid.raw[14], gid.raw[15], port.active_mtu });
+        log.info("[tensorfold] tp roce: {s} GID {d} ({d}.{d}.{d}.{d}), negotiated active_mtu {d} B (enum {d})", .{ name, gi, gid.raw[12], gid.raw[13], gid.raw[14], gid.raw[15], active_mtu.toBytes(), @backingInt(active_mtu) });
     }
 
     pub fn close(w: *VerbsWire) void {
@@ -369,7 +374,10 @@ pub const VerbsWire = struct {
         for (w.hcas[0..w.n_hca], 0..) |*h, i| {
             const j = pairs[i];
             w.peer_rkey[i] = peer.rkey[j];
-            var rtr: abi.QpAttr = .{ .qp_state = abi.qps_rtr, .path_mtu = @intCast(@min(peer.mtu[j], h.mtu)), .dest_qp_num = peer.qpn[j], .rq_psn = 0, .max_dest_rd_atomic = 1, .min_rnr_timer = 12 };
+            const local_mtu = PathMtu.fromEnum(@intCast(h.mtu)) catch return error.BadRecord;
+            const peer_mtu = PathMtu.fromEnum(@intCast(peer.mtu[j])) catch return error.BadRecord;
+            const negotiated_mtu = PathMtu.negotiate(local_mtu, peer_mtu);
+            var rtr: abi.QpAttr = .{ .qp_state = abi.qps_rtr, .path_mtu = @intCast(@backingInt(negotiated_mtu)), .dest_qp_num = peer.qpn[j], .rq_psn = 0, .max_dest_rd_atomic = 1, .min_rnr_timer = 12 };
             rtr.ah_attr = .{ .grh = .{ .dgid = .{ .raw = peer.gid[j] }, .sgid_index = h.gid_index, .hop_limit = 64, .traffic_class = w.traffic_class }, .dlid = @intCast(peer.lid[j]), .is_global = 1, .port_num = 1 };
             if (api.ibv_modify_qp(h.qp, &rtr, m.state | m.av | m.path_mtu | m.dest_qpn | m.rq_psn | m.max_dest_rd_atomic | m.min_rnr_timer) != 0) return error.VerbsFailed;
             var rts: abi.QpAttr = .{ .qp_state = abi.qps_rts, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .sq_psn = 0, .max_rd_atomic = 1 };
@@ -377,13 +385,14 @@ pub const VerbsWire = struct {
         }
     }
 
-    /// Slot `slot`'s first `padded` bytes to the peer, striped over the HCAs, each stripe's `seq` flag on the same QP.
+    /// Slot `slot`'s first `padded` bytes to the peer, striped over active HCAs (single HCA <= 4 KiB), each stripe's `seq` flag on the same QP.
     pub fn post(w: *VerbsWire, slot: u32, seq: u32, padded: u32) !void {
+        const active_hca = guard.activeHcas(w.n_hca, padded);
         var plan: [max_hcas]guard.Stripe = undefined;
-        try guard.stripes(w.regionLayout(), w.n_hca, slot, padded, &plan);
+        try guard.stripes(w.regionLayout(), active_hca, slot, padded, &plan);
         while (w.inflight() + padded > max_inflight) try w.reapWait();
         var seq_copy = seq;
-        for (w.hcas[0..w.n_hca], plan[0..w.n_hca], 0..) |*h, s, i| {
+        for (w.hcas[0..active_hca], plan[0..active_hca], 0..) |*h, s, i| {
             while (h.outstanding >= ring_len) try w.reapHca(h);
             var flag_sge: abi.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
             var flag_wr: abi.SendWr = .{ .wr_id = seq, .sg_list = @ptrCast(&flag_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = abi.send_signaled | abi.send_inline, .remote_addr = w.peer_region + s.flag, .rkey = w.peer_rkey[i] };
