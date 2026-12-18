@@ -49,7 +49,7 @@ fn mailboxFatbin(b: *std.Build, nvcc: []const u8, sm: ?[]const u8) std.Build.Laz
     run.addArg("-o");
     const out = run.addOutputFileArg("tp_mailbox.fatbin");
     run.addFileArg(b.path("zig/src/fabric/tp/mailbox.cu"));
-    for ([_][]const u8{ "mailbox_common.cuh", "mailbox_ep32.cuh", "mailbox_moe_wb.cuh", "mailbox_ce.cuh", "mailbox_n.cuh", "tp_wait.cuh", "roce_device.cuh" }) |hdr| {
+    for ([_][]const u8{ "mailbox_common.cuh", "mailbox_ep32.cuh", "mailbox_moe_wb.cuh", "mailbox_ce.cuh", "mailbox_n.cuh", "tp_wait.cuh", "roce_device.cuh", "roce_direct_mr.cuh" }) |hdr| {
         _ = run.addFileInput(b.path(b.fmt("zig/src/fabric/tp/{s}", .{hdr})));
     }
     return out;
@@ -72,8 +72,21 @@ var mailbox_module: ?*std.Build.Module = null;
 /// The mailbox fatbin (-Dtp-fatbin / -Dtp-nvcc / -Dnvcc), built once for every runner that embeds it; null without any.
 fn mailboxImage(b: *std.Build, opts: @import("options.zig").Tp) ?std.Build.LazyPath {
     if (mailbox_image == null) {
-        const nvcc = opts.nvcc orelse @import("options.zig").cuda(b).nvcc;
-        mailbox_image = if (opts.fatbin) |p| b.graph.cwdRelativePath(p) else if (nvcc) |tool| mailboxFatbin(b, tool, null) else null;
+        const cuda = @import("options.zig").cuda(b);
+        const nvcc = opts.nvcc orelse cuda.nvcc;
+        if (opts.fatbin) |p| {
+            mailbox_image = b.graph.cwdRelativePath(p);
+        } else if (nvcc) |tool| {
+            if (std.mem.eql(u8, cuda.sms, "70")) {
+                mailbox_image = null;
+            } else if (std.mem.indexOfScalar(u8, cuda.sms, ',') == null and cuda.sms.len > 0) {
+                mailbox_image = mailboxFatbin(b, tool, cuda.sms);
+            } else {
+                mailbox_image = mailboxFatbin(b, tool, null);
+            }
+        } else {
+            mailbox_image = null;
+        }
     }
     return mailbox_image;
 }
@@ -110,7 +123,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const cli_step = b.step("test-tp-cli", "TP runner command validation (no GPU)");
     cli_step.dependOn(&cli_tests.step);
     test_step.dependOn(&cli_tests.step);
-    const portable = b.createModule(.{ .root_source_file = b.path("zig/src/fabric/tp/portable_test.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "cuda", .module = runtime(b, host, .debug) }} });
+    const portable_cuda = runtime(b, host, .debug);
+    const portable_verbs = verbsModule(b, host, .debug);
+    const portable = b.createModule(.{ .root_source_file = b.path("zig/src/fabric/tp/portable_test.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = portable_cuda }, .{ .name = "verbs", .module = portable_verbs } } });
     const test_module = if (host.result.os.tag == .linux) module(b, host, .debug, runtime(b, host, .debug)) else portable;
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = test_module }));
     @import("rank_secret_host.zig").steps(b, host, test_module);
@@ -148,6 +163,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const bulk_step = b.step("test-roce-bulk-host", "Bulk RoCE dual-HCA planner, simulator, and BulkChannel host API/ABI tests without devices");
     bulk_step.dependOn(&bulk_plan_run.step);
     bulk_step.dependOn(&bulk_cuda_run.step);
+    const direct_mr_mod = b.createModule(.{ .root_source_file = b.path("zig/src/fabric/tp/roce_direct_mr.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = portable_cuda }, .{ .name = "verbs", .module = portable_verbs } } });
+    const direct_mr_run = b.addRunArtifact(b.addTest(.{ .root_module = direct_mr_mod }));
+    b.step("test-roce-direct-mr-host", "Zero-SM dual-rail Direct-MR RoCEv2 MTU, stripe, VMM fallback, failover and watchdog tests without devices").dependOn(&direct_mr_run.step);
+    bulk_step.dependOn(&direct_mr_run.step);
     tp_step.dependOn(&bulk_plan_run.step);
     tp_step.dependOn(&bulk_cuda_run.step);
     if (host.result.os.tag != .windows) test_step.dependOn(&multi.step);

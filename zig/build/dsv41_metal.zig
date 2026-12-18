@@ -100,6 +100,8 @@ pub fn hostSteps(b: *std.Build) void {
     b.step("test-dsv41-ssd-macro-host", "DeepSeek-V4.1 Metal: layer-major SSD prompt plan, refusals and order oracle").dependOn(&macro.step);
     const funnel = b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{"dsv41 shared nax funnel"} }));
     b.step("test-dsv41-shared-nax-funnel-host", "DeepSeek-V4.1 Metal: opt-in decode funnel plan and its bit oracle").dependOn(&funnel.step);
+    const csa2_nax_run = b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{"dsv41 csa2 nax"} }));
+    b.step("test-dsv41-csa2-nax-host", "DeepSeek-V4.1 Metal: opt-in Metal 4 NAX CSA2 prompt defaults and geometry").dependOn(&csa2_nax_run.step);
     const mv_dir = "zig/src/families/deepseek_v41/metal/";
     const fake = b.createModule(.{ .root_source_file = b.path(mv_dir ++ "mv_fake_metal.zig"), .target = b.graph.host });
     const mv = b.createModule(.{ .root_source_file = b.path(mv_dir ++ "mv.zig"), .target = b.graph.host, .imports = &.{ .{ .name = "metal", .module = fake }, .{ .name = "kernel_sources", .module = sources } } });
@@ -151,6 +153,9 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
     vis_run.has_side_effects = true;
     const vis_step = b.step("test-dsv41-metal-vision", "DeepSeek-V4.1 Metal vision: the tower against float64, image rows in prompts");
     vis_step.dependOn(&vis_run.step);
+    const fp_run = b.addRunArtifact(b.addTest(.{ .root_module = tests, .filters = &.{"fast prefill"} }));
+    fp_run.has_side_effects = true;
+    b.step("test-dsv41-fast-prefill", "DeepSeek-V4.1 Metal: fast BF16 & INT8 NAX prefill parity & speed").dependOn(&fp_run.step);
     const prepare_run = b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{"prepare"} }));
     const prepare_test_mod = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_metal/vision_prepare_test.zig"),

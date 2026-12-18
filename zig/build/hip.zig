@@ -329,6 +329,18 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         const exact_gpu = @import("lighton_hip.zig").exactTool(b, target, gpu, family_name);
         b.step(b.fmt("tf-{s}-hip-exact", .{family_name}), "Build native HIP image consistency checks").dependOn(&b.addInstallArtifact(exact_gpu, .{}).step);
     }
+    const dsv41_hip_rt = runtimeModule(b, target, optimize, stub_kernels, coreModule(b, target), hip_include);
+    @import("dsv41_hip.zig").steps(
+        b,
+        target,
+        optimize,
+        .{ .name = hipcc, .resolved = hipcc_resolved, .device_lib = device_lib, .relax_branches = o.relax_branches },
+        hip_arch,
+        host.hip,
+        dsv41_hip_rt,
+        test_step,
+        hip_host,
+    );
     const native = server(b, target, gpu, build_options);
     b.step("native-hip", "tensorfold-native with the HIP engines into zig-out/native-hip/bin (-Dhip-arch)").dependOn(&b.addInstallArtifact(native, .{ .dest_dir = .{ .override = .{ .custom = "native-hip/bin" } } }).step);
     @import("forced_paths.zig").hipDevices(b, target, optimize, gpu, native);
@@ -569,6 +581,9 @@ fn compileSource(b: *std.Build, cc: Hipcc, arch: []const u8, source: LazyPath, o
     run.addArg(b.fmt("--offload-arch={s}", .{arch}));
     // clang 21 leaves a branch of affine_dot2_stream_relu2_pair<Dot, 6, 1, 8> past simm16 on gfx1100 (#1521)
     if (cc.relax_branches and std.mem.eql(u8, arch, "gfx1100")) run.addArgs(&.{ "-mllvm", "-amdgpu-s-branch-bits=15" });
+    if (b.graph.environ_map.get("TF_HIP_RESOURCE_REPORT")) |sv| {
+        if (std.mem.eql(u8, sv, "1") or std.mem.eql(u8, sv, "true")) run.addArg("-Rpass-analysis=kernel-resource-usage");
+    }
     run.addPrefixedDirectoryArg("-I", b.path("zig/kernels/hip"));
     for (headers.of(b)) |h| run.addFileInput(b.path(b.fmt("zig/kernels/hip/{s}", .{h})));
     run.addArg("-o");
