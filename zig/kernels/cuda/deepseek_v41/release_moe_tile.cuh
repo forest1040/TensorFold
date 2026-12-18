@@ -19,6 +19,7 @@ struct ExCfg {
     static constexpr int SMEM = ST * STAGE + ROWS;
     static constexpr int SPT = (NS + NT - 1) / NT;
     static_assert(KG == 4 || KG == 8, "four or eight groups a stage");
+    static_assert(SMEM <= 101376, "GB10 sm_121a max opt-in SMEM is 101,376 B");
 };
 
 // A codes row's and a packed weight row's 16-byte chunk c, swizzled so 8- and 4-byte fragment reads do not conflict.
@@ -74,7 +75,7 @@ __device__ __forceinline__ void ex_cta(float (&acc)[C::NB][C::RM][4][4], RowOf r
                 sv[j] = (s < ng && row) ? row[g + s] : 127u;
             } else if (i < C::NS) {
                 const int b = (i - C::SA) / C::SW, col = ((i - C::SA) % C::SW) / KG;
-                sv[j] = (s < ng && col < cvalid) ? WS[b][(long long)col * groups + g + s] : 127u;
+                sv[j] = (s < ng && col < cvalid) ? ld8_cs(WS[b] + (long long)col * groups + g + s) : 127u;
             }
         }
     };

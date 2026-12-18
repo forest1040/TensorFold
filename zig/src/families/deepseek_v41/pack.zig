@@ -90,10 +90,10 @@ pub const Pack = struct {
             const buf = try readAllFile(gpa, io, file);
             errdefer gpa.free(buf);
             try bound.verifyShardBytes(i, buf);
-            const hdr_len = try st.headerSize(std.mem.readInt(u64, buf[0..8], .little), buf.len);
+            const span = try st.locateHeaderInMemory(buf);
             try p.handles.ensureUnusedCapacity(a, 1);
             try p.bound_indices.ensureUnusedCapacity(a, 1);
-            try p.addHeader(name, buf[8..][0..hdr_len], buf.len - 8 - hdr_len);
+            try p.addHeaderSpan(name, span);
             p.bound_indices.appendAssumeCapacity(i);
             p.handles.appendAssumeCapacity(file);
             if (cache.bytes) |old| gpa.free(old);
@@ -122,23 +122,29 @@ pub const Pack = struct {
         p.dir = try a.dupe(u8, dir);
         const cwd = Io.Dir.cwd();
         var shards: std.ArrayList([]const u8) = .empty;
-        const index = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-        if (cwd.readFileAlloc(io, index, a, .limited(1 << 28))) |text| {
-            try p.useIndex(text);
+        if (try st.index.readIndex(a, io, dir)) |found| {
+            try p.useIndex(found.text);
             var it = p.owner.valueIterator();
             while (it.next()) |f| {
                 for (shards.items) |s| {
                     if (std.mem.eql(u8, s, f.*)) break;
                 } else try shards.append(a, f.*);
             }
-        } else |err| switch (err) {
-            error.FileNotFound => {
-                var d = try cwd.openDir(io, dir, .{ .iterate = true });
-                defer d.close(io);
-                var it = d.iterate();
-                while (try it.next(io)) |e| if (std.mem.endsWith(u8, e.name, ".safetensors")) try shards.append(a, try a.dupe(u8, e.name));
-            },
-            else => return err,
+        } else {
+            var d = try cwd.openDir(io, dir, .{ .iterate = true });
+            defer d.close(io);
+            var sioq_shards: std.ArrayList([]const u8) = .empty;
+            var it = d.iterate();
+            while (try it.next(io)) |e| {
+                if (std.mem.endsWith(u8, e.name, ".safetensors")) {
+                    try shards.append(a, try a.dupe(u8, e.name));
+                } else if (std.mem.endsWith(u8, e.name, ".sioq") and !std.mem.startsWith(u8, e.name, "moe_pop25")) {
+                    try sioq_shards.append(a, try a.dupe(u8, e.name));
+                }
+            }
+            if (shards.items.len == 0 and sioq_shards.items.len > 0) {
+                try shards.appendSlice(a, sioq_shards.items);
+            }
         }
         if (shards.items.len == 0) return error.NoSafetensors;
         std.mem.sort([]const u8, shards.items, {}, lessStr);
@@ -161,13 +167,10 @@ pub const Pack = struct {
     }
 
     fn readFileHeader(p: *Pack, a: std.mem.Allocator, io: Io, name: []const u8, file: Io.File) !void {
-        var head: [8]u8 = undefined;
-        if (try file.readPositionalAll(io, &head, 0) != 8) return error.BadSafetensors;
         const len = try file.length(io);
-        const n = try st.headerSize(std.mem.readInt(u64, &head, .little), len);
-        const json = try a.alloc(u8, n);
-        if (try file.readPositionalAll(io, json, 8) != json.len) return error.BadSafetensors;
-        try p.addHeader(name, json, len - 8 - n);
+        const sz = std.math.cast(usize, len) orelse return error.BadSafetensors;
+        const span = try st.readHeaderFromFile(a, a, io, file, sz);
+        try p.addHeaderSpan(name, span);
     }
 
     /// model.safetensors.index.json's weight map, before any header is added.
@@ -195,10 +198,20 @@ pub const Pack = struct {
 
     /// A shard's header JSON (`data_len` bytes follow; maxInt(u64) for dumps); a name already indexed is refused.
     pub fn addHeader(p: *Pack, file_name: []const u8, json: []const u8, data_len: u64) !void {
+        try p.addHeaderSpan(file_name, .{
+            .json = json,
+            .data_offset = 8 + json.len,
+            .data_len = std.math.cast(usize, data_len) orelse std.math.maxInt(usize),
+        });
+    }
+
+    /// A `.safetensors` or `SIOQ0001` shard header span; validates SIOQ0001 bounds and indexes tensors by absolute file offset.
+    pub fn addHeaderSpan(p: *Pack, file_name: []const u8, span: st.HeaderSpan) !void {
         const a = p.arena.allocator();
         const id: u32 = @intCast(p.files.items.len);
         const file_copy = try a.dupe(u8, file_name);
-        const header = try st.parseHeader(a, json, @intCast(data_len));
+        const header = try st.parseHeader(a, span.json, span.data_len);
+        try st.validateSpanEntries(span, header);
         var check = header.iterator();
         while (check.next()) |e| {
             if (p.owner.count() > 0) {
@@ -206,7 +219,7 @@ pub const Pack = struct {
                 if (!std.mem.eql(u8, owner, file_name)) continue;
             }
             if (p.names.contains(e.key_ptr.*)) return error.DuplicateTensor;
-            _ = std.math.add(u64, 8 + json.len, e.value_ptr.begin) catch return error.BadSafetensors;
+            _ = std.math.add(u64, span.data_offset, e.value_ptr.begin) catch return error.BadSafetensors;
         }
         try p.names.ensureUnusedCapacity(a, header.count());
         try p.files.ensureUnusedCapacity(a, 1);
@@ -220,7 +233,7 @@ pub const Pack = struct {
             }
             const gop = p.names.getOrPutAssumeCapacity(e.key_ptr.*);
             if (gop.found_existing) return error.DuplicateTensor;
-            gop.value_ptr.* = .{ .file = id, .dtype = v.dtype, .rank = v.rank, .shape = v.shape, .start = 8 + json.len + v.begin, .nbytes = v.end - v.begin };
+            gop.value_ptr.* = .{ .file = id, .dtype = v.dtype, .rank = v.rank, .shape = v.shape, .start = span.data_offset + v.begin, .nbytes = v.end - v.begin };
         }
     }
 

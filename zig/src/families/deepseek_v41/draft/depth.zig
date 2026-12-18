@@ -6,6 +6,7 @@ const calib = @import("calib.zig");
 const joint = @import("joint.zig");
 const tree = @import("tree.zig");
 const hybrid_spark = @import("hybrid_spark.zig");
+pub const cert_early_exit = @import("cert_early_exit.zig");
 
 pub const rate_window = 16; // rounds in a slot's running rate
 pub const slot_rows = 16; // default single-slot window
@@ -27,7 +28,10 @@ pub const Settings = struct {
     plain_streams: usize = 0, // TF_DSV41_DRAFT_PLAIN_STREAMS: a round with this many active streams or more decodes plain; 0 = off
     sampled_cal: bool = false, // TF_DSV41_SAMPLED_CAL: separate greedy (T=0) and sampled (T>0) calibration
     forespark: bool = false, // TF_DSV41_FORESPARK: bucket-aware work-conserving fractional joint allocator
+    batch_draft_cap: usize = 0, // TF_DSV41_BATCH_DRAFT_CAP: per-request draft-depth cap when concurrent streams >= batch_draft_min_streams (0 = off)
+    batch_draft_min_streams: usize = 4, // TF_DSV41_BATCH_DRAFT_MIN_STREAMS: stream count threshold for batch_draft_cap (default 4)
     hybrid: hybrid_spark.Settings = .{}, // TF_DSV41_HYBRID_SPARK: opt-in 32/64-row post-MTP copy tail
+    cert_early_exit: ?cert_early_exit.Config = null, // TF_DSV41_CERT_EARLY_EXIT: calibrated certainty draft early-exit
 };
 
 /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
@@ -84,11 +88,12 @@ pub const Ring = struct {
     }
 };
 
-const First = struct { token: u32, p: f64 };
+const First = struct { token: u32, p: f64, m: f64 = -1.0 };
 
 pub const Slot = struct {
     rounds: Ring = .{},
     used: [max_slot_rows]f64 = undefined, // this window's confidences
+    used_margin: [max_slot_rows]f64 = @splat(-1.0), // coupled-Gumbel margins for this window
     used_len: usize = 0,
     drafted: bool = false,
     sampled: bool = false,
@@ -99,8 +104,15 @@ pub const Slot = struct {
     ms: ?f64 = null, // a tree round's modelled ms
 
     fn use(st: *Slot, conf: []const f64) void {
+        st.useWithMargin(conf, &.{});
+    }
+
+    fn useWithMargin(st: *Slot, conf: []const f64, margins: []const f64) void {
         st.used_len = @min(conf.len, max_slot_rows);
         @memcpy(st.used[0..st.used_len], conf[0..st.used_len]);
+        @memset(st.used_margin[0..st.used_len], -1.0);
+        const ml = @min(margins.len, st.used_len);
+        @memcpy(st.used_margin[0..ml], margins[0..ml]);
     }
 };
 
@@ -119,11 +131,16 @@ pub const Depth = struct {
     expanded_rounds: u64 = 0,
     expanded_rows: u64 = 0,
     forward_rows: u64 = 16, // Lanes.model supplies the real forward cap, not the allocator's graph limit
+    cert: cert_early_exit.CertEarlyExit = .{},
 
     const costs_rows = 64;
 
     /// `costs` is copied; `block` is the DSpark block (the calibration's positions).
     pub fn init(gpa: Allocator, costs: Costs, block: usize, set: Settings) !Depth {
+        return initWithCertEnv(gpa, costs, block, set, null);
+    }
+
+    pub fn initWithCertEnv(gpa: Allocator, costs: Costs, block: usize, set: Settings, get_env: ?*const fn ([:0]const u8) ?[]const u8) !Depth {
         var cal = try calib.Calibration.init(gpa, block);
         errdefer cal.deinit(gpa);
         var sampled_cal: ?calib.Calibration = if (set.sampled_cal) try calib.Calibration.init(gpa, block) else null;
@@ -135,7 +152,13 @@ pub const Depth = struct {
             gpa.free(cloned.verify);
             cloned.verify = ext;
         }
-        return .{ .gpa = gpa, .set = set, .costs = cloned, .cal = cal, .sampled_cal = sampled_cal, .stats = .{ .positions = block } };
+        const cert: cert_early_exit.CertEarlyExit = if (set.cert_early_exit) |cc|
+            cert_early_exit.CertEarlyExit.init(cc)
+        else if (get_env) |g|
+            try cert_early_exit.CertEarlyExit.parse(g)
+        else
+            try cert_early_exit.CertEarlyExit.fromEnv();
+        return .{ .gpa = gpa, .set = set, .costs = cloned, .cal = cal, .sampled_cal = sampled_cal, .stats = .{ .positions = block }, .cert = cert };
     }
 
     pub fn deinit(d: *Depth) void {
@@ -189,6 +212,10 @@ pub const Depth = struct {
 
     /// `choose` parameterized by whether the slot's sampling regime is stochastic (T>0).
     pub fn chooseFor(d: *Depth, slot: u32, conf: []const f64, most: usize, alone: bool, first: ?u32, is_sampled: bool) !usize {
+        return d.chooseForMargin(slot, conf, &.{}, most, alone, first, is_sampled);
+    }
+
+    pub fn chooseForMargin(d: *Depth, slot: u32, conf: []const f64, margins: []const f64, most: usize, alone: bool, first: ?u32, is_sampled: bool) !usize {
         const top = @min(@min(most, conf.len), d.set.cap);
         const st = try d.state(slot);
         st.first = null;
@@ -204,14 +231,26 @@ pub const Depth = struct {
         if (d.set.mode == .cost) {
             const cal = d.calForConst(is_sampled);
             var qs: [max_slot_rows]f64 = undefined;
-            for (conf[0..top], qs[0..top], 0..) |p, *q, j| q.* = cal.q(j, p);
+            for (conf[0..top], qs[0..top], 0..) |p, *q, j| {
+                const m: f64 = if (is_sampled and j < margins.len) margins[j] else -1.0;
+                q.* = cal.qWithMargin(j, p, m);
+            }
             const lo = d.least(alone, first);
             const r = try d.rate(slot);
             k = @max(lo, @min(bestK(qs[0..top], d.costs.verify, r, lo).k, top));
+            if (d.cert.isEnabled() and k > 0) {
+                k = d.cert.trimDraftDepth(k, qs[0..k], if (is_sampled) margins else &.{});
+            }
             st.q1 = qs[0];
-            if (k == 0) st.first = .{ .token = first.?, .p = conf[0] };
+            if (k == 0) {
+                if (first) |tok| {
+                    st.first = .{ .token = tok, .p = conf[0], .m = if (is_sampled and margins.len > 0) margins[0] else -1.0 };
+                }
+            }
+        } else if (d.cert.isEnabled() and k > 0) {
+            k = d.cert.trimDraftDepth(k, conf[0..k], if (is_sampled) margins else &.{});
         }
-        st.use(conf[0..k]);
+        st.useWithMargin(conf[0..k], if (is_sampled) margins else &.{});
         st.drafted = true;
         return k;
     }
@@ -256,15 +295,16 @@ pub const Depth = struct {
         return st.rounds.sums().tokens / @as(f64, @floatFromInt(st.rounds.len));
     }
 
-    pub const Ask = struct { slot: u32, conf: []const f64, most: usize, first: ?u32 = null, position: u64 = std.math.maxInt(u64), sampled: bool = false };
+    pub const Ask = struct { slot: u32, conf: []const f64, margin: []const f64 = &.{}, most: usize, first: ?u32 = null, position: u64 = std.math.maxInt(u64), sampled: bool = false };
 
     fn eligible(d: *Depth, a: Ask) !bool {
         const st = try d.state(a.slot);
         return a.position <= 4096 and st.rounds.len >= 4 and (try d.tpr(a.slot)).? >= 3.0;
     }
 
-    fn expandable(d: *Depth, a: Ask, k: usize) !bool {
-        const top = @min(@min(@min(a.most, a.conf.len), d.set.cap), (if (d.set.hybrid.enabled) d.set.hybrid.max_rows else slot_rows) - 1);
+    fn expandable(d: *Depth, a: Ask, k: usize, cap_override: ?usize) !bool {
+        const raw_top = @min(@min(@min(a.most, a.conf.len), d.set.cap), (if (d.set.hybrid.enabled) d.set.hybrid.max_rows else slot_rows) - 1);
+        const top = if (cap_override) |co| @min(raw_top, co) else raw_top;
         // Keep context graph keys stable. Past the linear buckets leave the old policy in charge.
         return top > k and d.set.context_bucket > 0 and a.position + top < 16 * d.set.context_bucket and
             (a.position + k) / d.set.context_bucket == (a.position + top) / d.set.context_bucket and try d.eligible(a);
@@ -272,6 +312,10 @@ pub const Depth = struct {
 
     /// Keep every old depth as a floor. Prose/cold slots are frozen; any long-context ask preserves the whole round.
     fn expand(d: *Depth, asks: []const Ask, others: u64, other_windows: usize, ks: []usize) !void {
+        return d.expandWithCaps(asks, others, other_windows, null, ks);
+    }
+
+    fn expandWithCaps(d: *Depth, asks: []const Ask, others: u64, other_windows: usize, caps: ?[]const usize, ks: []usize) !void {
         if (!d.set.code_accept or d.set.mode != .cost or d.set.joint == 2 or others != 0 or asks.len < 2) return;
         for (asks) |a| if (a.position > 4096) return;
         var baseline_rows: u64 = 0;
@@ -285,18 +329,26 @@ pub const Depth = struct {
         };
         if (baseline_rows >= @min(d.set.max_rows, bucket)) return;
         var any = false;
-        for (asks, ks) |a, k| any = any or try d.expandable(a, k);
+        for (asks, ks, 0..) |a, k, idx| {
+            const cap_ov = if (caps) |cs| cs[idx] else null;
+            any = any or try d.expandable(a, k, cap_ov);
+        }
         if (!any) return; // cold/prose/full windows allocate no policy scratch
         const slots = try d.gpa.alloc(joint.Slot, asks.len);
         defer d.gpa.free(slots);
         const qs = try d.gpa.alloc([max_slot_rows]f64, asks.len);
         defer d.gpa.free(qs);
-        for (asks, ks, slots, qs) |a, k, *s, *q| {
-            const top_available = @min(@min(@min(a.most, a.conf.len), d.set.cap), (if (d.set.hybrid.enabled) d.set.hybrid.max_rows else slot_rows) - 1);
-            const active = try d.expandable(a, k);
+        for (asks, ks, slots, qs, 0..) |a, k, *s, *q, idx| {
+            const raw_top = @min(@min(@min(a.most, a.conf.len), d.set.cap), (if (d.set.hybrid.enabled) d.set.hybrid.max_rows else slot_rows) - 1);
+            const cap_ov = if (caps) |cs| cs[idx] else null;
+            const top_available = if (cap_ov) |co| @min(raw_top, co) else raw_top;
+            const active = try d.expandable(a, k, cap_ov);
             const top = if (active) top_available else k;
             const cal = d.calForConst(a.sampled);
-            for (a.conf[0..top], q[0..top], 0..) |p, *out, j| out.* = cal.q(j, p);
+            for (a.conf[0..top], q[0..top], 0..) |p, *out, j| {
+                const m: f64 = if (a.sampled and j < a.margin.len) a.margin[j] else -1.0;
+                out.* = cal.qWithMargin(j, p, m);
+            }
             s.* = .{ .qs = q[0..top], .least = k, .top = top };
         }
         const n = asks.len + other_windows;
@@ -305,15 +357,20 @@ pub const Depth = struct {
         if (added == 0) return;
         d.expanded_rounds += 1;
         d.expanded_rows += added;
-        for (asks, ks) |a, k| (try d.state(a.slot)).use(a.conf[0..k]);
+        for (asks, ks) |a, k| (try d.state(a.slot)).useWithMargin(a.conf[0..k], if (a.sampled) a.margin else &.{});
     }
 
     /// Every DSpark slot's k of one round, together; `others`: rows of the round's other windows. Writes `ks`.
     pub fn chooseJoint(d: *Depth, asks: []const Ask, others: u64, other_windows: usize, alone_in: ?bool, ks: []usize) !void {
         d.close();
+        const n_streams = asks.len + other_windows;
+        const eff_cap: usize = if (d.set.batch_draft_cap > 0 and n_streams >= d.set.batch_draft_min_streams)
+            @min(d.set.cap, d.set.batch_draft_cap)
+        else
+            d.set.cap;
         const alone = (alone_in orelse (asks.len == 1 and other_windows == 0)) and asks.len == 1 and other_windows == 0;
-        if (d.set.joint == 0 or d.set.mode == .static or alone or asks.len + other_windows <= 1) {
-            for (asks, ks) |a, *k| k.* = try d.chooseFor(a.slot, a.conf, a.most, alone, a.first, a.sampled);
+        if (d.set.joint == 0 or d.set.mode == .static or alone or n_streams <= 1) {
+            for (asks, ks) |a, *k| k.* = try d.chooseForMargin(a.slot, a.conf, a.margin, @min(a.most, eff_cap), alone, a.first, a.sampled);
             // Exact-row single windows have no paid padding to spend.
             return;
         }
@@ -326,15 +383,23 @@ pub const Depth = struct {
         const tops = try d.gpa.alloc(usize, asks.len);
         defer d.gpa.free(tops);
         for (asks, qbuf, slots, tops) |a, *qb, *s, *t| {
-            t.* = @min(@min(@min(a.most, a.conf.len), d.set.cap), (if (d.set.hybrid.enabled) d.set.hybrid.max_rows else slot_rows) - 1);
+            const raw_top = @min(@min(@min(a.most, a.conf.len), eff_cap), (if (d.set.hybrid.enabled) d.set.hybrid.max_rows else slot_rows) - 1);
             const st = try d.state(a.slot);
             st.first = null;
             st.q1 = null;
             st.ms = null;
             st.sampled = a.sampled;
             const cal = d.calForConst(a.sampled);
-            for (a.conf[0..t.*], qb[0..t.*], 0..) |p, *q, j| q.* = cal.q(j, p);
-            st.q1 = if (t.* > 0) qb[0] else null;
+            for (a.conf[0..raw_top], qb[0..raw_top], 0..) |p, *q, j| {
+                const m: f64 = if (a.sampled and j < a.margin.len) a.margin[j] else -1.0;
+                q.* = cal.qWithMargin(j, p, m);
+            }
+            // Trim via CertHead BEFORE joint.allocate so trimmed draft budget is redistributed to sibling slots.
+            t.* = if (d.cert.isEnabled() and raw_top > 0)
+                d.cert.trimDraftDepth(raw_top, qb[0..raw_top], if (a.sampled) a.margin else &.{})
+            else
+                raw_top;
+            st.q1 = if (raw_top > 0) qb[0] else null;
             const allow_zero = (two or forespark) and d.set.skip and a.first != null;
             s.* = .{ .qs = qb[0..t.*], .least = if (t.* == 0 or allow_zero) 0 else 1, .top = t.* };
         }
@@ -354,17 +419,19 @@ pub const Depth = struct {
                 for (slots, w) |*s, x| s.weight = x;
             }
             _ = try joint.allocate(d.gpa, slots, others, d.costs, r, d.set.max_rows, ks);
-            try d.expand(asks, others, other_windows, ks);
+            try d.expandWithCaps(asks, others, other_windows, tops, ks);
         }
         var rows: u64 = others;
         var drafts: u64 = 0;
         var zero: u64 = 0;
         for (asks, ks, tops) |a, k, t| {
             const st = try d.state(a.slot);
-            st.use(a.conf[0..k]);
+            st.useWithMargin(a.conf[0..k], if (a.sampled) a.margin else &.{});
             st.drafted = t > 0;
             if (k == 0 and t > 0) {
-                st.first = .{ .token = a.first.?, .p = a.conf[0] };
+                if (a.first) |tok| {
+                    st.first = .{ .token = tok, .p = a.conf[0], .m = if (a.sampled and a.margin.len > 0) a.margin[0] else -1.0 };
+                }
                 zero += 1;
             }
             rows += 1 + k;
@@ -385,8 +452,13 @@ pub const Depth = struct {
 
     /// `chooseTree` parameterized by whether the slot's sampling regime is stochastic (T>0).
     pub fn chooseTreeFor(d: *Depth, slot: u32, conf: []const f64, most: usize, sibs: []const f64, alone: bool, first: ?u32, dup: tree.Dup, sib_rows: usize, is_sampled: bool) !TreeChoice {
-        const top = @min(@min(most, conf.len), d.set.cap);
-        if (top == 0 or d.set.mode == .static or sibs.len == 0) return .{ .k = try d.chooseFor(slot, conf, most, alone, first, is_sampled) };
+        return d.chooseTreeForMargin(slot, conf, &.{}, most, sibs, alone, first, dup, sib_rows, is_sampled);
+    }
+
+    /// `chooseTreeFor` with coupled-Gumbel margins (`qWithMargin`) and consistent CertHead `trimDraftDepth`.
+    pub fn chooseTreeForMargin(d: *Depth, slot: u32, conf: []const f64, margins: []const f64, most: usize, sibs: []const f64, alone: bool, first: ?u32, dup: tree.Dup, sib_rows: usize, is_sampled: bool) !TreeChoice {
+        const top: usize = @min(@min(@min(most, conf.len), d.set.cap), slot_rows);
+        if (top == 0 or d.set.mode == .static or sibs.len == 0) return .{ .k = try d.chooseForMargin(slot, conf, margins, most, alone, first, is_sampled) };
         const st = try d.state(slot);
         st.first = null;
         st.q1 = null;
@@ -394,17 +466,31 @@ pub const Depth = struct {
         st.sampled = is_sampled;
         const cal = d.calForConst(is_sampled);
         var qs: [slot_rows]f64 = undefined;
-        for (conf[0..top], qs[0..top], 0..) |p, *q, j| q.* = cal.q(j, p);
-        const lo = d.least(alone, first);
-        const p = tree.plan(qs[0..top], sibs, qs[1..top], d.costs.verify, try d.rate(slot), lo, dup, @min(sib_rows, top), slot_rows);
-        var out: TreeChoice = .{ .k = @max(lo, @min(p.k, top)), .lens = p.lens };
+        for (conf[0..top], qs[0..top], 0..) |p, *q, j| {
+            const m: f64 = if (is_sampled and j < margins.len) margins[j] else -1.0;
+            q.* = cal.qWithMargin(j, p, m);
+        }
+        var eff_top: usize = top;
+        if (d.cert.isEnabled() and eff_top > 0) {
+            eff_top = d.cert.trimDraftDepth(eff_top, qs[0..eff_top], if (is_sampled) margins else &.{});
+        }
+        const lo = @min(d.least(alone, first), eff_top);
+        var out: TreeChoice = .{ .k = 0 };
+        var tree_ms: f64 = 0.0;
+        if (eff_top > 0) {
+            const p = tree.plan(qs[0..eff_top], sibs, qs[1..eff_top], d.costs.verify, try d.rate(slot), lo, dup, @min(sib_rows, eff_top), slot_rows);
+            out = .{ .k = @max(lo, @min(p.k, eff_top)), .lens = p.lens };
+            tree_ms = p.ms;
+        }
         st.q1 = qs[0];
         if (out.k == 0) {
-            st.first = .{ .token = first.?, .p = conf[0] };
+            if (first) |tok| {
+                st.first = .{ .token = tok, .p = conf[0], .m = if (is_sampled and margins.len > 0) margins[0] else -1.0 };
+            }
             out.lens = @splat(0);
         }
-        if (out.lens[0] + out.lens[1] + out.lens[2] > 0) st.ms = p.ms + d.costs.draft;
-        st.use(conf[0..out.k]);
+        if (out.lens[0] + out.lens[1] + out.lens[2] > 0) st.ms = tree_ms + d.costs.draft;
+        st.useWithMargin(conf[0..out.k], if (is_sampled) margins else &.{});
         st.drafted = true;
         return out;
     }
@@ -419,8 +505,10 @@ pub const Depth = struct {
         const got: f64 = @floatFromInt(tokens orelse keep);
         try d.acc.append(d.gpa, .{ .slot = slot, .tokens = got, .rows = rows, .drafted = st.drafted });
         if (st.drafted) {
-            const used = st.used[0..@min(st.used_len, rows -| 1)];
-            d.calFor(st.sampled).record(used, keep);
+            const ul = @min(st.used_len, rows -| 1);
+            const used = st.used[0..ul];
+            const used_m = st.used_margin[0..ul];
+            d.calFor(st.sampled).recordWithMargin(used, used_m, keep);
             d.stats.rounds += 1;
             if (st.first == null) d.stats.add(st.q1, used.len, keep, if (used.len > 0) keep > 1 else null);
         }
@@ -442,7 +530,7 @@ pub const Depth = struct {
         st.first = null;
         if (st.rows != 1 or st.keep != 1) return;
         const kept = token == f.token;
-        d.calFor(st.sampled).record(&.{f.p}, if (kept) 2 else 1);
+        d.calFor(st.sampled).recordWithMargin(&.{f.p}, &.{f.m}, if (kept) 2 else 1);
         d.stats.zero += 1;
         d.stats.add(st.q1, 0, 1, kept);
     }
@@ -522,4 +610,174 @@ test "sampled_cal isolates T=0 and T>0 calibration while preserving single-bucke
     defer single.deinit();
     try std.testing.expect(single.sampled_cal == null);
     try std.testing.expectEqual(single.calForConst(false), single.calForConst(true));
+}
+
+test "cert_early_exit integration in Depth: default off is invariant, enabled halts weak tails" {
+    const gpa = std.testing.allocator;
+    var verify: [16]f64 = undefined;
+    for (&verify, 0..) |*v, r| v.* = 20.0 + 0.5 * @as(f64, @floatFromInt(r)); // cheap verify rows so cost-mode wants deep chains
+
+    // Default off: preserves full depth even when later steps decay below 0.35.
+    var off = try Depth.init(gpa, .{ .verify = &verify, .draft = 3.0, .slot = 0.5 }, 5, .{
+        .mode = .static,
+        .cap = 5,
+        .cert_early_exit = .{ .enabled = false },
+    });
+    defer off.deinit();
+    const conf = [_]f64{ 0.90, 0.85, 0.20, 0.15, 0.10 };
+    try std.testing.expectEqual(@as(usize, 5), try off.choose(0, &conf, 5, true, 1));
+    try std.testing.expectEqual(@as(u64, 0), off.cert.telemetry.draft_early_exits);
+
+    // Enabled: halts before step 2 (0.20 < 0.35), saving 3 tokens and updating telemetry.
+    var on = try Depth.init(gpa, .{ .verify = &verify, .draft = 3.0, .slot = 0.5 }, 5, .{
+        .mode = .static,
+        .cap = 5,
+        .cert_early_exit = .{ .enabled = true, .draft_min_prob = 0.35 },
+    });
+    defer on.deinit();
+    try std.testing.expectEqual(@as(usize, 2), try on.choose(0, &conf, 5, true, 1));
+    try std.testing.expectEqual(@as(u64, 1), on.cert.telemetry.draft_early_exits);
+    try std.testing.expectEqual(@as(u64, 3), on.cert.telemetry.draft_tokens_saved);
+
+    // Joint path with enabled cert_early_exit: trims mediocre chains while preserving min 1-token floor.
+    var joint_d = try Depth.init(gpa, .{ .verify = &verify, .draft = 3.0, .slot = 0.5 }, 5, .{
+        .mode = .cost,
+        .cap = 5,
+        .cert_early_exit = .{ .enabled = true, .draft_min_prob = 0.35 },
+    });
+    defer joint_d.deinit();
+    const asks = [_]Depth.Ask{
+        .{ .slot = 0, .conf = &.{ 0.95, 0.95, 0.95, 0.95, 0.95 }, .most = 5, .first = 10 },
+        .{ .slot = 1, .conf = &.{ 0.80, 0.80, 0.10, 0.10, 0.10 }, .most = 5, .first = 20 },
+    };
+    var ks = [_]usize{ 0, 0 };
+    try joint_d.chooseJoint(&asks, 0, 0, false, &ks);
+    try std.testing.expectEqual(@as(usize, 5), ks[0]);
+    try std.testing.expect(ks[1] >= 1 and ks[1] <= 2);
+}
+
+test "depth policy edge cases: zero drafts, max depth, all-rejected, all-accepted, invalid CERT env, pre-alloc trim, and chooseTreeFor margin/trim" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var verify: [16]f64 = undefined;
+    for (&verify, 0..) |*v, r| v.* = 20.0 + 0.8 * @as(f64, @floatFromInt(r));
+
+    // 1. Invalid TF_DSV41_CERT_* env propagates error.InvalidEnvironment instead of swallowing it.
+    const BadEnv = struct {
+        var key: []const u8 = "";
+        var val: []const u8 = "";
+        fn get(name: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, name, key)) val else null;
+        }
+    };
+    BadEnv.key = "TF_DSV41_CERT_EARLY_EXIT";
+    BadEnv.val = "invalid_bool";
+    try t.expectError(error.InvalidEnvironment, Depth.initWithCertEnv(gpa, .{ .verify = &verify, .draft = 3.0 }, 5, .{}, BadEnv.get));
+    BadEnv.key = "TF_DSV41_CERT_DRAFT_MIN_PROB";
+    BadEnv.val = "2.5";
+    try t.expectError(error.InvalidEnvironment, Depth.initWithCertEnv(gpa, .{ .verify = &verify, .draft = 3.0 }, 5, .{}, BadEnv.get));
+
+    // 2. Zero drafts, max depth, all-rejected, and all-accepted rounds stay well-behaved and recover cleanly.
+    var d = try Depth.init(gpa, .{ .verify = &verify, .draft = 3.0, .slot = 0.5 }, 5, .{
+        .cap = 5,
+        .cert_early_exit = .{ .enabled = false },
+    });
+    defer d.deinit();
+    // Zero drafts when most == 0 or conf is empty
+    try t.expectEqual(@as(usize, 0), try d.choose(0, &.{ 0.9, 0.9 }, 0, true, 1));
+    try t.expectEqual(@as(usize, 0), try d.choose(0, &.{}, 5, true, 1));
+    // Max depth with high confidence + all-accepted recording
+    const hi = [_]f64{ 0.99, 0.99, 0.99, 0.99, 0.99 };
+    const k_max = try d.choose(0, &hi, 10, true, 1);
+    try t.expectEqual(@as(usize, 5), k_max);
+    try d.record(0, 1 + k_max, 1 + k_max, null); // all-accepted
+    try t.expect((try d.tpr(0)).? == 6.0);
+    // All-rejected rounds: calibration decays but never deadlocks or produces NaN
+    for (0..8) |_| {
+        const kr = try d.choose(1, &.{ 0.6, 0.6, 0.6, 0.6, 0.6 }, 5, true, 42);
+        try d.record(1, 1 + kr, 1, null);
+        if (kr == 0) d.bonus(1, 99);
+    }
+    try t.expect(std.math.isFinite(d.cal.factor(0)));
+    try t.expect(d.cal.factor(0) >= 0.2);
+
+    // 3. Pre-allocation trimDraftDepth redistributes trimmed row budget to sibling slots in chooseJoint.
+    var budget_d = try Depth.init(gpa, .{ .verify = &verify, .draft = 3.0, .slot = 0.5 }, 5, .{
+        .mode = .cost,
+        .cap = 5,
+        .max_rows = 8, // 2 base rows + 6 draft rows total across both slots
+        .cert_early_exit = .{ .enabled = true, .draft_min_prob = 0.50 },
+    });
+    defer budget_d.deinit();
+    const budget_asks = [_]Depth.Ask{
+        .{ .slot = 0, .conf = &.{ 0.95, 0.20, 0.20, 0.20, 0.20 }, .most = 5, .first = 10 },
+        .{ .slot = 1, .conf = &.{ 0.95, 0.95, 0.95, 0.95, 0.95 }, .most = 5, .first = 20 },
+    };
+    var bks = [_]usize{ 0, 0 };
+    try budget_d.chooseJoint(&budget_asks, 0, 0, false, &bks);
+    // Slot 0 trimmed to 1 before joint.allocate, leaving 5 draft rows so slot 1 gets full depth 5!
+    try t.expectEqual(@as(usize, 1), bks[0]);
+    try t.expectEqual(@as(usize, 5), bks[1]);
+
+    // 4. chooseTreeForMargin applies qWithMargin and trimDraftDepth consistently (no panic even with min_draft_tokens=0, first=null).
+    var tree_d = try Depth.init(gpa, .{ .verify = &verify, .draft = 3.0, .slot = 0.5 }, 5, .{
+        .mode = .cost,
+        .cap = 5,
+        .cert_early_exit = .{ .enabled = true, .draft_min_prob = 0.40 },
+    });
+    defer tree_d.deinit();
+    const tconf = [_]f64{ 0.95, 0.90, 0.15, 0.10, 0.05 };
+    const tmargin = [_]f64{ 3.0, 2.5, 0.1, 0.1, 0.1 };
+    const sibs = [_]f64{0.35};
+    const tc = try tree_d.chooseTreeForMargin(0, &tconf, &tmargin, 5, &sibs, true, 1, .{ .ms = 0.4, .rows = true }, 4, true);
+    try t.expect(tc.k >= 1 and tc.k <= 2);
+    try t.expect(tree_d.cert.telemetry.draft_early_exits >= 1);
+    const st0 = try tree_d.state(0);
+    try t.expectEqual(tmargin[0], st0.used_margin[0]);
+
+    // Zero min_draft_tokens with first == null must not panic
+    var zero_d = try Depth.init(gpa, .{ .verify = &verify, .draft = 3.0, .slot = 0.5 }, 5, .{
+        .mode = .cost,
+        .cap = 5,
+        .cert_early_exit = .{ .enabled = true, .draft_min_prob = 0.99, .min_draft_tokens = 0 },
+    });
+    defer zero_d.deinit();
+    const zc = try zero_d.chooseTreeForMargin(0, &.{ 0.2, 0.2 }, &.{ 0.1, 0.1 }, 2, &sibs, true, null, .{ .ms = 0.4, .rows = true }, 2, true);
+    try t.expectEqual(@as(usize, 0), zc.k);
+    try t.expectEqual([3]usize{ 0, 0, 0 }, zc.lens);
+}
+
+test "batch_draft_cap: caps per-request depth only when concurrent streams >= batch_draft_min_streams" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var verify = [_]f64{ 10, 10.5, 11, 11.5, 12, 12.5, 13, 13.5, 14, 14.5, 15, 15.5, 16, 16.5, 17, 17.5, 18, 18.5, 19, 19.5, 20, 20.5, 21, 21.5, 22 };
+    var d = try Depth.init(gpa, .{ .verify = &verify, .draft = 2.0, .slot = 0.2 }, 5, .{
+        .mode = .cost,
+        .cap = 5,
+        .max_rows = 24,
+        .batch_draft_cap = 3,
+        .batch_draft_min_streams = 4,
+    });
+    defer d.deinit();
+    const high = [_]f64{ 0.99, 0.99, 0.99, 0.99, 0.99 };
+    const asks2 = [_]Depth.Ask{
+        .{ .slot = 0, .conf = &high, .most = 5, .first = 1 },
+        .{ .slot = 1, .conf = &high, .most = 5, .first = 2 },
+    };
+    var ks2 = [_]usize{ 0, 0 };
+    try d.chooseJoint(&asks2, 0, 0, false, &ks2);
+    try t.expect(ks2[0] > 3 and ks2[1] > 3);
+    const asks4 = [_]Depth.Ask{
+        .{ .slot = 0, .conf = &high, .most = 5, .first = 1 },
+        .{ .slot = 1, .conf = &high, .most = 5, .first = 2 },
+        .{ .slot = 2, .conf = &high, .most = 5, .first = 3 },
+        .{ .slot = 3, .conf = &high, .most = 5, .first = 4 },
+    };
+    var ks4 = [_]usize{ 0, 0, 0, 0 };
+    try d.chooseJoint(&asks4, 0, 0, false, &ks4);
+    for (ks4) |k| try t.expect(k <= 3);
+}
+
+test {
+    _ = cert_early_exit;
 }

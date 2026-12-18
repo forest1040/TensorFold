@@ -4,6 +4,8 @@ const cuda = @import("cuda");
 pub const split = @import("release_split.zig").split;
 /// The experts' launches (release_experts.cu).
 pub const ex = @import("kernels_release_ex.zig");
+/// The SiOQ CPT-I8 + DynaMoE hot MXFP4 launches (dsv41_sioq_cpt.cu).
+pub const sioq = @import("kernels_release_sioq.zig");
 
 /// Mirrors RelActq: x bf16 rows at byte offset x_off and row stride x_ld (elements); rt optional (0: none).
 pub const Actq = extern struct {
@@ -56,6 +58,26 @@ pub const Proj = extern struct {
 };
 
 /// Mirrors RelSum: partials [s,m,n] FP32 into y.
+pub const ProjGrp = extern struct {
+    a: u64,
+    a_ld: i64,
+    sa: u64,
+    sa_ld: i64,
+    a_off: [8]i64 = @splat(0),
+    sa_off: [8]i64 = @splat(0),
+    w: [8]u64 = @splat(0),
+    ws: [8]u64 = @splat(0),
+    y: [8]u64 = @splat(0),
+    y_ld: i64,
+    y_col: [8]i64 = @splat(0),
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    g: c_int,
+    f32: c_int = 0,
+    pad: c_int = 0,
+};
+
 pub const Sum = extern struct {
     part: u64,
     y: u64,
@@ -68,12 +90,19 @@ pub const Sum = extern struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Actq) == 56 and @sizeOf(Rms) == 80 and @sizeOf(Proj) == 120 and @sizeOf(Sum) == 48);
+    std.debug.assert(@sizeOf(Actq) == 56 and @sizeOf(Rms) == 80 and @sizeOf(Proj) == 120 and @sizeOf(ProjGrp) == 448 and @sizeOf(Sum) == 48);
+    // P14: GB10 sm_121a hard opt-in shared memory ceiling (101,376 B).
+    const gb10_max_smem: u32 = 101_376;
+    for ([_]Form{ .fp8, .bf16, .mxfp4 }) |form| {
+        for ([_]Size{ .decode, .mid, .prompt }) |sz| {
+            std.debug.assert(tile(form, sz).smem <= gb10_max_smem);
+        }
+    }
 }
 
 /// A staged tile's geometry (release_proj.cu's Cfg): rows and columns a CTA, threads, stages, dynamic shared bytes.
 pub const Tile = struct { rows: u32, cols: u32, threads: u32, smem: u32 };
-pub const Form = enum { fp8, bf16 };
+pub const Form = enum { fp8, bf16, mxfp4 };
 
 /// The tile a launch of m rows takes: decode (to 16 rows), mid (to 64) or prompt; the per-element steps are the same.
 pub const Size = enum { decode, mid, prompt };
@@ -83,6 +112,13 @@ pub fn sizeOf(m: usize) Size {
 }
 
 pub fn tile(form: Form, size: Size) Tile {
+    if (form == .mxfp4) {
+        return switch (size) {
+            .decode => .{ .rows = 16, .cols = 64, .threads = 128, .smem = 38784 },
+            .mid => .{ .rows = 64, .cols = 64, .threads = 256, .smem = 38400 },
+            .prompt => .{ .rows = 128, .cols = 128, .threads = 512, .smem = 76800 },
+        };
+    }
     const g: [5]u32 = switch (size) {
         .decode => .{ 16, 64, 64, 4, 128 },
         .mid => .{ 64, 64, 128, 4, 64 },
@@ -104,9 +140,11 @@ pub const Functions = struct {
     actq: cuda.Function,
     rms_actq: cuda.Function,
     /// [form][decode, mid, prompt]
-    staged: [2][3]cuda.Function,
+    staged: [3][3]cuda.Function,
     /// [form]: the stage-free warp tiles (a persistent kernel's form, checked bit-equal)
     warp: [2]cuda.Function,
+    fp8_grp: cuda.Function,
+    mxfp4_grp: cuda.Function,
     sum: cuda.Function,
 
     /// `proj`: the dsv41_rel image, `glue`: dsv41_rel_glue.
@@ -117,11 +155,14 @@ pub const Functions = struct {
             .staged = .{
                 .{ try proj.function("tf_dsv41_rel_fp8"), try proj.function("tf_dsv41_rel_fp8_mid"), try proj.function("tf_dsv41_rel_fp8_prompt") },
                 .{ try proj.function("tf_dsv41_rel_bf16"), try proj.function("tf_dsv41_rel_bf16_mid"), try proj.function("tf_dsv41_rel_bf16_prompt") },
+                .{ try proj.function("tf_dsv41_rel_mxfp4"), try proj.function("tf_dsv41_rel_mxfp4_mid"), try proj.function("tf_dsv41_rel_mxfp4_prompt") },
             },
             .warp = .{ try proj.function("tf_dsv41_rel_fp8_warp"), try proj.function("tf_dsv41_rel_bf16_warp") },
+            .fp8_grp = try proj.function("tf_dsv41_rel_fp8_grp"),
+            .mxfp4_grp = try proj.function("tf_dsv41_rel_mxfp4_grp"),
             .sum = try proj.function("tf_dsv41_rel_sum"),
         };
-        for ([_]Form{ .fp8, .bf16 }, &f.staged) |form, *row| for (row, [_]Size{ .decode, .mid, .prompt }) |fun, size| {
+        for ([_]Form{ .fp8, .bf16, .mxfp4 }, &f.staged) |form, *row| for (row, [_]Size{ .decode, .mid, .prompt }) |fun, size| {
             const t = tile(form, size);
             if (t.smem > 48 * 1024) try fun.allowDynamicShared(t.smem);
         };
@@ -143,10 +184,11 @@ fn aligned(ptr: u64, off: u64, unit: u64) bool {
 pub fn checkProj(p: Proj, form: Form) !void {
     if (p.m <= 0 or p.n <= 0 or p.k <= 0 or @rem(p.n, 32) != 0 or @rem(p.k, 32) != 0) return error.Shape;
     const k: i64 = p.k;
-    if (p.a_ld < k or @rem(p.a_ld, @as(i64, if (form == .fp8) 16 else 8)) != 0 or !aligned(p.a, p.a_off, 16)) return error.Shape;
+    const uses_fp8_a = (form == .fp8 or form == .mxfp4);
+    if (p.a_ld < k or @rem(p.a_ld, @as(i64, if (uses_fp8_a) 16 else 8)) != 0 or !aligned(p.a, p.a_off, 16)) return error.Shape;
     if (p.w == 0 or p.w % 16 != 0 or p.y == 0 or p.y_col < 0 or p.y_ld < p.y_col + p.n) return error.Shape;
     if (p.y % @as(u64, if (p.f32 != 0) 4 else 2) != 0) return error.Shape;
-    if (form == .fp8 and (p.sa == 0 or p.ws == 0 or p.sa_ld < @divExact(k, 32))) return error.Shape;
+    if (uses_fp8_a and (p.sa == 0 or p.ws == 0 or p.sa_ld < @divExact(k, 32))) return error.Shape;
     const s = p.s;
     if (!(s == 1 or s == 2 or s == 4 or s == 8) or @rem(@divExact(p.k, 32), s) != 0) return error.Shape;
     if (s > 1 and (p.part == 0 or p.part % 8 != 0)) return error.Shape;
@@ -163,9 +205,10 @@ pub const Ops = struct {
     pub fn actq(o: Ops, a: Actq) !void {
         if (a.m <= 0 or a.k <= 0 or @rem(a.k, 32) != 0 or a.x_ld < a.k or a.codes == 0 or a.scales == 0) return error.Shape;
         const blocks = @as(u64, @intCast(a.m)) * @as(u64, @intCast(@divExact(a.k, 32)));
+        const vec8 = ((a.x +% a.x_off) & 15) == 0 and @rem(a.x_ld, 8) == 0 and (a.codes & 7) == 0 and (a.rt == 0 or (a.rt & 15) == 0);
         var args: cuda.Args = .{};
         args.add(a);
-        try cuda.launch.launch(o.f.actq, .{ .grid = .{ .x = ctas(blocks, 8) }, .block = .{ .x = glue_threads } }, o.s, &args);
+        try cuda.launch.launch(o.f.actq, .{ .grid = .{ .x = ctas(blocks, if (vec8) 64 else 8) }, .block = .{ .x = glue_threads } }, o.s, &args);
     }
 
     pub fn rmsActq(o: Ops, a: Rms) !void {
@@ -178,6 +221,28 @@ pub const Ops = struct {
     /// The FP8 projection at its served split (`partBytes` of scratch at p.part when it splits).
     pub fn fp8(o: Ops, p: Proj) !void {
         return o.project(served(p), .fp8, null);
+    }
+
+    pub fn fp8Grp(o: Ops, p: ProjGrp) !void {
+        if (p.m <= 0 or p.m > 16 or p.n <= 0 or p.k <= 0 or p.g < 1 or p.g > 8 or @rem(p.n, 32) != 0 or @rem(p.k, 32) != 0) return error.Shape;
+        const t = tile(.fp8, .decode);
+        const tiles = ((@as(u32, @intCast(p.m)) + t.rows - 1) / t.rows) * ((@as(u32, @intCast(p.n)) + t.cols - 1) / t.cols);
+        var args: cuda.Args = .{};
+        args.add(p);
+        try cuda.launch.launch(o.f.fp8_grp, .{ .grid = .{ .x = tiles, .y = @intCast(p.g) }, .block = .{ .x = t.threads }, .shared = t.smem }, o.s, &args);
+    }
+
+    pub fn mxfp4(o: Ops, p: Proj) !void {
+        return o.project(served(p), .mxfp4, null);
+    }
+
+    pub fn mxfp4Grp(o: Ops, p: ProjGrp) !void {
+        if (p.m <= 0 or p.m > 16 or p.n <= 0 or p.k <= 0 or p.g < 1 or p.g > 8 or @rem(p.n, 32) != 0 or @rem(p.k, 32) != 0) return error.Shape;
+        const t = tile(.mxfp4, .decode);
+        const tiles = ((@as(u32, @intCast(p.m)) + t.rows - 1) / t.rows) * ((@as(u32, @intCast(p.n)) + t.cols - 1) / t.cols);
+        var args: cuda.Args = .{};
+        args.add(p);
+        try cuda.launch.launch(o.f.mxfp4_grp, .{ .grid = .{ .x = tiles, .y = @intCast(p.g) }, .block = .{ .x = t.threads }, .shared = t.smem }, o.s, &args);
     }
 
     pub fn bf16(o: Ops, p: Proj) !void {

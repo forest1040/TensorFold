@@ -248,6 +248,7 @@ pub const Seg = struct {
     pub const candidates = block_prefill_select.candidates;
     pub const select = block_prefill_select.select;
     pub const streamSelect = block_prefill_select.streamSelect;
+    pub const tcSelect = block_prefill_select.tcSelect;
     pub const blockPos = block_prefill_attn.blockPos;
     pub const compProj = block_prefill_attn.compProj;
     pub const encoderEnd = block_prefill_attn.encoderEnd;

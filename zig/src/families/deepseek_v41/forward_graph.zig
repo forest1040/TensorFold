@@ -70,6 +70,7 @@ pub fn graphedWindow(f: *Forward, ids: []const u32) !bool {
         f.gated = try f.armEngram(&.{.{ .ids = ids, .tail = f.slot.tail[0..f.slot.tail_len] }}, n);
         if (!f.gated) f.issueEngram(ids, f.slot.tail[0..f.slot.tail_len]);
         try g.statics.stage(r.stream, ids, f.slot.pos);
+        if (f.lora) |la| try la.stageMeta(r.stream, f.lora_mask);
         if (f.engram) |h| if (!f.gated) for (g.stages.items) |*st| {
             try f.fillEngramRows(h, st.layer, try st.begin(n));
             try st.commit(r.stream, n);
@@ -122,6 +123,13 @@ pub fn fingerprint(f: *const Forward, g: *const Graphed) u64 {
         words[m] = x.ptr;
         m += 1;
     };
+    if (f.lora) |la| {
+        for ([_]u64{ la.meta_dev.ptr, la.entry_table_dev.ptr, la.expert_bank_table_dev.ptr, la.scratch.ptr }) |ptr| {
+            if (m + 1 > words.len) break;
+            words[m] = ptr;
+            m += 1;
+        }
+    }
     for (g.stages.items) |st| if (m < words.len) {
         words[m] = st.dev.ptr;
         m += 1;

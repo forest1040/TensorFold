@@ -1,7 +1,10 @@
 //! A prefill segment's attention: rope, the KV stores, the compressor, CSA2's core over the selected blocks.
 
+const dk = @import("dsv41_kernels");
 const calls = @import("block_calls.zig");
 const prefill = @import("block_prefill.zig");
+const csa2_tc = dk.ops.csa2_tc;
+const cdiv = prefill.cdiv;
 const E = prefill.E;
 const Arg = calls.Arg;
 const bmq = prefill.bmq;
@@ -240,6 +243,25 @@ pub fn attention(s: *Seg, L: u32) !void {
     const z: Out = .{ .role = .{ .buf = "L.z" }, .dt = .bf16, .stride = groups * ol };
     const k = s.pieces();
     if (k == 1) {
+        const strip = e.o.prefill_l2_strip;
+        if (strip > 0 and n > strip) {
+            const part = try e.buf("L.part", .{}, .bf16, &.{ n, D });
+            const zstrip = try e.buf("L.z", .{}, .bf16, &.{ strip, groups * ol });
+            defer e.n = n;
+            var r0: i64 = 0;
+            while (r0 < n) : (r0 += strip) {
+                const m = @min(strip, n - r0);
+                e.n = m;
+                var g: i64 = 0;
+                while (g < groups) : (g += 1) {
+                    var zg = z;
+                    zg.offset = g * ol * 2;
+                    try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ m, gk }, &.{ gk, 1 }, (g * n + r0) * gk * 2), gk, ol, zg);
+                }
+                try s.matmul(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try e.view(zstrip.t.role, .bf16, &.{ m, groups * ol }, &.{ groups * ol, 1 }, 0), groups * ol, D, .{ .role = part.t.role, .dt = .bf16, .stride = D, .offset = r0 * D * 2 });
+            }
+            return;
+        }
         var g: i64 = 0;
         while (g < groups) : (g += 1) {
             var zg = z;
@@ -300,13 +322,25 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
     var t_stride: i64 = 0;
     var fpg: E.Paging = .{ .pt = .none, .psh = 0, .vs = 0, .ss = 0 };
     if (ratio > 0) {
+        const block_attn = @import("block_attn.zig");
         const src = e.cfg.kvSource(L).?;
-        const sel = try selection(e, e.cfg.indexSource(L).?);
+        const ix_src = e.cfg.indexSource(L).?;
+        const src_ratio: i64 = e.cfg.compressRatio(src);
+        const sel = try selection(e, ix_src);
         cnt = sel[1];
         t_stride = e.cfg.index_topk;
         if (e.o.pool != null and e.o.pool.?.split) {
             // split: an index layer's selection brings its rows over the exchange; its reuse layers read them too
-            const got = if (indexer) try e.exchange(src, e.cfg.compressRatio(src), sel[0]) else try e.received(src, e.cfg.compressRatio(src));
+            const got = if (indexer) try e.exchange(src, src_ratio, sel[0]) else try e.received(src, src_ratio);
+            cv = got.cv;
+            cs = got.cs;
+            tok = got.tok;
+        } else if (s.multi == null and block_attn.localGatherEligible(e, L, block_attn.prefill_gather_max_rows)) {
+            // P10: gather paged compressed KV once per index group (8 groups) and reuse across `.reuse` layers (`n <= 64`).
+            const got = if (block_attn.hasLocalGather(e, ix_src, src))
+                try block_attn.gatheredLocal(e)
+            else
+                try block_attn.gatherLocal(e, ix_src, src, src_ratio, sel[0]);
             cv = got.cv;
             cs = got.cs;
             tok = got.tok;
@@ -315,7 +349,7 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
             cv = p[0];
             cs = p[1];
             tok = sel[0];
-            fpg = try e.paging(e.cfg.compressRatio(src), false);
+            fpg = try e.paging(src_ratio, false);
         }
     }
     const real_sink = try e.weight("L{d}.attn.sink", .{L}, .f32, &.{real_heads});
@@ -323,38 +357,85 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
     // a padded rank's 32 heads are whole groups of its width (attention() refuses others): its own lead, zeros follow
     const output = if (pad) try e.buf("L.pf.o32", .{}, .bf16, &.{ @divExact(H, hg), total, hg * hd }) else o;
     const out_view = try e.view(output.t.role, .bf16, &.{ @divExact(H, hg), n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2);
-    try e.triton("_fused", .{ n, @divExact(H, bmq), 1 }, &.{
-        .{ .name = "Q", .arg = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2) },
-        .{ .name = "CV", .arg = cv },
-        .{ .name = "CSC", .arg = cs },
-        .{ .name = "cvs", .arg = .{ .i = cv.t.stride[0] } },
-        .{ .name = "css", .arg = .{ .i = cs.t.stride[0] } },
-        .{ .name = "TOK", .arg = tok },
-        .{ .name = "t_stride", .arg = .{ .i = t_stride } },
-        .{ .name = "CNT", .arg = cnt },
-        .{ .name = "SV", .arg = rows[0] },
-        .{ .name = "SSC", .arg = rows[1] },
-        .{ .name = "svs", .arg = .{ .i = 576 } },
-        .{ .name = "sss", .arg = .{ .i = 8 } },
-        .{ .name = "LO", .arg = lo },
-        .{ .name = "POS", .arg = try pos(e) },
-        .{ .name = "SINK", .arg = sink },
-        .{ .name = "CS", .arg = try e.ropeTable() },
-        .{ .name = "cs_stride", .arg = .{ .i = 64 } },
-        .{ .name = "OUT", .arg = out_view },
-        .{ .name = "H", .arg = .{ .i = H } },
-        .{ .name = "KT", .arg = .{ .i = kt } },
-        .{ .name = "BMQ", .arg = .{ .i = bmq } },
-        // D ** -0.5 (libm pow, correctly rounded): sqrt of the exact 1 / 512 rounds the same way
-        .{ .name = "SCALE", .arg = .{ .f = @sqrt(1.0 / @as(f64, @floatFromInt(hd))) } },
-        .{ .name = "RING", .arg = .{ .i = s.ring } },
-        .{ .name = "WINDOW", .arg = .{ .i = W } },
-        .{ .name = "COMP", .arg = .{ .b = ratio > 0 } },
-        .{ .name = "PT", .arg = fpg.pt },
-        .{ .name = "PSH", .arg = .{ .i = fpg.psh } },
-        .{ .name = "HG", .arg = .{ .i = hg } },
-        .{ .name = "OR", .arg = .{ .i = total } },
-    });
+    const q_view = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2);
+    const split_kv = e.o.pool != null and e.o.pool.?.split;
+    if (csa2_tc.blockUnionEligible(e.o.block_union, ratio, n, real_heads, pad, s.multi != null, split_kv)) {
+        // Wave 2 P1: 8-query BlockUnion shared-KV sparse MLA (<= 1,280 unique records in 67.1 KB SMEM,
+        // exact online softmax rescaling, automatic in-kernel fallback to exact per-query path on > 1,280 overflow).
+        const n_groups = cdiv(n, csa2_tc.GROUP_Q);
+        const u_phys = try e.buf("L.bu.phys", .{}, .i32, &.{ n_groups, csa2_tc.MAX_UNION });
+        const u_mask = try e.buf("L.bu.mask", .{}, .u8, &.{ n_groups, csa2_tc.MAX_UNION });
+        const u_cnt = try e.buf("L.bu.cnt", .{}, .i32, &.{n_groups});
+        try e.ext("tf_dsv41_csa2_tc_v1.block_union_plan", &.{
+            tok,
+            cnt,
+            fpg.pt,
+            u_phys,
+            u_mask,
+            u_cnt,
+            .{ .i = n },
+            .{ .i = fpg.psh },
+        });
+        try e.ext("tf_dsv41_csa2_tc_v1.block_union_attn", &.{
+            q_view,
+            cv,
+            cs,
+            tok,
+            cnt,
+            u_phys,
+            u_mask,
+            u_cnt,
+            rows[0],
+            rows[1],
+            lo,
+            try pos(e),
+            fpg.pt,
+            sink,
+            try e.ropeTable(),
+            out_view,
+            .{ .i = n },
+            .{ .i = H },
+            .{ .i = hg },
+            .{ .i = total },
+            .{ .i = s.ring },
+            .{ .i = W },
+            .{ .i = fpg.psh },
+            .{ .f = @sqrt(1.0 / @as(f64, @floatFromInt(hd))) },
+        });
+    } else {
+        try e.triton("_fused", .{ n, @divExact(H, bmq), 1 }, &.{
+            .{ .name = "Q", .arg = q_view },
+            .{ .name = "CV", .arg = cv },
+            .{ .name = "CSC", .arg = cs },
+            .{ .name = "cvs", .arg = .{ .i = cv.t.stride[0] } },
+            .{ .name = "css", .arg = .{ .i = cs.t.stride[0] } },
+            .{ .name = "TOK", .arg = tok },
+            .{ .name = "t_stride", .arg = .{ .i = t_stride } },
+            .{ .name = "CNT", .arg = cnt },
+            .{ .name = "SV", .arg = rows[0] },
+            .{ .name = "SSC", .arg = rows[1] },
+            .{ .name = "svs", .arg = .{ .i = 576 } },
+            .{ .name = "sss", .arg = .{ .i = 8 } },
+            .{ .name = "LO", .arg = lo },
+            .{ .name = "POS", .arg = try pos(e) },
+            .{ .name = "SINK", .arg = sink },
+            .{ .name = "CS", .arg = try e.ropeTable() },
+            .{ .name = "cs_stride", .arg = .{ .i = 64 } },
+            .{ .name = "OUT", .arg = out_view },
+            .{ .name = "H", .arg = .{ .i = H } },
+            .{ .name = "KT", .arg = .{ .i = kt } },
+            .{ .name = "BMQ", .arg = .{ .i = bmq } },
+            // D ** -0.5 (libm pow, correctly rounded): sqrt of the exact 1 / 512 rounds the same way
+            .{ .name = "SCALE", .arg = .{ .f = @sqrt(1.0 / @as(f64, @floatFromInt(hd))) } },
+            .{ .name = "RING", .arg = .{ .i = s.ring } },
+            .{ .name = "WINDOW", .arg = .{ .i = W } },
+            .{ .name = "COMP", .arg = .{ .b = ratio > 0 } },
+            .{ .name = "PT", .arg = fpg.pt },
+            .{ .name = "PSH", .arg = .{ .i = fpg.psh } },
+            .{ .name = "HG", .arg = .{ .i = hg } },
+            .{ .name = "OR", .arg = .{ .i = total } },
+        });
+    }
     if (pad) try pf_heads.extract(e, out_view, try e.view(o.t.role, .bf16, &.{ groups, n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2));
     if (s.staged) try e.glue("stage_out", &.{ slot[0], slot[1], .{ .i = ring0 }, rows[0], rows[1], .{ .i = s.ring }, .{ .i = @max(0, e.end() - W) }, .{ .i = e.end() } });
 }

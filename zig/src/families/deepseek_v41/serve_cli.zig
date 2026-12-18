@@ -5,6 +5,51 @@ const api = @import("engine_api");
 const model = @import("cuda_model.zig");
 const se = @import("serve_engine.zig");
 
+pub const prompt_cache_dir_flag = "--prompt-cache-dir";
+pub const env_prefix_disk_dir = "TF_DSV41_PREFIX_DISK_DIR";
+
+pub const CliOptions = struct {
+    /// `--prompt-cache-dir <path>` (fallback `TF_DSV41_PREFIX_DISK_DIR`; null = 100% existing in-RAM behavior)
+    prompt_cache_dir: ?[]const u8 = null,
+};
+
+/// Parse `--prompt-cache-dir <path>` or `--prompt-cache-dir=<path>` from CLI args.
+pub fn parsePromptCacheDir(args: []const []const u8) error{MissingPromptCacheDirValue}!?[]const u8 {
+    var result: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, prompt_cache_dir_flag)) {
+            if (i + 1 >= args.len) return error.MissingPromptCacheDirValue;
+            i += 1;
+            const val = std.mem.trim(u8, args[i], " \t\r\n");
+            if (val.len == 0 or std.mem.startsWith(u8, val, "--")) return error.MissingPromptCacheDirValue;
+            result = val;
+        } else if (std.mem.startsWith(u8, arg, prompt_cache_dir_flag ++ "=")) {
+            const val = std.mem.trim(u8, arg[(prompt_cache_dir_flag ++ "=").len..], " \t\r\n");
+            if (val.len == 0) return error.MissingPromptCacheDirValue;
+            result = val;
+        }
+    }
+    return result;
+}
+
+/// Resolve `--prompt-cache-dir` with an injectable `TF_DSV41_PREFIX_DISK_DIR` fallback (`null` = pure in-RAM).
+pub fn resolvePromptCacheDirWithEnv(args: []const []const u8, env_val: ?[]const u8) error{MissingPromptCacheDirValue}!?[]const u8 {
+    if (try parsePromptCacheDir(args)) |dir| return dir;
+    if (env_val) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
+    }
+    return null;
+}
+
+/// Resolve `--prompt-cache-dir` from CLI args or process `TF_DSV41_PREFIX_DISK_DIR` (`null` = pure in-RAM).
+pub fn resolvePromptCacheDir(args: []const []const u8) error{MissingPromptCacheDirValue}!?[]const u8 {
+    const env_val: ?[]const u8 = if (std.c.getenv(env_prefix_disk_dir)) |raw| std.mem.span(raw) else null;
+    return resolvePromptCacheDirWithEnv(args, env_val);
+}
+
 fn drafts() !bool {
     return @import("sys").environment.read(bool, "TF_DSV41_DRAFTS", true);
 }
@@ -74,6 +119,14 @@ const Box = struct {
 };
 
 pub fn generate(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []const u8, trace: []const u8) !u8 {
+    const cache_dir = try resolvePromptCacheDir(&.{});
+    return generateWithOptions(gpa, io, pack, assets, trace, .{ .prompt_cache_dir = cache_dir });
+}
+
+pub fn generateWithOptions(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []const u8, trace: []const u8, opts: CliOptions) !u8 {
+    if (opts.prompt_cache_dir) |dir| {
+        std.log.info("dsv41 cli: segmented radix prefix disk cache configured at {s}", .{dir});
+    }
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -166,4 +219,26 @@ test "loaded follower reports startup once before following; rank zero refuses a
     try std.testing.expectError(error.FollowFailed, followLoaded(&m, Fake.startup));
     try std.testing.expectEqual(@as(u32, 1), m.logged);
     try std.testing.expectEqual(@as(u32, 1), m.followed);
+}
+
+test "serve_cli prompt-cache-dir: flag forms, TF_DSV41_PREFIX_DISK_DIR fallback, override, and default null" {
+    const t = std.testing;
+    // Default null when neither flag nor env is set (100% existing in-RAM behavior)
+    try t.expectEqual(@as(?[]const u8, null), try resolvePromptCacheDirWithEnv(&.{}, null));
+    try t.expectEqual(@as(?[]const u8, null), try resolvePromptCacheDirWithEnv(&.{ "generate", "pack", "assets", "trace" }, "  \t"));
+
+    // Env fallback when CLI flag is absent
+    try t.expectEqualStrings("/tmp/radix-env", (try resolvePromptCacheDirWithEnv(&.{"generate"}, " /tmp/radix-env ")).?);
+
+    // Explicit --prompt-cache-dir <path> overrides env
+    try t.expectEqualStrings("/tmp/radix-flag", (try resolvePromptCacheDirWithEnv(&.{ "--prompt-cache-dir", "/tmp/radix-flag" }, "/tmp/radix-env")).?);
+
+    // Explicit --prompt-cache-dir=<path> overrides env
+    try t.expectEqualStrings("/tmp/radix-eq", (try resolvePromptCacheDirWithEnv(&.{"--prompt-cache-dir=/tmp/radix-eq"}, "/tmp/radix-env")).?);
+
+    // Missing or empty value is refused
+    try t.expectError(error.MissingPromptCacheDirValue, resolvePromptCacheDirWithEnv(&.{"--prompt-cache-dir"}, "/tmp/radix-env"));
+    try t.expectError(error.MissingPromptCacheDirValue, resolvePromptCacheDirWithEnv(&.{ "--prompt-cache-dir", "   " }, null));
+    try t.expectError(error.MissingPromptCacheDirValue, resolvePromptCacheDirWithEnv(&.{"--prompt-cache-dir="}, null));
+    try t.expectError(error.MissingPromptCacheDirValue, resolvePromptCacheDirWithEnv(&.{ "--prompt-cache-dir", "--other-flag" }, null));
 }

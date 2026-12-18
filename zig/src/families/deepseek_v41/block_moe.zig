@@ -61,6 +61,42 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
         .boundary => if (in_place) x else try e.spare(),
     };
     awaitCoefs(e);
+    const use_proj_defer = (e.o.mhc_proj_defer > 0 and mode == .boundary and !in_place and layer != null and e.o.r1 and e.o.mhc_defer and !e.o.mhc_defer_hold);
+    if (use_proj_defer) {
+        // 0059: main stream runs 40-CTA ALL4 MIX=false boundary (1x x/g reads, 0 fn16, 4.5 KiB SMEM);
+        // deferred stream runs single fused proj_coef_kernel on xout + fn16 with disjoint w.mhc.proj_cnt.
+        try e.ext("tf_dsv41_mhc_cuda_v1.run", &.{
+            x,                                                                                                                 xout,
+            try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D }), prev[1],
+            prev[2],                                                                                                           prev[0],
+            b0,                                                                                                                f0,
+            f0,                                                                                                                try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }),
+            try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D }),                                                                      tap,
+            nw,                                                                                                                try e.buf("w.out", .{}, .bf16, &.{ n, D }),
+            f0,                                                                                                                f0,
+            f0,                                                                                                                try e.buf("w.mhc.cnt", .{}, .i32, &.{4}),
+            .{ .i = n },                                                                                                       .{ .i = @backingInt(Mode.final) },
+            .{ .f = E.dec(e.cfg.eps) },                                                                                        .{ .f = E.dec(e.cfg.hc_eps) },
+            .{ .f = E.dec(e.cfg.hc_post_alpha) },                                                                              .{ .i = e.cfg.hc_sinkhorn_iters },
+            .{ .i = e.o.mhc_spin },                                                                                            .{ .i = 0 },
+        });
+        e.df_side = true;
+        e.df_pending = true;
+        e.df_which_attn = std.mem.eql(u8, which, "hc_attn");
+        try e.ext("tf_dsv41_mhc_cuda_v1.proj_coef", &.{
+            xout,                                                   hc[0],
+            hc[1],                                                  hc[2],
+            try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }), next[0],
+            next[1],                                                next[2],
+            try e.buf("w.mhc.proj_cnt", .{}, .i32, &.{4}),          .{ .i = n },
+            .{ .f = E.dec(e.cfg.eps) },                             .{ .f = E.dec(e.cfg.hc_eps) },
+            .{ .f = E.dec(e.cfg.hc_post_alpha) },                   .{ .i = e.cfg.hc_sinkhorn_iters },
+            .{ .i = e.o.mhc_proj_spin },
+        });
+        e.coef = 1 - e.coef;
+        e.cur = 1 - e.cur;
+        return;
+    }
     try e.ext("tf_dsv41_mhc_cuda_v1.run", &.{
         x,                                                                                                                                   xout,
         // the exchange that ran last: the attention's partials at the FFN site, the MoE's at the next attention / final
@@ -136,9 +172,17 @@ pub fn postOnly(e: *E, out: ?calls.Arg) !void {
 pub fn moe(e: *E, L: u32) !void {
     const n = e.n;
     const D: i64 = e.cfg.hidden;
-    if (e.o.format == .release_fp8) // the release's MXFP4 / FP8 experts; L.moe in fp32 for exchange_f32 (no r1)
-        return @import("release_moe.zig").body(e, L, n, try e.buf("w.out", .{}, .bf16, &.{ n, D }), "bias", try e.buf("L.moe", .{}, .f32, &.{ n, D }));
     const backbone = e.cfg.isBackbone(L);
+    if (e.o.format == .release_fp8) {
+        const moe_out = if (backbone and e.o.world == 1) blk_m: {
+            _ = try e.buf("w.recv.moe", .{}, .bf16, &.{ 1, n, D });
+            break :blk_m try e.view(.{ .buf = "w.recv.moe" }, .bf16, &.{ n, D }, &.{ D, 1 }, 0);
+        } else if (backbone)
+            try e.buf("L.moe", .{}, .bf16, &.{ n, D })
+        else
+            try e.buf("L.moe", .{}, .f32, &.{ n, D });
+        return @import("release_moe.zig").body(e, L, n, try e.buf("w.out", .{}, .bf16, &.{ n, D }), "bias", moe_out);
+    }
     // the router folds kit rounding + grouping into its tail when no prune follows; with `r1` it folds the prune too
     const fold = !backbone or e.o.expert_topp == null or e.o.r1;
     const ex = e.cfg.expertsOf(L);

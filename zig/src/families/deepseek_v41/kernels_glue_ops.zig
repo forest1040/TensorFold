@@ -92,6 +92,374 @@ pub fn dsCandidates(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize,
     try o.go(f, .{ rows, 1, 1 }, 1024, 0, null, &a);
 }
 
+/// Parallel 2-stage DSpark candidates (parts=8 -> 40 CTAs at C=1, bit-identical to dsCandidates).
+pub fn dsCandidatesFast(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize, id0: u32, scratch: u64, out: u64) !void {
+    const fp = o.f.ds_cands_part orelse return dsCandidates(o, lg, ld, rows, V, k, id0, out);
+    const fm = o.f.ds_cands_merge orelse return dsCandidates(o, lg, ld, rows, V, k, id0, out);
+    if (k < 1 or k > glue.ds_cands_max or V < 1) return error.Shape;
+    if (rows == 0) return;
+    const parts: usize = 8;
+    if (V < 4096 or parts * k > 1024 or scratch == 0) return dsCandidates(o, lg, ld, rows, V, k, id0, out);
+    var a1: cuda.Args = .{};
+    a1.add(lg);
+    a1.add(@as(i64, @intCast(ld)));
+    a1.add(@as(i32, @intCast(V)));
+    a1.add(@as(i32, @intCast(k)));
+    a1.add(@as(i32, @intCast(parts)));
+    a1.add(scratch);
+    try o.go(fp, .{ parts, rows, 1 }, 256, 0, null, &a1);
+    var a2: cuda.Args = .{};
+    a2.add(lg);
+    a2.add(@as(i64, @intCast(ld)));
+    a2.add(@as(i32, @intCast(V)));
+    a2.add(@as(i32, @intCast(k)));
+    a2.add(@as(i32, @intCast(id0)));
+    a2.add(@as(i32, @intCast(parts)));
+    a2.add(scratch);
+    a2.add(out);
+    try o.go(fm, .{ rows, 1, 1 }, 512, 0, null, &a2);
+}
+
+/// Full-vocab Markov scoring for step step_i across S <= 4 slots (0048/0049 FULL3/FULL5).
+pub fn dsMarkovScoresFull(o: Ops, lg: u64, ld: usize, V: usize, id0: u32, n_slots: usize, width: usize, step_i: usize, vocab: u32, row_ids: u64, prev_toks: u64, w1: u64, w2: u64, markov_rank: u32, alpha: f32, beta: f32, out_scores: u64) !void {
+    const f = o.f.ds_markov_scores_full orelse return error.NoMarkovFull;
+    if (n_slots == 0 or n_slots > 4 or V == 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(lg);
+    a.add(@as(i64, @intCast(ld)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(id0)));
+    a.add(@as(c_int, @intCast(n_slots)));
+    a.add(@as(c_int, @intCast(width)));
+    a.add(@as(c_int, @intCast(step_i)));
+    a.add(@as(c_int, @intCast(vocab)));
+    a.add(row_ids);
+    a.add(prev_toks);
+    a.add(w1);
+    a.add(w2);
+    a.add(@as(c_int, @intCast(markov_rank)));
+    a.add(alpha);
+    a.add(beta);
+    a.add(out_scores);
+    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// One-time rank-local packer: BF16 W2 -> E4M3 q[V, R_mk] + UE8M0 scales[(V+31)/32, R_mk/32] (0070).
+pub fn dsMarkovPackFp8(o: Ops, w2: u64, id0: u32, V: usize, vocab: u32, markov_rank: u32, out_q: u64, out_s: u64) !void {
+    const f = o.f.ds_markov_pack_fp8 orelse return error.NoMarkovFp8;
+    if (V == 0 or markov_rank == 0 or (markov_rank & 31) != 0) return error.Shape;
+    const n_vblk = (V + 31) / 32;
+    const n_kblk = @as(usize, markov_rank) / 32;
+    const n_blks = n_vblk * n_kblk;
+    var a: cuda.Args = .{};
+    a.add(w2);
+    a.add(@as(c_int, @intCast(id0)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(vocab)));
+    a.add(@as(c_int, @intCast(markov_rank)));
+    a.add(out_q);
+    a.add(out_s);
+    try o.go(f, .{ (n_blks + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// FP8 E4M3+UE8M0 full-vocab Markov scoring for step step_i across S <= 4 slots (0070).
+pub fn dsMarkovScoresFullFp8(o: Ops, lg: u64, ld: usize, V: usize, id0: u32, n_slots: usize, width: usize, logit_width: usize, step_i: usize, vocab: u32, row_ids: u64, prev_toks: u64, w1: u64, w2_q: u64, w2_s: u64, markov_rank: u32, alpha: f32, beta: f32, out_scores: u64) !void {
+    const f = o.f.ds_markov_scores_full_fp8 orelse return error.NoMarkovFp8;
+    if (n_slots == 0 or n_slots > 4 or V == 0 or logit_width == 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(lg);
+    a.add(@as(i64, @intCast(ld)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(id0)));
+    a.add(@as(c_int, @intCast(n_slots)));
+    a.add(@as(c_int, @intCast(width)));
+    a.add(@as(c_int, @intCast(logit_width)));
+    a.add(@as(c_int, @intCast(step_i)));
+    a.add(@as(c_int, @intCast(vocab)));
+    a.add(row_ids);
+    a.add(prev_toks);
+    a.add(w1);
+    a.add(w2_q);
+    a.add(w2_s);
+    a.add(@as(c_int, @intCast(markov_rank)));
+    a.add(alpha);
+    a.add(beta);
+    a.add(out_scores);
+    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Wave 1 P2: One-time rank-local Q4_M256 Markov W2 packer (66.2 -> 16.3 MiB total, 100% L2-resident on GB10).
+pub fn dsMarkovPackQ4M256(o: Ops, w2: u64, id0: u32, V: usize, vocab: u32, markov_rank: u32, out_q: u64, out_sm: u64) !void {
+    const f = o.f.ds_markov_pack_q4_m256 orelse return error.Unsupported;
+    if (V == 0 or markov_rank != 256) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(w2);
+    a.add(@as(c_int, @intCast(id0)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(vocab)));
+    a.add(@as(c_int, @intCast(markov_rank)));
+    a.add(out_q);
+    a.add(out_sm);
+    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Wave 1 P2: L2-resident Q4_M256 full-vocab Markov scoring + single-launch folded confidence hop.
+pub fn dsMarkovScoresFullQ4M256(
+    o: Ops,
+    lg: u64,
+    ld: usize,
+    V: usize,
+    id0: u32,
+    n_slots: usize,
+    width: usize,
+    logit_width: usize,
+    step_i: usize,
+    vocab: u32,
+    row_ids: u64,
+    prev_toks: u64,
+    w1: u64,
+    w2_q4: u64,
+    w2_sm: u64,
+    markov_rank: u32,
+    alpha: f32,
+    beta: f32,
+    hid: u64,
+    cw: u64,
+    dim: usize,
+    out_scores: u64,
+    out_conf: u64,
+) !void {
+    const f = o.f.ds_markov_scores_full_q4_m256 orelse return error.Unsupported;
+    if (n_slots == 0 or n_slots > 4 or V == 0 or logit_width == 0 or markov_rank != 256) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(lg);
+    a.add(@as(i64, @intCast(ld)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(id0)));
+    a.add(@as(c_int, @intCast(n_slots)));
+    a.add(@as(c_int, @intCast(width)));
+    a.add(@as(c_int, @intCast(logit_width)));
+    a.add(@as(c_int, @intCast(step_i)));
+    a.add(@as(c_int, @intCast(vocab)));
+    a.add(row_ids);
+    a.add(prev_toks);
+    a.add(w1);
+    a.add(w2_q4);
+    a.add(w2_sm);
+    a.add(@as(c_int, @intCast(markov_rank)));
+    a.add(alpha);
+    a.add(beta);
+    a.add(hid);
+    a.add(cw);
+    a.add(@as(c_int, @intCast(dim)));
+    a.add(out_scores);
+    a.add(out_conf);
+    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Wave 1 P2: TP2 dspark_dist_topk Stage 1 — pack local topk(k_dist <= 4096) as u32 (f16_order_key, ~local_id).
+pub fn dsDistTopKPack(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k_dist: usize, out_packed: u64) !void {
+    const f = o.f.ds_dist_topk_pack orelse return error.Unsupported;
+    if (rows == 0 or V == 0 or V > 65536 or k_dist == 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(lg);
+    a.add(@as(i64, @intCast(ld)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(k_dist)));
+    a.add(out_packed);
+    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Wave 1 P2: TP2 dspark_dist_topk Stage 2 — merge W gathered packed u32 slices -> packed [rows][2 * out_k] f32.
+pub fn dsDistTopKMerge(o: Ops, gathered: u64, world: usize, rows: usize, k_dist: usize, vocab_lo_stride: usize, out_k: usize, out_cands: u64) !void {
+    const f = o.f.ds_dist_topk_merge orelse return error.Unsupported;
+    if (world == 0 or rows == 0 or k_dist == 0 or out_k == 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(gathered);
+    a.add(@as(c_int, @intCast(world)));
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(k_dist)));
+    a.add(@as(c_int, @intCast(vocab_lo_stride)));
+    a.add(@as(c_int, @intCast(out_k)));
+    a.add(out_cands);
+    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Wave 1 P2: One-time BF16 -> per-32 INT8 shadow + Cauchy-Schwarz c_r packer for certified zero-KLD lm_head.
+pub fn headPackI8Cs(o: Ops, w_bf16: u64, V: usize, D: usize, out_q: u64, out_s: u64, out_c: u64) !void {
+    const f = o.f.head_pack_i8_cs orelse return error.Unsupported;
+    if (V == 0 or D == 0 or (D & 31) != 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(w_bf16);
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(out_q);
+    a.add(out_s);
+    a.add(out_c);
+    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Wave 1 P2: Certified zero-KLD target lm_head Stage 1 (INT8 shadow dot products).
+pub fn headI8Screen(o: Ops, x_bf16: u64, q_i8: u64, s_f32: u64, y_f32: u64, rows: usize, V: usize, D: usize) !void {
+    const f = o.f.head_i8_screen orelse return error.Unsupported;
+    if (rows == 0 or V == 0 or D == 0 or (D & 31) != 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(x_bf16);
+    a.add(q_i8);
+    a.add(s_f32);
+    a.add(y_f32);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(D)));
+    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Wave 1 P2: Certified zero-KLD target lm_head Stage 2 (Cauchy-Schwarz pruner + exact BF16 fixed split-K rescore).
+pub fn headCsRescore(o: Ops, x_bf16: u64, w_bf16: u64, c_bounds: u64, y_f32: u64, rows: usize, V: usize, D: usize, top_k: usize, max_survivors: usize) !void {
+    const f = o.f.head_cs_rescore orelse return error.Unsupported;
+    if (rows == 0 or V == 0 or D == 0 or top_k == 0 or top_k > 64) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(x_bf16);
+    a.add(w_bf16);
+    a.add(c_bounds);
+    a.add(y_f32);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(@as(c_int, @intCast(top_k)));
+    a.add(@as(c_int, @intCast(max_survivors)));
+    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Wave 1 P2: One-time Q2_S64 packer for draft head screening (~165 MiB codes vs 662 MiB FP8).
+pub fn q2S64Pack(o: Ops, w_bf16: u64, V: usize, D: usize, out_codes: u64, out_scales: u64) !void {
+    const f = o.f.q2_s64_pack orelse return error.Unsupported;
+    if (V == 0 or D == 0 or (D & 63) != 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(w_bf16);
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(out_codes);
+    a.add(out_scales);
+    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Wave 1 P2: Q2_S64 draft-head screen -> approximate logits[rows, V].
+pub fn q2S64HeadScreen(o: Ops, x_bf16: u64, w_q2: u64, s_f16: u64, y_f32: u64, rows: usize, V: usize, D: usize) !void {
+    const f = o.f.q2_s64_head_screen orelse return error.Unsupported;
+    if (rows == 0 or V == 0 or D == 0 or (D & 63) != 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(x_bf16);
+    a.add(w_q2);
+    a.add(s_f16);
+    a.add(y_f32);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(D)));
+    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Wave 1 P2: Exact BF16 top-128 target rerank over screened logits[rows, V].
+pub fn bf16HeadRerankTop128(o: Ops, x_bf16: u64, w_bf16: u64, y_f32: u64, rows: usize, V: usize, D: usize) !void {
+    const f = o.f.bf16_head_rerank_top128 orelse return error.Unsupported;
+    if (rows == 0 or V == 0 or D == 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(x_bf16);
+    a.add(w_bf16);
+    a.add(y_f32);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(D)));
+    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Parallel 2-stage DSpark candidates with Pos-0 Markov rescue (union or full-vocab) + wide tail packing (0041 + 0044).
+pub fn dsCandidatesFastMarkov(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize, id0: u32, parts: usize, scratch: u64, out: u64, row_ids: u64, width: usize, vocab: u32, w1: u64, w2: u64, markov_rank: u32, alpha: f32, beta: f32, anchor_mode: u8, anchor_scores: u64, tail_k: usize, tail_out: u64) !void {
+    return dsCandidatesFastMarkovImpl(o, lg, ld, rows, V, k, id0, parts, scratch, out, row_ids, width, vocab, w1, w2, 0, 0, markov_rank, alpha, beta, anchor_mode, anchor_scores, tail_k, tail_out);
+}
+
+/// P2 Q4_M256 L2-resident variant of `dsCandidatesFastMarkov` (activates cleanly under `TF_DSV41_TREE=2` + `EMC=1`).
+pub fn dsCandidatesFastMarkovQ4(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize, id0: u32, parts: usize, scratch: u64, out: u64, row_ids: u64, width: usize, vocab: u32, w1: u64, w2_bf16: u64, w2_q4: u64, w2_sm: u64, markov_rank: u32, alpha: f32, beta: f32, anchor_mode: u8, anchor_scores: u64, tail_k: usize, tail_out: u64) !void {
+    return dsCandidatesFastMarkovImpl(o, lg, ld, rows, V, k, id0, parts, scratch, out, row_ids, width, vocab, w1, w2_bf16, w2_q4, w2_sm, markov_rank, alpha, beta, anchor_mode, anchor_scores, tail_k, tail_out);
+}
+
+fn dsCandidatesFastMarkovImpl(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize, id0: u32, parts: usize, scratch: u64, out: u64, row_ids: u64, width: usize, vocab: u32, w1: u64, w2: u64, w2_q4: u64, w2_sm: u64, markov_rank: u32, alpha: f32, beta: f32, anchor_mode: u8, anchor_scores: u64, tail_k: usize, tail_out: u64) !void {
+    const fp = o.f.ds_cands_part orelse return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
+    const fm = o.f.ds_cands_merge_markov orelse return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
+    if (k < 1 or k > glue.ds_cands_max or V < 1) return error.Shape;
+    if (rows == 0) return;
+    if (V < 4096 or parts == 0 or parts * k > 2048 or scratch == 0) return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
+    const n_slots: usize = if (width > 0) (rows / width) else 0;
+    const use_q4_anc = (w2_q4 != 0 and w2_sm != 0 and markov_rank == 256 and o.f.ds_markov_anchor_scores_q4_m256 != null);
+    const use_full = (anchor_mode == 2 and anchor_scores != 0 and width > 0 and n_slots > 0 and n_slots <= 16 and
+        (use_q4_anc or o.f.ds_markov_anchor_scores != null) and o.f.ds_cands_part_anchor != null and row_ids != 0 and w1 != 0 and (use_q4_anc or w2 != 0));
+    if (use_full) {
+        var a0: cuda.Args = .{};
+        a0.add(lg);
+        a0.add(@as(i64, @intCast(ld)));
+        a0.add(@as(c_int, @intCast(V)));
+        a0.add(@as(c_int, @intCast(id0)));
+        a0.add(row_ids);
+        a0.add(@as(c_int, @intCast(width)));
+        a0.add(@as(c_int, @intCast(n_slots)));
+        a0.add(@as(c_int, @intCast(vocab)));
+        a0.add(w1);
+        if (use_q4_anc) {
+            a0.add(w2_q4);
+            a0.add(w2_sm);
+        } else {
+            a0.add(w2);
+        }
+        a0.add(@as(c_int, @intCast(markov_rank)));
+        a0.add(alpha);
+        a0.add(beta);
+        a0.add(anchor_scores);
+        try o.go(if (use_q4_anc) o.f.ds_markov_anchor_scores_q4_m256.? else o.f.ds_markov_anchor_scores.?, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a0);
+
+        var a1: cuda.Args = .{};
+        a1.add(lg);
+        a1.add(@as(i64, @intCast(ld)));
+        a1.add(@as(c_int, @intCast(V)));
+        a1.add(@as(c_int, @intCast(k)));
+        a1.add(@as(c_int, @intCast(parts)));
+        a1.add(@as(c_int, @intCast(width)));
+        a1.add(anchor_scores);
+        a1.add(scratch);
+        try o.go(o.f.ds_cands_part_anchor.?, .{ parts, rows, 1 }, 256, 0, null, &a1);
+    } else {
+        var a1: cuda.Args = .{};
+        a1.add(lg);
+        a1.add(@as(i64, @intCast(ld)));
+        a1.add(@as(c_int, @intCast(V)));
+        a1.add(@as(c_int, @intCast(k)));
+        a1.add(@as(c_int, @intCast(parts)));
+        a1.add(scratch);
+        try o.go(fp, .{ parts, rows, 1 }, 256, 0, null, &a1);
+    }
+    const skip_mk: c_int = if (use_full or anchor_mode == 0) 1 else 0;
+    var a2: cuda.Args = .{};
+    a2.add(lg);
+    a2.add(@as(i64, @intCast(ld)));
+    a2.add(@as(c_int, @intCast(V)));
+    a2.add(@as(c_int, @intCast(k)));
+    a2.add(@as(c_int, @intCast(id0)));
+    a2.add(@as(c_int, @intCast(parts)));
+    a2.add(scratch);
+    a2.add(out);
+    a2.add(row_ids);
+    a2.add(@as(c_int, @intCast(width)));
+    a2.add(@as(c_int, @intCast(vocab)));
+    a2.add(w1);
+    a2.add(w2);
+    a2.add(@as(c_int, @intCast(markov_rank)));
+    a2.add(alpha);
+    a2.add(beta);
+    a2.add(skip_mk);
+    a2.add(@as(c_int, @intCast(tail_k)));
+    a2.add(tail_out);
+    try o.go(fm, .{ rows, 1, 1 }, 512, 0, null, &a2);
+}
+
 /// DSpark's one-slot statics from the device pick `pick` into "w.ds.i64" / "w.ds.i32" at offsets `off`.
 pub fn dsStage(o: Ops, pick: u64, nw: usize, s64: u64, s32: u64, n: usize, W: usize, ring: usize, valid: u64, noise: u32, off: [6]i64) !void {
     const f = o.f.ds_stage orelse return error.Unsupported;
@@ -157,6 +525,225 @@ pub fn vsChoose(o: Ops, g: u64, W: usize, n: usize, k: usize, count: usize, seed
     a.add(min_p);
     a.add(out);
     try o.go(f, .{ n, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Vision row fill on rank 0 (0074).
+pub fn visionFill(o: Ops, ids: u64, n: usize, vbase: i64, src_rows: u64, n_src: usize, D: usize, dst_rows: u64) !void {
+    const f = o.f.vision_fill orelse return error.NoVisionKernel;
+    if (n == 0 or n_src == 0 or (D & 7) != 0) return;
+    var a: cuda.Args = .{};
+    a.add(ids);
+    a.add(@as(c_int, @intCast(n)));
+    a.add(vbase);
+    a.add(src_rows);
+    a.add(@as(c_int, @intCast(n_src)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(dst_rows);
+    try o.go(f, .{ n, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Engram image keep mask (0074).
+pub fn imageKeep(o: Ops, ids: u64, n: usize, vbase: i64, keep: u64) !void {
+    const f = o.f.image_keep orelse return error.NoVisionKernel;
+    if (n == 0) return;
+    var a: cuda.Args = .{};
+    a.add(ids);
+    a.add(@as(c_int, @intCast(n)));
+    a.add(vbase);
+    a.add(keep);
+    try o.go(f, .{ (n + 255) / 256, 1, 1 }, 256, 0, null, &a);
+}
+
+/// MoE bias_vl row split (0074).
+pub fn imageSplit(o: Ops, x: u64, map: u64, n: usize, D: usize, xi: u64, xt: u64) !void {
+    const f = o.f.image_split orelse return error.NoVisionKernel;
+    if (n == 0 or (D & 7) != 0) return;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(map);
+    a.add(@as(c_int, @intCast(n)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(xi);
+    a.add(xt);
+    try o.go(f, .{ n, 1, 1 }, 256, 0, null, &a);
+}
+
+/// MoE bias_vl row merge (0074).
+pub fn imageMerge(o: Ops, pi: u64, pt: u64, map: u64, n: usize, D: usize, out: u64) !void {
+    const f = o.f.image_merge orelse return error.NoVisionKernel;
+    if (n == 0 or (D & 7) != 0) return;
+    var a: cuda.Args = .{};
+    a.add(pi);
+    a.add(pt);
+    a.add(map);
+    a.add(@as(c_int, @intCast(n)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(out);
+    try o.go(f, .{ n, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Runtime PEFT LoRA stage A: H[R, rank] = X[R, K] @ A[rank, K]^T (Phase C).
+pub fn loraA(o: Ops, x: u64, a_mat: u64, h: u64, K: usize, R: usize, rank: usize, row_mask: u64) !void {
+    const f = o.f.lora_a orelse return error.NoLoraKernel;
+    if (R == 0 or rank == 0 or row_mask == 0) return;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(a_mat);
+    a.add(h);
+    a.add(@as(c_int, @intCast(K)));
+    a.add(@as(c_int, @intCast(R)));
+    a.add(@as(c_int, @intCast(rank)));
+    a.add(row_mask);
+    try o.go(f, .{ (rank + 3) / 4, R, 1 }, 128, 0, null, &a);
+}
+
+/// Runtime PEFT LoRA stage B (BF16): Y[R, N] += scale * H[R, rank] @ B[rank, N] (Phase C).
+pub fn loraBAddBf16(o: Ops, h: u64, b_mat: u64, y: u64, N: usize, R: usize, rank: usize, scale: f32, row_mask: u64) !void {
+    const f = o.f.lora_b_bf16 orelse return error.NoLoraKernel;
+    if (R == 0 or rank == 0 or N == 0 or row_mask == 0) return;
+    var a: cuda.Args = .{};
+    a.add(h);
+    a.add(b_mat);
+    a.add(y);
+    a.add(@as(c_int, @intCast(N)));
+    a.add(@as(c_int, @intCast(R)));
+    a.add(@as(c_int, @intCast(rank)));
+    a.add(scale);
+    a.add(row_mask);
+    try o.go(f, .{ ((N >> 2) + 255) / 256, R, 1 }, 256, 0, null, &a);
+}
+
+/// Runtime PEFT LoRA stage B (F32): Y[R, N] += scale * H[R, rank] @ B[rank, N] (Phase C).
+pub fn loraBAddF32(o: Ops, h: u64, b_mat: u64, y: u64, N: usize, R: usize, rank: usize, scale: f32, row_mask: u64) !void {
+    const f = o.f.lora_b_f32 orelse return error.NoLoraKernel;
+    if (R == 0 or rank == 0 or N == 0 or row_mask == 0) return;
+    var a: cuda.Args = .{};
+    a.add(h);
+    a.add(b_mat);
+    a.add(y);
+    a.add(@as(c_int, @intCast(N)));
+    a.add(@as(c_int, @intCast(R)));
+    a.add(@as(c_int, @intCast(rank)));
+    a.add(scale);
+    a.add(row_mask);
+    try o.go(f, .{ ((N >> 2) + 255) / 256, R, 1 }, 256, 0, null, &a);
+}
+
+/// P13 graph-captured LoRA Stage A (BF16 X): reads fixed device `entries4` + `meta` (0 graph breaks).
+pub fn loraAGraph(o: Ops, x: u64, entries4: u64, h: u64, meta: u64, K: usize, R: usize, rank_stride: usize, row_offset: usize) !void {
+    const f = o.f.lora_a_graph orelse return error.NoLoraKernel;
+    if (R == 0 or rank_stride == 0) return;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(entries4);
+    a.add(h);
+    a.add(meta);
+    a.add(@as(c_int, @intCast(K)));
+    a.add(@as(c_int, @intCast(R)));
+    a.add(@as(c_int, @intCast(rank_stride)));
+    a.add(@as(c_int, @intCast(row_offset)));
+    try o.go(f, .{ (rank_stride + 3) / 4, R, 1 }, 128, 0, null, &a);
+}
+
+/// P13 graph-captured LoRA Stage A (FP8 E4M3 + UE8M0 X): used for shared_w2 without extra BF16 buffer.
+pub fn loraAFp8Graph(o: Ops, x_codes: u64, x_scales: u64, entries4: u64, h: u64, meta: u64, K: usize, R: usize, rank_stride: usize, row_offset: usize) !void {
+    const f = o.f.lora_a_fp8_graph orelse return error.NoLoraKernel;
+    if (R == 0 or rank_stride == 0) return;
+    var a: cuda.Args = .{};
+    a.add(x_codes);
+    a.add(x_scales);
+    a.add(entries4);
+    a.add(h);
+    a.add(meta);
+    a.add(@as(c_int, @intCast(K)));
+    a.add(@as(c_int, @intCast(R)));
+    a.add(@as(c_int, @intCast(rank_stride)));
+    a.add(@as(c_int, @intCast(row_offset)));
+    try o.go(f, .{ (rank_stride + 3) / 4, R, 1 }, 128, 0, null, &a);
+}
+
+/// P13 graph-captured LoRA Stage B (BF16 Y): Y += scale * H @ B (0-ULP no-op when meta.active_mask == 0).
+pub fn loraBAddBf16Graph(o: Ops, h: u64, entries4: u64, y: u64, meta: u64, N: usize, R: usize, rank_stride: usize, row_offset: usize) !void {
+    const f = o.f.lora_b_bf16_graph orelse return error.NoLoraKernel;
+    if (R == 0 or rank_stride == 0 or N == 0) return;
+    var a: cuda.Args = .{};
+    a.add(h);
+    a.add(entries4);
+    a.add(y);
+    a.add(meta);
+    a.add(@as(c_int, @intCast(N)));
+    a.add(@as(c_int, @intCast(R)));
+    a.add(@as(c_int, @intCast(rank_stride)));
+    a.add(@as(c_int, @intCast(row_offset)));
+    try o.go(f, .{ ((N >> 2) + 255) / 256, R, 1 }, 256, 0, null, &a);
+}
+
+/// P13 graph-captured LoRA Stage B (F32 Y): Y += scale * H @ B (0-ULP no-op when meta.active_mask == 0).
+pub fn loraBAddF32Graph(o: Ops, h: u64, entries4: u64, y: u64, meta: u64, N: usize, R: usize, rank_stride: usize, row_offset: usize) !void {
+    const f = o.f.lora_b_f32_graph orelse return error.NoLoraKernel;
+    if (R == 0 or rank_stride == 0 or N == 0) return;
+    var a: cuda.Args = .{};
+    a.add(h);
+    a.add(entries4);
+    a.add(y);
+    a.add(meta);
+    a.add(@as(c_int, @intCast(N)));
+    a.add(@as(c_int, @intCast(R)));
+    a.add(@as(c_int, @intCast(rank_stride)));
+    a.add(@as(c_int, @intCast(row_offset)));
+    try o.go(f, .{ ((N >> 2) + 255) / 256, R, 1 }, 256, 0, null, &a);
+}
+
+/// P13 grouped _ExpertLoRABank Stage A (FP8 pair activations): 1 launch over all R * topk pairs.
+pub fn loraExpertBankAFp8Graph(o: Ops, x_codes: u64, x_scales: u64, pair_tok: u64, picks: u64, banks4: u64, h: u64, meta: u64, K: usize, pairs: usize, topk: usize, rank_stride: usize) !void {
+    const f = o.f.lora_expert_bank_a_fp8_graph orelse return error.NoLoraKernel;
+    if (pairs == 0 or rank_stride == 0) return;
+    var a: cuda.Args = .{};
+    a.add(x_codes);
+    a.add(x_scales);
+    a.add(pair_tok);
+    a.add(picks);
+    a.add(banks4);
+    a.add(h);
+    a.add(meta);
+    a.add(@as(c_int, @intCast(K)));
+    a.add(@as(c_int, @intCast(pairs)));
+    a.add(@as(c_int, @intCast(topk)));
+    a.add(@as(c_int, @intCast(rank_stride)));
+    try o.go(f, .{ (rank_stride + 3) / 4, pairs, 1 }, 128, 0, null, &a);
+}
+
+/// P13 grouped _ExpertLoRABank Stage B (BF16 pair partials): 1 launch over all R * topk pairs.
+pub fn loraExpertBankBAddBf16Graph(o: Ops, h: u64, pair_tok: u64, picks: u64, banks4: u64, y_part: u64, meta: u64, N: usize, pairs: usize, topk: usize, rank_stride: usize) !void {
+    const f = o.f.lora_expert_bank_b_bf16_graph orelse return error.NoLoraKernel;
+    if (pairs == 0 or rank_stride == 0 or N == 0) return;
+    var a: cuda.Args = .{};
+    a.add(h);
+    a.add(pair_tok);
+    a.add(picks);
+    a.add(banks4);
+    a.add(y_part);
+    a.add(meta);
+    a.add(@as(c_int, @intCast(N)));
+    a.add(@as(c_int, @intCast(pairs)));
+    a.add(@as(c_int, @intCast(topk)));
+    a.add(@as(c_int, @intCast(rank_stride)));
+    try o.go(f, .{ ((N >> 2) + 255) / 256, pairs, 1 }, 256, 0, null, &a);
+}
+
+/// Short-context exact visible-prefix selection (MiaAI 0050): sel[r, j] = j < nvis ? j : -1, cnt[r] = nvis.
+pub fn iotaVis(o: Ops, sel: u64, cnt: u64, pos64: u64, rows: usize, K: usize, ratio: u32) !void {
+    const f = o.f.iota_vis orelse return error.Unsupported;
+    if (rows == 0) return;
+    if (ratio < 1 or K < 1) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(sel);
+    a.add(cnt);
+    a.add(pos64);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(K)));
+    a.add(@as(c_int, @intCast(ratio)));
+    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
 }
 
 /// bf16 [n] -> fp32 [n], exact (the DSpark pass's q before _rope).

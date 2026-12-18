@@ -5,8 +5,8 @@ const std = @import("std");
 pub const Resumed = struct { at: u64 = 0, damaged: bool = false, miss: @import("kv").sessions.store.Miss = .{} };
 
 /// A failed cache restore loses its shared-page credit; re-price the empty slot before any prompt row runs.
-pub fn resumeRequest(s: anytype, prompt: []const u32, max_new: u64) !Resumed {
-    const hit = try s.find(prompt);
+pub fn resumeRequest(s: anytype, prompt: []const u32, max_new: u64, lora_active: bool) !Resumed {
+    const hit = try s.find(prompt, lora_active);
     const r = try apply(s, prompt, max_new, hit);
     if (r.damaged) {
         try afterMiss(s, prompt, max_new);

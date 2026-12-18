@@ -187,7 +187,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
     }
     if (is(ext, "tf_dsv41_rel_v1")) {
         if (k.rel == null) return error.ReleaseKernelsNotLoaded; // Kernels.loadRelease runs for release checkpoints only
-        return @import("kernels_replay_release.zig").call(k.releaseOps(s), k.releaseExOps(s), func, args, kwargs);
+        return @import("kernels_replay_release.zig").call(k.releaseOps(s), k.releaseExOps(s), k.tfq6_moe, func, args, kwargs);
     }
     if (is(ext, "tensorfold_exl3_linear_v4")) return linearExt(k.linears(s), func, args, kwargs);
     if (is(ext, "tf_dsv41_x3seg_v3")) return segExt(k.linears(s), func, args, kwargs, false);
@@ -200,11 +200,13 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
     if (is(ext, "tf_dsv41_topk_b_v1") and is(func, "topk")) return topkCall(k.others(s), args, kwargs, true);
     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "run")) return mhcRun(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "coef")) return mhcCoef(k.others(s), args, kwargs);
+    if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "proj_coef")) return mhcProjCoef(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_mhc_pf_v1") and is(func, "run")) return mhcPfRun(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "route")) return route(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), func, args, kwargs);
     if (is(ext, "tf_dsv41_l2pace_v1") and is(func, "paced")) return paced(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_l2pf_v1") and is(func, "segments")) return segments(k.others(s), args, kwargs);
+    if (is(ext, "tf_dsv41_csa2_tc_v1")) return csa2TcExt(k.others(s), func, args, kwargs);
     return false; // engram_gate.gate_copy reads host-mapped words a capture cannot relocate: not replayed
 }
 
@@ -218,11 +220,13 @@ const attnExt = replay_ops.attnExt;
 const topkCall = replay_ops.topkCall;
 const mhcRun = replay_ops.mhcRun;
 const mhcCoef = replay_ops.mhcCoef;
+const mhcProjCoef = replay_ops.mhcProjCoef;
 const mhcPfRun = replay_ops.mhcPfRun;
 const route = replay_ops.route;
 const pfdenseExt = replay_ops.pfdenseExt;
 const paced = replay_ops.paced;
 const segments = replay_ops.segments;
+const csa2TcExt = replay_ops.csa2TcExt;
 
 test "arguments by position and keyword" {
     const shape = [_]i64{ 2, 3 };

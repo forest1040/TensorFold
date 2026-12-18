@@ -109,6 +109,42 @@ const R = struct {
         if (r.track and s.len > 0) try r.spans.append(r.a, .{ start, r.out.items.len });
     }
 
+    const grounding_tokens = [_][]const u8{
+        "<｜/polygon｜>",
+        "<｜polygon｜>",
+        "<｜/point｜>",
+        "<｜point｜>",
+        "<｜/box｜>",
+        "<｜box｜>",
+        "<｜/ref｜>",
+        "<｜ref｜>",
+    };
+
+    /// DeepSeek-V4.1-1214 tokenize_prompt: the 8 grounding markers stay special in assistant
+    /// content, reasoning, and tool parameter keys/values; all other text stays inside `spans`.
+    fn requestAssistant(r: *R, s: []const u8) Allocator.Error!void {
+        var at: usize = 0;
+        while (at < s.len) {
+            var best_pos: usize = s.len;
+            var best_len: usize = 0;
+            for (grounding_tokens) |tok| {
+                if (std.mem.indexOfPos(u8, s, at, tok)) |pos| {
+                    if (pos < best_pos or (pos == best_pos and tok.len > best_len)) {
+                        best_pos = pos;
+                        best_len = tok.len;
+                    }
+                }
+            }
+            if (best_len == 0) {
+                try r.request(s[at..]);
+                return;
+            }
+            if (best_pos > at) try r.request(s[at..best_pos]);
+            try r.put(s[best_pos .. best_pos + best_len]);
+            at = best_pos + best_len;
+        }
+    }
+
     fn content(r: *R, value: Content) Allocator.Error!void {
         var at: usize = 0;
         for (value.images) |span| {
@@ -119,10 +155,26 @@ const R = struct {
         try r.request(value.bytes[at..]);
     }
 
+    fn contentAssistant(r: *R, value: Content) Allocator.Error!void {
+        var at: usize = 0;
+        for (value.images) |span| {
+            try r.requestAssistant(value.bytes[at..span[0]]);
+            try r.put(value.bytes[span[0]..span[1]]);
+            at = span[1];
+        }
+        try r.requestAssistant(value.bytes[at..]);
+    }
+
     fn dumps(r: *R, v: Value) Allocator.Error!void {
         const bytes = json.stringify(r.a, v, .{ .ascii = false }) catch return error.OutOfMemory;
         defer r.a.free(bytes);
         try r.request(bytes);
+    }
+
+    fn dumpsAssistant(r: *R, v: Value) Allocator.Error!void {
+        const bytes = json.stringify(r.a, v, .{ .ascii = false }) catch return error.OutOfMemory;
+        defer r.a.free(bytes);
+        try r.requestAssistant(bytes);
     }
 };
 
@@ -291,9 +343,9 @@ fn renderCalls(r: *R, calls: []const Value) Error!void {
         for (args.keys(), args.values(), 0..) |k, v, j| {
             if (j > 0) try r.put("\n");
             try r.put("<" ++ DSML ++ " parameter name=\"");
-            try r.request(k);
+            try r.requestAssistant(k);
             try r.put(if (v == .string) "\" string=\"true\">" else "\" string=\"false\">");
-            if (v == .string) try r.request(v.string) else try r.dumps(v);
+            if (v == .string) try r.requestAssistant(v.string) else try r.dumpsAssistant(v);
             try r.put("</" ++ DSML ++ " parameter>");
         }
         try r.put("\n</" ++ DSML ++ " invoke>");
@@ -448,10 +500,10 @@ fn renderInner(a: Allocator, messages: Value, o: Options, problem: *Problem, tra
                 try r.put(ASSISTANT);
                 if (thinking and !drop and m.reasoning != null) {
                     try r.put(THINK_OPEN);
-                    try r.request(m.reasoning.?);
+                    try r.requestAssistant(m.reasoning.?);
                 }
                 try r.put(THINK_END);
-                try r.content(m.content);
+                try r.contentAssistant(m.content);
                 if (m.calls.len > 0) try renderCalls(&r, m.calls);
                 try r.put(EOS);
             },

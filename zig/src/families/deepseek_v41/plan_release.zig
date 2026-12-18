@@ -63,6 +63,19 @@ pub fn head(b: *Builder) !plan.GroupPlan {
 fn experts(b: *Builder, block: []const u8, index: u32, proj: names.ExpertProj, share: Share) !plan.ExpertsPlan {
     const count = b.c.expertsOf(index).count;
     const kn = proj.kn(b.c);
+    if (b.o.sioq_moe and b.c.isBackbone(index)) {
+        const ep_group: mesh.Group = .{ .axis = .expert, .rank = b.o.rank, .world = b.o.world, .first = 0, .stride = 1 };
+        const ids = (try Cuts.at(b.c, mesh.tensorGroup(b.o.rank, b.o.world), ep_group, count)).ids;
+        return .{ .proj = proj, .form = .{ .sioq_cpt = .{
+            .count = count,
+            .ids = ids,
+            .n = kn[1],
+            .k = kn[0],
+        } } };
+    }
+    if (b.c.tfq6_moe and b.c.isBackbone(index)) {
+        return .{ .proj = proj, .form = .{ .tfq6 = .{ .count = count, .n = kn[1], .k = kn[0] } } };
+    }
     // expert degree 1: every rank holds every expert (an expert group would give each rank its own ids here)
     const ids = (try Cuts.at(b.c, mesh.tensorGroup(b.o.rank, b.o.world), mesh.tensorGroup(0, 1), count)).ids;
     for (0..count) |e| {
@@ -88,9 +101,12 @@ fn experts(b: *Builder, block: []const u8, index: u32, proj: names.ExpertProj, s
 /// The Engram table of block `index`: its E4M3 rows and E8M0 scales checked, read from SSD by row, never uploaded.
 fn engramTable(b: *Builder, index: u32) !void {
     const li = std.mem.indexOfScalar(u32, b.c.engram_layers.items(), index) orelse return error.NotEngram;
-    _ = try et.Plan.fromPack(b.pack, index, b.c.engram_rows.items()[li]);
     var pb: [64]u8 = undefined;
     const prefix = try std.fmt.bufPrint(&pb, "layers.{d}.engram.embed", .{index});
+    var wb: [80]u8 = undefined;
+    const wname = try std.fmt.bufPrint(&wb, "{s}.weight", .{prefix});
+    if (b.o.sioq_moe and !b.pack.has(wname)) return; // SiOQ trunk excludes huge engram.embed (served from TF_DSV41_ENGRAM_DIR)
+    _ = try et.Plan.fromPack(b.pack, index, b.c.engram_rows.items()[li]);
     try markAs(b, prefix, ".weight");
     try markAs(b, prefix, ".scale");
 }

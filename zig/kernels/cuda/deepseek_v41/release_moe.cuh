@@ -63,7 +63,8 @@ struct RelDown {
 namespace rel {
 
 // The round trip of one row's 32 values held by a lane quad (8 a lane): the same steps as actq32, all lanes calling.
-__device__ __forceinline__ void actq_quad(const float (&v)[8], uint8_t (&code)[8], uint32_t& scale) {
+__device__ __forceinline__ void actq_quad(const float (&v)[8], uint8_t (&code)[8], uint32_t& scale,
+                                          uint4* rt_out = nullptr) {
     int bad = 0;
     float amax = 0.0f;
 #pragma unroll
@@ -79,17 +80,64 @@ __device__ __forceinline__ void actq_quad(const float (&v)[8], uint8_t (&code)[8
     if (bad) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) code[i] = 0x7f;
+        if (rt_out) *rt_out = make_uint4(0x7fc07fc0u, 0x7fc07fc0u, 0x7fc07fc0u, 0x7fc07fc0u);
         scale = 0xff;
         return;
     }
     const int e = fp8_exponent(amax);
+    const float inv_s = pow2(-e);
+    const float s = rt_out ? pow2(e) : 0.0f;
+    uint32_t rb[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const uint32_t c = e4m3_code(fminf(fabsf(v[i]) * pow2(-e), 448.0f));
-        code[i] = (uint8_t)(c | (signbit(v[i]) ? 0x80u : 0u));
+        const uint32_t c = e4m3_code(fminf(fabsf(v[i]) * inv_s, 448.0f));
+        const bool neg = signbit(v[i]);
+        code[i] = (uint8_t)(c | (neg ? 0x80u : 0u));
+        if (rt_out) {
+            const float q = e4m3_value(c) * s;
+            rb[i] = __bfloat16_as_ushort(__float2bfloat16_rn(neg ? -q : q));
+        }
+    }
+    if (rt_out) {
+        *rt_out = make_uint4(rb[0] | (rb[1] << 16), rb[2] | (rb[3] << 16), rb[4] | (rb[5] << 16), rb[6] | (rb[7] << 16));
     }
     scale = (uint32_t)(e + 127);
 }
+
+__device__ __forceinline__ void unpack_bf16x8(const uint4 v, float (&f)[8]) {
+    f[0] = __uint_as_float(v.x << 16);
+    f[1] = __uint_as_float(v.x & 0xffff0000u);
+    f[2] = __uint_as_float(v.y << 16);
+    f[3] = __uint_as_float(v.y & 0xffff0000u);
+    f[4] = __uint_as_float(v.z << 16);
+    f[5] = __uint_as_float(v.z & 0xffff0000u);
+    f[6] = __uint_as_float(v.w << 16);
+    f[7] = __uint_as_float(v.w & 0xffff0000u);
+}
+
+__device__ __forceinline__ uint4 pack_bf16x8(const float (&f)[8]) {
+    const uint32_t b0 = __bfloat16_as_ushort(__float2bfloat16_rn(f[0]));
+    const uint32_t b1 = __bfloat16_as_ushort(__float2bfloat16_rn(f[1]));
+    const uint32_t b2 = __bfloat16_as_ushort(__float2bfloat16_rn(f[2]));
+    const uint32_t b3 = __bfloat16_as_ushort(__float2bfloat16_rn(f[3]));
+    const uint32_t b4 = __bfloat16_as_ushort(__float2bfloat16_rn(f[4]));
+    const uint32_t b5 = __bfloat16_as_ushort(__float2bfloat16_rn(f[5]));
+    const uint32_t b6 = __bfloat16_as_ushort(__float2bfloat16_rn(f[6]));
+    const uint32_t b7 = __bfloat16_as_ushort(__float2bfloat16_rn(f[7]));
+    return make_uint4(b0 | (b1 << 16), b2 | (b3 << 16), b4 | (b5 << 16), b6 | (b7 << 16));
+}
+
+__device__ __forceinline__ uint2 pack_u8x8(const uint8_t (&c)[8]) {
+    const uint32_t lo = (uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16) | ((uint32_t)c[3] << 24);
+    const uint32_t hi = (uint32_t)c[4] | ((uint32_t)c[5] << 8) | ((uint32_t)c[6] << 16) | ((uint32_t)c[7] << 24);
+    return make_uint2(lo, hi);
+}
+
+// Streaming L1-bypass loads for once-read expert weights and scales (P4 __ldcs / L1::no_allocate).
+__device__ __forceinline__ uint32_t ld32_cs(const uint8_t* p) {
+    return __ldcs(reinterpret_cast<const uint32_t*>(p));
+}
+__device__ __forceinline__ uint8_t ld8_cs(const uint8_t* p) { return __ldcs(p); }
 
 __device__ __forceinline__ uint2 ld64(const uint8_t* p) { return *reinterpret_cast<const uint2*>(p); }
 
@@ -127,8 +175,8 @@ __device__ __forceinline__ void ex_kloop(float (&acc)[NB][RM][4][4], const ExRow
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const long long col = l.g + 8 * j;
-                expand_e2m1(ld32(w[b].w + col * kb + kg * 16 + 4 * l.t), bb[j]);
-                sb[j] = w[b].s[col * groups + kg];
+                expand_e2m1(ld32_cs(w[b].w + col * kb + kg * 16 + 4 * l.t), bb[j]);
+                sb[j] = ld8_cs(w[b].s + col * groups + kg);
             }
 #pragma unroll
             for (int i = 0; i < RM; ++i)

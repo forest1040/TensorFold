@@ -13,7 +13,7 @@ pub const Tile = struct {
     resident: [2]usize,
     selection: Mode,
     pub const symbols = [2][:0]const u8{ "tf_nvfp4_tile_swiglu", "tf_nvfp4_tile_down_f32" };
-    pub const shared = [2]u32{ 4 * (4096 + 4 * 2 * 576), 3 * (4096 + 4 * 576) };
+    pub const shared = [2]u32{ 4 * (2048 + 4 * 2 * 576), 3 * (2048 + 4 * 576) };
     pub fn load(d: *const Driver, sms: usize, selection: Mode) !Tile {
         if (selection == .off) return error.PromptExpertTileDisabled;
         const kernels = @import("kernels.zig");

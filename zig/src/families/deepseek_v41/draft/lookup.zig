@@ -23,6 +23,8 @@ pub const copy_span_base: f64 = 0.75;
 pub const copy_span_slope: f64 = 0.25;
 /// An image row's virtual id base: never a token to draft
 pub const vbase: u32 = 1 << 24;
+/// OpenAI `prediction` boundary sentinel (>= vbase, so proposeRanked stops cleanly before it; 0072).
+pub const pred_sep: u32 = vbase + 1;
 pub const max_rows = depth.slot_rows; // 16
 
 pub fn bandOf(length: i64) usize {
@@ -73,20 +75,23 @@ pub const Settings = struct {
     }
 };
 
-/// Where every n-gram of a growing history ends.
+/// Where every n-gram of a growing history ends, accelerated by O(1) online SamLookup (Suffix Automaton).
 pub const SuffixIndex = struct {
     gpa: Allocator,
     n: usize,
     tokens: std.ArrayList(u32) = .empty,
     ends: std.AutoHashMapUnmanaged([3]u32, std.ArrayList(u32)) = .empty,
     indexed: usize = 0,
+    sam: ?@import("sam_lookup.zig").SamLookup = null,
 
     pub fn init(gpa: Allocator, n: usize) SuffixIndex {
         std.debug.assert(n >= 1 and n <= 3);
-        return .{ .gpa = gpa, .n = n };
+        const sam = @import("sam_lookup.zig").SamLookup.init(gpa) catch null;
+        return .{ .gpa = gpa, .n = n, .sam = sam };
     }
 
     pub fn deinit(x: *SuffixIndex) void {
+        if (x.sam) |*s| s.deinit();
         var it = x.ends.valueIterator();
         while (it.next()) |l| l.deinit(x.gpa);
         x.ends.deinit(x.gpa);
@@ -95,6 +100,7 @@ pub const SuffixIndex = struct {
 
     pub fn extend(x: *SuffixIndex, tokens: []const u32) !void {
         try x.tokens.appendSlice(x.gpa, tokens);
+        if (x.sam) |*s| s.extend(tokens) catch {};
     }
 
     fn key(x: *const SuffixIndex, end: usize) [3]u32 {
@@ -123,6 +129,13 @@ pub const SuffixIndex = struct {
         const t = x.tokens.items;
         const L = t.len;
         if (L <= x.n) return .{ .len = 0, .end = -1 };
+        if (x.sam) |*sam| {
+            const m = sam.longestMatch();
+            if (m.len >= x.n and m.end > 0 and m.end < L) {
+                return .{ .len = @intCast(@min(m.len, @max(extend_to, x.n))), .end = @intCast(m.end) };
+            }
+            return .{ .len = 0, .end = -1 };
+        }
         try x.index();
         const ends = x.ends.get(x.key(L)) orelse return .{ .len = 0, .end = -1 };
         const reach = @max(extend_to, x.n);
@@ -316,6 +329,22 @@ pub const Planner = struct {
         return r;
     }
 
+    /// Seed the suffix index with `[pred_sep, prediction..., pred_sep, prompt...]` so suffix matching
+    /// operates on the end of `prompt` (+ reply) while matching against both `prediction` and `prompt` (0072).
+    pub fn startWithPrediction(p: *const Planner, gpa: Allocator, prompt: []const u32, prediction: []const u32) !Request {
+        var r: Request = .{ .index = SuffixIndex.init(gpa, p.n) };
+        errdefer r.deinit();
+        if (p.set.lookup) {
+            if (prediction.len > 0) {
+                try r.index.extend(&.{pred_sep});
+                try r.index.extend(prediction);
+                try r.index.extend(&.{pred_sep});
+            }
+            try r.index.extend(prompt);
+        }
+        return r;
+    }
+
     pub fn pOf(r: *const Request, b: usize) f64 {
         return (r.acc[b] + bands[b].prior * prior_weight) / (r.tri[b] + prior_weight);
     }
@@ -430,6 +459,10 @@ pub const Proposer = struct {
 
     pub fn init(planner: *const Planner, gpa: Allocator, prompt: []const u32, eos: []const u32) !Proposer {
         return .{ .planner = planner, .req = try planner.start(gpa, prompt), .eos = eos, .synced = prompt.len };
+    }
+
+    pub fn initWithPrediction(planner: *const Planner, gpa: Allocator, prompt: []const u32, prediction: []const u32, eos: []const u32) !Proposer {
+        return .{ .planner = planner, .req = try planner.startWithPrediction(gpa, prompt, prediction), .eos = eos, .synced = prompt.len };
     }
 
     pub fn deinit(x: *Proposer) void {

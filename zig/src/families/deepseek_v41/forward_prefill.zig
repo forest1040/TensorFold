@@ -307,13 +307,19 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
             const n = pr[0] + pr[1];
             if (st.ahead) ahead(f, ids, at, n, seg);
             if (try segmentPair(f, ids[at .. at + pr[0]], ids[at + pr[0] .. at + n])) {
+                // DynaMoE v2.2 Phase 1.2: fire mid-prefill async promotion immediately after each chunk
+                // (exact TP2 lockstep since all ranks agree on ws_ok, seg, and pairOf).
+                if (f.sioq_moe) |dm| dm.stepAndCommit(f.runner.stream, true);
                 at += n;
                 continue;
             }
         }
         const n = @min(seg, ids.len - at);
         if (st.ahead) ahead(f, ids, at, n, seg);
-        try segment(f, ids[at .. at + n], at + n == ids.len and st.mode == .full and !f.front_stage);
+        const need_taps = ced.needsDsparkPrefill(at + n, ids.len, f.cfg.window);
+        try segment(f, ids[at .. at + n], at + n == ids.len and st.mode == .full and !f.front_stage, need_taps);
+        // DynaMoE v2.2 Phase 1.2: mid-prefill Chunk-0+ preload & commit (mirrors metal/prompt.zig:203).
+        if (f.sioq_moe) |dm| dm.stepAndCommit(f.runner.stream, true);
         at += n;
     }
 }
@@ -418,7 +424,7 @@ fn readAhead(f: *Forward, ids: []const u32, at: usize, n: usize, next: []const u
 }
 
 /// One segment at the slot's position, run eagerly, then committed.
-fn segment(f: *Forward, ids: []const u32, head: bool) !void {
+fn segment(f: *Forward, ids: []const u32, head: bool, need_taps: bool) !void {
     const st = state(f);
     const n: u32 = @intCast(ids.len);
     var sa = std.heap.ArenaAllocator.init(f.gpa);
@@ -431,7 +437,9 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
     try reserve(f, start + n);
     // TF_DSV41_PF_4K: a segment past the forward's rows runs in the workspace (its own roles: block_prefill.ownCalls)
     const big = st.k4 and st.ws_ok and n > f.opts.prefill_rows;
-    const o = if (big) k4Options(image_opts.segmentOptions(f, ids)) else image_opts.segmentOptions(f, ids);
+    var o = if (big) k4Options(image_opts.segmentOptions(f, ids)) else image_opts.segmentOptions(f, ids);
+    // P12 (`ReVolta #350`, `ds4 #1213`): skip `L37..39` DSpark tap writes on segments strictly before `prompt_len - window`.
+    if (!need_taps) o.taps = false;
     const emitted = if (replay) block_prefill.emitReplay(a, f.cfg, f.widths, o, layers, n, @intCast(start), .encoder) else block_prefill.emitPrefill(a, f.cfg, f.widths, o, layers, n, @intCast(start), head);
     const plain = emitted catch |e| {
         if (e == error.Unsupported) if (!quiet) log.warn("prefill: the {d}-row segment at {d} is not on the prefill path (block_prefill: Unsupported)", .{ n, start });
@@ -462,7 +470,7 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
     if (replay) f.slot.ced.extend(start, ids);
     f.last_rows = if (replay) 0 else n;
     st.taps_at = start;
-    st.taps_rows = if (replay) 0 else n;
+    st.taps_rows = if (replay or !need_taps) 0 else n;
 }
 
 /// Pool pages agreed before any device table upload or model launch, on the same stream as the program.

@@ -13,16 +13,33 @@ namespace tf_qmmf {
 
 using namespace qmm_frag;
 
-enum Mode : int { FP4 = 0, FP8 = 1, MXFP8 = 2, FP8G = 3, BF16 = 4 };
+enum Mode : int { FP4 = 0, FP8 = 1, MXFP8 = 2, FP8G = 3, BF16 = 4, E2M3 = 5 };
 
 constexpr int GS = 64;
 
 __device__ __forceinline__ uint32_t fp8pair(uint32_t w) {
     const uint32_t x = (w & 0xFFu) | ((w & 0xFF00u) << 8);
     const uint32_t t = ((x & 0x007F007Fu) << 4) | ((x & 0x00800080u) << 8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return tf_common::bf16x2_rebias_sm70(t, 0x1p120f);
+#else
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x7B807B80u), "r"(0x80008000u));
     return r;
+#endif
+}
+
+// Exact OCP FP6 E2M3 pair (two 6-bit codes in bits [5:0] and [11:6]) -> exact bf16x2 via fma.rn.bf16x2 (* 2^126).
+__device__ __forceinline__ uint32_t e2m3pair(uint32_t w) {
+    const uint32_t x = (w & 0x3Fu) | ((w & 0xFC0u) << 10);
+    const uint32_t t = ((x & 0x001F001Fu) << 4) | ((x & 0x00200020u) << 10);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return tf_common::bf16x2_rebias_sm70(t, 0x1p126f);
+#else
+    uint32_t r;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x7E807E80u), "r"(0x80008000u));
+    return r;
+#endif
 }
 
 // UE8M0 has no zero encoding: byte 0 is 2^-127, byte 255 is NaN.
@@ -42,8 +59,8 @@ struct Tile {
     static constexpr int ROW = GS * 2;
     static constexpr int CHUNKS = ROW / 16;
     static constexpr int X = BM * ROW;
-    static constexpr int W = MODE == FP4 ? BN * GS / 2 : MODE == BF16 ? BN * GS * 2 : BN * GS;
-    static constexpr int S = MODE == FP4 || MODE == FP8G ? BN * 4 : MODE == MXFP8 ? BN * 2 : 0;
+    static constexpr int W = MODE == FP4 ? BN * GS / 2 : MODE == E2M3 ? BN * GS * 3 / 4 : MODE == BF16 ? BN * GS * 2 : BN * GS;
+    static constexpr int S = MODE == FP4 || MODE == FP8G ? BN * 4 : (MODE == MXFP8 || MODE == E2M3) ? BN * 2 : 0;
     static constexpr int STAGE = (X + W + S + 127) / 128 * 128;
     static constexpr int PARTIALS = MT * NT * 4 * THREADS * 4;
     static constexpr int BARRIERS = MODE == BF16 && BN > 64 ? 128 : 0;
@@ -198,6 +215,26 @@ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, false, false
 template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
 template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
 
+// OCP FP6 E2M3 (6.25 bpw, per-32 UE8M0) decode, verify, cluster, fused, and half-tile instances.
+template __global__ void qmmf_kernel<E2M3, 16, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 16, 64, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 32, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 32, 64, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 64, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 64, 64, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 64, 64, 1, 4, 4, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 16, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 16, 64, 1, 4, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 32, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 32, 64, 1, 4, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 64, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 64, 64, 1, 4, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 64, 64, 1, 4, 4, true, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 16, 32, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 16, 32, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 16, 32, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_kernel<E2M3, 16, 32, 1, 4, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+
 // The instances the Zig launchers load by name (the Python host instantiates these through its launch switch).
 template __global__ void qmmf_kernel<FP8G, 16, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
 template __global__ void qmmf_kernel<FP8G, 16, 64, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
@@ -324,6 +361,10 @@ FUSE_DECODE(MXFP8, 16, false)
 FUSE_DECODE(MXFP8, 16, true)
 FUSE_DECODE(MXFP8, 32, false)
 FUSE_DECODE(MXFP8, 32, true)
+FUSE_DECODE(E2M3, 16, false)
+FUSE_DECODE(E2M3, 16, true)
+FUSE_DECODE(E2M3, 32, false)
+FUSE_DECODE(E2M3, 32, true)
 FUSE_DECODE(BF16, 16, false)
 FUSE_DECODE(BF16, 16, true)
 FUSE_DECODE(BF16, 32, false)
@@ -339,6 +380,7 @@ FUSE_DECODE(BF16, 32, true)
     MODE_PROMPT(MODE, true, false) MODE_PROMPT(MODE, true, true)
 MODE_PROMPT_ALL(FP4)
 MODE_PROMPT_ALL(MXFP8)
+MODE_PROMPT_ALL(E2M3)
 MODE_PROMPT_ALL(BF16)
 #undef MODE_PROMPT_ALL
 #undef MODE_PROMPT
@@ -486,3 +528,5 @@ extern "C" __global__ void tf_qmmf_native_fp4_check(unsigned long long* __restri
 #endif
 
 #include "qmmf_bf16_tails.cuh"
+#include "qmmf_sm70_dequant.cuh"
+#include "sm70_fast.cuh"

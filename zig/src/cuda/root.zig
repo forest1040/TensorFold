@@ -53,6 +53,7 @@ pub const qmmf_group = @import("qmmf_group.zig");
 pub const qmmf_half = @import("qmmf_half.zig");
 pub const fp8 = @import("fp8.zig");
 pub const mxfp8 = @import("mxfp8.zig");
+pub const e2m3 = @import("e2m3.zig");
 pub const exlr8 = @import("exlr8.zig");
 pub const experts_tile = @import("experts_tile.zig");
 pub const nvfp4 = @import("nvfp4.zig");
@@ -188,6 +189,7 @@ test {
     _ = @import("qmmf_half.zig");
     _ = @import("fp8.zig");
     _ = @import("mxfp8.zig");
+    _ = @import("e2m3.zig");
     _ = carveout;
     _ = @import("nvfp4.zig");
     _ = @import("experts_tile.zig");
@@ -277,7 +279,9 @@ test {
 }
 
 pub const myelin = @import("myelin/root.zig");
+pub const nvfp4_shared = @import("nvfp4_moe_shared.zig");
 
 test {
     _ = myelin;
+    _ = nvfp4_shared;
 }

@@ -20,6 +20,38 @@ const Allocator = std.mem.Allocator;
 const sched_host = @import("sched_host.zig");
 const serve_line = @import("serve_line.zig");
 const round_graph = @import("round_graph.zig");
+const rowtab = @import("rowtab.zig");
+const depth_mod = @import("draft/depth.zig");
+const cert_early_exit = @import("draft/cert_early_exit.zig");
+const sioq_kv_xfer = @import("sioq_kv_xfer.zig");
+
+const RowModeDepth = struct {
+    depth: depth_mod.Settings,
+    slot_cap: u32,
+    clamped: bool,
+};
+
+/// In multi-slot CUDA row mode (`m.rows != null`), `rowtab.seg_max` caps each slot's window at 16 rows.
+/// Clamp `dsettings.hybrid.max_rows`, `dsettings.cap`, and `slot_cap` to `rowtab.seg_max` (mirroring
+/// `calib_gpu.zig:51`) while preserving 32/64-row Hybrid Spark in single-slot mode (`row_mode == false`).
+pub fn clampRowModeDepth(dsettings: depth_mod.Settings, row_mode: bool) RowModeDepth {
+    var out = dsettings;
+    var clamped = false;
+    if (row_mode) {
+        const seg_max: usize = rowtab.seg_max;
+        if (out.hybrid.max_rows > seg_max) {
+            out.hybrid.max_rows = seg_max;
+            clamped = true;
+        }
+        if (out.cap >= seg_max) {
+            out.cap = seg_max - 1;
+            clamped = true;
+        }
+    }
+    const raw_cap: usize = if (out.hybrid.enabled) out.hybrid.max_rows else 16;
+    const slot_cap: u32 = @intCast(if (row_mode) @min(raw_cap, @as(usize, rowtab.seg_max)) else raw_cap);
+    return .{ .depth = out, .slot_cap = slot_cap, .clamped = clamped };
+}
 
 /// The accepted settings of this rank; logging does not change the model or session.
 pub fn logStartup(m: *model.Model, pieces_floor: bool) void {
@@ -82,6 +114,7 @@ pub const Served = struct {
     io: std.Io,
     m: *model.Model,
     x: *ln.Lanes,
+    vision_sc: ?*@import("vision_sidecar.zig").Sidecar = null,
     nd: drive.NoDraft = .{},
     costs: costs_mod.Costs,
     arena: std.heap.ArenaAllocator,
@@ -146,12 +179,28 @@ pub const Served = struct {
         const trees = if (m.pass != null) try tree.Settings.fromEnv() else tree.Settings{};
         const gs = if (m.rows) |b| b.settings else try @import("graphs.zig").Settings.fromEnvOr(m.f.graphs_default);
         const forward_rows: usize = if (m.rows) |b| b.cap else m.f.planned_rows;
-        const dsettings = try calib_env.bootDepthSettings(&calib_env.env, forward_rows, @min(forward_rows, gs.rows_max), gs.on, trees.siblings);
+        const raw_dsettings = try calib_env.bootDepthSettings(&calib_env.env, forward_rows, @min(forward_rows, gs.rows_max), gs.on, trees.siblings);
+        const clamped_depth = clampRowModeDepth(raw_dsettings, m.rows != null);
+        var dsettings = clamped_depth.depth;
+        const cert = try cert_early_exit.CertEarlyExit.fromEnv();
+        if (cert.isEnabled()) {
+            dsettings.cert_early_exit = cert.cfg;
+            if (!quiet) {
+                var cbuf: [192]u8 = undefined;
+                std.log.info("dsv41 cert_early_exit: {s}", .{cert.describe(&cbuf)});
+            }
+        }
+        if (clamped_depth.clamped and !quiet) {
+            std.log.info("dsv41 hybrid: row mode clamps per-slot max_rows {d} -> {d}, cap {d} -> {d} (rowtab.seg_max)", .{ raw_dsettings.hybrid.max_rows, dsettings.hybrid.max_rows, raw_dsettings.cap, dsettings.cap });
+        }
         // Only rank 0 allocates; its explicit row plans keep every TP follower on the same windows.
         const lane_alloc = try @import("sys").environment.read(bool, "TF_DSV41_LANE_ALLOC", false);
-        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dsettings, .lane_alloc = lane_alloc, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
+        const ls = try lookup.Settings.fromEnv();
+        const copy_first_env = try @import("sys").environment.read(bool, "TF_DSV41_COPY_FIRST", false);
+        const copy_first = copy_first_env and ls.plan and ls.lookup;
+        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dsettings, .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
         s.arena = std.heap.ArenaAllocator.init(gpa);
-        const slot_cap: u32 = if (s.x.policy.depth.set.hybrid.enabled) @intCast(s.x.policy.depth.set.hybrid.max_rows) else 16;
+        const slot_cap: u32 = clamped_depth.slot_cap;
         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), slot_cap, slot_cap - 1);
         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
         // Table pricing keeps HTTP == CLI replay; lane allocation and TF_DSV41_DRAFT_TIMED enable live timing.
@@ -165,13 +214,43 @@ pub const Served = struct {
         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
         s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
+        s.host.info_.lora_cache_isolated = m.lora != null;
+        s.vision_sc = null;
+        if (@import("sys").environment.rawText("TF_DSV41_VISION_ADDR")) |raw_va| {
+            const vs_mod = @import("vision_sidecar.zig");
+            if (vs_mod.Sidecar.parseAddr(raw_va)) |hp| {
+                const max_imgs = try @import("sys").environment.read(u32, "TF_DSV41_VISION_MAX_IMAGES", 50);
+                const max_rows = try @import("sys").environment.read(u32, "TF_DSV41_VISION_MAX_ROWS", 40000);
+                const sc = try gpa.create(vs_mod.Sidecar);
+                sc.* = .{ .host = hp.host, .port = hp.port, .max_images = max_imgs, .max_rows = max_rows, .dim = m.f.cfg.hidden };
+                s.vision_sc = sc;
+                s.host.info_.vision = .{
+                    .ctx = sc,
+                    .prepare = vs_mod.Sidecar.prepare,
+                    .image_token = 129264,
+                    .image_tokens = max_imgs * 1024,
+                    .max_images = max_imgs,
+                    .explain = vs_mod.Sidecar.explain,
+                };
+                std.log.info("dsv41 vision: sidecar {s} (up to {d} images/frames, {d} max visual tokens)", .{ raw_va, max_imgs, max_rows });
+            } else {
+                std.log.warn("dsv41 vision: ignoring invalid TF_DSV41_VISION_ADDR={s}", .{raw_va});
+            }
+        }
         // the lanes run on LaneHost's thread: the model's CUDA context must be current there
         s.host.on_thread = .{ .ctx = m, .run = bindContext };
         // /metrics' device memory: bytes this rank holds in cuda.DeviceBuffers (weights, KV pool, staging), peak
         s.host.memory = .{ .read = readMemory };
         s.host.health = .{ .ctx = m, .read = @import("model_health.zig").serving };
         @import("model_health.zig").attach(m, &s.host);
+        if (sioq_kv_xfer.isEnabled()) {
+            if (m.sessions) |ss| {
+                s.host.kv_xfer = .{ .ctx = ss, .import_kv = importKvHook };
+                if (!quiet) std.log.info("dsv41 sioq-kv-xfer: enabled (POST /v1/sioq/kv/import ready, TP world={d})", .{m.f.comm.world()});
+            }
+        }
         // TF_DSV41_PREFILL_PIECES=1: the batcher plans the rounds; served shape only, same setting on every rank
+        const duty = try sched_host.DutyScheduler.fromEnv();
         s.sched = null;
         if ((try model.Model.piecesEnv())) {
             if (!(m.gt.own_prefill and m.gt.prompt_tail == .verify)) {
@@ -179,22 +258,36 @@ pub const Served = struct {
             } else {
                 const sh = try gpa.create(sched_host.SchedHost);
                 sh.* = sched_host.SchedHost.init(gpa, io, &m.gt, try sched_host.SchedHost.settings(&m.gt));
+                sh.setDuty(duty);
                 s.sched = sh;
                 s.host.rounds = sh.rounds();
                 m.gt.defer_release = true;
                 var buf: [256]u8 = undefined;
                 std.log.info("dsv41 rounds: {s}", .{sh.describe(&buf)});
             }
-        } else std.log.info("dsv41 rounds: whole prompts at admission (TF_DSV41_PREFILL_PIECES=1: the reference server's pieces between decode rounds)", .{});
+        } else {
+            if (duty.isEnabled() and !quiet) std.log.warn("dsv41 duty scheduler: TF_DSV41_DECODE_BURST_ROUNDS / TF_DSV41_PREFILL_DUTY_RATIO requires TF_DSV41_PREFILL_PIECES=1; disabled", .{});
+            std.log.info("dsv41 rounds: whole prompts at admission (TF_DSV41_PREFILL_PIECES=1: the reference server's pieces between decode rounds)", .{});
+        }
         logStartup(m, if (s.sched) |sh| sh.p.s.floor != null else false);
         s.lookup = null;
-        const ls = try lookup.Settings.fromEnv();
+        const pred_on = try @import("sys").environment.read(bool, "TF_DSV41_PREDICTION", false);
+        const pred_max = try @import("sys").environment.read(u32, "TF_DSV41_PREDICTION_MAX", 65536);
         if (ls.plan) {
             const pl = try gpa.create(lookup.Planner);
             pl.* = lookup.Planner.init(ls, &s.x.policy.depth.costs, m.pass != null);
             s.lookup = pl;
-            s.host.proposers = .{ .ctx = pl, .make = makeLookup, .free = freeLookup };
-            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (ls.lookup) "" else ", lookup off" });
+            s.host.proposers = .{
+                .ctx = pl,
+                .make = makeLookup,
+                .make_with_prediction = if (pred_on and ls.lookup) makeLookupWithPrediction else null,
+                .free = freeLookup,
+            };
+            s.host.info_.prediction = pred_on and ls.lookup;
+            s.host.info_.prediction_max = pred_max;
+            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s}{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (copy_first) ", copy-first" else "", if (pred_on and ls.lookup) ", prediction" else "", if (ls.lookup) "" else ", lookup off" });
+        } else if (pred_on) {
+            std.log.warn("dsv41 prediction: TF_DSV41_PREDICTION=1 requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; disabled", .{});
         }
         try s.host.start();
         s.rec = Recorder.init(gpa, io, s.host.engine());
@@ -214,6 +307,11 @@ pub const Served = struct {
     fn bindContext(ctx: *anyopaque) anyerror!void {
         const m: *model.Model = @ptrCast(@alignCast(ctx));
         try m.ctx.makeCurrent();
+    }
+
+    fn importKvHook(ctx: *anyopaque, raw: []const u8, lora_active: bool) anyerror!api.KvXferImport {
+        const ss: *@import("sessions_gpu.zig").Sessions = @ptrCast(@alignCast(ctx));
+        return ss.importSioqKv(raw, lora_active);
     }
 
     pub fn engine(s: *Served) api.Engine {
@@ -245,6 +343,14 @@ pub const Served = struct {
         return x.proposer();
     }
 
+    fn makeLookupWithPrediction(ctx: *anyopaque, gpa: Allocator, prompt: []const u32, prediction: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer {
+        const pl: *const lookup.Planner = @ptrCast(@alignCast(ctx));
+        const x = try gpa.create(lookup.Proposer);
+        errdefer gpa.destroy(x);
+        x.* = try lookup.Proposer.initWithPrediction(pl, gpa, prompt, prediction, eos);
+        return x.proposer();
+    }
+
     fn freeLookup(_: *anyopaque, p: lanes.proposer.Proposer) void {
         const x: *lookup.Proposer = @ptrCast(@alignCast(p.ptr));
         const gpa = x.req.index.gpa;
@@ -263,6 +369,7 @@ pub const Served = struct {
         const gpa = s.gpa;
         s.host.stop();
         if (s.lookup) |pl| gpa.destroy(pl);
+        if (s.vision_sc) |sc| gpa.destroy(sc);
         if (s.sched) |sh| {
             s.m.gt.settleReleases();
             sh.deinit();
@@ -279,6 +386,7 @@ pub const Served = struct {
         s.cfg.deinit(gpa);
         s.arena.deinit();
         s.x.reportSpec();
+        s.x.reportCert();
         s.x.deinit();
         s.costs.deinit(gpa);
         s.m.close();
@@ -320,8 +428,8 @@ pub const Recorder = struct {
         r.gpa.destroy(x);
     }
 
-    const plain_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory };
-    const stall_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .configure_stall = configureStall };
+    const plain_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .kv_xfer_export = kvXferExport, .kv_xfer_import = kvXferImport };
+    const stall_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .configure_stall = configureStall, .kv_xfer_export = kvXferExport, .kv_xfer_import = kvXferImport };
 
     pub fn engine(r: *Recorder) api.Engine {
         if (r.path == null) return r.inner;
@@ -347,6 +455,14 @@ pub const Recorder = struct {
     fn configureStall(ctx: *anyopaque, config: api.stall.Config) !void {
         const r = self(ctx);
         return r.inner.vtable.configure_stall.?(r.inner.ctx, config);
+    }
+
+    fn kvXferExport(ctx: *anyopaque, a: Allocator, ids: []const u32, lora_active: bool, compact_fp8: bool) anyerror!api.KvXferExport {
+        return self(ctx).inner.kvXferExport(a, ids, lora_active, compact_fp8);
+    }
+
+    fn kvXferImport(ctx: *anyopaque, raw: []const u8, lora_active: bool) anyerror!api.KvXferImport {
+        return self(ctx).inner.kvXferImport(raw, lora_active);
     }
 
     fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
@@ -511,4 +627,34 @@ test "token recorder: a refused submission releases its prompt and live entry" {
     for ([_]api.Id{ 41, 42 }) |id| try std.testing.expectError(error.Closed, engine_.submit(id, &request, sink));
     try std.testing.expectEqual(@as(usize, 2), f.calls);
     try std.testing.expectEqual(@as(usize, 0), r.live.count());
+}
+
+test "serve_engine: row mode clamps HYBRID_SPARK=1 max_rows and slot_cap to rowtab.seg_max without breaking 1-slot 32-row mode" {
+    const t = std.testing;
+    const Env = struct {
+        fn get(name: [*:0]const u8) ?[]const u8 {
+            const s = std.mem.span(name);
+            if (std.mem.eql(u8, s, "TF_DSV41_HYBRID_SPARK")) return "1";
+            return null;
+        }
+    };
+    const raw = try calib_env.bootDepthSettings(&Env.get, 64, 64, true, 0);
+    try t.expect(raw.hybrid.enabled);
+    try t.expectEqual(@as(usize, 32), raw.hybrid.max_rows);
+    try t.expectEqual(@as(usize, 31), raw.cap);
+
+    // Multi-slot row mode (m.rows != null): clamped to rowtab.seg_max (16) and cap 15
+    const row_clamped = clampRowModeDepth(raw, true);
+    try t.expect(row_clamped.clamped);
+    try t.expectEqual(@as(usize, rowtab.seg_max), row_clamped.depth.hybrid.max_rows);
+    try t.expectEqual(@as(usize, rowtab.seg_max - 1), row_clamped.depth.cap);
+    try t.expectEqual(@as(u32, rowtab.seg_max), row_clamped.slot_cap);
+    try t.expect(row_clamped.depth.hybrid.enabled);
+
+    // Single-slot mode (m.rows == null): 32-row Hybrid Spark preserved intact
+    const single = clampRowModeDepth(raw, false);
+    try t.expect(!single.clamped);
+    try t.expectEqual(@as(usize, 32), single.depth.hybrid.max_rows);
+    try t.expectEqual(@as(usize, 31), single.depth.cap);
+    try t.expectEqual(@as(u32, 32), single.slot_cap);
 }

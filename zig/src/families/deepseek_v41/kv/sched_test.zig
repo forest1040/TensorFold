@@ -224,6 +224,7 @@ test "the round planner decides as the reference batcher: admissions, waits, pie
     const S = g.settings;
     var p = sched.Planner.init(gpa, .{
         .rows = S.rows,
+        .decode_rows = 0, // golden replay predates 0077 adaptive decode-row cap
         .short = S.short,
         .share = S.share,
         .long_prompt = S.long_prompt,

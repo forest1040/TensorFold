@@ -16,6 +16,7 @@ pub const front_sync = @import("front_sync.zig");
 pub const handoff_geometry = @import("handoff/geometry.zig");
 pub const handoff_codec = @import("handoff/codec.zig");
 pub const handoff_fp4 = @import("handoff/fp4.zig");
+pub const sioq_kv_xfer = @import("sioq_kv_xfer.zig");
 /// The drafter's host half: Params, the Markov heads, the candidate lists and the chain.
 pub const dspark = @import("draft/dspark.zig");
 /// The lanes' contract with a backend (Target, Pass) and the served engine over one (serve_lanes.Model).
@@ -25,5 +26,6 @@ pub const calib_env = @import("draft/calib_env.zig");
 pub const calib_lanes = @import("calib_lanes.zig");
 pub const calib_measure = @import("draft/calib_measure.zig");
 pub const costs = @import("draft/costs.zig");
+pub const p2_head_markov = @import("p2_head_markov.zig");
 pub const lanes = @import("lanes");
 pub const api = @import("engine_api");

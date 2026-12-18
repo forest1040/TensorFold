@@ -7,10 +7,16 @@ const Forward = @import("forward.zig").Forward;
 const env = pk.env;
 const gmGu2 = pk.gmGu2;
 const indexBound = pk.indexBound;
+const indexTc = pk.indexTc;
+const blockUnion = pk.blockUnion;
+const shortIdxSkip = pk.shortIdxSkip;
+const kvReuseGather = pk.kvReuseGather;
+const roceDirectAg = pk.roceDirectAg;
 const indexBudget = pk.indexBudget;
 const kvNormStore = pk.kvNormStore;
 const mhcPfRows = pk.mhcPfRows;
 const mhcSiteRows = pk.mhcSiteRows;
+const prefillL2Strip = pk.prefillL2Strip;
 const pf4k = pk.pf4k;
 const pf4k_rows = pk.pf4k_rows;
 const pfDense = pk.pfDense;
@@ -44,13 +50,18 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
     pf.state(f).mode = try prefillMode(&env);
     pf.state(f).k4 = big;
     // 4K needs x3gm v2 (v1's 4K tuning is not emitted) and replay (the workspace is released at the CED finish)
-    if (big and (f.opts.gm_v2 == .off or pf.state(f).mode != .replay)) {
+    if (big and ((f.opts.format != .release_fp8 and f.opts.gm_v2 == .off) or pf.state(f).mode != .replay)) {
         std.log.scoped(.dsv41).err("TF_DSV41_PF_4K=1 needs TF_DSV41_GM_V2=1 (or split) and TF_DSV41_PREFILL=replay", .{});
         return error.BadKnob;
     }
     f.opts.pf_tbo = try pfTbo(&env);
     f.opts.stream_rb = try streamRb(&env);
     f.opts.index_bound = try indexBound(&env);
+    f.opts.index_tc = try indexTc(&env);
+    f.opts.block_union = try blockUnion(&env);
+    f.opts.short_idx_skip = try shortIdxSkip(&env);
+    f.opts.kv_reuse_gather = try kvReuseGather(&env);
+    f.opts.roce_direct_ag = pk.roceDirectAgActive(f.opts.world, true, try roceDirectAg(&env));
     // TF_DSV41_BRANCHES: the side stream exists before any capture
     if (f.branches == null) f.branches = try @import("branches.zig").install(f.gpa, f, rank);
     // TF_DSV41_PF_OVERLAP: the pieces' exchanges go on the branches' side stream (one peer: TP=2)
@@ -58,7 +69,12 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
     f.opts.pf_overlap_site = try pfOverlapSite(&env);
     f.opts.gm_gu2 = try gmGu2(&env);
     f.opts.mhc_site_rows = try mhcSiteRows(&env);
+    f.opts.prefill_l2_strip = try prefillL2Strip(&env);
+    if (f.opts.prefill_l2_strip > 0 and f.opts.mhc_site_rows == 0 and f.opts.prefill_l2_strip >= 256) {
+        f.opts.mhc_site_rows = f.opts.prefill_l2_strip;
+    }
     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+    if (f.opts.prefill_l2_strip > 0) std.log.scoped(.dsv41).info("prefill L2 strip: lowering mHC/wo/shared-combine in {d}-row L2-resident strips (TF_DSV41_PREFILL_L2_STRIP)", .{f.opts.prefill_l2_strip});
     if (f.opts.gm_gu2 and f.opts.gm_v2 != .one) {
         std.log.scoped(.dsv41).err("TF_DSV41_GM_GU2=1 needs TF_DSV41_GM_V2=1 (x3gm v2's one plan a block)", .{});
         return error.BadKnob;
@@ -96,6 +112,11 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
     log.info("KV norm/store fusion: {s}", .{if (f.opts.kv_norm_store) "on" else "off"});
     log.info("router grouping/rotation fusion: {s}", .{if (f.opts.router_group_rot) "on" else "off"});
     if (f.opts.index_bound) log.info("index bound: decode index scores stop at each row's own keys (_scores_b)", .{});
+    if (f.opts.index_tc) log.info("index tc: 2D TC throwaway-logit CSA2 prefill indexer >= 8192 blocks & >= 128 rows (TF_DSV41_INDEX_TC)", .{});
+    if (f.opts.block_union) log.info("block union: 8-query shared-KV sparse MLA prefill <= 1280 unique records (TF_DSV41_BLOCK_UNION)", .{});
+    if (f.opts.short_idx_skip) log.info("short-context indexer skip: visible-prefix iota_vis when end <= ratio * index_topk (TF_DSV41_SHORT_IDX_SKIP)", .{});
+    if (f.opts.kv_reuse_gather) log.info("cross-layer KV gather reuse: gather paged compressed KV once per index group (38 -> 8, TF_DSV41_KV_REUSE_GATHER)", .{});
+    if (f.opts.roce_direct_ag) log.info("roce direct-mr prefill allGather: zero-SM dual-rail CX-7 Direct-MR ring enabled for TP=2 (TF_DSV41_ROCE_DIRECT_AG)", .{});
     if (f.opts.x3ld_epi) log.info("x3ld epilogues: gateup_epilogue / down_combine fused into the decode expert streamer (TF_DSV41_X3LD_EPI)", .{});
     if (f.opts.stream_rb == 1) log.info("stream top-k: _stream_pf (the next tile's key loads issued ahead)", .{});
     if (f.opts.stream_rb > 1) log.info("stream top-k: {d} rows a program (_stream_rb{d})", .{ f.opts.stream_rb, f.opts.stream_rb });

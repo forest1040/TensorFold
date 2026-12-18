@@ -201,19 +201,34 @@ __device__ __forceinline__ void e2m1_pairs(uint32_t w, int q, uint32_t& b0, uint
 #endif
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void)b; (void)n; __trap();
+#else
     asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" ::"r"(smem(b)), "r"(n) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void)b; __trap();
+#else
     asm volatile("{\n.reg .b64 st;\nmbarrier.arrive.shared.b64 st, [%0];\n}\n" ::"r"(smem(b)) : "memory");
+#endif
 }
 
 // arrives on b once this thread's earlier cp.async copies have landed
 __device__ __forceinline__ void mbar_copies(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void)b; __trap();
+#else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" ::"r"(smem(b)) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void)b; (void)parity; __trap();
+#else
     asm volatile(
         "{\n.reg .pred p;\nWAIT_%=:\n"
 #if __CUDA_ARCH__ >= 900
@@ -223,6 +238,7 @@ __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
 #endif
         "@!p bra WAIT_%=;\n}\n" ::"r"(smem(b)),
         "r"(parity) : "memory");
+#endif
 }
 
 #include "prompt16_lean.cuh"

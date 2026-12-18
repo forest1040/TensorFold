@@ -178,6 +178,32 @@ pub fn mhcCoef(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
     return true;
 }
 
+// tf_dsv41_mhc_cuda_v1.proj_coef (0059): fused deferred mHC projection (kinds 0..24) + coef_item
+pub fn mhcProjCoef(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xout", "fn", "base", "scale", "part", "opre", "opost", "ocomb", "cnt", "R", "eps", "hc_eps", "post_alpha", "iters", "spin" } };
+    const x = try c.tensor(0);
+    const a: ops.mhc.Args = .{
+        .x = tp(x),
+        .xs = x.stride[0],
+        .@"fn" = try c.ptr(1),
+        .base = try c.ptr(2),
+        .scale = try c.ptr(3),
+        .part = try c.ptr(4),
+        .opre = try c.ptr(5),
+        .opost = try c.ptr(6),
+        .ocomb = try c.ptr(7),
+        .cnt = try c.ptr(8),
+        .R = @intCast(try c.int(9)),
+        .eps = @floatCast(try c.float(10)),
+        .hc_eps = @floatCast(try c.float(11)),
+        .post_alpha = @floatCast(try c.float(12)),
+        .iters = @intCast(try c.int(13)),
+        .spin = try c.int(14),
+    };
+    try o.mhcProjCoef(a);
+    return true;
+}
+
 // tf_dsv41_mhc_pf_v1.run (mhc_pf.cpp / dsv41_mhc_pf_run_cuda)
 pub fn mhcPfRun(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
     const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "xout", "g", "post", "comb", "pre", "fn", "part", "c", "tap", "R", "mode" } };
@@ -306,4 +332,92 @@ pub fn segments(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
     if (n == 0) return true;
     try o.l2Segments(t.ptr, n, try c.usz(1), try c.usz(2), try c.u(3), try c.boolean(4, false));
     return true;
+}
+
+// tf_dsv41_csa2_tc_v1: Wave 2 P1 2D TC throwaway-logit indexer + 8-query BlockUnion shared-KV sparse prefill.
+pub fn csa2TcExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
+    if (is(func, "index_tc")) {
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "qi", "w", "ik", "pt", "pos", "ring", "sel", "cnt", "rows", "nk", "ratio", "psh", "nsplits", "w_scale" } };
+        const pos = try c.tensor(4);
+        const a: ops.csa2_tc.IndexArgs = .{
+            .qi = try c.ptr(0),
+            .w = try c.ptr(1),
+            .ik = try c.ptr(2),
+            .pt = try c.ptrOrNull(3),
+            .pos = pos.ptr,
+            .ring = try c.ptr(5),
+            .sel = try c.ptr(6),
+            .cnt = try c.ptrOrNull(7),
+            .rows = @intCast(try c.int(8)),
+            .nk = @intCast(try c.int(9)),
+            .ratio = @intCast(try c.int(10)),
+            .psh = @intCast(try c.int(11)),
+            .pos64 = @intFromBool(pos.dtype == .i64),
+            .nsplits = @intCast(try c.int(12)),
+            .w_scale = @floatCast(try c.float(13)),
+        };
+        try o.csa2TcIndex(a);
+        return true;
+    }
+    if (is(func, "block_union_plan")) {
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "tok", "cnt", "pt", "u_phys", "u_mask", "u_cnt", "rows", "psh" } };
+        const tok = try c.tensor(0);
+        const a: ops.csa2_tc.UnionPlanArgs = .{
+            .tok = tok.ptr,
+            .cnt = try c.ptr(1),
+            .pt = try c.ptrOrNull(2),
+            .u_phys = try c.ptr(3),
+            .u_mask = try c.ptr(4),
+            .u_cnt = try c.ptr(5),
+            .t_stride = stride0(tok),
+            .rows = @intCast(try c.int(6)),
+            .psh = @intCast(try c.int(7)),
+        };
+        try o.csa2BlockUnionPlan(a);
+        return true;
+    }
+    if (is(func, "block_union_attn")) {
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "q", "cv", "csc", "tok", "cnt", "u_phys", "u_mask", "u_cnt", "sv", "ssc", "lo", "pos", "pt", "sink", "cs", "out", "rows", "H", "hg", "out_rows", "ring", "window", "psh", "scale" } };
+        const cv = try c.tensor(1);
+        const csc = try c.tensor(2);
+        const tok = try c.tensor(3);
+        const sv = try c.tensor(8);
+        const ssc = try c.tensor(9);
+        const cs = try c.tensor(14);
+        const a: ops.csa2_tc.UnionAttnArgs = .{
+            .q = try c.ptr(0),
+            .cv = cv.ptr,
+            .csc = csc.ptr,
+            .cvs = stride0(cv),
+            .css = stride0(csc),
+            .tok = tok.ptr,
+            .t_stride = stride0(tok),
+            .cnt = try c.ptr(4),
+            .u_phys = try c.ptr(5),
+            .u_mask = try c.ptr(6),
+            .u_cnt = try c.ptr(7),
+            .sv = sv.ptr,
+            .ssc = ssc.ptr,
+            .svs = stride0(sv),
+            .sss = stride0(ssc),
+            .lo = try c.ptr(10),
+            .pos = try c.ptr(11),
+            .pt = try c.ptrOrNull(12),
+            .sink = try c.ptr(13),
+            .cs = cs.ptr,
+            .cs_stride = stride0(cs),
+            .out = try c.ptr(15),
+            .rows = @intCast(try c.int(16)),
+            .H = @intCast(try c.int(17)),
+            .hg = @intCast(try c.int(18)),
+            .out_rows = @intCast(try c.int(19)),
+            .ring = @intCast(try c.int(20)),
+            .window = @intCast(try c.int(21)),
+            .psh = @intCast(try c.int(22)),
+            .scale = @floatCast(try c.float(23)),
+        };
+        try o.csa2BlockUnionAttn(a);
+        return true;
+    }
+    return false;
 }

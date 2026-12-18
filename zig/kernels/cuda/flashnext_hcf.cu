@@ -33,13 +33,20 @@ struct Tile {
 __device__ __forceinline__ uint32_t nib2(uint32_t w, int t) {
     const uint32_t v = w >> (8 * t);
     const uint32_t q = (v & 0xFu) | ((v << 12) & 0xF0000u) | 0x43004300u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const float f0 = __uint_as_float((q & 0xFFFFu) << 16) - 128.0f;
+    const float f1 = __uint_as_float(q & 0xFFFF0000u) - 128.0f;
+    return static_cast<uint32_t>(tf_common::f32_to_bf16_rn_sm70(f0)) |
+           (static_cast<uint32_t>(tf_common::f32_to_bf16_rn_sm70(f1)) << 16);
+#elif __CUDA_ARCH__ >= 900
     uint32_t r;
-#if __CUDA_ARCH__ >= 900
     asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(r) : "r"(q), "r"(0x43004300u));
-#else
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(q), "r"(0x3F803F80u), "r"(0xC300C300u));  // qmm_frag::pair's form
-#endif
     return r;
+#else
+    uint32_t r;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(q), "r"(0x3F803F80u), "r"(0xC300C300u));  // qmm_frag::pair's form
+    return r;
+#endif
 }
 
 template <int BM, int BN, int WM, int WN, int STAGES, int GPS, bool NORM, bool FOLD, bool OUT16, int MINB = 1>

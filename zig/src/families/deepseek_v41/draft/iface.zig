@@ -4,6 +4,18 @@ const lanes = @import("lanes");
 const dspark = @import("dspark.zig");
 const sessions = @import("sessions");
 
+/// Sparse proposal distribution emitted by DSpark for 100% unbiased Exact Maximal Coupling (ABI matches sampling.cu).
+pub const EmcProposal = extern struct {
+    draft_tok: i32 = -1,
+    keep: i32 = 0,
+    q_chosen: f64 = 0.0,
+    ids: [128]i32 = @splat(0),
+    probs: [128]f64 = @splat(0.0),
+};
+comptime {
+    std.debug.assert(@sizeOf(EmcProposal) == 1552);
+}
+
 /// One slot's verify rows: row 0 the pending token at `start`; row r attends cache + `parents`, keyed at `draws[r]`.
 pub const Segment = struct {
     slot: u32,
@@ -15,6 +27,7 @@ pub const Segment = struct {
     masks: []const u32 = &.{}, // structured output: each row's allowed bits (rows x words, grammar.zig); empty: none
     logprobs: ?u8 = null,
     logrows: []lanes.logprob.Row = &.{},
+    emc: ?[]const EmcProposal = null,
 };
 
 /// A slot's last rows' taps (bf16 [rows, 3 x hidden] at `address`); `map`: tree window row -> taps row (branches.zig).
@@ -56,6 +69,8 @@ pub const Target = struct {
         warm: ?*const fn (ptr: *anyopaque, asks: []const Warm) void = null,
         /// Before `prefill`: the slot's prompt images (their rows replace placeholder ids); borrowed until it returns.
         images: ?*const fn (ptr: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void = null,
+        /// Before `prefill`/`begin`: whether the runtime PEFT LoRA overlay is active for this slot's request.
+        lora: ?*const fn (ptr: *anyopaque, slot: u32, active: bool) void = null,
         /// Before prompt completion: the first token's allowed bits; empty means no grammar.
         first_mask: ?*const fn (ptr: *anyopaque, slot: u32, bits: []const u32) void = null,
         /// After `prefill`: the prompt rows the slot took from kept state (its first row computed is this one).
@@ -78,6 +93,15 @@ pub const Target = struct {
     /// The slot's prompt images for its next `prefill`; error.NoImages when the target has no image path.
     pub fn setImages(t: Target, slot: u32, images: []const lanes.stream.Image) !void {
         return (t.vtable.images orelse return error.NoImages)(t.ptr, slot, images);
+    }
+
+    /// Activate or deactivate runtime LoRA for `slot`'s next request (fails closed if `active` on a target with no LoRA path).
+    pub fn setLora(t: Target, slot: u32, active: bool) !void {
+        if (t.vtable.lora) |f| {
+            f(t.ptr, slot, active);
+        } else if (active) {
+            return error.LoraNotSupported;
+        }
     }
 
     /// The prompt rows the slot's last `prefill` took from kept state (0: none, or a target that keeps none).
@@ -191,8 +215,8 @@ pub const Target = struct {
 /// One slot of a DSpark pass: its anchor (the pending token) at P and the keyed draft parameters.
 pub const Ask = struct { slot: u32, anchor: u32, start: u64, params: dspark.Params };
 
-/// One slot's pass results: `block` drafts and confidences; for trees also candidates and pre-Markov base logits.
-pub const Proposal = struct { drafts: []u32, conf: []f32, cand: ?[]i32 = null, base: ?[]f32 = null };
+/// One slot's pass results: `block` drafts and confidences; optional coupled-Gumbel margins & EMC proposals; for trees also candidates and pre-Markov base logits.
+pub const Proposal = struct { drafts: []u32, conf: []f32, margin: ?[]f32 = null, emc: ?[]EmcProposal = null, cand: ?[]i32 = null, base: ?[]f32 = null };
 
 pub const Pass = struct {
     ptr: *anyopaque,

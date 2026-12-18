@@ -32,8 +32,12 @@ pub fn afterPick(ctx: *anyopaque, pick: fwd.Forward.PickDevice) anyerror!void {
 }
 
 /// after_sample, every rank: the window's accept on the device (ds_accept_rows), then the pass as afterPick.
-pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void {
+pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64, _: ?fwd.Forward.SampleInfo) anyerror!void {
     const x: *GpuPass = @ptrCast(@alignCast(ctx));
+    if (chosen == 0 or n == 0) {
+        x.armed = null;
+        return;
+    }
     const a = x.armed orelse return;
     if (!a.sampled) return;
     x.armed = null;

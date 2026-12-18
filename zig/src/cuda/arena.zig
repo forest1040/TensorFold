@@ -138,6 +138,20 @@ pub const Arena = struct {
         return true;
     }
 
+    /// Reclaims all small slabs back to the backend when no live small allocations remain (e.g. engine switch).
+    pub fn reclaimEmpty(a: *Arena) void {
+        a.lock();
+        defer a.mutex.unlock();
+        if (a.live.count() != 0) return;
+        for (a.small.items) |c| a.be.release(a.be.ctx, c[0], c[1]);
+        a.small.clearRetainingCapacity();
+        var f = a.free_small.valueIterator();
+        while (f.next()) |l| l.deinit(a.gpa);
+        a.free_small.clearRetainingCapacity();
+        a.cursor = 0;
+        a.limit = 0;
+    }
+
     /// std's tombstones never clear and keys fill 80 %: rehash at a tenth, so a tenth of the map always stays free.
     fn removed(map: *std.AutoHashMapUnmanaged(u64, u64), dead: *u32) void {
         dead.* += 1;
@@ -202,6 +216,8 @@ pub const Vmm = struct {
     va: u64 = 0,
     va_len: usize = 0,
     next: u64 = 0,
+    /// Coalescing free VA interval list so Vmm.release() reclaims VA across multi-model switch cycles (fixes B5!).
+    free_va: std.ArrayListUnmanaged([2]u64) = .empty,
     api: Api,
     /// the first chunk that failed: the driver call and its CUresult (null: none failed)
     failed: ?struct { call: []const u8, code: c_int } = null,
@@ -258,6 +274,7 @@ pub const Vmm = struct {
     }
 
     pub fn close(v: *Vmm) void {
+        v.free_va.deinit(std.heap.page_allocator);
         _ = v.api.addressFree(v.va, v.va_len);
         v.lib.close();
     }
@@ -266,23 +283,73 @@ pub const Vmm = struct {
         return .{ .ctx = v, .granularity = v.granularity, .chunk = chunk, .release = release, .name = "vmm" };
     }
 
+    fn takeFreeVa(v: *Vmm, len: usize) ?u64 {
+        for (v.free_va.items, 0..) |*iv, idx| {
+            if (iv[1] >= len) {
+                const at = iv[0];
+                if (iv[1] == len) {
+                    _ = v.free_va.swapRemove(idx);
+                } else {
+                    iv[0] += len;
+                    iv[1] -= len;
+                }
+                return at;
+            }
+        }
+        return null;
+    }
+
+    fn returnFreeVa(v: *Vmm, base: u64, len: usize) void {
+        var lo = base;
+        var sz: u64 = len;
+        var i: usize = 0;
+        while (i < v.free_va.items.len) {
+            const iv = v.free_va.items[i];
+            if (iv[0] + iv[1] == lo) {
+                lo = iv[0];
+                sz += iv[1];
+                _ = v.free_va.swapRemove(i);
+                continue;
+            }
+            if (lo + sz == iv[0]) {
+                sz += iv[1];
+                _ = v.free_va.swapRemove(i);
+                continue;
+            }
+            i += 1;
+        }
+        if (lo + sz == v.next) {
+            v.next = lo;
+            return;
+        }
+        v.free_va.append(std.heap.page_allocator, .{ lo, sz }) catch {};
+    }
+
     fn chunk(ctx: *anyopaque, len: usize) ?u64 {
         const v: *Vmm = @ptrCast(@alignCast(ctx));
-        if (v.va + v.va_len - v.next < len) return v.fail("the reserved range", 0);
+        const reused = v.takeFreeVa(len);
+        if (reused == null and v.va + v.va_len - v.next < len) return v.fail("the reserved range", 0);
         var h: u64 = 0;
         const rc = v.api.create(&h, len, &v.prop, 0);
-        if (rc != abi.success) return v.fail("cuMemCreate", rc);
+        if (rc != abi.success) {
+            if (reused) |r| v.returnFreeVa(r, len);
+            return v.fail("cuMemCreate", rc);
+        }
         defer _ = v.api.release(h); // the mapping holds the memory until it is unmapped
-        const at = v.next;
+        const at = reused orelse v.next;
         const rm = v.api.map(at, len, 0, h, 0);
-        if (rm != abi.success) return v.fail("cuMemMap", rm);
+        if (rm != abi.success) {
+            if (reused) |r| v.returnFreeVa(r, len);
+            return v.fail("cuMemMap", rm);
+        }
         const desc: AccessDesc = .{ .loc_id = v.device };
         const ra = v.api.setAccess(at, len, &desc, 1);
         if (ra != abi.success) {
             _ = v.api.unmap(at, len);
+            if (reused) |r| v.returnFreeVa(r, len);
             return v.fail("cuMemSetAccess", ra);
         }
-        v.next += len;
+        if (reused == null) v.next += len;
         return at;
     }
 
@@ -309,6 +376,28 @@ pub const Vmm = struct {
         _ = v.api.unmap(base, len);
     }
 
+    /// Maps `len` bytes of fresh physical GPU memory at `v.va + offset` (constant VA for Elastic VMM pools).
+    pub fn mapAt(v: *Vmm, offset: usize, len: usize) Error!void {
+        if (offset + len > v.va_len) return error.OutOfMemory;
+        var h: u64 = 0;
+        if (v.api.create(&h, len, &v.prop, 0) != abi.success) return error.CudaFailed;
+        defer _ = v.api.release(h);
+        const at = v.va + offset;
+        if (v.api.map(at, len, 0, h, 0) != abi.success) return error.CudaFailed;
+        const desc: AccessDesc = .{ .loc_id = v.device };
+        if (v.api.setAccess(at, len, &desc, 1) != abi.success) {
+            _ = v.api.unmap(at, len);
+            return error.CudaFailed;
+        }
+    }
+
+    /// Unmaps `len` bytes at `v.va + offset`, returning physical VRAM to the driver while preserving `v.va`.
+    pub fn unmapAt(v: *Vmm, offset: usize, len: usize) void {
+        if (offset + len <= v.va_len and len > 0) {
+            _ = v.api.unmap(v.va + offset, len);
+        }
+    }
+
     fn fail(v: *Vmm, call: []const u8, code: c_int) ?u64 {
         if (v.failed == null) v.failed = .{ .call = call, .code = code };
         return null;
@@ -316,7 +405,8 @@ pub const Vmm = struct {
 
     fn release(ctx: *anyopaque, base: u64, len: usize) void {
         const v: *Vmm = @ptrCast(@alignCast(ctx));
-        _ = v.api.unmap(base, len); // the virtual range is not reused: the reservation is sized for the process
+        _ = v.api.unmap(base, len);
+        v.returnFreeVa(base, len); // reclaim VA range across multi-model switches (fixes B5!)
     }
 };
 

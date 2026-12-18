@@ -14,20 +14,41 @@ pub const release_world = 4;
 pub const release_world_problem = "DeepSeek V4.1 CUDA: the release's FP8 and MXFP4 weights run at TF_TP_WORLD=4 " ++
     "(72 GiB a rank); other worlds need the EXL3 pack";
 
+pub const sioq_world_problem = "DeepSeek V4.1 CUDA: SiOQ v0.9.3 CPT-I8 EP packs run at TF_TP_WORLD=2 (or 1, 4) with " ++
+    "evenly divisible experts, heads and output groups";
+
 pub const release_preview_problem = "DeepSeek V4.1 CUDA: the release weights are not admitted yet (the FP32 " ++
     "compressor and mHC arms and the teacher-forced comparison are open); TF_DSV41_RELEASE_PREVIEW=1 runs them";
 
 /// The refusal's text for `c` at `world` (`preview`: TF_DSV41_RELEASE_PREVIEW=1), null when this engine runs it.
 pub fn problem(c: *const Config, world: u32, preview: bool) ?[]const u8 {
     if (c.format != .release_fp8) return null;
+    if (c.tfq6_moe and world == 1) return null;
     if (world != release_world) return release_world_problem;
     return if (preview) null else release_preview_problem;
 }
 
+/// Format gate that also admits SiOQ v0.9.3 Expert-Parallel MoE packs (`moe_pop25-*.sioq`) at world 1, 2 or 4.
+pub fn problemForPack(c: *const Config, world: u32, preview: bool, has_sioq_moe: bool) ?[]const u8 {
+    if (c.format != .release_fp8) return null;
+    if (has_sioq_moe) {
+        if ((world != 1 and world != 2 and world != 4) or
+            c.experts % world != 0 or c.heads % world != 0 or c.o_groups % world != 0)
+            return sioq_world_problem;
+        return null;
+    }
+    return problem(c, world, preview);
+}
+
 /// Gate format admission and boot release assets before opening the pack.
 pub fn admit(k: *dk.Kernels, ctx: *const cuda.Context, io: std.Io, c: *const Config, rank: u32, world: u32) !void {
+    return admitWithPack(k, ctx, io, c, rank, world, false);
+}
+
+/// Gate format admission with awareness of an optional SiOQ v0.9.3 `moe_pop25-*.sioq` Expert-Parallel MoE pack.
+pub fn admitWithPack(k: *dk.Kernels, ctx: *const cuda.Context, io: std.Io, c: *const Config, rank: u32, world: u32, has_sioq_moe: bool) !void {
     const preview = try environment.read(bool, "TF_DSV41_RELEASE_PREVIEW", false);
-    if (problem(c, world, preview)) |text| {
+    if (problemForPack(c, world, preview, has_sioq_moe)) |text| {
         if (!quiet) std.log.err("{s}", .{text});
         return error.UnsupportedCheckpoint;
     }
@@ -49,7 +70,7 @@ pub fn boot(k: *dk.Kernels, ctx: *const cuda.Context, io: std.Io, c: *const Conf
 
 /// The first EXL3-only knob a release run refuses (null: none is on); TBO's two segments would share the scratch.
 pub fn exl3Knob(o: block.Options, l2pf: bool, ex_stacks: bool, forms_inplace: bool) ?[]const u8 {
-    if (o.r1) return "TF_DSV41_R1 (or its eight separate knobs)";
+    if (o.r1 and !o.sioq_moe) return "TF_DSV41_R1 (or its eight separate knobs)";
     if (o.expert_topp != null) return "TF_DSV41_EXPERT_TOPP";
     if (o.pfd != null) return "TF_DSV41_PF_DENSE";
     if (o.gm_v2 != .off) return "TF_DSV41_GM_V2";
@@ -57,7 +78,7 @@ pub fn exl3Knob(o: block.Options, l2pf: bool, ex_stacks: bool, forms_inplace: bo
     if (o.x3ld_epi) return "TF_DSV41_X3LD_EPI";
     if (o.router_group_rot) return "TF_DSV41_ROUTER_GROUP_ROT";
     if (o.pf_tbo) return "TF_DSV41_PF_TBO";
-    if (l2pf) return "TF_DSV41_L2PF";
+    if (l2pf and (!o.sioq_moe or o.world < 2)) return "TF_DSV41_L2PF";
     if (ex_stacks) return "TF_DSV41_EX_STACKS";
     if (forms_inplace) return "TF_DSV41_FORMS_INPLACE";
     return null;
@@ -79,6 +100,9 @@ test "the CUDA gate admits EXL3 at any world and the release at world 4 only, re
     try std.testing.expect(problem(&release, 4, true) == null);
     try std.testing.expectEqualStrings(release_preview_problem, problem(&release, 4, false).?);
     for ([_]u32{ 1, 2, 3, 8 }) |w| for ([_]bool{ false, true }) |pv| try std.testing.expectEqualStrings(release_world_problem, problem(&release, w, pv).?);
+    // SiOQ v0.9.3 EP packs admit world 1, 2, 4 (even without preview flag) and refuse world 3 / 8
+    for ([_]u32{ 1, 2, 4 }) |w| try std.testing.expect(problemForPack(&release, w, false, true) == null);
+    for ([_]u32{ 3, 8 }) |w| try std.testing.expectEqualStrings(sioq_world_problem, problemForPack(&release, w, true, true).?);
 }
 
 test "a release run names the EXL3-only knob it refuses" {
@@ -87,5 +111,7 @@ test "a release run names the EXL3-only knob it refuses" {
     try std.testing.expectEqualStrings("TF_DSV41_EXPERT_TOPP", exl3Knob(.{ .expert_topp = 0.9 }, false, false, false).?);
     try std.testing.expectEqualStrings("TF_DSV41_PF_TBO", exl3Knob(.{ .pf_tbo = true }, false, false, false).?);
     try std.testing.expectEqualStrings("TF_DSV41_L2PF", exl3Knob(.{}, true, false, false).?);
+    try std.testing.expectEqualStrings("TF_DSV41_L2PF", exl3Knob(.{ .sioq_moe = true, .world = 1 }, true, false, false).?);
+    try std.testing.expect(exl3Knob(.{ .sioq_moe = true, .world = 2 }, true, false, false) == null);
     try std.testing.expectEqualStrings("TF_DSV41_FORMS_INPLACE", exl3Knob(.{}, false, false, true).?);
 }

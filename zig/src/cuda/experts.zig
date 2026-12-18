@@ -17,8 +17,9 @@ const Plan = grouped.Plan;
 const Affine3Experts = @import("experts3.zig").Affine3Experts;
 pub const Bf16Experts = @import("experts_bf16.zig").Bf16Experts;
 pub const Mxfp4Experts = @import("experts_mxfp4.zig").Mxfp4Experts;
+pub const E2M3Experts = @import("experts_e2m3.zig").E2M3Experts;
 
-pub const Format = enum { affine4, affine3, fp8g, nvfp4, nvfp4_csf0, exl3, iq2xxs, bf16, mxfp4 };
+pub const Format = enum { affine4, affine3, fp8g, nvfp4, nvfp4_csf0, exl3, iq2xxs, bf16, mxfp4, e2m3 };
 
 /// One layer's experts on the device as each format's make() lays them out; a family stacks its shared ones last.
 pub const Layer = struct {
@@ -59,6 +60,7 @@ pub const Grouped = struct {
     iq2xxs: ?*const Iq2xxsExperts = null,
     bf16: ?*const Bf16Experts = null,
     mxfp4: ?*const Mxfp4Experts = null,
+    e2m3: ?*const E2M3Experts = null,
 
     /// Decode rows: `items` bounds the plan, `pairs` its picks; `tile` 16 or 64 (EXL3 only); `skip` an expert or -1.
     pub fn decode(g: Grouped, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, pairs: usize, tile: usize, skip: i32) !void {
@@ -86,6 +88,7 @@ pub const Grouped = struct {
             .iq2xxs => return iq2Run(g.iq2xxs orelse return error.FormatNotLoaded, s, false, epi, in, l, p, out, items, skip),
             .bf16 => return (g.bf16 orelse return error.FormatNotLoaded).run(s, false, epi, in, l, p, out, items, skip),
             .mxfp4 => return (g.mxfp4 orelse return error.FormatNotLoaded).run(s, false, epi, in, l, p, out, items, skip),
+            .e2m3 => return (g.e2m3 orelse return error.FormatNotLoaded).run(s, epi, in, l, p, out, items, skip),
         }
     }
 
@@ -115,6 +118,7 @@ pub const Grouped = struct {
             .iq2xxs => return iq2Run(g.iq2xxs orelse return error.FormatNotLoaded, s, true, epi, in, l, p, out, items, skip),
             .bf16 => return (g.bf16 orelse return error.FormatNotLoaded).run(s, true, epi, in, l, p, out, items, skip),
             .mxfp4 => return (g.mxfp4 orelse return error.FormatNotLoaded).run(s, true, epi, in, l, p, out, items, skip),
+            .e2m3 => return (g.e2m3 orelse return error.FormatNotLoaded).runPrompt(s, epi, in, l, p, out, items, skip),
         }
     }
 };
@@ -122,7 +126,7 @@ pub const Grouped = struct {
 /// Pairs a prompt item holds, per format (the Python engines' prompt tiles).
 pub fn promptTile(f: Format) usize {
     return switch (f) {
-        .affine4, .affine3, .fp8g, .nvfp4, .nvfp4_csf0, .exl3, .iq2xxs, .bf16, .mxfp4 => 64,
+        .affine4, .affine3, .fp8g, .nvfp4, .nvfp4_csf0, .exl3, .iq2xxs, .bf16, .mxfp4, .e2m3 => 64,
     };
 }
 
@@ -354,6 +358,7 @@ pub const Nvfp4Experts = struct {
     pair_fns: [2]Function, // paired prompt SwiGLU gate-up and bf16 down, 128 pairs an item
     fact_fns: [2]Function, // the decode form's sums on prompt tiles: SwiGLU gate-up, fp32 down
     fact128_fns: [2]Function, // optional WM=2 twins with unchanged per-row FACT arithmetic
+    shared: ?@import("nvfp4_moe_shared.zig").Fns = null, // 4-warp NVFP4 + fused E2M3/MXFP8/BF16 shared expert
     warps: usize, // resident decode warp count
     pub const cols = 32; // output columns a block
     pub const words = 144; // int32 a (32 columns, 32 inputs) block: 128 code words, then 16 of e4m3 scales
@@ -422,6 +427,7 @@ pub const Nvfp4Experts = struct {
             try f.allowDynamicShared(prompt_layout.promptSmem(parts, wn));
         }
         try @import("experts_fact128.zig").load(&mod, &e);
+        if (warps == 4) e.shared = @import("nvfp4_moe_shared.zig").Fns.init(mod, sms) catch null;
         return e;
     }
 
@@ -527,6 +533,67 @@ pub const Nvfp4Experts = struct {
             };
         };
     }
+
+    /// Volta sm_70 QPN2 layout for a single expert matrix [n, k] (identical byte size: n * k * 9 / 16).
+    /// First 8/9: codes [n/32][k/16][32] uint2; last 1/9: scales [n/32][k/16][32] u8.
+    pub fn packOneQpn2(out: []u32, codes: []const u8, scales: []const u8, n: usize, k: usize) void {
+        const out_bytes = std.mem.sliceAsBytes(out);
+        const codes_bytes = n * k / 2;
+        const scales_bytes = n * (k / 16);
+        std.debug.assert(n % 32 == 0 and k % 16 == 0 and out_bytes.len == codes_bytes + scales_bytes);
+        const out_c: []u32 = @alignCast(std.mem.bytesAsSlice(u32, out_bytes[0..codes_bytes]));
+        const out_s = out_bytes[codes_bytes .. codes_bytes + scales_bytes];
+        const nt = n / 32;
+        const g_cnt = k / 16;
+        const row_c = k / 2;
+        for (0..nt) |tile| {
+            for (0..g_cnt) |g| {
+                for (0..32) |lane| {
+                    const qp = (lane >> 2) & 3;
+                    const col = tile * 32 + qp * 8 + (lane & 3) + (if ((lane & 16) != 0) @as(usize, 4) else 0);
+                    const idx = (tile * g_cnt + g) * 32 + lane;
+                    const src = codes[col * row_c + g * 8 ..];
+                    out_c[idx * 2 + 0] = std.mem.readInt(u32, src[0..4], .little);
+                    out_c[idx * 2 + 1] = std.mem.readInt(u32, src[4..8], .little);
+                    out_s[idx] = scales[col * g_cnt + g];
+                }
+            }
+        }
+    }
+
+    /// Volta sm_70 QPN2 layout for fused gate+up [2, n, k] (identical byte size: n * k * 9 / 8).
+    /// First 8/9: codes [n/32][2][k/16][32] uint2; last 1/9: scales [n/32][2][k/16][32] u8.
+    pub fn packGateUpQpn2(out: []u32, gate: struct { []const u8, []const u8 }, up: struct { []const u8, []const u8 }, n: usize, k: usize) void {
+        const out_bytes = std.mem.sliceAsBytes(out);
+        const codes_bytes = n * k;
+        const scales_bytes = 2 * n * (k / 16);
+        std.debug.assert(n % 32 == 0 and k % 16 == 0 and out_bytes.len == codes_bytes + scales_bytes);
+        const out_c: []u32 = @alignCast(std.mem.bytesAsSlice(u32, out_bytes[0..codes_bytes]));
+        const out_s = out_bytes[codes_bytes .. codes_bytes + scales_bytes];
+        const nt = n / 32;
+        const g_cnt = k / 16;
+        const tile_elems = g_cnt * 32;
+        const row_c = k / 2;
+        const parts = .{ gate, up };
+        for (0..nt) |tile| {
+            inline for (0..2) |part| {
+                const p_codes = parts[part][0];
+                const p_scales = parts[part][1];
+                const base = (tile * 2 + part) * tile_elems;
+                for (0..g_cnt) |g| {
+                    for (0..32) |lane| {
+                        const qp = (lane >> 2) & 3;
+                        const col = tile * 32 + qp * 8 + (lane & 3) + (if ((lane & 16) != 0) @as(usize, 4) else 0);
+                        const idx = base + g * 32 + lane;
+                        const src = p_codes[col * row_c + g * 8 ..];
+                        out_c[idx * 2 + 0] = std.mem.readInt(u32, src[0..4], .little);
+                        out_c[idx * 2 + 1] = std.mem.readInt(u32, src[4..8], .little);
+                        out_s[idx] = p_scales[col * g_cnt + g];
+                    }
+                }
+            }
+        }
+    }
 };
 
 test "a packed nvfp4 block puts each nibble and scale where nvfp4/experts.py's _pack does" {
@@ -596,4 +663,5 @@ test "a packed fp8 expert puts each word where fp8/experts.py's pack does" {
 
 test {
     _ = @import("experts_host_test.zig"); // Grouped's refusals before any launch
+    _ = @import("experts_e2m3.zig");
 }

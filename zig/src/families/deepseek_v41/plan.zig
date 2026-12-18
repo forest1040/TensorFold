@@ -81,8 +81,19 @@ pub const Mx4Experts = struct {
     }
 };
 
+/// SiOQ v0.9.3 Expert-Parallel routed experts held in `moe_pop25-*.sioq` (loaded by sioq_dynamoe_cuda.zig).
+pub const SioqCptExperts = struct {
+    count: u32,
+    ids: partition.Share,
+    n: u32,
+    k: u32,
+};
+
+/// TFQ routed experts loaded from shard files directly into CUDA TFQ storage.
+pub const Tfq6Experts = struct { count: u32, n: u32, k: u32 };
+
 /// How a routed projection's experts are stored.
-pub const ExpertsForm = union(enum) { exl3: Exl3Experts, mxfp4: Mx4Experts };
+pub const ExpertsForm = union(enum) { exl3: Exl3Experts, mxfp4: Mx4Experts, sioq_cpt: SioqCptExperts, tfq6: Tfq6Experts };
 
 /// One routed projection of the rank.
 pub const ExpertsPlan = struct {
@@ -106,6 +117,7 @@ pub const LayerPlan = struct {
         for (l.experts) |e| n += switch (e.form) {
             .exl3 => |x| x.layout.trellisBytes(),
             .mxfp4 => |x| x.bytes(),
+            .sioq_cpt, .tfq6 => 0,
         };
         for (l.groups) |*g| switch (g.proj) {
             .shared_w1, .shared_w2, .shared_w3 => n += switch (g.form) {
@@ -128,6 +140,7 @@ pub const LayerPlan = struct {
                 for (x.parts) |p| n += p.suh.bytes() + p.svh.bytes();
             },
             .mxfp4 => |x| n += x.bytes(),
+            .sioq_cpt, .tfq6 => {},
         };
         return n;
     }
@@ -182,6 +195,8 @@ pub const Options = struct {
     dspark: bool = false,
     /// TF_DSV41_FLOAT_LINEAR: a backbone projection the pack keeps as a float matrix alone is a native, not a group
     float_linear: bool = false,
+    /// SiOQ v0.9.3 `moe_pop25-*.sioq` Expert-Parallel routed experts present alongside the lossless trunk
+    sioq_moe: bool = false,
 };
 
 pub const Builder = struct {

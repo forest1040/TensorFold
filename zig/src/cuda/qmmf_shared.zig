@@ -7,6 +7,9 @@ pub const fp4_symbols = [_][:0]const u8{ "tf_qmmf_shared16_fp4_half", "tf_qmmf_s
 
 /// Eligible when BF16 or FP4, one K slice, and aligned strides (`ldx`, `ldy`); else fall back.
 pub fn eligible(l: q.Lane, m: usize, w: q.Weight, ldx: usize, ldy: usize) bool {
+    if (comptime @import("kernels.zig").built_sm == 70) {
+        if (l.sm70_cublas != null and w.mode == .fp4) return false;
+    }
     if (m == 0 or w.n == 0 or w.k == 0 or w.k % q.group != 0 or w.npad < w.n or w.npad % 128 != 0) return false;
     if (ldy < w.n or ldx < w.k or (m > 1 and ldx % 8 != 0)) return false; // rows of x load as 16-byte copies
     return (w.mode == .bf16 or w.mode == .fp4) and q.planFor(m, w, l.clusters).sk == 1;

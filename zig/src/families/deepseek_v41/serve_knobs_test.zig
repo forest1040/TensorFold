@@ -43,6 +43,31 @@ test "router grouping/rotation fusion is explicitly opt-in" {
     Fake.pairs = &.{};
 }
 
+test "TF_DSV41_ROCE_DIRECT_AG: opt-in default off, strict world=1 no-op guard, TP=2 RoCE only" {
+    defer Fake.pairs = &.{};
+    Fake.pairs = &.{};
+    try testing.expect(!(try pk.roceDirectAg(&Fake.get)));
+    for ([_][]const u8{ "0", "", " " }) |value| {
+        Fake.pairs = &.{.{ "TF_DSV41_ROCE_DIRECT_AG", value }};
+        try testing.expect(!(try pk.roceDirectAg(&Fake.get)));
+    }
+    for ([_][]const u8{ "false", "yes", "2" }) |value| {
+        Fake.pairs = &.{.{ "TF_DSV41_ROCE_DIRECT_AG", value }};
+        try testing.expectError(error.InvalidEnvironment, pk.roceDirectAg(&Fake.get));
+    }
+    Fake.pairs = &.{.{ "TF_DSV41_ROCE_DIRECT_AG", " 1 " }};
+    try testing.expect(try pk.roceDirectAg(&Fake.get));
+
+    // world=1 (single-node) is ALWAYS a no-op even when TF_DSV41_ROCE_DIRECT_AG=1.
+    try testing.expect(!pk.roceDirectAgActive(1, true, true));
+    try testing.expect(!pk.roceDirectAgActive(1, false, true));
+    // world=4 or non-RoCE backend also inactive; only TP=2 + RoCE + opt-in activates Direct-MR.
+    try testing.expect(!pk.roceDirectAgActive(4, true, true));
+    try testing.expect(!pk.roceDirectAgActive(2, false, true));
+    try testing.expect(!pk.roceDirectAgActive(2, true, false));
+    try testing.expect(pk.roceDirectAgActive(2, true, true));
+}
+
 test "pfdense.pick: the override, the table (its small config at few rows), the heuristic; stages must divide K" {
     const a = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -87,6 +112,10 @@ test "serve knob readers: PF_DENSE modes, prefill rows, prefetch ahead, prefill 
     try testing.expectEqual(@as(?[2]u32, .{ 3, 16 }), p.override);
     Fake.pairs = &.{.{ "TF_DSV41_PF_DENSE", "tiles" }};
     try testing.expectError(error.InvalidEnvironment, pk.pfDense(aa, testing.io, &Fake.get));
+    Fake.pairs = &.{.{ "TF_DSV41_PREFILL_ROWS", "3840" }};
+    try testing.expectEqual(@as(?u32, 3840), try pk.prefillRows(&Fake.get));
+    Fake.pairs = &.{.{ "TF_DSV41_PREFILL_ROWS", "3856" }};
+    try testing.expectError(error.InvalidEnvironment, pk.prefillRows(&Fake.get));
     Fake.pairs = &.{.{ "TF_DSV41_PREFILL_ROWS", "1000" }};
     try testing.expectError(error.InvalidEnvironment, pk.prefillRows(&Fake.get));
     // the served table file through the reader

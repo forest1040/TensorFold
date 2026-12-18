@@ -128,11 +128,16 @@ pub fn ingest(p: *anyopaque, slot: u32, start: u64, taps: iface.Taps, rws: []con
     for (rws, 0..) |r, i| if (r != rws[0] + i) return error.NotAPrefix;
     // a device-launched round already ingested this slot's window rows (afterPick): the same rows, positions
     if (x.dl) |dl| if (rws[0] == 0 and std.mem.indexOfScalar(u32, dl.slots[0..dl.k], slot) != null) if (x.bat.?.pend[slot]) |pd| if (pd.start == start and rws.len <= pd.n) return;
-    const n: u32 = @intCast(rws.len);
+    // P12 (`ReVolta #350`, `ds4 #1213`): trim ingest to the trailing `ingest_rows` (`<= window=128`) rows when taps are present; exact since L40..42 use SWA(128).
+    const span: rows.IngestSpan = if (rws.len > x.one.ingest_rows and @as(u64, rws[0]) + rws.len <= taps.rows)
+        rows.trimIngest(start, rws[0], rws.len, x.one.ingest_rows)
+    else
+        .{ .start = start, .row0 = rws[0], .n = @intCast(rws.len) };
+    if (span.n == 0) return;
     const r = x.f.runner;
-    const at = try rows.locate(taps.address, taps.rows, 2 * @as(u64, taps.stride), rws[0], n, x.one.ingest_rows, r.addressOf("w.taps") orelse return error.Unbound, x.stash);
-    try x.sendOp(&.{ rows.op_ingest, slot, @intCast(start), at.src, at.skip, n });
-    try x.doIngest(slot, start, at, n);
+    const at = try rows.locate(taps.address, taps.rows, 2 * @as(u64, taps.stride), span.row0, span.n, x.one.ingest_rows, r.addressOf("w.taps") orelse return error.Unbound, x.stash);
+    try x.sendOp(&.{ rows.op_ingest, slot, @intCast(span.start), at.src, at.skip, span.n });
+    try x.doIngest(slot, span.start, at, span.n);
 }
 
 pub fn doIngest(x: *SlotPass, slot: u32, start: u64, at: rows.TapsAt, n: u32) !void {

@@ -27,6 +27,9 @@ pub fn locate(counts: []const usize, block: usize) ?struct { part: usize, tile: 
 }
 
 pub fn eligible(l: q.Lane, rows: usize, parts: []const Many) bool {
+    if (comptime @import("kernels.zig").built_sm == 70) {
+        if (l.sm70_cublas != null) return false;
+    }
     if (rows == 0 or rows > 128 or parts.len < 2 or parts.len > 4) return false;
     const first = parts[0].w;
     const sk = q.slices(first);
@@ -47,6 +50,30 @@ pub fn eligible(l: q.Lane, rows: usize, parts: []const Many) bool {
 /// Decode only; incompatible members keep their separate launches and reuse scratch in stream order.
 pub fn matmulMany(l: q.Lane, s: Stream, x: u64, ldx: usize, rows: usize, parts: []const Many, scratch: u64) !void {
     if (!eligible(l, rows, parts)) {
+        if (@import("kernels.zig").built_sm == 70) {
+            if (l.sm70_cublas) |sc| {
+                const Sm70 = @import("qmmf_sm70_cublas.zig").Sm70Cublas;
+                if (sc.fuse_bf16_cast and sc.w6_f16 and parts.len >= 2 and rows > 0 and rows <= Sm70.f16_max_rows and ldx == parts[0].w.k and rows * ldx * 2 <= Sm70.f16_many_bytes) {
+                    var same_k = true;
+                    var any_f16 = false;
+                    for (parts) |part| {
+                        if (part.w.k != ldx) same_k = false;
+                        if (part.w.mode == .e2m3 or part.w.mode == .fp4) any_f16 = true;
+                    }
+                    if (same_k and any_f16) {
+                        try sc.ensureBufs();
+                        const x_f16 = sc.f16Many();
+                        try sc.castXToF16(s, x, x_f16, rows, ldx, ldx);
+                        for (parts) |part| {
+                            if (!try sc.tryMatmulF16(s, x_f16, rows, part.w, part.out, .bf16)) {
+                                try l.matmulOut(s, x, ldx, rows, part.w, part.out, .bf16, scratch);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         for (parts) |part| try l.matmulOut(s, x, ldx, rows, part.w, part.out, .bf16, scratch);
         return;
     }

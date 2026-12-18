@@ -32,6 +32,11 @@ pub fn selectionGlue(k: anytype, r: *run.Runner, c: *const calls.Call, step: []c
         try k.visibleCounts(try r.tensorAddr(sel), @intCast(sel.shape[1]), try r.tensorAddr(x[2].arg.t), @intCast(x[3].arg.i), @intCast(sel.shape[0]), try r.tensorAddr(x[1].arg.t));
         return true;
     }
+    if (std.mem.eql(u8, step, "iota_vis")) {
+        const sel = x[0].arg.t;
+        try k.iotaVis(try r.tensorAddr(sel), try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), @intCast(sel.shape[0]), @intCast(sel.shape[1]), @intCast(x[3].arg.i));
+        return true;
+    }
     if (std.mem.eql(u8, step, "block_pos")) {
         const v: i32 = @intCast(x[1].arg.i);
         try r.d.check(r.d.api.cuMemsetD32Async(try r.tensorAddr(x[0].arg.t), @bitCast(v), 1, r.stream.handle), "cuMemsetD32Async");
@@ -63,6 +68,66 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
         return @import("layer_hash_forward.zig").trace(f, r, c, f.hash_phase);
     }
     if (std.mem.startsWith(u8, step, "kx_")) return (f.kv orelse return error.GlueNotBuilt).glue(r, c, step);
+    if (std.mem.eql(u8, step, "lora_apply")) {
+        const la = f.lora orelse return;
+        const x_t = c.args[0].arg.t;
+        const y_t = c.args[1].arg.t;
+        const layer: u32 = @intCast(c.args[2].arg.i);
+        const slot: @import("cuda_lora.zig").Slot = @fromBackingInt(@intCast(@as(u8, @intCast(c.args[3].arg.i))));
+        const rows: usize = @intCast(c.args[4].arg.i);
+        const f32_out = c.args[5].arg.i != 0;
+        const k_dim: usize = @intCast(x_t.shape[1]);
+        const n_dim: usize = @intCast(y_t.shape[1]);
+        return la.applyGraphed(r.kernels.others(r.stream), layer, slot, try r.tensorAddr(x_t), try r.tensorAddr(y_t), k_dim, n_dim, rows, f32_out, f.lora_mask);
+    }
+    if (std.mem.eql(u8, step, "lora_apply_fp8")) {
+        const la = f.lora orelse return;
+        const xc_t = c.args[0].arg.t;
+        const xs_t = c.args[1].arg.t;
+        const y_t = c.args[2].arg.t;
+        const layer: u32 = @intCast(c.args[3].arg.i);
+        const slot: @import("cuda_lora.zig").Slot = @fromBackingInt(@intCast(@as(u8, @intCast(c.args[4].arg.i))));
+        const rows: usize = @intCast(c.args[5].arg.i);
+        const f32_out = c.args[6].arg.i != 0;
+        const k_dim: usize = @intCast(xc_t.shape[1]);
+        const n_dim: usize = @intCast(y_t.shape[1]);
+        return la.applyFp8Graphed(r.kernels.others(r.stream), layer, slot, try r.tensorAddr(xc_t), try r.tensorAddr(xs_t), try r.tensorAddr(y_t), k_dim, n_dim, rows, f32_out);
+    }
+    if (std.mem.eql(u8, step, "lora_expert_bank")) {
+        const la = f.lora orelse return;
+        const xc_t = c.args[0].arg.t;
+        const xs_t = c.args[1].arg.t;
+        const pt_t = c.args[2].arg.t;
+        const pk_t = c.args[3].arg.t;
+        const yp_t = c.args[4].arg.t;
+        const layer: u32 = @intCast(c.args[5].arg.i);
+        const pairs: usize = @intCast(c.args[6].arg.i);
+        const topk: usize = @intCast(c.args[7].arg.i);
+        const k_dim: usize = @intCast(xc_t.shape[1]);
+        const n_dim: usize = @intCast(yp_t.shape[1]);
+        return la.applyExpertBankGraphed(r.kernels.others(r.stream), layer, try r.tensorAddr(xc_t), try r.tensorAddr(xs_t), try r.tensorAddr(pt_t), try r.tensorAddr(pk_t), try r.tensorAddr(yp_t), k_dim, n_dim, pairs, topk);
+    }
+    if (std.mem.eql(u8, step, "sioq_moe")) {
+        const dm = f.sioq_moe orelse return error.GlueNotBuilt;
+        const ops = try r.kernels.releaseSioqOps(r.stream);
+        const x_t = c.args[1].arg.t;
+        return dm.dispatch(ops, .{
+            .layer = @intCast(c.args[0].arg.i),
+            .n_rows = @intCast(x_t.shape[0]),
+            .x_bf16 = try r.tensorAddr(x_t),
+            .xq_codes = try r.tensorAddr(c.args[2].arg.t),
+            .xq_scales = try r.tensorAddr(c.args[3].arg.t),
+            .wts = try r.tensorAddr(c.args[4].arg.t),
+            .pair_tok = try r.tensorAddr(c.args[5].arg.t),
+            .offs = try r.tensorAddr(c.args[6].arg.t),
+            .active = try r.tensorAddr(c.args[7].arg.t),
+            .nactive = try r.tensorAddr(c.args[8].arg.t),
+            .hq_codes = try r.tensorAddr(c.args[9].arg.t),
+            .hq_scales = try r.tensorAddr(c.args[10].arg.t),
+            .act_cold = try r.tensorAddr(c.args[11].arg.t),
+            .part_bf16 = try r.tensorAddr(c.args[12].arg.t),
+        });
+    }
     const s = r.stream.handle;
     const k = r.kernels.others(r.stream);
     if (try selectionGlue(k, r, c, step)) return;
@@ -109,7 +174,7 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
         const V: usize = vocab_part.len;
         const rows = try f.sendBuffer(r, 2 * n * D);
         try k.embedSend(f.dev_ids.?.ptr, n, embed.ptr, @intCast(vocab_part.lo), V, D, rows);
-        if (f.vision) |vr| try hooks.set.vision.?.fill(vr, r.stream, f.ids, rows, D); // rank 0: the image positions' rows (vision.fill)
+        if (f.vision) |vr| try @import("vision_cuda.zig").fillForward(f, r, vr, rows, D); // rank 0: the image positions' rows (0074)
         const recv = try r.tensorAddr(c.args[1].arg.t);
         try f.comm.allGather(rows, recv, n * D, .bf16, s);
         return k.embedSum(recv, W, n, D, try r.tensorAddr(c.args[0].arg.t));
@@ -134,9 +199,10 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
         return;
     }
     if (std.mem.eql(u8, step, "exchange_f32")) {
-        // the MoE's fp32 partial rounded to bf16, then gathered
+        // MoE fp32 partial rounded to bf16, then gathered (world=1 casts directly into recv).
         const part = c.args[0].arg.t;
         const n = numel(part);
+        if (W == 1) return k.castBf16(try r.tensorAddr(part), try r.tensorAddr(c.args[1].arg.t), n);
         const half = try f.sendBuffer(r, 2 * n);
         try k.castBf16(try r.tensorAddr(part), half, n);
         return f.comm.allGather(half, try r.tensorAddr(c.args[1].arg.t), n, .bf16, s);

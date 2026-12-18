@@ -17,6 +17,10 @@ pub const op_ds_propose: i64 = 6;
 pub const op_prefill: i64 = 7;
 /// 60: [op, ids...] the next prompt piece's ids for the coming prefill's Engram read-ahead (prefillAhead)
 pub const op_ahead: i64 = 60;
+/// 61: [op, mask_i64] sets per-row CUDA runtime LoRA activation mask identically on all TP ranks
+pub const op_lora_mask: i64 = 61;
+/// 62: [op, byte_len, lora_active, payload_words...] broadcasts a `SIQKV002` cross-backend KV blob to followers (P18)
+pub const op_sioq_kv_import: i64 = 62;
 pub const op_sess_save: i64 = 8;
 pub const op_sess_restore: i64 = 9;
 pub const op_release: i64 = 10;
@@ -71,7 +75,8 @@ pub fn prefillMulti(f: *Forward, segs: []const ft.MultiSeg) !void {
     const prev_phase = f.hash_phase;
     f.hash_phase = .prefill;
     defer f.hash_phase = prev_phase;
-    return (try hooks.prefill()).promptMulti(f, segs);
+    try (try hooks.prefill()).promptMulti(f, segs);
+    if (f.sioq_moe) |dm| dm.stepAndCommit(f.runner.stream, true);
 }
 
 /// CED (TF_DSV41_PREFILL=replay): the decoder replay over the prompt's prefilled tail, every rank; full: nothing.
@@ -168,12 +173,12 @@ pub fn sendRestore(f: *Forward, id: u32, want: Forward.Want, ids: ?[]const u32) 
     try f.link.?.send(msg);
 }
 
-/// Rank 0: a session operation to the followers (before running it).
-pub fn sendSess(f: *Forward, op: enum { save, prompt }, id: u32) !void {
+/// Rank 0: a session operation to the followers (before running it), carrying the entry's `tag: u32`.
+pub fn sendSess(f: *Forward, op: enum { save, prompt }, entry_tag: u32) !void {
     if (f.leads()) try f.link.?.send(&.{ switch (op) {
         .save => op_sess_save,
         .prompt => op_sess_prompt,
-    }, id });
+    }, entry_tag });
 }
 
 /// Rank 0: a request's admission to the followers (before running it): its pages and the entries to evict first.
@@ -184,6 +189,23 @@ pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const u32) !void {
     try msg.appendSlice(f.gpa, &.{ op_sess_admit, need, @intCast(spills.len) });
     for (spills) |id| try msg.append(f.gpa, id);
     try f.link.?.send(msg.items);
+}
+
+/// P18: Rank 0 broadcasts a validated `SIQKV002` blob to all TP followers over the plan link.
+pub fn sendImportKv(f: *Forward, raw: []const u8, lora_active: bool) !void {
+    if (!f.leads()) return;
+    const words = (raw.len + 7) / 8;
+    const msg = try f.gpa.alloc(i64, 3 + words);
+    defer f.gpa.free(msg);
+    msg[0] = op_sioq_kv_import;
+    msg[1] = @intCast(raw.len);
+    msg[2] = @intFromBool(lora_active);
+    if (words > 0) {
+        msg[3 + words - 1] = 0;
+        const dst = std.mem.sliceAsBytes(msg[3..]);
+        @memcpy(dst[0..raw.len], raw);
+    }
+    try f.link.?.send(msg);
 }
 
 pub fn dsResetOp() [1]i64 {
@@ -271,6 +293,11 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
             for (msg[1..]) |t| try nx.append(f.gpa, @intCast(t));
             try f.prefillAhead(nx.items);
         },
+        op_lora_mask => {
+            if (msg.len != 2) return error.BadPlan;
+            f.lora_mask = @bitCast(msg[1]);
+            if (f.lora) |la| try la.stageMeta(f.runner.stream, f.lora_mask);
+        },
         op_keep => try f.keep(@intCast(msg[1])),
         op_release => try f.release(),
         op_tree_drop => try f.drop(),
@@ -286,7 +313,8 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
         op_stop => return true,
         op_sess_save => {
             const x = f.sess orelse return error.BadPlan;
-            try x.save(x.ptr);
+            if (msg.len != 2 or msg[1] < 0 or msg[1] > std.math.maxInt(u32)) return error.BadPlan;
+            try x.save(x.ptr, @intCast(msg[1]));
         },
         op_sess_restore => {
             const x = f.sess orelse return error.BadPlan;
@@ -297,12 +325,23 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
         },
         op_sess_prompt => {
             const x = f.sess orelse return error.BadPlan;
-            try x.prompt(x.ptr);
+            if (msg.len != 2 or msg[1] < 0 or msg[1] > std.math.maxInt(u32)) return error.BadPlan;
+            try x.prompt(x.ptr, @intCast(msg[1]));
         },
         op_sess_admit => {
             const x = f.sess orelse return error.BadPlan;
             const run_ = x.admit orelse return error.BadPlan;
             try run_(x.ptr, msg);
+        },
+        op_sioq_kv_import => {
+            const x = f.sess orelse return error.BadPlan;
+            const run_ = x.import_kv orelse return error.BadPlan;
+            if (msg.len < 3 or msg[1] <= 0) return error.BadPlan;
+            const byte_len: usize = @intCast(msg[1]);
+            const words = (byte_len + 7) / 8;
+            if (msg.len != 3 + words) return error.BadPlan;
+            const raw = std.mem.sliceAsBytes(msg[3..])[0..byte_len];
+            try run_(x.ptr, raw, msg[2] != 0);
         },
         op_pf_multi => {
             const ns: usize = @intCast(msg[1]);
@@ -381,4 +420,55 @@ test "follower refusals: only agreed pre-launch pool operations continue; device
     try t.expect(!recoverable(op_sess_restore, error.PoolExhausted));
     try t.expect(!recoverable(9999, error.PoolExhausted));
     try t.expect(recoverable(op_window, error.MissingTritonVariant));
+}
+
+test "forward_follow: op_sess_save and op_sess_prompt propagate entry_tag to followers and reject bad payloads" {
+    const t = std.testing;
+    const Rec = struct {
+        saved_tag: ?u32 = null,
+        prompt_tag: ?u32 = null,
+        fn save(ptr: *anyopaque, tag: u32) anyerror!void {
+            @as(*@This(), @ptrCast(@alignCast(ptr))).saved_tag = tag;
+        }
+        fn prompt(ptr: *anyopaque, tag: u32) anyerror!void {
+            @as(*@This(), @ptrCast(@alignCast(ptr))).prompt_tag = tag;
+        }
+        fn noopCommit(_: *anyopaque, _: []const u32) anyerror!void {}
+        fn noopRestore(_: *anyopaque, _: u32, _: Forward.Want, _: []const i64) anyerror!void {}
+        fn noopReset(_: *anyopaque) anyerror!void {}
+    };
+
+    var rec: Rec = .{};
+    var f: Forward = undefined;
+    f.sess = .{
+        .ptr = &rec,
+        .commit = Rec.noopCommit,
+        .save = Rec.save,
+        .restore = Rec.noopRestore,
+        .prompt = Rec.prompt,
+        .reset = Rec.noopReset,
+    };
+
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(t.allocator);
+    var prompt_buf: std.ArrayList(u32) = .empty;
+    defer prompt_buf.deinit(t.allocator);
+    var picks: std.ArrayList(u32) = .empty;
+    defer picks.deinit(t.allocator);
+
+    const lora_tag: u32 = 0x110 | (@as(u32, 0x2A55AA) << 9);
+    try t.expect(!(try followOp(&f, &.{ op_sess_save, lora_tag }, &ids, &prompt_buf, &picks)));
+    try t.expectEqual(@as(?u32, lora_tag), rec.saved_tag);
+
+    const base_tag: u32 = 0x110;
+    try t.expect(!(try followOp(&f, &.{ op_sess_prompt, base_tag }, &ids, &prompt_buf, &picks)));
+    try t.expectEqual(@as(?u32, base_tag), rec.prompt_tag);
+
+    try t.expect(!(try followOp(&f, &.{ op_sess_prompt, lora_tag }, &ids, &prompt_buf, &picks)));
+    try t.expectEqual(@as(?u32, lora_tag), rec.prompt_tag);
+
+    // Malformed payloads fail closed with error.BadPlan.
+    try t.expectError(error.BadPlan, followOp(&f, &.{op_sess_save}, &ids, &prompt_buf, &picks));
+    try t.expectError(error.BadPlan, followOp(&f, &.{ op_sess_save, -1 }, &ids, &prompt_buf, &picks));
+    try t.expectError(error.BadPlan, followOp(&f, &.{ op_sess_prompt, @as(i64, std.math.maxInt(u32)) + 1 }, &ids, &prompt_buf, &picks));
 }

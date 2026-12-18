@@ -9,13 +9,14 @@
 namespace tf_nvfp4_tile {
 
 constexpr int BLOCK4 = 36;
-constexpr int XBYTES_PER_TILE = 2 * 32 * 16;
-
-using tf_common::cp4;
+constexpr int XROW_CHUNKS = 4;                  // 32 bf16 inputs = 4 x 16B chunks per row
+constexpr int XBYTES_PER_TILE = 16 * 64;        // 16 rows x 64 B = 1024 B per RT tile
 
 using tf_common::fp4pair;
 
 using tf_common::e4m3f;
+
+__device__ __forceinline__ int xchunk(int rr, int ch) { return rr * XROW_CHUNKS + (ch ^ (rr & 3)); }
 
 __device__ __forceinline__ void mma0(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) { qmm_frag::mma0(d, a0, a1, a2, a3, b0, b1); }
 
@@ -25,13 +26,55 @@ struct WStage {
   uint4 s[M];
 };
 
-template <int M, int RT>
+template <int M, int RT, bool DO_HI = true>
 __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WStage<M>& st, const char* xs, int lane) {
-  uint4 xf[RT][2];
+  const int gq = lane >> 2, t = lane & 3;
+  const uint4* x4 = reinterpret_cast<const uint4*>(xs);
+  uint2 xa[RT][2], xb[RT][2];
+#pragma unroll
+  for (int r = 0; r < RT; ++r) {
+    const int r0 = 16 * r + gq, r1 = r0 + 8;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int u = h * 4 + t;  // 8-byte unit (4 bf16 inputs) within row's 32 inputs
+      xa[r][h] = reinterpret_cast<const uint2*>(x4 + xchunk(r0, u >> 1))[u & 1];
+      xb[r][h] = reinterpret_cast<const uint2*>(x4 + xchunk(r1, u >> 1))[u & 1];
+    }
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  qmm_frag::Sm70A pa[RT][2];
 #pragma unroll
   for (int r = 0; r < RT; ++r)
 #pragma unroll
-    for (int h = 0; h < 2; ++h) xf[r][h] = *reinterpret_cast<const uint4*>(xs + (r * XBYTES_PER_TILE) + (h * 32 + lane) * 16);
+    for (int h = 0; h < 2; ++h)
+      pa[r][h] = qmm_frag::sm70_prep_a<true, (RT > 1 || DO_HI)>(xa[r][h].x, xb[r][h].x, xa[r][h].y, xb[r][h].y);
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) {
+        const uint32_t word = comp(st.w[m], j);
+        const qmm_frag::Sm70B pb = qmm_frag::sm70_prep_b<false>(
+            tf_common::fp4pair_h2_sm70(word, 8 * h), tf_common::fp4pair_h2_sm70(word, 8 * h + 4));
+        const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
+        const int sh = (j & 1) * 16;
+        const float s0 = e4m3f((sw >> sh) & 0xFFu);
+        const float s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
+#pragma unroll
+        for (int r = 0; r < RT; ++r) {
+          float p[4];
+          qmm_frag::sm70_mma_prepped<false, (RT > 1 || DO_HI)>(p, pa[r][h], pb);
+          float(&a)[4] = acc[m][r][j];
+          a[0] = fmaf(p[0], s0, a[0]);
+          a[1] = fmaf(p[1], s1, a[1]);
+          if constexpr (RT > 1 || DO_HI) {
+            a[2] = fmaf(p[2], s0, a[2]);
+            a[3] = fmaf(p[3], s1, a[3]);
+          }
+        }
+      }
+#else
   constexpr int NF = M * 2 * NTW;
   float pp[2][RT][4];
   float sc[2][2];
@@ -46,7 +89,7 @@ __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WSta
       sc[f & 1][0] = e4m3f((sw >> sh) & 0xFFu);
       sc[f & 1][1] = e4m3f((sw >> (sh + 8)) & 0xFFu);
 #pragma unroll
-      for (int r = 0; r < RT; ++r) mma0(pp[f & 1][r], xf[r][h].x, xf[r][h].y, xf[r][h].z, xf[r][h].w, b0, b1);
+      for (int r = 0; r < RT; ++r) mma0(pp[f & 1][r], xa[r][h].x, xb[r][h].x, xa[r][h].y, xb[r][h].y, b0, b1);
     }
     if (f > 0) {
       const int g = f - 1, m = g / (2 * NTW), j = g % NTW;
@@ -60,6 +103,7 @@ __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WSta
       }
     }
   }
+#endif
 }
 
 template <int M, int EPI, int WARPS, int RT, int S>
@@ -67,25 +111,24 @@ __device__ __forceinline__ void qchunk(char* smem, const __nv_bfloat16* __restri
                                        const uint4* blk, bool active, const float* __restrict__ scale, int e, int KG,
                                        const int* __restrict__ members, int first, int cnt, int r0, void* out, int N,
                                        int cb, float limit, int tid, int lane, int gq, int t, int wp) {
-  constexpr int NT = WARPS * 32, CP = (RT * 256 + NT - 1) / NT;
-  constexpr int WSLAB = M * BLOCK4 * 16, XBYTES = 4 * XBYTES_PER_TILE, STRIDE = XBYTES + WARPS * WSLAB;
+  constexpr int NT = WARPS * 32, XCHUNKS = RT * 16 * XROW_CHUNKS, CP = (XCHUNKS + NT - 1) / NT;
+  constexpr int WSLAB = M * BLOCK4 * 16, XBYTES = 2 * XBYTES_PER_TILE, STRIDE = XBYTES + WARPS * WSLAB;
   const __nv_bfloat16* csrc[CP];
   int cdst[CP];
   bool cok[CP];
 #pragma unroll
   for (int i = 0; i < CP; ++i) {
-    const int idx = tid + i * NT, rr = idx >> 4, w = idx & 15;
-    cok[i] = idx < RT * 256 && r0 + rr < cnt;
+    const int idx = tid + i * NT, rr = idx >> 2, ch = idx & 3;
+    cok[i] = idx < XCHUNKS && r0 + rr < cnt;
     const int pr = cok[i] ? __ldg(members + first + r0 + rr) : 0;
-    csrc[i] = X + (size_t)(slots ? pr / slots : pr) * x_stride + 2 * w;
-    const int lane2 = (rr & 7) * 4 + ((w & 7) >> 1);
-    cdst[i] = (rr >> 4) * XBYTES_PER_TILE + ((w >> 3) * 32 + lane2) * 16 + ((w & 1) * 2 + ((rr >> 3) & 1)) * 4;
+    csrc[i] = X + (size_t)(slots ? pr / slots : pr) * x_stride + ch * 8;
+    cdst[i] = xchunk(rr, ch) * 16;
   }
   auto stage = [&](int g, int slot) {
     char* base = smem + slot * STRIDE;
 #pragma unroll
     for (int i = 0; i < CP; ++i)
-      if (cok[i]) cp4(base + cdst[i], csrc[i] + g * 32);
+      if (cok[i]) cp16(base + cdst[i], csrc[i] + g * 32);
     if (active) {
       const uint4* src = blk + (size_t)g * (M * BLOCK4);
       char* dst = base + XBYTES + wp * WSLAB;
@@ -132,7 +175,16 @@ __device__ __forceinline__ void qchunk(char* smem, const __nv_bfloat16* __restri
         st.w[m] = *reinterpret_cast<const uint4*>(wsm + (m * BLOCK4 + lane) * 16);
         st.s[m] = *reinterpret_cast<const uint4*>(wsm + (m * BLOCK4 + 32 + t) * 16);
       }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      if constexpr (RT == 1) {
+        if (cnt - r0 <= 8) scompute<M, 1, false>(acc, st, base, lane);
+        else scompute<M, 1, true>(acc, st, base, lane);
+      } else {
+        scompute<M, RT, true>(acc, st, base, lane);
+      }
+#else
       scompute<M, RT>(acc, st, base, lane);
+#endif
     }
   }
   cp_wait<0>();
@@ -202,5 +254,5 @@ __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, i
     tf_nvfp4_tile::tile_body<M, EPI, 4, RT, S>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, \
                                                     out, N, limit, skip);                                        \
   }
-TF_TILE4(tf_nvfp4_tile_swiglu, 2, 2, 4, 4)
+TF_TILE4(tf_nvfp4_tile_swiglu, 2, 2, 2, 4)
 TF_TILE4(tf_nvfp4_tile_down_f32, 1, 0, 2, 3)

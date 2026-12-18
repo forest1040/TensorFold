@@ -74,6 +74,22 @@ pub const Combine = extern struct {
     f32: c_int = 0,
 };
 
+/// Mirrors RelTfq6Combine: ey [m, topk, n] bf16 weighted by wts + optional shared [m, n] into y.
+pub const Tfq6Combine = extern struct {
+    ey: u64,
+    wts: u64,
+    wts_ld: i64,
+    shared: u64 = 0,
+    shared_ld: i64 = 0,
+    y: u64,
+    y_ld: i64,
+    y_col: i64 = 0,
+    m: c_int,
+    n: c_int,
+    topk: c_int,
+    f32: c_int = 0,
+};
+
 /// Mirrors RelSwiglu: the shared expert's bf16 gate and up rows to codes [m, n] and scales [m, n/32].
 pub const Swiglu = extern struct {
     gate: u64,
@@ -89,7 +105,14 @@ pub const Swiglu = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(Group) == 72 and @sizeOf(GateUp) == 176 and @sizeOf(Down) == 72);
-    std.debug.assert(@sizeOf(Combine) == 72 and @sizeOf(Swiglu) == 64);
+    std.debug.assert(@sizeOf(Combine) == 72 and @sizeOf(Tfq6Combine) == 80 and @sizeOf(Swiglu) == 64);
+    // P14: GB10 sm_121a hard opt-in shared memory ceiling (101,376 B).
+    const gb10_max_smem: u32 = 101_376;
+    std.debug.assert(group_smem <= gb10_max_smem);
+    for ([_]Size{ .decode, .prompt }) |sz| {
+        std.debug.assert(tile(2, sz).smem <= gb10_max_smem);
+        std.debug.assert(tile(1, sz).smem <= gb10_max_smem);
+    }
 }
 
 pub const group_threads = 1024;
@@ -135,6 +158,7 @@ pub const Functions = struct {
     gateup: [3]cuda.Function,
     down: [3]cuda.Function,
     combine: cuda.Function,
+    tfq6_combine: cuda.Function,
     swiglu: cuda.Function,
 
     pub fn resolve(m: cuda.Module) !Functions {
@@ -143,6 +167,7 @@ pub const Functions = struct {
             .gateup = .{ try m.function("tf_dsv41_rel_gateup"), try m.function("tf_dsv41_rel_gateup_prompt"), try m.function("tf_dsv41_rel_gateup_warp") },
             .down = .{ try m.function("tf_dsv41_rel_down"), try m.function("tf_dsv41_rel_down_prompt"), try m.function("tf_dsv41_rel_down_warp") },
             .combine = try m.function("tf_dsv41_rel_combine"),
+            .tfq6_combine = try m.function("tf_dsv41_rel_tfq6_combine"),
             .swiglu = try m.function("tf_dsv41_rel_swiglu_actq"),
         };
         for ([_]Size{ .decode, .prompt }) |size| for ([_]u32{ 2, 1 }, [_]cuda.Function{ f.gateup[@backingInt(size)], f.down[@backingInt(size)] }) |nb, fun| {
@@ -220,7 +245,17 @@ pub const Ops = struct {
         var args: cuda.Args = .{};
         args.add(p);
         const total = @as(u64, @intCast(p.m)) * @as(u64, @intCast(p.n));
-        try cuda.launch.launch(o.f.combine, .{ .grid = .{ .x = ctas(total, glue_threads) }, .block = .{ .x = glue_threads } }, o.s, &args);
+        const vec8 = @rem(p.n, 8) == 0 and @rem(p.y_ld, 8) == 0 and @rem(p.y_col, 8) == 0 and (p.part & 15) == 0 and (p.y & 15) == 0 and (p.shared == 0 or ((p.shared & 15) == 0 and @rem(p.shared_ld, 8) == 0));
+        try cuda.launch.launch(o.f.combine, .{ .grid = .{ .x = ctas(if (vec8) total >> 3 else total, glue_threads) }, .block = .{ .x = glue_threads } }, o.s, &args);
+    }
+
+    pub fn tfq6Combine(o: Ops, p: Tfq6Combine) !void {
+        if (p.m <= 0 or p.n <= 0 or p.topk <= 0 or p.ey == 0 or p.wts == 0 or p.wts_ld < p.topk or p.y == 0 or p.y_col < 0 or p.y_ld < p.y_col + p.n) return error.Shape;
+        if (p.shared != 0 and p.shared_ld < p.n) return error.Shape;
+        var args: cuda.Args = .{};
+        args.add(p);
+        const total = @as(u64, @intCast(p.m)) * @as(u64, @intCast(p.n));
+        try cuda.launch.launch(o.f.tfq6_combine, .{ .grid = .{ .x = ctas(total, glue_threads) }, .block = .{ .x = glue_threads } }, o.s, &args);
     }
 
     pub fn swigluActq(o: Ops, p: Swiglu) !void {
@@ -228,7 +263,8 @@ pub const Ops = struct {
         var args: cuda.Args = .{};
         args.add(p);
         const blocks = @as(u64, @intCast(p.m)) * @as(u64, @intCast(@divExact(p.n, 32)));
-        try cuda.launch.launch(o.f.swiglu, .{ .grid = .{ .x = ctas(blocks, 8) }, .block = .{ .x = glue_threads } }, o.s, &args);
+        const vec8 = (p.gate & 15) == 0 and (p.up & 15) == 0 and @rem(p.gate_ld, 8) == 0 and @rem(p.up_ld, 8) == 0 and (p.codes & 7) == 0 and (p.v == 0 or (p.v & 15) == 0);
+        try cuda.launch.launch(o.f.swiglu, .{ .grid = .{ .x = ctas(blocks, if (vec8) 64 else 8) }, .block = .{ .x = glue_threads } }, o.s, &args);
     }
 };
 

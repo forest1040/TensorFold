@@ -17,6 +17,7 @@ pub const mhc = shapes.mhc;
 pub const mhc_pf = shapes.mhc_pf;
 pub const rg = shapes.rg;
 pub const pfd = shapes.pfd;
+pub const csa2_tc = shapes.csa2_tc;
 
 // -- Loaded functions and launches ------------------------------------------------------------------------------
 
@@ -30,6 +31,7 @@ pub const Functions = struct {
     topk_b: cuda.Function,
     mhc: [2][mhc.instances.len]cuda.Function, // [tail][instance]
     mhc_coef: cuda.Function,
+    mhc_proj_coef: cuda.Function,
     mhc_pf: [mhc_pf.instances.len]cuda.Function,
     gemv: [rg.rts.len][rg.wide.len]cuda.Function,
     narrow: [rg.rts.len][rg.narrow.len]cuda.Function,
@@ -45,6 +47,8 @@ pub const Functions = struct {
     add: cuda.Function,
     add_bf16: cuda.Function,
     kv_dense: cuda.Function,
+    /// P10: local split-buffer gather (584 B -> separate 576 B values + 8 B scales, matching AOT `_fused` cvs=576 div16)
+    kv_local_split: ?cuda.Function = null,
     /// kvsplit's compact pack (TF_DSV41_KV_SPLIT_COMPACT); null in a fatbin built before it
     kv_pack: ?cuda.Function = null,
     /// kvsplit's dedup steps (TF_DSV41_KV_SPLIT_DEDUP: mark, flags, pack, tok); null in a fatbin built before them
@@ -54,6 +58,26 @@ pub const Functions = struct {
     glue: [10]cuda.Function, // glue.syms order
     /// glue.cu's DSpark candidates (TF_DSV41_DRAFT_GRAPHS); null in a fatbin built before it (the host's candidates)
     ds_cands: ?cuda.Function = null,
+    /// glue.cu's parallel 2-stage DSpark candidates (bit-identical to ds_cands)
+    ds_cands_part: ?cuda.Function = null,
+    ds_cands_part_anchor: ?cuda.Function = null,
+    ds_markov_anchor_scores: ?cuda.Function = null,
+    ds_markov_scores_full: ?cuda.Function = null,
+    ds_markov_pack_fp8: ?cuda.Function = null,
+    ds_markov_scores_full_fp8: ?cuda.Function = null,
+    ds_markov_pack_q4_m256: ?cuda.Function = null,
+    ds_markov_scores_full_q4_m256: ?cuda.Function = null,
+    ds_markov_anchor_scores_q4_m256: ?cuda.Function = null,
+    ds_dist_topk_pack: ?cuda.Function = null,
+    ds_dist_topk_merge: ?cuda.Function = null,
+    head_pack_i8_cs: ?cuda.Function = null,
+    head_i8_screen: ?cuda.Function = null,
+    head_cs_rescore: ?cuda.Function = null,
+    q2_s64_pack: ?cuda.Function = null,
+    q2_s64_head_screen: ?cuda.Function = null,
+    bf16_head_rerank_top128: ?cuda.Function = null,
+    ds_cands_merge: ?cuda.Function = null,
+    ds_cands_merge_markov: ?cuda.Function = null,
     /// glue.cu's device pick (TF_DSV41_GREEDY_GPU); null in a fatbin built before it (the pairs merged on the host)
     pick_pack: ?cuda.Function = null,
     pick_merge: ?cuda.Function = null,
@@ -64,7 +88,26 @@ pub const Functions = struct {
     ds_stage_rows: ?cuda.Function = null,
     /// glue.cu's device keyed choice (vsample.choose; the sampled rounds' device start); optional
     vs_choose: ?cuda.Function = null,
+    vision_fill: ?cuda.Function = null,
+    image_keep: ?cuda.Function = null,
+    image_split: ?cuda.Function = null,
+    image_merge: ?cuda.Function = null,
+    lora_a: ?cuda.Function = null,
+    lora_b_bf16: ?cuda.Function = null,
+    lora_b_f32: ?cuda.Function = null,
+    lora_a_graph: ?cuda.Function = null,
+    lora_a_fp8_graph: ?cuda.Function = null,
+    lora_b_bf16_graph: ?cuda.Function = null,
+    lora_b_f32_graph: ?cuda.Function = null,
+    lora_expert_bank_a_fp8_graph: ?cuda.Function = null,
+    lora_expert_bank_b_bf16_graph: ?cuda.Function = null,
+    iota_vis: ?cuda.Function = null,
     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
+    /// Wave 2 P1 CUDA: 2D TC throwaway-logit CSA2 indexer + 8-query BlockUnion shared-KV MLA (optional fatbin).
+    csa2_tc_index: ?cuda.Function = null,
+    csa2_tc_merge: ?cuda.Function = null,
+    csa2_block_union_plan: ?cuda.Function = null,
+    csa2_block_union_attn: ?cuda.Function = null,
 
     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
     pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
@@ -87,6 +130,7 @@ pub const Functions = struct {
             f.mhc[ti][i] = try m_mhc.function(mhc.symbol(i, tail));
         };
         f.mhc_coef = try m_mhc.function(mhc.coef_symbol);
+        f.mhc_proj_coef = try m_mhc.function(mhc.proj_coef_symbol);
         inline for (0..mhc_pf.instances.len) |i| {
             f.mhc_pf[i] = try m_mhc_pf.function(mhc_pf.symbol(i));
             if (!try fitShared(f.mhc_pf[i], mhc_pf.symbol(i), mhc_pf.smem(mhc_pf.instances[i].fn32), optin)) return error.SharedMemoryTooSmall;
@@ -115,20 +159,72 @@ pub const Functions = struct {
         f.add = try m_pw.function("_ZN15dsv41_pointwise10add_kernelEPfPKfx");
         f.add_bf16 = try m_pw.function("_ZN15dsv41_pointwise15add_bf16_kernelEPKfS1_P13__nv_bfloat16x");
         f.kv_dense = try m_kv.function("_ZN13dsv41_kvsplit12dense_kernelENS_9DenseArgsE");
+        f.kv_local_split = m_kv.function("dsv41_kvsplit_local_split") catch null;
         f.kv_gather = try m_kv.function("_ZN13dsv41_kvsplit13gather_kernelEPKhjPKjjPh");
         f.kv_pack = m_kv.function("_ZN13dsv41_kvsplit11pack_kernelENS_8PackArgsE") catch null;
         f.kv_dedup = kvsplit.dedupFns(m_kv) catch null;
         f.kv_hist = kvsplit.histFns(m_kv) catch null;
         inline for (glue.syms, 0..) |name, i| f.glue[i] = try m_glue.function(name);
         f.ds_cands = m_glue.function(glue.ds_cands_sym) catch null;
+        f.ds_cands_part = m_glue.function("dsv41_ds_cands_part") catch null;
+        f.ds_cands_part_anchor = m_glue.function("dsv41_ds_cands_part_anchor") catch null;
+        f.ds_markov_anchor_scores = m_glue.function("dsv41_ds_markov_anchor_scores") catch null;
+        f.ds_markov_scores_full = m_glue.function("dsv41_ds_markov_scores_full") catch null;
+        f.ds_markov_pack_fp8 = m_glue.function("dsv41_ds_markov_pack_fp8") catch null;
+        f.ds_markov_scores_full_fp8 = m_glue.function("dsv41_ds_markov_scores_full_fp8") catch null;
+        f.ds_markov_pack_q4_m256 = m_glue.function("dsv41_ds_markov_pack_q4_m256") catch null;
+        f.ds_markov_scores_full_q4_m256 = m_glue.function("dsv41_ds_markov_scores_full_q4_m256") catch null;
+        f.ds_markov_anchor_scores_q4_m256 = m_glue.function("dsv41_ds_markov_anchor_scores_q4_m256") catch null;
+        f.ds_dist_topk_pack = m_glue.function("dsv41_ds_dist_topk_pack") catch null;
+        f.ds_dist_topk_merge = m_glue.function("dsv41_ds_dist_topk_merge") catch null;
+        f.head_pack_i8_cs = m_glue.function("dsv41_head_pack_i8_cs") catch null;
+        f.head_i8_screen = m_glue.function("dsv41_head_i8_screen") catch null;
+        f.head_cs_rescore = m_glue.function("dsv41_head_cs_rescore") catch null;
+        f.q2_s64_pack = m_glue.function("dsv41_q2_s64_pack") catch null;
+        f.q2_s64_head_screen = m_glue.function("dsv41_q2_s64_head_screen") catch null;
+        f.bf16_head_rerank_top128 = m_glue.function("dsv41_bf16_head_rerank_top128") catch null;
+        f.ds_cands_merge = m_glue.function("dsv41_ds_cands_merge") catch null;
+        f.ds_cands_merge_markov = m_glue.function("dsv41_ds_cands_merge_markov") catch null;
         f.pick_pack = m_glue.function(glue.pick_pack_sym) catch null;
         f.pick_merge = m_glue.function(glue.pick_merge_sym) catch null;
         f.ds_stage = m_glue.function(glue.ds_stage_sym) catch null;
         f.ds_accept_rows = m_glue.function(glue.ds_accept_rows_sym) catch null;
         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+        f.vision_fill = m_glue.function("dsv41_vision_fill") catch null;
+        f.image_keep = m_glue.function("dsv41_image_keep") catch null;
+        f.image_split = m_glue.function("dsv41_image_split") catch null;
+        f.image_merge = m_glue.function("dsv41_image_merge") catch null;
+        f.lora_a = m_glue.function("dsv41_lora_a") catch null;
+        f.lora_b_bf16 = m_glue.function("dsv41_lora_b_add_bf16") catch null;
+        f.lora_b_f32 = m_glue.function("dsv41_lora_b_add_f32") catch null;
+        f.lora_a_graph = m_glue.function("dsv41_lora_a_graph") catch null;
+        f.lora_a_fp8_graph = m_glue.function("dsv41_lora_a_fp8_graph") catch null;
+        f.lora_b_bf16_graph = m_glue.function("dsv41_lora_b_add_bf16_graph") catch null;
+        f.lora_b_f32_graph = m_glue.function("dsv41_lora_b_add_f32_graph") catch null;
+        f.lora_expert_bank_a_fp8_graph = m_glue.function("dsv41_lora_expert_bank_a_fp8_graph") catch null;
+        f.lora_expert_bank_b_bf16_graph = m_glue.function("dsv41_lora_expert_bank_b_add_bf16_graph") catch null;
+        f.iota_vis = m_glue.function("dsv41_iota_vis") catch null;
         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
+        f.csa2_tc_index = null;
+        f.csa2_tc_merge = null;
+        f.csa2_block_union_plan = null;
+        f.csa2_block_union_attn = null;
         return f;
+    }
+
+    /// Resolve optional Wave 2 P1 CUDA symbols from `dsv41_csa2_indexer_tc` with GB10 <= 101,376 B SMEM opt-in checks.
+    pub fn resolveCsa2Tc(f: *Functions, m_csa2_tc: cuda.Module, optin: u32) !void {
+        const idx = try m_csa2_tc.function(csa2_tc.index_symbol);
+        if (!try fitShared(idx, csa2_tc.index_symbol, csa2_tc.index_smem, optin)) return error.SharedMemoryTooSmall;
+        const mrg = try m_csa2_tc.function(csa2_tc.merge_symbol);
+        const pln = try m_csa2_tc.function(csa2_tc.plan_symbol);
+        const att = try m_csa2_tc.function(csa2_tc.attn_symbol);
+        if (!try fitShared(att, csa2_tc.attn_symbol, csa2_tc.attn_smem, optin)) return error.SharedMemoryTooSmall;
+        f.csa2_tc_index = idx;
+        f.csa2_tc_merge = mrg;
+        f.csa2_block_union_plan = pln;
+        f.csa2_block_union_attn = att;
     }
 };
 
@@ -148,6 +244,24 @@ pub const kvsplit = struct {
         send: u64,
         tok: u64,
     };
+
+    /// P10: kvsplit.cu `LocalSplitArgs` (exact 64-byte extern layout).
+    pub const LocalSplitArgs = extern struct {
+        sel: u64,
+        rows: u32,
+        k: u32,
+        table: u64,
+        psh: u32,
+        row_bytes: u32,
+        base: u64,
+        dst_v: u64,
+        dst_s: u64,
+        tok: u64,
+    };
+
+    comptime {
+        std.debug.assert(@sizeOf(LocalSplitArgs) == 64);
+    }
 
     /// kv/split.zig's PackArgs (DenseArgs' fields at the same offsets, rank in psh's padding, lens after tok).
     pub const PackArgs = extern struct {
@@ -333,7 +447,8 @@ pub const Ops = struct {
         if (b.spin < 0) b.@"defer" = 0; // as the binding: defer only with the tail
         var args: cuda.Args = .{};
         args.add(b);
-        try o.go(o.f.mhc[@intFromBool(b.spin >= 0)][i], .{ mhc.NB, if (mhc.instances[i].all4) 1 else 4, 1 }, mhc.NT, @intCast(@as(u32, @intCast(a.R)) * mhc.ROWB), null, &args);
+        const dyn_smem: u32 = if (mode == 3 and b.spin >= 0) 0 else @intCast(@as(u32, @intCast(a.R)) * mhc.ROWB);
+        try o.go(o.f.mhc[@intFromBool(b.spin >= 0)][i], .{ mhc.NB, if (mhc.instances[i].all4) 1 else 4, 1 }, mhc.NT, dyn_smem, null, &args);
     }
 
     /// dsv41_mhc_coef_cuda (R1): the next site's coefficients of a deferred boundary, a CTA a row.
@@ -342,6 +457,14 @@ pub const Ops = struct {
         var args: cuda.Args = .{};
         args.add(a);
         try o.go(o.f.mhc_coef, .{ @intCast(a.R), 1, 1 }, mhc.NT, 0, null, &args);
+    }
+
+    /// 0059: fused deferred mHC projection (kinds 0..24) + bounded-tail parallel coef_item on w.mhc.proj_cnt.
+    pub fn mhcProjCoef(o: Ops, a: mhc.Args) !void {
+        if (a.R < 1 or a.R > mhc.MAXR) return error.Shape;
+        var args: cuda.Args = .{};
+        args.add(a);
+        try o.go(o.f.mhc_proj_coef, .{ mhc.NB, 4, 1 }, mhc.NT, 0, null, &args);
     }
 
     /// dsv41_mhc_pf_run_cuda: `tap` = a tap buffer is given.
@@ -483,6 +606,17 @@ pub const Ops = struct {
         try o.go(o.f.kv_dense, .{ kvsplit.grid(words), 1, 1 }, 256, 0, null, &args);
     }
 
+    /// P10: local paged-KV gather splitting 584 B records into separate 576 B values (cvs=576, div16) + 8 B scales (css=8).
+    pub fn kvLocalSplit(o: Ops, a: kvsplit.LocalSplitArgs) !void {
+        const f = o.f.kv_local_split orelse return error.Unsupported;
+        if (a.row_bytes != 584 or a.k == 0 or a.psh > 30) return error.Shape;
+        const words = @as(u64, a.rows) * a.k * (a.row_bytes / 8);
+        if (words == 0) return;
+        var args: cuda.Args = .{};
+        args.add(a);
+        try o.go(f, .{ kvsplit.grid(words), 1, 1 }, 256, 0, null, &args);
+    }
+
     /// kvsplit pack (compact): this rank's owned selected rows first, lens[W] each owner's bytes; block 256.
     pub fn kvPack(o: Ops, a: kvsplit.PackArgs) !void {
         const f = o.f.kv_pack orelse return error.Unsupported;
@@ -545,10 +679,40 @@ pub const Ops = struct {
     pub const kitLogits = glue_ops.kitLogits;
     pub const positions = glue_ops.positions;
     pub const dsCandidates = glue_ops.dsCandidates;
+    pub const dsCandidatesFast = glue_ops.dsCandidatesFast;
+    pub const dsCandidatesFastMarkov = glue_ops.dsCandidatesFastMarkov;
+    pub const dsCandidatesFastMarkovQ4 = glue_ops.dsCandidatesFastMarkovQ4;
+    pub const dsMarkovScoresFull = glue_ops.dsMarkovScoresFull;
+    pub const dsMarkovPackFp8 = glue_ops.dsMarkovPackFp8;
+    pub const dsMarkovScoresFullFp8 = glue_ops.dsMarkovScoresFullFp8;
+    pub const dsMarkovPackQ4M256 = glue_ops.dsMarkovPackQ4M256;
+    pub const dsMarkovScoresFullQ4M256 = glue_ops.dsMarkovScoresFullQ4M256;
+    pub const dsDistTopKPack = glue_ops.dsDistTopKPack;
+    pub const dsDistTopKMerge = glue_ops.dsDistTopKMerge;
+    pub const headPackI8Cs = glue_ops.headPackI8Cs;
+    pub const headI8Screen = glue_ops.headI8Screen;
+    pub const headCsRescore = glue_ops.headCsRescore;
+    pub const q2S64Pack = glue_ops.q2S64Pack;
+    pub const q2S64HeadScreen = glue_ops.q2S64HeadScreen;
+    pub const bf16HeadRerankTop128 = glue_ops.bf16HeadRerankTop128;
     pub const dsStage = glue_ops.dsStage;
     pub const dsAcceptRows = glue_ops.dsAcceptRows;
     pub const dsStageRows = glue_ops.dsStageRows;
     pub const vsChoose = glue_ops.vsChoose;
+    pub const visionFill = glue_ops.visionFill;
+    pub const imageKeep = glue_ops.imageKeep;
+    pub const imageSplit = glue_ops.imageSplit;
+    pub const imageMerge = glue_ops.imageMerge;
+    pub const loraA = glue_ops.loraA;
+    pub const loraBAddBf16 = glue_ops.loraBAddBf16;
+    pub const loraBAddF32 = glue_ops.loraBAddF32;
+    pub const loraAGraph = glue_ops.loraAGraph;
+    pub const loraAFp8Graph = glue_ops.loraAFp8Graph;
+    pub const loraBAddBf16Graph = glue_ops.loraBAddBf16Graph;
+    pub const loraBAddF32Graph = glue_ops.loraBAddF32Graph;
+    pub const loraExpertBankAFp8Graph = glue_ops.loraExpertBankAFp8Graph;
+    pub const loraExpertBankBAddBf16Graph = glue_ops.loraExpertBankBAddBf16Graph;
+    pub const iotaVis = glue_ops.iotaVis;
     pub const widenF32 = glue_ops.widenF32;
     pub const pfGo = glue_ops.pfGo;
     pub const topPositions = glue_ops.topPositions;
@@ -573,6 +737,58 @@ pub const Ops = struct {
         args.add(@as(c_int, @intCast(n)));
         args.add(chunk);
         try o.go(o.f.segments[@intFromBool(bulk)], .{ grid, 1, 1 }, threads, 0, null, &args);
+    }
+
+    /// Wave 2 P1: 2D TC throwaway-logit CSA2 indexer (BM=64 x BN=64) + multi-split 12-bit radix merge when nsplits > 1.
+    pub fn csa2TcIndex(o: Ops, a: csa2_tc.IndexArgs) !void {
+        const f_idx = o.f.csa2_tc_index orelse return error.Unsupported;
+        if (a.rows < 1 or a.nk < 1 or a.ratio < 1 or a.nsplits < 1 or a.nsplits > csa2_tc.MAX_SPLITS) return error.Shape;
+        if (csa2_tc.index_smem > csa2_tc.gb10_smem_cap) return error.Unsupported;
+        const rows: usize = @intCast(a.rows);
+        const nsplits: usize = @intCast(a.nsplits);
+        var args: cuda.Args = .{};
+        args.add(a);
+        try o.go(f_idx, .{ (rows + @as(usize, @intCast(csa2_tc.BM)) - 1) / @as(usize, @intCast(csa2_tc.BM)), nsplits, 1 }, csa2_tc.NT, csa2_tc.index_smem, null, &args);
+        if (nsplits > 1) {
+            const f_mrg = o.f.csa2_tc_merge orelse return error.Unsupported;
+            const m: csa2_tc.MergeArgs = .{
+                .ring = a.ring,
+                .pos = a.pos,
+                .sel = a.sel,
+                .cnt = a.cnt,
+                .rows = a.rows,
+                .nsplits = a.nsplits,
+                .ratio = a.ratio,
+                .pos64 = a.pos64,
+            };
+            var margs: cuda.Args = .{};
+            margs.add(m);
+            try o.go(f_mrg, .{ rows, 1, 1 }, csa2_tc.NT, csa2_tc.merge_smem, null, &margs);
+        }
+    }
+
+    /// Wave 2 P1: 8-query BlockUnion deduplication plan (<= 1,280 unique records; sets u_cnt[g] = -1 on overflow).
+    pub fn csa2BlockUnionPlan(o: Ops, a: csa2_tc.UnionPlanArgs) !void {
+        const f = o.f.csa2_block_union_plan orelse return error.Unsupported;
+        if (a.rows < 1 or a.t_stride < csa2_tc.TOPK) return error.Shape;
+        const rows: usize = @intCast(a.rows);
+        const groups = (rows + @as(usize, @intCast(csa2_tc.GROUP_Q)) - 1) / @as(usize, @intCast(csa2_tc.GROUP_Q));
+        var args: cuda.Args = .{};
+        args.add(a);
+        try o.go(f, .{ groups, 1, 1 }, csa2_tc.NT, csa2_tc.plan_smem, null, &args);
+    }
+
+    /// Wave 2 P1: 8-query BlockUnion shared-KV sparse MLA prefill attention (exact online softmax + in-kernel overflow fallback).
+    pub fn csa2BlockUnionAttn(o: Ops, a: csa2_tc.UnionAttnArgs) !void {
+        const f = o.f.csa2_block_union_attn orelse return error.Unsupported;
+        if (a.rows < 1 or a.H < 1 or @rem(a.H, @as(c_int, @intCast(csa2_tc.BH))) != 0 or a.hg < 1 or a.ring < 1 or a.window < 1) return error.Shape;
+        if (csa2_tc.attn_smem > csa2_tc.gb10_smem_cap) return error.Unsupported;
+        const rows: usize = @intCast(a.rows);
+        const groups = (rows + @as(usize, @intCast(csa2_tc.GROUP_Q)) - 1) / @as(usize, @intCast(csa2_tc.GROUP_Q));
+        const head_tiles: usize = @intCast(@divExact(a.H, @as(c_int, @intCast(csa2_tc.BH))));
+        var args: cuda.Args = .{};
+        args.add(a);
+        try o.go(f, .{ groups, head_tiles, 1 }, csa2_tc.NT, csa2_tc.attn_smem, null, &args);
     }
 };
 

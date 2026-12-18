@@ -9,7 +9,7 @@ pub fn init(gpa: std.mem.Allocator, target: iface.Target, pass: iface.Pass, pric
     var opts = opts_in;
     const b = opts.shape.block;
     const c = opts.shape.candidates;
-    if (b == 0 or b > ln.max_block or c == 0 or c > 1024 or opts.slots == 0 or opts.slots > 16 or opts.siblings > @import("tree.zig").max_siblings) return error.BadOptions;
+    if (b == 0 or b > ln.max_block or c == 0 or c > 1024 or opts.slots == 0 or opts.slots > 64 or opts.siblings > @import("tree.zig").max_siblings) return error.BadOptions;
     const x = try gpa.create(ln.Lanes);
     errdefer gpa.destroy(x);
     const set = blk: {
@@ -24,6 +24,12 @@ pub fn init(gpa: std.mem.Allocator, target: iface.Target, pass: iface.Pass, pric
     errdefer gpa.free(drafts);
     const conf = try gpa.alloc(f32, opts.slots * b);
     errdefer gpa.free(conf);
+    const margin = try gpa.alloc(f32, opts.slots * b);
+    errdefer gpa.free(margin);
+    @memset(margin, -1.0);
+    const emc = try gpa.alloc(iface.EmcProposal, opts.slots * b);
+    errdefer gpa.free(emc);
+    @memset(emc, .{});
     const cand = try gpa.alloc(i32, opts.slots * b * c);
     errdefer gpa.free(cand);
     const base = try gpa.alloc(f32, opts.slots * b * c);
@@ -34,7 +40,9 @@ pub fn init(gpa: std.mem.Allocator, target: iface.Target, pass: iface.Pass, pric
     const draft_temp_scale = if (opts.draft_temp_scale != 1.0) opts.draft_temp_scale else try @import("dspark.zig").draftTempScale();
     const draft_temp_adapt = opts.draft_temp_adapt or try @import("dspark.zig").draftTempAdapt();
     if (draft_temp_scale != 1.0) std.log.info("dsv41 draft_temp_scale: {d:.3} (adapt={s}, 0 = greedy draft, 1 = unchanged)", .{ draft_temp_scale, if (draft_temp_adapt) "ema" else "static" });
-    x.* = .{ .gpa = gpa, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .cand = cand, .base = base, .by_slot = by_slot, .draft_temp_scale = draft_temp_scale, .draft_temp_adapt = draft_temp_adapt };
+    const autoskip_mode = try @import("autoskip.zig").readMode();
+    if (autoskip_mode != 0) std.log.info("dsv41 draft autoskip: mode={d} (1=auto, 2=always-plain)", .{autoskip_mode});
+    x.* = .{ .gpa = gpa, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .margin = margin, .emc = emc, .cand = cand, .base = base, .by_slot = by_slot, .draft_temp_scale = draft_temp_scale, .draft_temp_adapt = draft_temp_adapt, .autoskip = autoskip_mode };
     x.policy.owner = x;
     var spec_opts = opts.spec;
     spec_opts.draft_temp_scale = draft_temp_scale;
@@ -55,6 +63,8 @@ pub fn deinit(x: *ln.Lanes) void {
     x.scratch.deinit();
     x.gpa.free(x.drafts);
     x.gpa.free(x.conf);
+    x.gpa.free(x.margin);
+    x.gpa.free(x.emc);
     x.gpa.free(x.cand);
     x.gpa.free(x.base);
     if (x.spec) |*sp| sp.deinit();

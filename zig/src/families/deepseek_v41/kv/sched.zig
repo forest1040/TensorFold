@@ -169,6 +169,7 @@ pub const Floor = struct {
 
 pub const Settings = struct {
     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
+    decode_rows: u64 = 512, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active (0: uncapped)
     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
@@ -182,6 +183,7 @@ pub const Settings = struct {
     pub fn fromEnv() !Settings {
         var s: Settings = .{};
         if (try envInt("TF_DSV41_PREFILL_ROWS")) |v| s.rows = v;
+        if (try envInt("TF_DSV41_PREFILL_DECODE_ROWS")) |v| s.decode_rows = v;
         if (try envInt("TF_DSV41_BATCH_SHORT")) |v| s.short = v;
         if (try envFloat("TF_DSV41_PREFILL_SHARE")) |v| s.share = v;
         if (try envInt("TF_DSV41_LONG_PROMPT")) |v| s.long_prompt = v;
@@ -464,6 +466,7 @@ pub const Planner = struct {
         defer waiting.deinit(p.gpa);
         for (p.seqs.items) |*x| if (!x.decoding and x.done < x.n - 1) try waiting.append(p.gpa, x);
         var budget: u64 = if (waiting.items.len > 0) try p.roundRows(waiting.items, mem) else p.s.rows;
+        if (decoding and p.s.decode_rows > 0) budget = @min(budget, p.s.decode_rows);
         std.mem.sort(*Seq, waiting.items, {}, struct {
             fn less(_: void, a: *Seq, b: *Seq) bool {
                 const la = a.n - 1 - a.done;
@@ -473,7 +476,9 @@ pub const Planner = struct {
         }.less);
         for (waiting.items) |x| {
             const left = x.n - 1 - x.done;
-            if (budget == 0 or (left > p.s.short and !allow)) continue;
+            if (budget == 0) break;
+            if (decoding and p.s.decode_rows > 0 and p.fair.rounds == 0) continue;
+            if (left > p.s.short and !allow) continue;
             const target = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
             const end = pieceEnd(x.done, target, budget, grid);
             const save = x.save_at != null and end == x.save_at.?;
@@ -590,6 +595,35 @@ test "a prompt that leaves mid-prefill is kept at its last grid point, if that i
     try std.testing.expectEqual(@as(?u64, null), p.leaving(5)); // under session_min
     try std.testing.expectEqual(@as(?u64, null), p.leaving(6)); // its prompt is in
     try std.testing.expectEqual(@as(?u64, null), p.leaving(99));
+}
+
+test "0077: decode_rows caps prefill budget beside active decoders and defers brand-new admissions for one decode round" {
+    var p = Planner.init(std.testing.allocator, .{ .rows = 2048, .decode_rows = 512 });
+    defer p.deinit();
+    var out: std.ArrayList(Piece) = .empty;
+    defer out.deinit(p.gpa);
+    var finals: std.ArrayList(usize) = .empty;
+    defer finals.deinit(p.gpa);
+
+    // Solo prompt (no decoders): uncapped at 2048 rows.
+    try p.seqs.append(p.gpa, .{ .key = 1, .n = 5000, .submitted = 1, .done = 0, .save_at = null });
+    try p.plan(null, &out, &finals);
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    try std.testing.expectEqual(@as(u64, 2048), out.items[0].end);
+
+    // Add an active decoder while fair.rounds == 0: brand-new prompt is deferred for 1 decode round.
+    try p.seqs.append(p.gpa, .{ .key = 2, .n = 100, .submitted = 0, .done = 99, .save_at = null, .decoding = true });
+    p.fair.rounds = 0;
+    try p.plan(null, &out, &finals);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+
+    // After 1 decode round (fair.rounds == 1): prefill runs, capped to decode_rows (512).
+    p.after(0.0, 0.05);
+    try std.testing.expectEqual(@as(u64, 1), p.fair.rounds);
+    try p.plan(null, &out, &finals);
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    try std.testing.expectEqual(@as(u64, 2048), out.items[0].start);
+    try std.testing.expectEqual(@as(u64, 2048 + 512), out.items[0].end);
 }
 
 test {

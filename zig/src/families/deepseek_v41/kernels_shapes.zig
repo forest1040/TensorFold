@@ -50,6 +50,8 @@ pub const attn = struct {
 
     comptime {
         std.debug.assert(@offsetOf(Args, "psh") == 144 and @offsetOf(Args, "sink") == 152 and @offsetOf(Args, "qrope") == 232 and @sizeOf(Args) == 240);
+        // P14: GB10 sm_121a hard opt-in shared memory ceiling (101,376 B).
+        std.debug.assert(SMEM <= 101_376 and splitSmem(4) <= 101_376);
     }
 
     pub fn symbol(comptime kw: u32, comptime rows: bool, comptime hi: bool) [:0]const u8 {
@@ -175,6 +177,7 @@ pub const mhc = struct {
     }
 
     pub const coef_symbol = "_ZN9dsv41_mhc11coef_kernelENS_4ArgsE";
+    pub const proj_coef_symbol = "_ZN9dsv41_mhc16proj_coef_kernelENS_4ArgsE";
 
     /// (POST, COLL, MIX, ALL4, FN32) of dispatch's cases, by mode * 2 + fn32 (mode 3 ignores fn32).
     pub const instances = [_]struct { post: bool, coll: u32, mix: bool, all4: bool, fn32: bool }{
@@ -428,5 +431,171 @@ pub const pfd = struct {
             }
         }
         return .{ best orelse 0, 8 };
+    }
+};
+
+// -- csa2_indexer_tc.cu: Wave 2 P1 2D TC "Throwaway-Logit" Indexer + 8-Query BlockUnion Shared-KV MLA ----------
+
+pub const csa2_tc = struct {
+    pub const gb10_smem_cap: u32 = 101_376;
+    pub const NT: u32 = 256;
+    pub const BM: i64 = 64;
+    pub const BN: i64 = 64;
+    pub const TOPK: i64 = 512;
+    pub const RING_CAP: i64 = 1024;
+    pub const GROUP_Q: i64 = 8;
+    pub const BH: i64 = 4;
+    pub const MAX_UNION: i64 = 1280;
+    pub const MAX_SPLITS: i64 = 32;
+
+    /// DankAttn #51 hard gate: never engage the 2D TC / 12-bit radix selector below 8,192 blocks or 128 rows.
+    pub const min_blocks: i64 = 8192;
+    pub const min_rows: i64 = 128;
+    /// yasakani #94: slice scoring into 64-row passes past 131K tokens so MoE prefill chunks stay wide.
+    pub const long_ctx_tokens: i64 = 131_072;
+    pub const long_ctx_slice_rows: i64 = 64;
+    /// Default slice rows below 131K: 256 rows -> <= 8 MiB L2-resident ring scratch (vs 256 MiB HBM scores).
+    pub const default_slice_rows: i64 = 256;
+
+    pub const index_smem: u32 = 60_800; // 59.4 KiB (BM=64 x BN=64 TC + 12-bit radix overlay)
+    pub const merge_smem: u32 = 18_688; // 18.25 KiB (12-bit radix merge, <= 48 KiB)
+    pub const plan_smem: u32 = 32_832; // 32.1 KiB (2048-slot SMEM hash + bitonic sort, <= 48 KiB)
+    pub const attn_smem: u32 = 67_072; // 65.5 KiB / 67.1 KB (<= 1,280 unique records, exact online softmax)
+
+    pub const index_symbol: [:0]const u8 = "dsv41_csa2_tc_index";
+    pub const merge_symbol: [:0]const u8 = "dsv41_csa2_tc_merge";
+    pub const plan_symbol: [:0]const u8 = "dsv41_csa2_block_union_plan";
+    pub const attn_symbol: [:0]const u8 = "dsv41_csa2_block_union_attn";
+
+    pub const IndexArgs = extern struct {
+        qi: u64 = 0,
+        w: u64 = 0,
+        ik: u64 = 0,
+        pt: u64 = 0,
+        pos: u64 = 0,
+        ring: u64 = 0,
+        sel: u64 = 0,
+        cnt: u64 = 0,
+        rows: c_int = 0,
+        nk: c_int = 0,
+        ratio: c_int = 0,
+        psh: c_int = 0,
+        pos64: c_int = 0,
+        nsplits: c_int = 1,
+        w_scale: f32 = 0x1p-6,
+        _pad: c_int = 0,
+    };
+
+    pub const MergeArgs = extern struct {
+        ring: u64 = 0,
+        pos: u64 = 0,
+        sel: u64 = 0,
+        cnt: u64 = 0,
+        rows: c_int = 0,
+        nsplits: c_int = 1,
+        ratio: c_int = 0,
+        pos64: c_int = 0,
+    };
+
+    pub const UnionPlanArgs = extern struct {
+        tok: u64 = 0,
+        cnt: u64 = 0,
+        pt: u64 = 0,
+        u_phys: u64 = 0,
+        u_mask: u64 = 0,
+        u_cnt: u64 = 0,
+        t_stride: i64 = 0,
+        rows: c_int = 0,
+        psh: c_int = 0,
+    };
+
+    pub const UnionAttnArgs = extern struct {
+        q: u64 = 0,
+        cv: u64 = 0,
+        csc: u64 = 0,
+        cvs: i64 = 0,
+        css: i64 = 0,
+        tok: u64 = 0,
+        t_stride: i64 = 0,
+        cnt: u64 = 0,
+        u_phys: u64 = 0,
+        u_mask: u64 = 0,
+        u_cnt: u64 = 0,
+        sv: u64 = 0,
+        ssc: u64 = 0,
+        svs: i64 = 0,
+        sss: i64 = 0,
+        lo: u64 = 0,
+        pos: u64 = 0,
+        pt: u64 = 0,
+        sink: u64 = 0,
+        cs: u64 = 0,
+        cs_stride: i64 = 0,
+        out: u64 = 0,
+        rows: c_int = 0,
+        H: c_int = 0,
+        hg: c_int = 0,
+        out_rows: c_int = 0,
+        ring: c_int = 0,
+        window: c_int = 0,
+        psh: c_int = 0,
+        scale: f32 = 0,
+    };
+
+    comptime {
+        std.debug.assert(@sizeOf(IndexArgs) == 96 and @offsetOf(IndexArgs, "rows") == 64 and @offsetOf(IndexArgs, "w_scale") == 88);
+        std.debug.assert(@sizeOf(MergeArgs) == 48 and @offsetOf(MergeArgs, "rows") == 32);
+        std.debug.assert(@sizeOf(UnionPlanArgs) == 64 and @offsetOf(UnionPlanArgs, "t_stride") == 48 and @offsetOf(UnionPlanArgs, "rows") == 56);
+        std.debug.assert(@sizeOf(UnionAttnArgs) == 208 and @offsetOf(UnionAttnArgs, "rows") == 176 and @offsetOf(UnionAttnArgs, "scale") == 204);
+        // Hard GB10 sm_121a SMEM ceiling asserts (< 101,376 B static + dynamic).
+        std.debug.assert(index_smem <= gb10_smem_cap);
+        std.debug.assert(merge_smem <= 49_152 and merge_smem <= gb10_smem_cap);
+        std.debug.assert(plan_smem <= 49_152 and plan_smem <= gb10_smem_cap);
+        std.debug.assert(attn_smem <= gb10_smem_cap);
+    }
+
+    /// Strict DankAttn #51 gate: requires opt-in toggle, >= 8,192 blocks, >= 128 rows, non-candidate full index, topk == 512.
+    pub fn indexEligible(enabled: bool, is_rows_mode: bool, is_full: bool, is_candidate_source: bool, is_reindexing: bool, rows: i64, nvis: i64, topk_k: i64) bool {
+        return enabled and !is_rows_mode and is_full and !is_candidate_source and !is_reindexing and
+            rows >= min_rows and nvis >= min_blocks and topk_k == TOPK;
+    }
+
+    /// yasakani #94: slice scoring in 64-row passes past 131K tokens so MoE prefill chunks stay wide.
+    pub fn sliceRows(end_tokens: i64, rows: i64) i64 {
+        if (end_tokens > long_ctx_tokens) return @min(rows, long_ctx_slice_rows);
+        return @min(rows, default_slice_rows);
+    }
+
+    /// Key splits for SM saturation while keeping ring scratch <= 8 MiB (vs 256 MiB HBM scores).
+    pub fn splitsFor(slice_rows: i64, nk: i64) i64 {
+        const key_splits = std.math.clamp(@divFloor(nk + 8191, 8192), 1, MAX_SPLITS);
+        // Cap ring scratch at 8 MiB: slice_rows * nsplits * 1024 * 8 <= 8 MiB.
+        const cap_splits = @max(@as(i64, 1), @divFloor(@as(i64, 8 << 20), @max(@as(i64, 1), slice_rows * RING_CAP * 8)));
+        return @min(key_splits, cap_splits);
+    }
+
+    /// BlockUnion eligibility: opt-in toggle, compressed layer, >= 8 rows, H multiple of 4, non-padded, non-multi, non-split-KV.
+    pub fn blockUnionEligible(enabled: bool, ratio: i64, rows: i64, heads: i64, padded: bool, multi: bool, split_kv: bool) bool {
+        return enabled and ratio > 0 and rows >= GROUP_Q and !padded and !multi and !split_kv and @mod(heads, BH) == 0;
+    }
+
+    /// Exact monotone float -> u32 ordering matching topk_cuda.cu:36-42 and csa2_indexer_tc.cu::score_bits (0 = missing).
+    pub fn scoreBits(s: f32) u32 {
+        var b: i32 = @bitCast(s);
+        if (s == 0.0) b = 0;
+        if (s != s) b = 0x7FC00000;
+        if (b < 0) b ^= 0x7FFFFFFF;
+        return @as(u32, @bitCast(b)) ^ 0x80000000;
+    }
+
+    /// Deterministic 64-bit tie-breaking key: higher score_bits wins; equal score_bits -> lower pos (~pos larger) wins.
+    pub fn packKey(s: f32, pos: i32) u64 {
+        const ord: u64 = scoreBits(s);
+        const inv_pos: u64 = ~@as(u32, @bitCast(pos));
+        return (ord << 32) | inv_pos;
+    }
+
+    pub fn unpackPos(key: u64) i32 {
+        return @bitCast(~@as(u32, @truncate(key)));
     }
 };

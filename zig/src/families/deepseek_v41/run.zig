@@ -60,6 +60,8 @@ pub const Runner = struct {
     scratch: ?cuda.DeviceBuffer = null,
     /// the forward's glue steps (forward.zig: positions, exchanges over the Collective, Engram rows, kit roundings)
     glue: ?Glue = null,
+    /// P2 opt-in certified zero-KLD target lm_head screen hook (`TF_DSV41_LM_HEAD_SCREEN=1`).
+    lm_head_screen: ?LmHeadScreen = null,
     /// TF_DSV41_PROFILE: the eager decode windows' calls timed (profile.zig's Profile, set at engine open)
     prof: ?Timer = null,
     /// TF_DSV41_L2PF (l2pf.zig): L2 prefetch launches on a side stream forked at their site; null: skipped
@@ -99,6 +101,11 @@ pub const Runner = struct {
     pub const Glue = struct {
         ctx: *anyopaque,
         run: *const fn (ctx: *anyopaque, r: *Runner, c: *const calls.Call) anyerror!void,
+    };
+
+    pub const LmHeadScreen = struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque, r: *Runner, stream: cuda.Stream, x_bf16: u64, y_f32: u64, rows: usize, vocab_shard: usize) anyerror!bool,
     };
 
     pub fn deinit(r: *Runner) void {
@@ -161,9 +168,11 @@ pub const Runner = struct {
                 try b.fill8(0, null);
                 try r.owned.append(r.gpa, b);
                 try r.addrs.put(r.gpa, try r.gpa.dupe(u8, k), b.ptr);
-            } else arena_bytes += std.mem.alignForward(u64, v, 256);
+            } else {
+                arena_bytes += std.mem.alignForward(u64, v, 256);
+            }
         }
-        const arena = try cuda.DeviceBuffer.alloc(r.d, arena_bytes);
+        const arena = try cuda.DeviceBuffer.alloc(r.d, @max(arena_bytes, 256));
         try arena.fill8(0, null);
         try r.owned.append(r.gpa, arena);
         var at: u64 = 0;
@@ -336,6 +345,36 @@ pub const Runner = struct {
             return r.triton.run(stream, c.name, .{ @intCast(g[0]), @intCast(g[1]), @intCast(g[2]) }, sp.args, sp.consts);
         }
         const dot = std.mem.lastIndexOfScalar(u8, c.name, '.') orelse return error.BadName;
+        // P2: opt-in certified zero-KLD target lm_head INT8 Cauchy-Schwarz screen on release_fp8 decode (`head.w`).
+        if (r.lm_head_screen) |hook| if (std.mem.eql(u8, c.name, "tf_dsv41_rel_v1.bf16") and c.args.len >= 4) blk_scr: {
+            const x_t = switch (c.args[0].arg) {
+                .t => |t| t,
+                else => break :blk_scr,
+            };
+            const w_t = switch (c.args[1].arg) {
+                .t => |t| t,
+                else => break :blk_scr,
+            };
+            const y_t = switch (c.args[2].arg) {
+                .t => |t| t,
+                else => break :blk_scr,
+            };
+            const col = switch (c.args[3].arg) {
+                .i => |v| v,
+                else => break :blk_scr,
+            };
+            const is_head = switch (w_t.role) {
+                .weight => |wn| std.mem.eql(u8, wn, "head.w") or std.mem.eql(u8, wn, "head"),
+                else => false,
+            };
+            if (!is_head or col != 0 or x_t.dt != .bf16 or y_t.dt != .f32 or x_t.shape.len != 2 or y_t.shape.len != 2) break :blk_scr;
+            const m: usize = @intCast(x_t.shape[0]);
+            const v_shard: usize = @intCast(w_t.shape[0]);
+            if (m == 0 or m > 16 or x_t.stride[0] != x_t.shape[1] or y_t.stride[0] != y_t.shape[1]) break :blk_scr;
+            const x_ptr = try r.tensorAddr(x_t);
+            const y_ptr = try r.tensorAddr(y_t);
+            if (try hook.run(hook.ctx, r, stream, x_ptr, y_ptr, m, v_shard)) return;
+        };
         const args = try a.alloc(rp.Arg, c.args.len);
         for (c.args, args) |x, *y| y.* = try r.extArg(a, x.arg);
         var scratch: rp.Scratch = .{ .ptr = scratch_buf.?.ptr, .len = scratch_buf.?.len };

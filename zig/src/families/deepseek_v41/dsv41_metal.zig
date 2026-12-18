@@ -4,6 +4,7 @@ const impl = @import("metal/metal.zig");
 pub const attn_shape = @import("attn_shape.zig"); // prompt attention runs complete head pairs
 pub const csa2_attn = @import("metal/csa2_attn.zig"); // the CSA2 prompt encoder that launches them
 pub const csa2_sgmm = @import("metal/csa2_sgmm.zig");
+pub const csa2_nax = @import("metal/csa2_nax.zig");
 
 test {
     _ = @import("metal/target_logprob.zig");
@@ -67,11 +68,16 @@ pub const moe_exl3 = impl.moe_exl3;
 pub const exl3_fixture = impl.exl3_fixture;
 pub const tail_input = impl.tail_input;
 pub const tail_target = impl.tail_target;
+pub const sioq_dynamoe = impl.sioq_dynamoe;
 
 test {
     _ = impl;
     _ = attn_shape;
     _ = csa2_attn;
     _ = csa2_sgmm;
+    _ = csa2_nax;
     _ = @import("metal/prompt_chunk.zig");
+    _ = host.p2_head_markov;
+    _ = host.sioq_kv_xfer;
+    _ = @import("core").sioq_lm_head_shortlist;
 }

@@ -34,8 +34,9 @@ struct EmbedArgs { uint32_t rows, width, use_norm; float eps; };
 struct NormArgs { uint32_t rows, width; float eps; uint32_t add; };
 struct ConvArgs { uint32_t rows, width, block, groups, side; };
 struct CtxArgs { uint32_t rows, pos0, ring; float eps, theta; };
-struct BlockQkvArgs { uint32_t rows, block, pos0; float eps, theta; };
-struct AttendArgs { uint32_t rows, anchor, from, lo, retained, keys, window, ring, chunks; float scale; };
+struct DraftMeta { uint32_t anchor, from, lo, retained, keys; };
+struct BlockQkvArgs { uint32_t rows, block; float eps, theta; };
+struct AttendArgs { uint32_t rows, window, ring, chunks; float scale; };
 struct ActArgs { uint32_t count; };
 struct TopkArgs { uint32_t rows, vocab, k, stride; };
 struct WalkArgs { uint32_t slots, rank, top, vocab; float softcap; };
@@ -166,12 +167,12 @@ extern "C" __global__ void __launch_bounds__(32) tf_ink2_df2_ctx_kv(
 
 extern "C" __global__ void __launch_bounds__(32) tf_ink2_df2_block_qkv(
     const uint16_t* __restrict__ qr, const uint16_t* __restrict__ kr, const uint16_t* __restrict__ vr,
-    const uint16_t* __restrict__ qw, const uint16_t* __restrict__ kw, BlockQkvArgs a,
-    uint16_t* __restrict__ q, uint16_t* __restrict__ kb, uint16_t* __restrict__ vb) {
+    const uint16_t* __restrict__ qw, const uint16_t* __restrict__ kw, const DraftMeta* __restrict__ meta,
+    BlockQkvArgs a, uint16_t* __restrict__ q, uint16_t* __restrict__ kb, uint16_t* __restrict__ vb) {
   __shared__ float nrm[128];
   const int unit = blockIdx.x, row = blockIdx.y;
   if (unit >= QH + KVH || row >= a.rows) return;
-  const uint32_t pos = a.pos0 + row % a.block;
+  const uint32_t pos = meta->anchor + row % a.block;
   if (unit < QH) {
     const size_t off = ((size_t)row * QH + unit) * HD;
     head_norm_rope(qr + off, qw, pos, a.eps, a.theta, q + off, nrm);
@@ -186,25 +187,35 @@ extern "C" __global__ void __launch_bounds__(32) tf_ink2_df2_block_qkv(
 
 extern "C" __global__ void __launch_bounds__(32) tf_ink2_df2_attend(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kb, const uint16_t* __restrict__ vb,
-    const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring, AttendArgs a, float* __restrict__ part) {
+    const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring, const DraftMeta* __restrict__ meta,
+    AttendArgs a, float* __restrict__ part) {
   const int kh = blockIdx.x, row = blockIdx.y, chunk = blockIdx.z, lane = threadIdx.x;
-  if (kh >= KVH || row >= a.rows || chunk * CHUNK >= a.keys) return;
-  const uint32_t reach = a.anchor + row + 1;
-  const uint32_t row_lo = max(a.from, reach > a.window ? reach - a.window : 0u);
+  const uint32_t anchor = meta->anchor, from = meta->from, lo = meta->lo, retained = meta->retained, keys = meta->keys;
+  if (kh >= KVH || row >= a.rows) return;
+  if ((uint32_t)chunk * CHUNK >= keys) {
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+      float* o = part + ((((size_t)row * KVH + kh) * a.chunks + chunk) * G + g) * PART;
+      if (lane == 0) { o[HD] = -CUDART_INF_F; o[HD + 1] = 0.f; }
+    }
+    return;
+  }
+  const uint32_t reach = anchor + row + 1;
+  const uint32_t row_lo = max(from, reach > a.window ? reach - a.window : 0u);
   const uint16_t* qr = q + ((size_t)row * QH + kh * G) * HD;
   V4 out[G];
   float maximum[G], total[G];
 #pragma unroll
   for (int g = 0; g < G; ++g) { maximum[g] = -CUDART_INF_F; total[g] = 0.f; out[g] = {0.f, 0.f, 0.f, 0.f}; }
-  const uint32_t first = chunk * CHUNK, last = min(a.keys, first + CHUNK);
+  const uint32_t first = chunk * CHUNK, last = min(keys, first + CHUNK);
   for (uint32_t base = first; base < last; base += 32) {
     const uint32_t key = base + lane;
-    const bool in_range = key < last, is_ctx = key < a.retained;
-    const bool live = in_range && (!is_ctx || a.lo + key >= row_lo);
+    const bool in_range = key < last, is_ctx = key < retained;
+    const bool live = in_range && (!is_ctx || lo + key >= row_lo);
     float dot[G] = {0.f, 0.f, 0.f, 0.f};
     uint32_t row_off = 0;
     if (in_range) {
-      const uint32_t krow = is_ctx ? (a.lo + key) % a.ring : key - a.retained;
+      const uint32_t krow = is_ctx ? (lo + key) % a.ring : key - retained;
       row_off = (krow * KVH + kh) * HD;
       const uint16_t* kp = (is_ctx ? k_ring : kb) + row_off;
 #pragma unroll
@@ -239,7 +250,7 @@ extern "C" __global__ void __launch_bounds__(32) tf_ink2_df2_attend(
     for (uint32_t j = 0; j < count; ++j) {
       const bool seen = __shfl_sync(0xffffffffu, (int)live, j) != 0;
       const uint32_t off = __shfl_sync(0xffffffffu, row_off, j);
-      const uint16_t* vp = (base + j < a.retained ? v_ring : vb) + off;
+      const uint16_t* vp = (base + j < retained ? v_ring : vb) + off;
       const V4 x = seen ? load4(vp + lane * 4) : V4{0.f, 0.f, 0.f, 0.f};
 #pragma unroll
       for (int g = 0; g < G; ++g) {
@@ -295,6 +306,172 @@ extern "C" __global__ void tf_ink2_df2_silu_mul(
 
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_df2_topk16(
     const uint16_t* __restrict__ logits, TopkArgs a, float* __restrict__ vals, uint32_t* __restrict__ ids) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  // Volta sm_70 zero-spill exact top-K: uint4 __ldg register top-4 + exact K-th thread-max prune + warp-0 merge.
+  __shared__ float sh_v[256];
+  __shared__ int sh_i[256];
+  __shared__ float cv[512];
+  __shared__ int ci[512];
+  __shared__ float sh_tv;
+  __shared__ int sh_ti, cand_cnt, overflow, nonfinite;
+  const int row = blockIdx.x, t = threadIdx.x;
+  if (row >= (int)a.rows) return;
+  const int K = min((int)a.k, TOPK);
+  const uint16_t* x = logits + (size_t)row * a.stride;
+  if (t == 0) { nonfinite = 0; cand_cnt = 0; overflow = 0; }
+  __syncthreads();
+
+  float v0 = -CUDART_INF_F, v1 = -CUDART_INF_F, v2 = -CUDART_INF_F, v3 = -CUDART_INF_F;
+  int i0 = 0x7fffffff, i1 = 0x7fffffff, i2 = 0x7fffffff, i3 = 0x7fffffff;
+  int nf = 0;
+  auto ins4 = [&](float score, int tok) {
+    if (beats(score, tok, v3, i3)) {
+      if (beats(score, tok, v2, i2)) {
+        v3 = v2; i3 = i2;
+        if (beats(score, tok, v1, i1)) {
+          v2 = v1; i2 = i1;
+          if (beats(score, tok, v0, i0)) {
+            v1 = v0; i1 = i0;
+            v0 = score; i0 = tok;
+          } else { v1 = score; i1 = tok; }
+        } else { v2 = score; i2 = tok; }
+      } else { v3 = score; i3 = tok; }
+    }
+  };
+
+  const uint32_t v8 = (((uintptr_t)x & 15u) == 0u) ? (a.vocab & ~7u) : 0u;
+  for (uint32_t base = (uint32_t)t * 8u; base < v8; base += 256u * 8u) {
+    const uint4 raw4 = __ldg(reinterpret_cast<const uint4*>(x + base));
+    const uint32_t w[4] = {raw4.x, raw4.y, raw4.z, raw4.w};
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const uint16_t r0 = (uint16_t)(w[p] & 0xffffu);
+      const uint16_t r1 = (uint16_t)(w[p] >> 16);
+      if ((r0 & 0x7f80u) == 0x7f80u) nf = 1; else ins4(bf(r0), (int)(base + 2 * p));
+      if ((r1 & 0x7f80u) == 0x7f80u) nf = 1; else ins4(bf(r1), (int)(base + 2 * p + 1));
+    }
+  }
+  for (uint32_t tok = v8 + t; tok < a.vocab; tok += 256u) {
+    const uint16_t raw = __ldg(x + tok);
+    if ((raw & 0x7f80u) == 0x7f80u) nf = 1; else ins4(bf(raw), (int)tok);
+  }
+  if (nf) nonfinite = 1;
+  sh_v[t] = v0;
+  sh_i[t] = i0;
+  __syncthreads();
+  if (nonfinite) {
+    if (t < (int)a.k) { vals[(size_t)row * a.k + t] = -CUDART_INF_F; ids[(size_t)row * a.k + t] = 0xffffffffu; }
+    return;
+  }
+
+  if (t < 32) {
+    float rv[8];
+    int ri[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { rv[j] = sh_v[t + 32 * j]; ri[j] = sh_i[t + 32 * j]; }
+    float kv = -CUDART_INF_F;
+    int ki = 0x7fffffff;
+    for (int step = 0; step < K; ++step) {
+      float bv = -CUDART_INF_F;
+      int bi = 0x7fffffff, bj = 0;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        if (beats(rv[j], ri[j], bv, bi)) { bv = rv[j]; bi = ri[j]; bj = j; }
+      }
+      float mv = bv;
+      int mi = bi;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, mv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, mi, o);
+        if (beats(ov, oi, mv, mi)) { mv = ov; mi = oi; }
+      }
+      if (bi == mi && bv == mv) { rv[bj] = -CUDART_INF_F; ri[bj] = 0x7fffffff; }
+      kv = mv; ki = mi;
+    }
+    if (t == 0) { sh_tv = kv; sh_ti = ki; }
+  }
+  __syncthreads();
+
+  const float tv = sh_tv;
+  const int ti = sh_ti;
+  auto ge_th = [&](float s, int idx) { return (idx != 0x7fffffff) && (beats(s, idx, tv, ti) || (s == tv && idx == ti)); };
+  auto emit = [&](float s, int idx) {
+    const int pos = atomicAdd(&cand_cnt, 1);
+    if (pos < 512) { cv[pos] = s; ci[pos] = idx; } else overflow = 1;
+  };
+  if (ge_th(v3, i3)) {
+    for (uint32_t base = (uint32_t)t * 8u; base < v8; base += 256u * 8u) {
+      const uint4 raw4 = __ldg(reinterpret_cast<const uint4*>(x + base));
+      const uint32_t w[4] = {raw4.x, raw4.y, raw4.z, raw4.w};
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const float s0 = bf((uint16_t)(w[p] & 0xffffu));
+        const float s1 = bf((uint16_t)(w[p] >> 16));
+        if (ge_th(s0, (int)(base + 2 * p))) emit(s0, (int)(base + 2 * p));
+        if (ge_th(s1, (int)(base + 2 * p + 1))) emit(s1, (int)(base + 2 * p + 1));
+      }
+    }
+    for (uint32_t tok = v8 + t; tok < a.vocab; tok += 256u) {
+      const float s = bf(__ldg(x + tok));
+      if (ge_th(s, (int)tok)) emit(s, (int)tok);
+    }
+  } else {
+    if (ge_th(v0, i0)) emit(v0, i0);
+    if (ge_th(v1, i1)) emit(v1, i1);
+    if (ge_th(v2, i2)) emit(v2, i2);
+  }
+  __syncthreads();
+
+  if (!overflow && t < 32) {
+    const int n = cand_cnt;
+    for (int pick = 0; pick < K; ++pick) {
+      float bv = -CUDART_INF_F;
+      int bi = 0x7fffffff, bp = -1;
+      for (int p = t; p < n; p += 32) {
+        if (beats(cv[p], ci[p], bv, bi)) { bv = cv[p]; bi = ci[p]; bp = p; }
+      }
+      float mv = bv;
+      int mi = bi;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, mv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, mi, o);
+        if (beats(ov, oi, mv, mi)) { mv = ov; mi = oi; }
+      }
+      if (bp >= 0 && bi == mi && bv == mv) { cv[bp] = -CUDART_INF_F; ci[bp] = 0x7fffffff; }
+      if (t == 0 && pick < (int)a.k) {
+        vals[(size_t)row * a.k + pick] = mv;
+        ids[(size_t)row * a.k + pick] = (uint32_t)mi;
+      }
+    }
+    return;
+  }
+  if (!overflow) return;
+  float prev_v = CUDART_INF_F;
+  int prev_i = -1;
+  for (int pick = 0; pick < K; ++pick) {
+    float bv = -CUDART_INF_F;
+    int bi = 0x7fffffff;
+    for (uint32_t tok = t; tok < a.vocab; tok += 256u) {
+      const float s = bf(__ldg(x + tok));
+      if (pick > 0 && (beats(s, (int)tok, prev_v, prev_i) || (s == prev_v && (int)tok == prev_i))) continue;
+      if (beats(s, (int)tok, bv, bi)) { bv = s; bi = (int)tok; }
+    }
+    sh_v[t] = bv; sh_i[t] = bi;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+      if (t < o && beats(sh_v[t + o], sh_i[t + o], sh_v[t], sh_i[t])) { sh_v[t] = sh_v[t + o]; sh_i[t] = sh_i[t + o]; }
+      __syncthreads();
+    }
+    prev_v = sh_v[0]; prev_i = sh_i[0];
+    if (t == 0 && pick < (int)a.k) {
+      vals[(size_t)row * a.k + pick] = prev_v;
+      ids[(size_t)row * a.k + pick] = (uint32_t)prev_i;
+    }
+    __syncthreads();
+  }
+#else
   __shared__ float hv[256];
   __shared__ int hi[256], ht[256], nonfinite;
   const int row = blockIdx.x, t = threadIdx.x;
@@ -339,6 +516,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_df2_topk16(
     __syncthreads();
     if (t == won) ++ptr;
   }
+#endif
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_df2_walk(

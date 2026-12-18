@@ -157,7 +157,7 @@ fn onePrompt(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, m: *model
             const held = try gpa.alloc(u32, ss.hist[ss.cur()].items.len);
             defer gpa.free(held);
             for (ss.hist[ss.cur()].items, held) |t, *y| y.* = @intCast(t);
-            const id = (try ss.save()) orelse return error.DuplicateEntry;
+            const id = (try ss.save(false)) orelse return error.DuplicateEntry;
             if (disk) {
                 if (f.slot.pos < 1024) {
                     try log.print("{{\"park\": \"skipped: {d} positions, under the tier's 1,024\"}}\n", .{f.slot.pos});

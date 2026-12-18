@@ -324,3 +324,208 @@ test "with `r1` a float ix_wq_b reads the q rows its own `_rms` launch normed" {
     }
     try t.expectEqualStrings(normed orelse return error.TestUnexpectedResult, plain_x orelse return error.TestUnexpectedResult);
 }
+
+test "release_fp8 sizes s.attn.ticket to 1024 words, enables ATTN_SPLIT, and skips world=1 exchanges safely" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c: Config = .{ .format = .release_fp8 };
+    var w: block.Widths = .{};
+    for ([_]u32{ 0, 40 }) |L| {
+        for ([_][]const u8{ "attn.wq_a", "attn.wkv", "attn.wq_b", "attn.wo_b", "moe.shared.0.w1", "moe.shared.0.w2", "moe.shared.0.w3" }) |p| {
+            try w.release.put(a, try std.fmt.allocPrint(a, "L{d}.{s}", .{ L, p }), .fp8);
+        }
+        for (0..8) |i| try w.release.put(a, try std.fmt.allocPrint(a, "L{d}.attn.wo_a.{d}", .{ L, i }), .fp8);
+    }
+    var exl3_e: block.Emitter = .{ .a = a, .cfg = &.{}, .w = &w, .o = .{}, .n = 1, .start = 0 };
+    try t.expectEqual(@as(i64, 256), exl3_e.ticketLen());
+
+    // World=1 backbone: ticketLen=1024, zero exchanges, direct writes into w.recv.attn and w.recv.moe.
+    const cs_w1 = try block.emit(a, &c, &w, .{ .format = .release_fp8, .world = 1 }, &.{0}, 1, 0, false);
+    var saw_ticket1024 = false;
+    var saw_split = false;
+    var saw_recv_attn = false;
+    var saw_recv_moe = false;
+    for (cs_w1) |call| {
+        try t.expect(!calls.isExchange(call));
+        try t.expect(!std.mem.eql(u8, call.name, "_rope_inplace"));
+        if (std.mem.eql(u8, call.name, "tf_dsv41_attn_cuda_v1.attn")) {
+            try t.expectEqual(@as(i64, 1024), call.args[18].arg.t.shape[0]);
+            saw_ticket1024 = true;
+            try t.expectEqual(@as(usize, 25), call.args.len);
+            try t.expectEqual(@as(i64, 4), call.args[23].arg.i);
+            try t.expectEqual(@as(i64, 1), call.args[24].arg.i);
+            saw_split = true;
+        }
+        if (std.mem.eql(u8, call.name, "tf_dsv41_rel_v1.fp8") and std.mem.eql(u8, call.args[4].arg.t.role.buf, "w.recv.attn")) saw_recv_attn = true;
+        if (std.mem.eql(u8, call.name, "tf_dsv41_rel_v1.combine") and std.mem.eql(u8, call.args[3].arg.t.role.buf, "w.recv.moe")) saw_recv_moe = true;
+    }
+    try t.expect(saw_ticket1024 and saw_split and saw_recv_attn and saw_recv_moe);
+
+    // Non-backbone layer 40 keeps f32 L.moe + glue.exchange_f32 on world=1 and world=4 (no dtype mismatch).
+    for ([_]u32{ 1, 4 }) |world| {
+        const cs_nb = try block.emit(a, &c, &w, .{ .format = .release_fp8, .world = world }, &.{40}, 1, 0, false);
+        var saw_ex_f32 = false;
+        for (cs_nb) |call| if (call.glue and std.mem.eql(u8, call.name, "glue.exchange_f32")) {
+            try t.expectEqual(calls.Dt.f32, call.args[0].arg.t.dt);
+            saw_ex_f32 = true;
+        };
+        try t.expect(saw_ex_f32);
+    }
+}
+
+test "P10 cross-layer gathered compressed-KV reuse reduces 38 paged gathers to 8 across DeepSeek-V4.1 40-layer decode & prefill" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try widths(a);
+    const c: Config = .{};
+
+    // 1. Verify exact DeepSeek-V4.1 topology: 38 compressed layers, 8 index groups, 30 `.reuse` layers sharing kv_sources={2,8,14,20}.
+    var all_layers: [40]u32 = undefined;
+    var compressed_count: usize = 0;
+    var index_count: usize = 0;
+    var reuse_count: usize = 0;
+    for (0..40) |i| {
+        const L: u32 = @intCast(i);
+        all_layers[i] = L;
+        if (c.compressRatio(L) > 0) compressed_count += 1;
+        switch (c.mode(L)) {
+            .full, .reindex => index_count += 1,
+            .reuse => reuse_count += 1,
+            .swa => {},
+        }
+    }
+    try t.expectEqual(@as(usize, 38), compressed_count);
+    try t.expectEqual(@as(usize, 8), index_count);
+    try t.expectEqual(@as(usize, 30), reuse_count);
+
+    // 2. Decode (n=4, start=8192, paged non-split pool, kv_reuse_gather=true):
+    //    MUST emit exactly 8 `glue.kx_local` gathers, and all 38 compressed attention calls MUST bind `w.kx.local` / `w.kx.ltok` with PSH=0!
+    const pool_opts: block.Pool = .{ .comp_pages = 64, .ik_pages = 64, .pts = 64, .split = false };
+    const opts_on: block.Options = .{ .limit = 16384, .rope_rows = 16384, .pool = pool_opts, .kv_reuse_gather = true };
+    const dec_calls = try block.emit(a, &c, &w, opts_on, &all_layers, 4, 8192, false);
+    var local_gathers: usize = 0;
+    var local_attns: usize = 0;
+    var paged_attns: usize = 0;
+    for (dec_calls) |call| {
+        if (call.glue and std.mem.eql(u8, call.name, "glue.kx_local")) {
+            local_gathers += 1;
+        } else if (std.mem.eql(u8, call.name, "tf_dsv41_attn_cuda_v1.attn")) {
+            const cv = call.args[1].arg.t.role;
+            if (cv == .empty) continue; // SWA-only layers L0..L1
+            const cs = call.args[2].arg.t.role;
+            const tok = call.args[3].arg.t.role;
+            const pt = call.args[11].arg.t.role;
+            const psh = call.args[20].arg.i;
+            if (cv == .buf and std.mem.eql(u8, cv.buf, "w.kx.local.v")) {
+                try t.expect(cs == .buf and std.mem.eql(u8, cs.buf, "w.kx.local.s"));
+                try t.expectEqual(@as(i64, 576), call.args[1].arg.t.stride[0]);
+                try t.expectEqual(@as(i64, 8), call.args[2].arg.t.stride[0]);
+                try t.expect(tok == .buf and std.mem.eql(u8, tok.buf, "w.kx.ltok"));
+                try t.expect(pt == .empty);
+                try t.expectEqual(@as(i64, 0), psh);
+                local_attns += 1;
+            } else {
+                paged_attns += 1;
+            }
+        }
+    }
+    try t.expectEqual(@as(usize, 8), local_gathers);
+    try t.expectEqual(@as(usize, 38), local_attns);
+    try t.expectEqual(@as(usize, 0), paged_attns);
+
+    // 3. Short context (end <= ratio * 512) and disabled (`kv_reuse_gather = false`) emit 0 `glue.kx_local` calls.
+    const short_calls = try block.emit(a, &c, &w, opts_on, &all_layers, 4, 100, false);
+    for (short_calls) |call| try t.expect(!std.mem.eql(u8, call.name, "glue.kx_local"));
+    const off_calls = try block.emit(a, &c, &w, .{ .limit = 16384, .rope_rows = 16384, .pool = pool_opts, .kv_reuse_gather = false }, &all_layers, 4, 8192, false);
+    for (off_calls) |call| try t.expect(!std.mem.eql(u8, call.name, "glue.kx_local"));
+
+    // 4. Prefill (`block_prefill_attn.zig`): n=32 (<= 64) at start=8192 emits exactly 8 `glue.kx_local` gathers across all 40 layers,
+    //    and all 38 compressed `_fused` calls read `w.kx.local.v` (cvs=576, div16!) / `w.kx.local.s` (css=8) / `w.kx.ltok` with PT=.none, PSH=0!
+    //    And n=128 (> 64) cleanly falls back to paged reads with 0 `glue.kx_local` calls.
+    for (0..40) |i| try w.gm.put(a, @intCast(i), .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
+    const pf_calls = try @import("block_prefill.zig").emitPrefill(a, &c, &w, opts_on, &all_layers, 32, 8192, false);
+    var pf_gathers: usize = 0;
+    var pf_local_fused: usize = 0;
+    for (pf_calls) |call| {
+        if (call.glue and std.mem.eql(u8, call.name, "glue.kx_local")) pf_gathers += 1;
+        if (std.mem.eql(u8, call.name, "_fused")) {
+            var comp = false;
+            var cv_local = false;
+            var cs_local = false;
+            var cvs_576 = false;
+            var css_8 = false;
+            var pt_none = false;
+            var psh_zero = false;
+            for (call.args) |named| {
+                if (std.mem.eql(u8, named.name, "COMP")) comp = named.arg.b;
+                if (std.mem.eql(u8, named.name, "CV")) cv_local = named.arg.t.role == .buf and std.mem.eql(u8, named.arg.t.role.buf, "w.kx.local.v");
+                if (std.mem.eql(u8, named.name, "CSC")) cs_local = named.arg.t.role == .buf and std.mem.eql(u8, named.arg.t.role.buf, "w.kx.local.s");
+                if (std.mem.eql(u8, named.name, "cvs")) cvs_576 = named.arg.i == 576;
+                if (std.mem.eql(u8, named.name, "css")) css_8 = named.arg.i == 8;
+                if (std.mem.eql(u8, named.name, "PT")) pt_none = named.arg == .none;
+                if (std.mem.eql(u8, named.name, "PSH")) psh_zero = named.arg.i == 0;
+            }
+            if (comp) {
+                try t.expect(cv_local and cs_local and cvs_576 and css_8 and pt_none and psh_zero);
+                pf_local_fused += 1;
+            }
+        }
+    }
+    try t.expectEqual(@as(usize, 8), pf_gathers);
+    try t.expectEqual(@as(usize, 38), pf_local_fused);
+
+    const pf_big_calls = try @import("block_prefill.zig").emitPrefill(a, &c, &w, opts_on, &all_layers, 128, 8192, false);
+    for (pf_big_calls) |call| try t.expect(!std.mem.eql(u8, call.name, "glue.kx_local"));
+}
+
+test "P3 Step 2: TF_DSV41_PREFILL_L2_STRIP lowers prefill wo_a/wo_b and release shared+combine into L2 strips with 0 NCCL splits" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c: Config = .{};
+    var w: block.Widths = .{};
+    const L: u32 = 0;
+    try w.release.put(a, "L0.attn.wq_a", .fp8);
+    try w.release.put(a, "L0.attn.wkv", .fp8);
+    try w.release.put(a, "L0.attn.wq_b", .fp8);
+    for (0..4) |g| try w.release.put(a, try std.fmt.allocPrint(a, "L0.attn.wo_a.{d}", .{g}), .fp8);
+    try w.release.put(a, "L0.attn.wo_b", .fp8);
+    try w.release.put(a, "L0.moe.shared.0.w1", .fp8);
+    try w.release.put(a, "L0.moe.shared.0.w3", .fp8);
+    try w.release.put(a, "L0.moe.shared.0.w2", .fp8);
+
+    const opts_strip: block.Options = .{
+        .format = .release_fp8,
+        .world = 2,
+        .rank = 0,
+        .limit = 16384,
+        .rope_rows = 16384,
+        .prefill_l2_strip = 256,
+    };
+    const pf_calls = try @import("block_prefill.zig").emitPrefill(a, &c, &w, opts_strip, &.{L}, 512, 0, false);
+    var wo_b_calls: usize = 0;
+    var combine_calls: usize = 0;
+    var exchange_rows_calls: usize = 0;
+    var whole_exchanges: usize = 0;
+    for (pf_calls) |call| {
+        if (call.glue and std.mem.eql(u8, call.name, "glue.exchange_rows")) exchange_rows_calls += 1;
+        if (call.glue and std.mem.eql(u8, call.name, "glue.exchange")) whole_exchanges += 1;
+        if (std.mem.eql(u8, call.name, "tf_dsv41_rel_v1.fp8")) {
+            const w_role = call.args[2].arg.t.role;
+            if (w_role == .weight and std.mem.eql(u8, w_role.weight, "L0.attn.wo_b.w")) {
+                try t.expectEqual(@as(i64, 256), call.args[0].arg.t.shape[0]);
+                wo_b_calls += 1;
+            }
+        }
+        if (std.mem.eql(u8, call.name, "tf_dsv41_rel_v1.combine")) {
+            try t.expectEqual(@as(i64, 256), call.args[1].arg.t.shape[0]);
+            combine_calls += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 2), wo_b_calls);
+    try t.expectEqual(@as(usize, 2), combine_calls);
+    try t.expectEqual(@as(usize, 0), exchange_rows_calls);
+    try t.expectEqual(@as(usize, 2), whole_exchanges);
+}

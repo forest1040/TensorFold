@@ -138,10 +138,26 @@ pub const Forward = struct {
     progress: ?*@import("round_progress.zig").Progress = null,
     grammar: ?Grammar = null, // structured output (grammar_gpu.zig): grammar masks applied to "w.logits" before a pick
     calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
+    /// SiOQ v0.9.3 EP cold CPT-I8 + optional DynaMoE hot MXFP4 runtime (owned by Model)
+    sioq_moe: ?*@import("sioq_dynamoe_cuda.zig").DynaMoE = null,
+    lora: ?*@import("cuda_lora.zig").Adapter = null,
+    lora_mask: u64 = 0,
+
+    /// Synchronizes `lora_mask` across all TP ranks and stages device metadata before any graphed or prefill pass.
+    pub fn setLoraMask(f: *Forward, mask: u64) !void {
+        if (f.lora_mask != mask) {
+            f.lora_mask = mask;
+            if (f.leads()) {
+                if (f.link) |l| try l.send(&.{ @import("forward_follow.zig").op_lora_mask, @bitCast(mask) });
+            }
+        }
+        if (f.lora) |la| try la.stageMeta(f.runner.stream, f.lora_mask);
+    }
 
     pub fn init(gpa: std.mem.Allocator, cfg: *const Config, widths: *const block.Widths, opts: block.Options, runner: *run.Runner, comm: tp.collective.Collective) Forward {
         var o = opts;
         o.format = cfg.format; // the projection bodies follow the checkpoint's storage (EXL3 or the release's)
+        o.tfq6_moe = cfg.tfq6_moe;
         return .{ .gpa = gpa, .cfg = cfg, .widths = widths, .opts = o, .runner = runner, .comm = comm, .arena = std.heap.ArenaAllocator.init(gpa) };
     }
 
@@ -162,6 +178,7 @@ pub const Forward = struct {
         try f.ids_stage.wait();
         try f.uploads.wait();
         for (&f.rows_stage) |*x| try x.wait();
+        if (f.lora) |la| try la.drain();
         if (f.graphed) |g| try g.drain();
     }
     pub fn close(f: *Forward) !void {
@@ -275,7 +292,7 @@ pub const Forward = struct {
         const prev_phase = f.hash_phase;
         f.hash_phase = .prefill;
         defer f.hash_phase = prev_phase;
-        return (try hooks.prefill()).prompt(f, ids);
+        try (try hooks.prefill()).prompt(f, ids);
     }
 
     /// One decode window: `ids` at the slot's position. This rank's logits stay in the runner's "w.logits".
@@ -360,6 +377,7 @@ pub const Forward = struct {
         f.ids = ids;
         f.slot.pending = .{ .start = f.slot.pos, .n = @intCast(ids.len) };
         f.runner.glue = .{ .ctx = f, .run = glueFn };
+        if (f.lora) |la| try la.stageMeta(f.runner.stream, f.lora_mask);
         try f.runner.timedWindow(cs);
         try f.gatedEnd();
         if (stage_window) |p| try fwd_stage.downloadStageOutput(f, p, row, front_out);
@@ -374,8 +392,11 @@ pub const Forward = struct {
     /// Work enqueued from the device pick, on every rank, after the pick's copy back and before the host waits for it.
     pub const AfterPick = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, pick: PickDevice) anyerror!void };
 
+    /// Per-segment sampling parameters propagated symmetrically to both ranks on device-start hooks.
+    pub const SampleInfo = struct { seed: u64 = 0, temperature: f64 = 0.0, top_k: u32 = 0, top_p: f64 = 1.0, min_p: f64 = 0.0 };
+
     /// Work enqueued from sampled device choices (rows [row0, row0 + n) into `chosen` int64 [n]), every rank.
-    pub const AfterSample = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void };
+    pub const AfterSample = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, row0: u32, n: u32, chosen: u64, s: ?SampleInfo) anyerror!void };
 
     pub fn pickDevice(f: *const Forward) ?PickDevice {
         return f.pick_last;
@@ -420,6 +441,7 @@ pub const Forward = struct {
         }
         f.slot.pos = p.start + accepted + 1;
         f.slot.pending = null;
+        if (f.sioq_moe) |dm| dm.stepAndCommit(f.runner.stream, false);
         if (f.sess) |x| try x.commit(x.ptr, f.ids[0 .. accepted + 1]);
     }
 
@@ -478,15 +500,17 @@ pub const Forward = struct {
         ptr: *anyopaque,
         commit: *const fn (ptr: *anyopaque, ids: []const u32) anyerror!void,
         reserve: ?*const fn (ptr: *anyopaque, ids: []const u32) anyerror!void = null,
-        save: *const fn (ptr: *anyopaque) anyerror!void,
+        save: *const fn (ptr: *anyopaque, entry_tag: u32) anyerror!void,
         /// `ids`: an NVMe entry's ids (the leader's prompt prefix: its tokens are not indexed)
         restore: *const fn (ptr: *anyopaque, id: u32, want: Want, ids: []const i64) anyerror!void,
         /// CED replay's prompt snapshot: an entry at the slot's position, the slot keeps going (sessions_gpu.zig)
-        prompt: *const fn (ptr: *anyopaque) anyerror!void,
+        prompt: *const fn (ptr: *anyopaque, entry_tag: u32) anyerror!void,
         /// the slot empty: its pages back, the committed ids cleared
         reset: *const fn (ptr: *anyopaque) anyerror!void,
         /// a request's pool admission (op_sess_admit's message): the leader's spills evicted, its pages reserved
         admit: ?*const fn (ptr: *anyopaque, msg: []const i64) anyerror!void = null,
+        /// P18: follower import of a `SIQKV002` cross-backend KV snapshot (op_sioq_kv_import)
+        import_kv: ?*const fn (ptr: *anyopaque, raw: []const u8, lora_active: bool) anyerror!void = null,
     };
 
     pub const op_calib_mark = fwd_follow.op_calib_mark;
@@ -499,6 +523,7 @@ pub const Forward = struct {
     pub const sendRestore = fwd_follow.sendRestore;
     pub const sendSess = fwd_follow.sendSess;
     pub const sendSessAdmit = fwd_follow.sendSessAdmit;
+    pub const sendImportKv = fwd_follow.sendImportKv;
 
     /// The drafter's operations a follower runs (dspark_gpu.zig): its collectives pair up with the leader's.
     pub const Drafter = struct {

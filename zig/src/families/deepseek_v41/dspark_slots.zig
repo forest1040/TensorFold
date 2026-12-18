@@ -58,6 +58,10 @@ pub const SlotPass = struct {
     cur_at: usize = 0,
     /// the group being issued: its slot count (its program)
     cur_k: usize = 1,
+    cur_full: bool = false,
+    cur_pos_off: usize = 0,
+    draft_temp_scale: f64 = 1.0,
+    draft_temp_adapt: bool = false,
     last_logits: u64 = 0,
     last_v: usize = 0,
     /// the speculative pass's asks (sorted by slot) and its groups, between `begin` and `collect`
@@ -84,16 +88,17 @@ pub const SlotPass = struct {
     bstats: struct { rounds: u64 = 0, slots: u64 = 0, checked: u64 = 0, check_rows: u64 = 0, differ: u64 = 0 } = .{},
     /// TF_DSV41_DRAFT_CAPTURE=1: pass keys (size << 16 | row) regular rounds issued since graphs mode; others run once.
     capture_first: bool = false,
-    seen: [32]u32 = undefined,
+    seen: [64]u32 = undefined,
     nseen: usize = 0,
     declined: u64 = 0,
 
     const Side = struct { stream: cuda.Stream, done: cuda.Event, mark: cuda.Event, rounds: u64 = 0, slots: u64 = 0, serial: u64 = 0 };
 
-    pub const Begun = struct { n: usize, groups: [16][2]usize, ng: usize };
+    pub const Begun = struct { n: usize, groups: [16][2]usize, ng: usize, full: bool = false };
 
-    const Arm = struct { start: u64, n: u32, sampled: bool, chosen: bool = false };
-    const Dl = struct { k: usize, slots: [16]u32 };
+    const Arm = struct { start: u64, n: u32, sampled: bool, chosen: bool = false, s: ?fwd.Forward.SampleInfo = null };
+    const FullSlotParam = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
+    const Dl = struct { k: usize, slots: [16]u32, full: bool = false, full_params: [4]FullSlotParam = @splat(.{}) };
     /// dscr / hscr layout (i64): ids [64], picks [64], segs [16][3], acc [16][3], mem [16][16][3]
     pub const scr_ids = 0;
     pub const scr_picks = 64;
@@ -162,6 +167,8 @@ pub const SlotPass = struct {
             .one = one,
             .nslots = nslots,
             .group = group,
+            .draft_temp_scale = dspark.draftTempScale() catch 1.0,
+            .draft_temp_adapt = dspark.draftTempAdapt() catch false,
             .valid = valid,
             .arena = std.heap.ArenaAllocator.init(gpa),
             .programs = undefined,
@@ -199,7 +206,14 @@ pub const SlotPass = struct {
                 if (!quiet) std.log.scoped(.dsv41).warn("draft graphs: TF_DSV41_DRAFT_GRAPHS set, but the glue fatbin has no ds_cands kernel: the host step", .{});
             } else {
                 _ = try x.device(&x.send, 2 * R * f.cfg.hidden); // the embedding's and exchanges' send, at its largest
-                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, one.k, f.cfg.hidden, n * nslots, one.conf != null, dsd.Dev.regionBytes(@intCast(lay.len64), @intCast(lay.len32)), nslots, (try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world())).lo);
+                const vshare = try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world());
+                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, one.k, f.cfg.hidden, n * nslots, one.conf != null, dsd.Dev.regionBytes(@intCast(lay.len64), @intCast(lay.len32)), nslots, vshare.lo);
+                try x.dev.?.initFull(r.kernels.others(r.stream).f.ds_markov_scores_full != null);
+                try x.dev.?.initMarkovFp8(r, vshare.len, f.cfg.vocab, f.cfg.dspark_markov_rank);
+                try x.dev.?.initMarkovQ4M256(r, vshare.len, f.cfg.vocab, f.cfg.dspark_markov_rank);
+                try x.dev.?.initDistTopK(r, vshare.len);
+                try x.dev.?.initQ2Head(r, vshare.len);
+                try x.dev.?.initLmHeadScreen(r, vshare.len);
                 // the speculative round from the row window's device pick: this pass takes the forward's hook over
                 const ko = r.kernels.others(r.stream).f;
                 if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= 16) {
@@ -214,10 +228,10 @@ pub const SlotPass = struct {
                     // refused, not a silent host chain: the variant comes from the AOT fill (aot-needs lists it)
                     const ch = try dsd.Chain.init(gpa, r, n, nslots, c, f.cfg.hidden, one.conf != null);
                     errdefer ch.deinit();
-                    if (try ch.probe(r, f.cfg, f.widths, f.opts)) |S| {
+                    if (!ch.useCuda()) if (try ch.probe(r, f.cfg, f.widths, f.opts)) |S| {
                         std.log.err("draft chain: TF_DSV41_DRAFT_CHAIN=1, but the AOT set has no _chain variant for {d} slot(s) (N {d}, KP {d}, candidates {d}, confidence head {}): merge a fill that holds it (tf-dsv41 aot-needs lists it, recipe/triton_fill.py compile), or set TF_DSV41_DRAFT_CHAIN=0", .{ S, n, emit.chain_kp, c, one.conf != null });
                         return error.MissingChainVariant;
-                    }
+                    };
                     x.dev.?.chain = ch;
                 }
                 if (try overlapFromEnv()) {
@@ -429,6 +443,7 @@ pub const SlotPass = struct {
     pub const devFinishRound = slots_device.devFinishRound;
     pub const chainResults = slots_device.chainResults;
     pub const devGroup = slots_device.devGroup;
+    pub const devGroupFull = slots_device.devGroupFull;
     pub const passKey = slots_device.passKey;
     pub const wasSeen = slots_device.wasSeen;
     pub const markSeen = slots_device.markSeen;
@@ -493,6 +508,16 @@ pub const SlotPass = struct {
                     return;
                 }
                 try x.runGroup(try rows.proposeOf(msg, x.valid, ms[0..x.group]));
+            },
+            rows.op_propose_full => {
+                var ms: [4]rows.Member = undefined;
+                var fms: [4]rows.FullSlotMsg = undefined;
+                const got = try rows.proposeFullOf(msg, x.valid, &ms, &fms);
+                var fp: [4]FullSlotParam = undefined;
+                for (got.params, 0..) |gp, i| fp[i] = .{ .seed = gp.seed, .temp = gp.temp, .sampled = 1 };
+                try x.devGroupFull(got.ms, fp[0..got.ms.len], got.at);
+                try x.dev.?.settle();
+                return;
             },
             else => {
                 const e = x.prev_ext orelse return error.BadPlan;

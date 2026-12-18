@@ -20,6 +20,12 @@ __device__ __forceinline__ uint32_t code_at(const uint32_t* __restrict__ row, lo
 // Bytes at s and s + 8 of w as a bf16 pair via (0x4300 | (q & 0x7F)) - (q < 128 ? 128 : 0) == q.
 __device__ __forceinline__ uint32_t byte_pair(uint32_t w, int s) {
     const uint32_t p = __byte_perm(w, 0u, s == 0 ? 0x4140u : 0x4342u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const float f0 = static_cast<float>(p & 0xFFu);
+    const float f1 = static_cast<float>((p >> 16) & 0xFFu);
+    const __nv_bfloat162 h = __floats2bfloat162_rn(f0, f1);
+    return *reinterpret_cast<const uint32_t*>(&h);
+#else
     const uint32_t t = (p & 0x007F007Fu) | 0x43004300u;
     const uint32_t c = ((~p) & 0x00800080u) * 0x86u;
     uint32_t r;
@@ -29,13 +35,21 @@ __device__ __forceinline__ uint32_t byte_pair(uint32_t w, int s) {
     asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x3F803F80u), "r"(c | 0x80008000u));
 #endif
     return r;
+#endif
 }
 
 // Fused bf16x2 multiply-add: round(a * b + c) once to bf16 per lane.
 __device__ __forceinline__ uint32_t fma2(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const float lo = fmaf(__uint_as_float(a << 16), __uint_as_float(b << 16), __uint_as_float(c << 16));
+    const float hi = fmaf(__uint_as_float(a & 0xFFFF0000u), __uint_as_float(b & 0xFFFF0000u), __uint_as_float(c & 0xFFFF0000u));
+    const __nv_bfloat162 h = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&h);
+#else
     uint32_t d;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
+#endif
 }
 
 // Codes q (a bf16 pair) at broadcast bf16 s and b as dequantRow8 rounds them: fp32 q * s, + b, then bf16 ties to even.
@@ -49,9 +63,16 @@ __device__ __forceinline__ uint32_t deq2_fp32(uint32_t q, uint32_t s, uint32_t b
 
 // Codes c0 (low half) and c1 (high) of up to 6 bits as a bf16 pair: bf16 0x4300 | c is 128 + c, exactly.
 __device__ __forceinline__ uint32_t code_pair(uint32_t r) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const float f0 = static_cast<float>(r & 0xFFFFu);
+    const float f1 = static_cast<float>(r >> 16);
+    const __nv_bfloat162 h = __floats2bfloat162_rn(f0, f1);
+    return *reinterpret_cast<const uint32_t*>(&h);
+#else
     r |= 0x43004300u;
     const __nv_bfloat162 h = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&r), __floats2bfloat162_rn(128.0f, 128.0f));
     return *reinterpret_cast<const uint32_t*>(&h);
+#endif
 }
 
 // Pair i of a lane's BITS words: first codes stream through the low halves, second through the high halves.

@@ -42,6 +42,7 @@ pub const DeviceAttribute = enum(c_int) {
     max_shared_memory_per_block_optin = 97,
     virtual_memory_management_supported = 102,
     gpu_direct_rdma_with_cuda_vmm_supported = 110,
+    host_numa_id = 134,
 };
 
 pub const FunctionAttribute = enum(c_int) {

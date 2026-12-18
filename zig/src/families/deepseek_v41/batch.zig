@@ -249,6 +249,7 @@ pub const Batch = struct {
         const r = f.runner;
         b.lap(&tp, &b.stats.prep_ns);
         try b.tab.stage(r.stream, mix, ids, R, b.ss.n);
+        if (f.lora) |la| try la.stageMeta(r.stream, f.lora_mask);
         pt.mark(.rowtab);
         try b.stageEngram(mix, ids, R);
         b.lap(&tp, &b.stats.stage_ns);
@@ -364,6 +365,7 @@ pub const Batch = struct {
         st.pos = p.start + accepted + 1;
         st.pending = null;
         b.pend[slot] = null;
+        if (f.sioq_moe) |dm| dm.stepAndCommit(r.stream, false);
     }
 
     /// [op, n, (slot, start, rows, ids...) an ask]: the Engram warm (TF_DSV41_ENGRAM_WARM), every rank's own columns
@@ -390,6 +392,7 @@ pub const Batch = struct {
         if (tx.state.pending != null) try tx.rollback();
         b.pend[slot] = null;
         b.ss.state(slot).pending = null;
+        if (b.f.sioq_moe) |dm| dm.discardTally(b.f.runner.stream);
     }
 
     fn stashOf(b: *const Batch, L: u32) ?*const Stash {
@@ -434,13 +437,13 @@ pub const Batch = struct {
     }
 
     /// A slot leaves as a session turn: pending window kept, slot activated, entry saved, slot emptied (every rank).
-    pub fn saveTurn(b: *Batch, slot: u32, ss: *sessions_gpu.Sessions) !void {
+    pub fn saveTurn(b: *Batch, slot: u32, ss: *sessions_gpu.Sessions, lora_active: bool) !void {
         if (slot >= b.ss.n) return error.Slots;
         try batch_tree.cleanupSlotShadows(b, slot);
         b.tree.clearSlot(slot);
         if (b.pend[slot]) |p| try b.keep(slot, p.n - 1);
         try b.ss.activate(slot);
-        _ = try ss.save();
+        _ = try ss.save(lora_active);
     }
 
     // -- draft/iface.zig's Target over row windows ----------------------------------------------------------------
