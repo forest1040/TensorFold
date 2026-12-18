@@ -98,15 +98,15 @@ __device__ __forceinline__ uint16_t tfq6_f32_to_bf16_rn(float f) {
 }
 
 __device__ __forceinline__ Tfq6LaneDesc tfq6_make_lane_desc(uint32_t r2, uint32_t lane) {
-    static constexpr uint8_t kA[13] = {0, 0, 0, 1, 1, 1, 1, 1, 2, 3, 3, 3, 3};
+    static constexpr uint8_t kA[13] = {0, 1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 3, 3};
     static constexpr uint8_t kB[13] = {0, 0, 0, 0, 0, 6, 5, 3, 5, 5, 5, 2, 2};
-    static constexpr uint8_t kBias[13] = {0, 0, 0, 98, 98, 92, 93, 89, 53, 3, 3, 8, 8};
-    static constexpr uint32_t kUnit[13] = {0u,          0u,          0u,          0x3DD1EB85u, 0x3DE56042u,
+    static constexpr uint8_t kBias[13] = {0, 98, 98, 98, 98, 92, 93, 89, 53, 3, 3, 8, 8};
+    static constexpr uint32_t kUnit[13] = {0u,          0x3D99999Au, 0x3DC28F5Cu, 0x3DD1EB85u, 0x3DE56042u,
                                            0x3DC7AE14u, 0x3DD91687u, 0x3DCCCCCDu, 0x3D54FDF4u, 0x3CFDF3B6u,
                                            0x3CFDF3B6u, 0x3D1374BCu, 0x3D16BB99u};
-    const uint32_t ks = (r2 & 1u) ? 6u : 8u;
-    const uint32_t fb = (r2 - 3u) >> 1;
-    const uint32_t wc = (r2 & 1u) ? 12u : 16u;
+    const uint32_t ks = (r2 <= 2u) ? (r2 << 1u) : ((r2 & 1u) ? 6u : 8u);
+    const uint32_t fb = (r2 <= 2u) ? 0u : ((r2 - 3u) >> 1);
+    const uint32_t wc = ks << 1u;
     const uint32_t b_lo = 14u + (lane + 1u) * ks;
     uint32_t fi_lo = wc, fi_hi = wc, f_sh = 0u, f_mask = 0u;
     if (fb == 1u) {

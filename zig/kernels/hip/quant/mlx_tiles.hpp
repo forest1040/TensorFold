@@ -11,6 +11,7 @@
 #include "tiles/gemm.hpp"
 #include "tiles/gemm_kp.hpp"
 #include "tiles/matrix_gemm.hpp"
+#include "tiles/matrix_gemm_iu8.hpp"
 #include "tiles/matrix_item.hpp"
 #include "tiles/stream.hpp"
 #include "tiles/wmma12_affine.hpp"
@@ -44,6 +45,26 @@ __global__ void __launch_bounds__(256) affine_wmma_gemm(Affine a) {
 template <int BITS>
 __global__ void __launch_bounds__(256) affine_wmma_skew(Affine a) {
     wmma_gemm_tile<MlxDecoder<BITS>, BF16Act, WmmaBF16, GemmOut<WmmaBF16>, true>(a);
+}
+
+// ---- Dedicated group==64 WMMA tile: BM=64, BN=128, BK=64 (28,928 B LDS, <=140 VGPR, 2 WG/CU) ----
+
+template <int BITS>
+__global__ void __launch_bounds__(256, 2) affine_wmma_g64_32k(Affine a) {
+    wmma_g64_32k_tile<MlxDecoder<BITS>, BF16Act, WmmaBF16, GemmOut<WmmaBF16>>(a);
+}
+
+// ---- Wave32 iu8 WMMA prefill tile (A8W4 / A8W6, BM=128, BN=128, BK=64, 2x BF16 WMMA TOPS on gfx1151) ----
+
+template <int BITS>
+__global__ void __launch_bounds__(256) affine_wmma_iu8(Affine a) {
+    wmma_iu8_gemm_tile<MlxDecoder<BITS>, BF16Act, GemmOut<WmmaBF16>>(a);
+}
+
+template <int BITS>
+__global__ void __launch_bounds__(256) affine_wmma_iu8_hoisted(Affine a, const int8_t* x_i8, const float* x_sc,
+                                                               const float* x_sum) {
+    wmma_iu8_hoisted_tile<MlxDecoder<BITS>, BF16Act, GemmOut<WmmaBF16>>(a, x_i8, x_sc, x_sum);
 }
 
 // ---- the prefill GEMM tile on the matrix cores of gfx12 ----
@@ -139,6 +160,113 @@ __global__ void __launch_bounds__(32 * kStreamWaves) affine_dot2_stream_relu2_pa
     stream_tile<MlxDecoder<BITS>, IdentityAct<T>, T, StreamRelu2<T>, R, CB>(b, sides, lpc_log2, gshift);
 }
 
+
+// Fused Flash Next hc.down + hc_gates via stream_tile (0-ULP bit-exact, zero z DRAM, kills 80 launches/step).
+template <typename T, int BITS, int R, int CB>
+__device__ inline void hc_down_gates_body(Affine a, int low, float inv_streams, int lpc_log2, int gshift) {
+    StreamSides sides{};
+    sides.pair_cols = low;
+    sides.limit = inv_streams;
+    stream_tile<MlxDecoder<BITS>, IdentityAct<T>, T, StreamHcGates<T>, R, CB>(a, sides, lpc_log2, gshift);
+}
+
+// Fused Flash Next hc.up (K=256, N=4*hidden) + hc_mix (streams=4, BF16): 0-ULP bit-exact, zero g[rows,8192] DRAM!
+// Grid: stream_layout.grid(interleave, cdiv(hidden, 16), cdiv(rows, R), 1), Block: (128, 1, 1) (4 waves x 4 cols/wave).
+// Stages x[R, 256] into LDS (<=4 KiB) to eliminate 128-VGPR spill at R=8 and prefetches all 4 streams' weights up front.
+template <int BITS, int R>
+__device__ inline void hc_up_mix_bf16_body(Affine a, const uint16_t* x_in, uint16_t* mixed, int hidden, int gshift) {
+    using Dec = MlxDecoder<BITS>;
+    using T = DotBF16;
+    using pair = typename T::pair;
+    constexpr uint32_t kOne = 0x3f803f80u;
+
+    const int nby = (a.m + R - 1) / R;
+    const bool interleaved = (gridDim.y == 1) && (nby > 1);
+    const int bx = interleaved ? static_cast<int>(blockIdx.x) / nby : static_cast<int>(blockIdx.x);
+    const int by = interleaved ? static_cast<int>(blockIdx.x) % nby : static_cast<int>(blockIdx.y);
+    const int row0 = by * R;
+    if (row0 >= a.m) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int j = lane & 7;       // chunk 0..7 of K=256 (32 elems each)
+    const int cw = lane >> 3;     // col 0..3 within wave
+    const int d = bx * 16 + wave * 4 + cw;
+    const int d_clamped = d < hidden ? d : hidden - 1;
+
+    // Cooperatively load x[row0..row0+R-1, 256] (8 chunks x 16 uint32 pairs/row) into LDS once for all 4 waves!
+    __shared__ uint32_t s_act[R][8][16];
+    const uint16_t* act_base = static_cast<const uint16_t*>(a.x);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = (row0 + r < a.m) ? (row0 + r) : 0;
+        const uint32_t* src32 = reinterpret_cast<const uint32_t*>(act_base + static_cast<long long>(rr) * 256);
+        s_act[r][tid >> 4][tid & 15] = src32[tid];
+    }
+    __syncthreads();
+
+    float sx[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) s = T::dot(__builtin_bit_cast(pair, s_act[r][j][i]), __builtin_bit_cast(pair, kOne), s);
+        sx[r] = s;
+    }
+
+    const long long words_row = Dec::template row_words<long long>(a);
+    const long long groups = a.k / a.group;
+    const typename Dec::StreamTerms terms(a);
+    const bool wide_ok = Dec::wide_aligned(a);
+
+    float total[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) total[r] = 0.f;
+
+    // Stream 1 hyper-connection stream at a time to keep VGPR count low (avoid spilling 4x8=32 VGPRs on 8-bit hc.up).
+#pragma unroll 1
+    for (int s = 0; s < 4; ++s) {
+        uint32_t ws[Dec::kWords];
+        const long long col = static_cast<long long>(s) * hidden + d_clamped;
+        const uint32_t* wp = Dec::words(a) + col * words_row + static_cast<long long>(j) * Dec::kWords;
+        if (wide_ok) Dec::template load<true>(wp, ws);
+        else Dec::template load<false>(wp, ws);
+        const long long at = col * groups + (j >> gshift);
+        const float scs = terms.widen(terms.scale_raw(at));
+        const float bis = terms.widen(terms.bias_raw(at));
+        pair qp[16];
+        stream_codes<Dec, T>(ws, qp, std::make_integer_sequence<int, 16>{});
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (row0 + r >= a.m) break;
+            pair xp[16];
+            stream_x_pairs<Dec, T>(s_act[r][j], xp, std::make_integer_sequence<int, 16>{});
+            float dot = 0.f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) dot = T::dot(xp[i], qp[i], dot);
+            float gval = Dec::fold_bias(Dec::fold_scale(0.f, dot, scs), sx[r], bis);
+            gval += __shfl_xor(gval, 4, 32);
+            gval += __shfl_xor(gval, 2, 32);
+            gval += __shfl_xor(gval, 1, 32);
+            if (j == 0 && d < hidden) {
+                const float g_bf = StreamHcGates<T>::widen_e(narrow<T>(gval));
+                const float gate = StreamHcGates<T>::widen_e(narrow<T>(1.f / (1.f + expf(-g_bf))));
+                const uint16_t xb = x_in[(static_cast<long long>(row0 + r) * 4 + s) * hidden + d];
+                const float xv = __uint_as_float(static_cast<uint32_t>(xb) << 16);
+                total[r] += StreamHcGates<T>::widen_e(narrow<T>(gate * xv));
+            }
+        }
+    }
+    if (j == 0 && d < hidden) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (row0 + r >= a.m) break;
+            const auto out_e = narrow<T>(total[r] * 0.25f);
+            mixed[static_cast<long long>(row0 + r) * hidden + d] = __builtin_bit_cast(uint16_t, out_e);
+        }
+    }
+}
 
 }  // namespace rocm
 }  // namespace tf

@@ -95,6 +95,68 @@ __device__ inline void stream_codes(const uint32_t (&w)[Dec::kWords], typename T
             qp[4 * wd + 2] = pack(f(e, 1), f(e, 3));
             qp[4 * wd + 3] = pack(f(o, 1), f(o, 3));
         }
+    } else if constexpr (Dec::kWords == 6 && !Dec::kGapPairs && !std::is_same_v<typename T::elem, __half>) {
+        // 6-bit BF16 pairs via hardware ubyte->f32 + v_perm_b32: 0-ULP bit-exact with piece_bits<6>.
+        // Every 3 words (96 bits) hold 16 x 6-bit codes -> 4 packed-byte uint32s -> 8 bf16x2 pairs.
+        auto f = [](uint32_t v, int b) {
+            uint32_t r;
+            switch (b) {
+                case 0: asm("v_cvt_f32_ubyte0 %0, %1" : "=v"(r) : "v"(v)); break;
+                case 1: asm("v_cvt_f32_ubyte1 %0, %1" : "=v"(r) : "v"(v)); break;
+                case 2: asm("v_cvt_f32_ubyte2 %0, %1" : "=v"(r) : "v"(v)); break;
+                default: asm("v_cvt_f32_ubyte3 %0, %1" : "=v"(r) : "v"(v)); break;
+            }
+            return r;
+        };
+        auto pack = [](uint32_t lo, uint32_t hi) {
+            return __builtin_bit_cast(typename T::pair, stream_pick(lo, hi, 1));
+        };
+        auto pack4 = [](uint32_t v24) -> uint32_t {
+            const uint32_t t = (v24 & 0x00000FFFu) | ((v24 & 0x00FFF000u) << 4);
+            return (t & 0x003F003Fu) | ((t & 0x0FC00FC0u) << 2);
+        };
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t u0 = w[3 * h + 0];
+            const uint32_t u1 = w[3 * h + 1];
+            const uint32_t u2 = w[3 * h + 2];
+            const uint32_t p0 = pack4(u0);
+            const uint32_t p1 = pack4((u0 >> 24) | (u1 << 8));
+            const uint32_t p2 = pack4((u1 >> 16) | (u2 << 16));
+            const uint32_t p3 = pack4(u2 >> 8);
+            qp[8 * h + 0] = pack(f(p0, 0), f(p0, 1));
+            qp[8 * h + 1] = pack(f(p0, 2), f(p0, 3));
+            qp[8 * h + 2] = pack(f(p1, 0), f(p1, 1));
+            qp[8 * h + 3] = pack(f(p1, 2), f(p1, 3));
+            qp[8 * h + 4] = pack(f(p2, 0), f(p2, 1));
+            qp[8 * h + 5] = pack(f(p2, 2), f(p2, 3));
+            qp[8 * h + 6] = pack(f(p3, 0), f(p3, 1));
+            qp[8 * h + 7] = pack(f(p3, 2), f(p3, 3));
+        }
+    } else if constexpr (Dec::kWords == 8 && Dec::kGapPairs && !std::is_same_v<typename T::elem, __half>) {
+        // 8-bit BF16 pairs via hardware v_cvt_f32_ubyteN + v_perm_b32: 0-ULP bit-exact with stream_pair.
+        // Every word holds 4 unsigned bytes; pair 2*wd+0 is (byte 0, byte 2), pair 2*wd+1 is (byte 1, byte 3).
+        static_assert(Dec::gap() == 2);
+        static_assert(((Dec::template lo<I>() == 4 * (I >> 1) + (I & 1)) && ...));
+        auto f = [](uint32_t v, int b) {
+            uint32_t r;
+            switch (b) {
+                case 0: asm("v_cvt_f32_ubyte0 %0, %1" : "=v"(r) : "v"(v)); break;
+                case 1: asm("v_cvt_f32_ubyte1 %0, %1" : "=v"(r) : "v"(v)); break;
+                case 2: asm("v_cvt_f32_ubyte2 %0, %1" : "=v"(r) : "v"(v)); break;
+                default: asm("v_cvt_f32_ubyte3 %0, %1" : "=v"(r) : "v"(v)); break;
+            }
+            return r;
+        };
+        auto pack = [](uint32_t lo, uint32_t hi) {
+            return __builtin_bit_cast(typename T::pair, stream_pick(lo, hi, 1));
+        };
+#pragma unroll
+        for (int wd = 0; wd < 8; ++wd) {
+            const uint32_t v = w[wd];
+            qp[2 * wd + 0] = pack(f(v, 0), f(v, 2));
+            qp[2 * wd + 1] = pack(f(v, 1), f(v, 3));
+        }
     } else {
         ((qp[I] = Dec::template stream_pair<T, I>(w)), ...);
     }
@@ -285,12 +347,8 @@ __device__ inline void stream_body(const typename Dec::Args& a, int lpc_log2, in
 
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
-        if constexpr (Dec::kBits == 4 && R == 4 && std::is_same_v<Epi, StreamRound<T>>) {
-            // a.m and row0 are the block's, so its lanes skip the fold of dead item rows together
-            if (a.route.item_rows != 0 && row0 + r >= a.m) continue;
-        }
-#endif
+        // a.m and row0 are uniform across the block, so all lanes exit dead rows together (0-ULP exact).
+        if (row0 + r >= a.m) break;
         float v[CB];
 #pragma unroll
         for (int c = 0; c < CB; ++c) {

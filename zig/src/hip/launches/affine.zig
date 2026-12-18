@@ -64,6 +64,8 @@ pub const Call = struct {
     out_half: bool = false,
     partial: u64 = 0,
     parts: c_int = 1,
+    /// Optional hoisted int8 activation buffer (x_i8 | x_sc | x_sum) allocated from arena by caller.
+    iu8_buf: u64 = 0,
 };
 
 /// A kernel of the registry: its launch on this backend's kernels.
@@ -134,6 +136,24 @@ pub const Kernels = struct {
     gemm: [bit_widths.len]Function,
     wmma_gemm: [bit_widths.len]Function,
     wmma_skew: [bit_widths.len]Function,
+    /// Dedicated group==64 WMMA tile: BM=64, BN=128, BK=64 (28,928 B LDS, <=140 VGPR, 2 WG/CU; default ON, TF_HIP_WMMA_G64_32K=0 to disable).
+    wmma_g64_32k: [bit_widths.len]?Function,
+    wmma_g64_32k_on: bool,
+    wmma_iu8: [bit_widths.len]?Function,
+    wmma_iu8_hoisted: [bit_widths.len]?Function,
+    wmma_m64: [bit_widths.len]?Function,
+    quant_bf16_i8: ?Function,
+    iu8_on: bool,
+    /// Fused Flash Next hc.down+hc_gates and hc.up+hc_mix for bits={4,6,8} x R={1,2,4,8}.
+    hc_down_gates: [3][4]?Function,
+    hc_up_mix: [3][4]?Function,
+    fuse_hc_down_on: bool,
+    fuse_hc_up_on: bool,
+    fuse_hc_max_rows: usize,
+    /// Zero-ws K_TILE=64 fused Gate+Up+SwiGLU grouped BF16 WMMA for 4-bit g64 routed MoE prefill.
+    wmma_item_gu_silu_4: ?Function,
+    wmma_item_down_4: ?Function,
+    wmma_gu_silu_on: bool,
     item: @import("matrix_item.zig").Functions,
     /// gfx12 only: the matrix tile on blocks of 64 and 32 rows.
     rows12: @import("matrix_rows.zig").Functions,
@@ -155,6 +175,17 @@ pub const Kernels = struct {
         // gfx12's tiles sum a group in another order than dot2, so a prompt's bytes change: only when asked
         k.matrix = wmma and (caps.matrix == .wmma11 or (caps.matrix == .wmma12 and choices.gfx12));
         k.matrix_item = wmma and caps.matrix == .wmma11;
+        // Default ON strictly on gfx11 (RDNA 3 / 3.5, caps.matrix == .wmma11) where 28,928 B LDS + <=140 VGPR -> 2 WG/CU.
+        k.wmma_g64_32k_on = wmma and caps.matrix == .wmma11 and blk: {
+            const raw = std.c.getenv("TF_HIP_WMMA_G64_32K") orelse break :blk true;
+            const sv = std.mem.span(raw);
+            break :blk !(std.mem.eql(u8, sv, "0") or std.mem.eql(u8, sv, "false") or std.mem.eql(u8, sv, "off"));
+        };
+        k.iu8_on = k.matrix_item and blk: {
+            const raw = std.c.getenv("TF_HIP_IU8_WMMA") orelse break :blk false;
+            const sv = std.mem.span(raw);
+            break :blk (std.mem.eql(u8, sv, "1") or std.mem.eql(u8, sv, "true") or std.mem.eql(u8, sv, "on"));
+        };
         k.mode = choices.matrix;
         k.tile = if (choices.gemm) .gemm else .block;
         k.stream_on = choices.stream;
@@ -172,6 +203,41 @@ pub const Kernels = struct {
         k.tiled = try dot2_obj.function(r ++ "17affine_dot2_tiledENS0_6AffineE");
         k.reference = try dot2_obj.function(r ++ "18affine_dot2_kernelENS0_6AffineE");
         k.fill = try dot2_obj.function(r ++ "13fill_byte_lutEP6__half");
+        k.hc_down_gates = @splat(@splat(null));
+        k.hc_up_mix = @splat(@splat(null));
+        k.fuse_hc_down_on = wmma and blk: {
+            const raw = std.c.getenv("TF_HIP_FUSE_HC_DOWN") orelse std.c.getenv("TF_HIP_FUSE_HC") orelse break :blk true;
+            const sv = std.mem.span(raw);
+            break :blk !(std.mem.eql(u8, sv, "0") or std.mem.eql(u8, sv, "false") or std.mem.eql(u8, sv, "off"));
+        };
+        k.fuse_hc_up_on = wmma and blk: {
+            const raw = std.c.getenv("TF_HIP_FUSE_HC_UP") orelse std.c.getenv("TF_HIP_FUSE_HC") orelse break :blk true;
+            const sv = std.mem.span(raw);
+            break :blk !(std.mem.eql(u8, sv, "0") or std.mem.eql(u8, sv, "false") or std.mem.eql(u8, sv, "off"));
+        };
+        k.fuse_hc_max_rows = blk: {
+            const raw = std.c.getenv("TF_HIP_FUSE_HC_MAX_ROWS") orelse break :blk 8;
+            break :blk std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 8;
+        };
+        if (wmma) {
+            const hbits = [_][]const u8{ "4", "6", "8" };
+            const hrows = [_][]const u8{ "1", "2", "4", "8" };
+            inline for (hbits, 0..) |bs, bi| {
+                inline for (hrows, 0..) |rs, ri| {
+                    k.hc_down_gates[bi][ri] = tiles_obj.function("tf_fn_hc_down_gates_mlx_" ++ bs ++ "_r" ++ rs) catch null;
+                    k.hc_up_mix[bi][ri] = tiles_obj.function("tf_fn_hc_up_mix_mlx_" ++ bs ++ "_r" ++ rs) catch null;
+                }
+            }
+        }
+        k.wmma_item_gu_silu_4 = if (k.wmma and k.matrix_item) (tiles_obj.function("tf_affine_wmma_item_gu_silu_4") catch null) else null;
+        k.wmma_item_down_4 = if (k.wmma and k.matrix_item) (tiles_obj.function("tf_affine_wmma_item_down_4") catch null) else null;
+        k.wmma_gu_silu_on = blk: {
+            if (std.c.getenv("TF_HIP_WMMA_GU_SILU")) |raw| {
+                const sv = std.mem.span(raw);
+                break :blk !(std.mem.eql(u8, sv, "0") or std.mem.eql(u8, sv, "false") or std.mem.eql(u8, sv, "off"));
+            }
+            break :blk k.wmma_item_gu_silu_4 != null and k.wmma_item_down_4 != null;
+        };
         return k;
     }
 
@@ -393,11 +459,62 @@ pub const Kernels = struct {
         try go(r, k.fold, .{ .x = cdiv(a.n, fast_n), .y = @intCast(a.m) }, .{ .x = fast_n }, s, &fold);
     }
 
+    /// Launches hoisted BF16 -> per-64 int8 quantization + hoisted iu8 WMMA using caller-provided `iu8_buf`.
+    pub fn blockGoHoisted(k: *const Kernels, r: *const runtime.Runtime, a: Arg, s: abi.Stream, items: c_int, iu8_buf: u64) Error!bool {
+        const b = bitIndex(a.bits) orelse return false;
+        const qfn = k.quant_bf16_i8 orelse return false;
+        const ufn = k.wmma_iu8_hoisted[b] orelse return false;
+        if (iu8_buf == 0 or a.route.items != 0 or items != 1 or a.group != 64 or a.fp16 != 0 or a.m < 128) return false;
+        const m_u: usize = @intCast(a.m);
+        const k_u: usize = @intCast(a.k);
+        const ng: usize = k_u >> 6;
+        const x_i8 = iu8_buf;
+        const x_sc = std.mem.alignForward(usize, x_i8 + m_u * k_u, 16);
+        const x_sum = std.mem.alignForward(usize, x_sc + m_u * ng * 4, 16);
+        var qa: hl.Args = .{};
+        try qa.add(a.x);
+        try qa.add(x_i8);
+        try qa.add(x_sc);
+        try qa.add(x_sum);
+        try qa.add(a.m);
+        try qa.add(a.k);
+        try go(r, qfn, .{ .x = cdiv(@intCast(ng), 8), .y = @intCast(a.m), .z = 1 }, .{ .x = 256 }, s, &qa);
+        var ga: hl.Args = .{};
+        try ga.add(a);
+        try ga.add(x_i8);
+        try ga.add(x_sc);
+        try ga.add(x_sum);
+        try go(r, ufn, .{ .x = cdiv(a.n, 128), .y = cdiv(a.m, 128), .z = 1 }, .{ .x = 256 }, s, &ga);
+        return true;
+    }
+
     /// The 128 x 128 tile of a kind over every item of a plan (or the plain product).
     pub fn blockGo(k: *const Kernels, r: *const runtime.Runtime, a: Arg, s: abi.Stream, items: c_int, kind: BlockKind) Error!void {
         const b = bitIndex(a.bits) orelse return refuse("bits");
+        if ((kind == .skew or kind == .matrix) and k.matrix_item and a.route.items == 0 and items == 1 and a.group == 64 and a.fp16 == 0 and a.m >= 33 and a.m <= 64) {
+            if (k.wmma_m64[b]) |m64_fn| {
+                var args: hl.Args = .{};
+                try args.add(a);
+                try go(r, m64_fn, .{ .x = cdiv(a.n, 64), .y = cdiv(a.m, 64), .z = 1 }, .{ .x = 256 }, s, &args);
+                return;
+            }
+        }
+        if ((kind == .skew or kind == .matrix) and k.iu8_on and a.group == 64 and a.fp16 == 0 and a.m >= 128) {
+            if (k.wmma_iu8[b]) |iu8_fn| {
+                try blockLaunch(r, iu8_fn, a, s, items);
+                return;
+            }
+        }
+        if ((kind == .skew or kind == .matrix) and k.wmma_g64_32k_on and a.group == 64 and a.fp16 == 0 and @mod(a.k, 64) == 0) {
+            if (k.wmma_g64_32k[b]) |g64_fn| {
+                var args: hl.Args = .{};
+                try args.add(a);
+                try go(r, g64_fn, .{ .x = cdiv(a.n, 128), .y = cdiv(a.m, 64), .z = @intCast(items) }, .{ .x = 256 }, s, &args);
+                return;
+            }
+        }
         const f = switch (kind) {
-            .matrix => k.wmma_gemm[b],
+            .matrix => if (k.matrix_item and a.k <= 8192 and a.m > 32) k.wmma_skew[b] else k.wmma_gemm[b],
             .skew => k.wmma_skew[b],
             .gemm => k.gemm[b],
             .block => k.block[b],
@@ -408,6 +525,89 @@ pub const Kernels = struct {
     /// A contract control in place of the matrix tile, on the served tile's own grid and block.
     pub fn blockWith(_: *const Kernels, r: *const runtime.Runtime, f: Function, a: Arg, s: abi.Stream) Error!void {
         try blockLaunch(r, f, a, s, 1);
+    }
+
+    fn hcBitIndex(bits: c_int) ?usize {
+        return switch (bits) {
+            4 => 0,
+            6 => 1,
+            8 => 2,
+            else => null,
+        };
+    }
+
+    /// Fused Flash Next hc.down + tf_fn_hc_gates (0-ULP exact, kills z DRAM + 80 launches/step); returns false if unsupported.
+    pub fn hcDownGatesGo(k: *const Kernels, r: *const runtime.Runtime, a: Arg, low: c_int, streams: c_int, s: abi.Stream) Error!bool {
+        if (!k.fuse_hc_down_on or a.scale.kind == 0 or a.bias.kind == 0 or a.scale.kind != a.bias.kind) return false;
+        const bi = hcBitIndex(a.bits) orelse return false;
+        const ri = stream_pick.rowTile(a.m);
+        const f = k.hc_down_gates[bi][ri] orelse return false;
+        var lpc_log2: u5 = 0;
+        while ((@as(c_int, 1) << lpc_log2) < (a.k >> 5) and lpc_log2 < 5) lpc_log2 += 1;
+        const per_wave: c_int = @as(c_int, 32) >> lpc_log2;
+        const per_block: c_int = per_wave * stream_waves;
+        const blocks: c_uint = cdiv(a.n, per_block);
+        const gshift: c_int = switch (a.group) {
+            32 => 0,
+            64 => 1,
+            else => 2,
+        };
+        var args: hl.Args = .{};
+        try args.add(a);
+        try args.add(low);
+        try args.add(@as(f32, 1.0) / @as(f32, @floatFromInt(streams)));
+        try args.add(@as(c_int, lpc_log2));
+        try args.add(gshift);
+        const grid = stream_layout.grid(k.stream_interleave, blocks, cdiv(a.m, stream_rows[ri]), 1);
+        try go(r, f, grid, .{ .x = 32 * stream_waves }, s, &args);
+        return true;
+    }
+
+    /// Fused Flash Next hc.up (K=256) + tf_fn_hc_mix (streams=4, BF16, 0-ULP exact, kills g[rows,8192] DRAM + 80 launches/step).
+    pub fn hcUpMixGo(k: *const Kernels, r: *const runtime.Runtime, a: Arg, x_in: u64, mixed: u64, hidden: c_int, s: abi.Stream) Error!bool {
+        if (!k.fuse_hc_up_on or a.k != 256 or a.scale.kind == 0 or a.bias.kind == 0 or a.scale.kind != a.bias.kind) return false;
+        const bi = hcBitIndex(a.bits) orelse return false;
+        const ri = stream_pick.rowTile(a.m);
+        const f = k.hc_up_mix[bi][ri] orelse return false;
+        const gshift: c_int = switch (a.group) {
+            32 => 0,
+            64 => 1,
+            else => 2,
+        };
+        var args: hl.Args = .{};
+        try args.add(a);
+        try args.add(x_in);
+        try args.add(mixed);
+        try args.add(hidden);
+        try args.add(gshift);
+        const grid = stream_layout.grid(k.stream_interleave, cdiv(hidden, 16), cdiv(a.m, stream_rows[ri]), 1);
+        try go(r, f, grid, .{ .x = 128 }, s, &args);
+        return true;
+    }
+
+    /// Zero-ws K_TILE=64 fused Gate+Up+SwiGLU grouped BF16 WMMA for 4-bit g64 routed MoE prefill (kills `both` + moeAct!).
+    pub fn wmmaItemGuSiluGo(k: *const Kernels, r: *const runtime.Runtime, a: Arg, limit: f32, live: c_int, s: abi.Stream) Error!bool {
+        if (!k.wmma_gu_silu_on or a.bits != 4 or a.group != 64 or a.fp16 != 0 or a.out16 == 0 or @mod(a.n, 2) != 0 or @mod(a.k, 64) != 0 or a.scale.kind == 0 or a.bias.kind == 0 or a.scale.kind != a.bias.kind) return false;
+        const f = k.wmma_item_gu_silu_4 orelse return false;
+        if (s == util.counting) return true;
+        var args: hl.Args = .{};
+        try args.add(a);
+        try args.add(limit);
+        const width = @divExact(a.n, 2);
+        const grid = util.dim(cdiv(width, 64), cdiv(a.m, 64), @max(live, 1));
+        try hl.launch(f, .{ .grid = grid, .block = .{ .x = 128 } }, .{ .r = r, .handle = s }, &args);
+        return true;
+    }
+
+    pub fn wmmaItemDownGo(k: *const Kernels, r: *const runtime.Runtime, a: Arg, live: c_int, s: abi.Stream) Error!bool {
+        if (!k.wmma_gu_silu_on or a.bits != 4 or a.group != 64 or a.fp16 != 0 or a.out == 0 or @mod(a.k, 64) != 0 or a.scale.kind == 0 or a.bias.kind == 0 or a.scale.kind != a.bias.kind) return false;
+        const f = k.wmma_item_down_4 orelse return false;
+        if (s == util.counting) return true;
+        var args: hl.Args = .{};
+        try args.add(a);
+        const grid = util.dim(cdiv(a.n, 128), cdiv(a.m, 64), @max(live, 1));
+        try hl.launch(f, .{ .grid = grid, .block = .{ .x = 256 } }, .{ .r = r, .handle = s }, &args);
+        return true;
     }
 
     /// The 128 x 128 tiles' launch: 256 threads, one block a tile, z over a plan's items.

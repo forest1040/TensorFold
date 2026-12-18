@@ -236,3 +236,39 @@ extern "C" __global__ void __launch_bounds__(256) tf_router_rows_bf16(const void
                                                                       int r, int d, int e) {
     router_rows<2>(x, rows, logits, r, d, e);
 }
+
+// SiOQ-DynaMoE HIP item splitter: partitions routed MoE plan items into disjoint cold vs hot (GTT pool) items
+// while accumulating atomic expert routing counts and hot-hit statistics in a single <1 us pass.
+extern "C" __global__ void __launch_bounds__(256) tf_hip_dynamoe_split_items(
+    const int* __restrict__ items,
+    int* __restrict__ items_cold,
+    int* __restrict__ items_hot,
+    const int* __restrict__ slot_map,
+    unsigned int* __restrict__ hist,
+    unsigned int* __restrict__ hit_tot,
+    int count,
+    int routed_experts) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    const int e = items[3 * idx];
+    const int first = items[3 * idx + 1];
+    const int cnt = items[3 * idx + 2];
+    if (cnt <= 0) {
+        items_cold[3 * idx] = e; items_cold[3 * idx + 1] = first; items_cold[3 * idx + 2] = 0;
+        items_hot[3 * idx] = 0;  items_hot[3 * idx + 1] = first;  items_hot[3 * idx + 2] = 0;
+        return;
+    }
+    const int gslot = (e >= 0 && e < routed_experts) ? slot_map[e] : -1;
+    if (e >= 0 && e < routed_experts) {
+        atomicAdd(&hist[e], static_cast<unsigned int>(cnt));
+        if (gslot >= 0) atomicAdd(&hit_tot[0], static_cast<unsigned int>(cnt));
+        atomicAdd(&hit_tot[1], static_cast<unsigned int>(cnt));
+    }
+    if (gslot >= 0) {
+        items_cold[3 * idx] = e;     items_cold[3 * idx + 1] = first; items_cold[3 * idx + 2] = 0;
+        items_hot[3 * idx] = gslot;  items_hot[3 * idx + 1] = first;  items_hot[3 * idx + 2] = cnt;
+    } else {
+        items_cold[3 * idx] = e;     items_cold[3 * idx + 1] = first; items_cold[3 * idx + 2] = cnt;
+        items_hot[3 * idx] = 0;      items_hot[3 * idx + 1] = first;  items_hot[3 * idx + 2] = 0;
+    }
+}

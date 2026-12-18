@@ -174,3 +174,31 @@ pub fn tf_kv_write_at(l: *const Launcher, src: C, cache: P, kind: c_int, len: c_
     try a.add(ad(pos));
     try l.flat(l.op.kv_write_at, @as(i64, len) * kv_heads * d, s, &a);
 }
+
+pub fn tf_kv_write_q8(l: *const Launcher, src: C, cache_q8: P, cache_s: P, kind: c_int, len: c_int, kv_heads: c_int, d: c_int, total: c_int, pos0: c_int, s: S) Error!void {
+    var a: Args = .{};
+    try a.add(ad(src));
+    try a.add(ad(cache_q8));
+    try a.add(ad(cache_s));
+    try a.add(kind);
+    try a.add(len);
+    try a.add(kv_heads);
+    try a.add(d);
+    try a.add(total);
+    try a.add(pos0);
+    try l.go(l.op.kv_write_q8, dim(cdiv(@as(i64, len) * kv_heads, 8), 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+pub fn tf_kv_write_at_q8(l: *const Launcher, src: C, cache_q8: P, cache_s: P, kind: c_int, len: c_int, kv_heads: c_int, d: c_int, total: c_int, pos: CI, s: S) Error!void {
+    var a: Args = .{};
+    try a.add(ad(src));
+    try a.add(ad(cache_q8));
+    try a.add(ad(cache_s));
+    try a.add(kind);
+    try a.add(len);
+    try a.add(kv_heads);
+    try a.add(d);
+    try a.add(total);
+    try a.add(ad(pos));
+    try l.go(l.op.kv_write_at_q8, dim(cdiv(@as(i64, len) * kv_heads, 8), 1, 1), dim(256, 1, 1), 0, s, &a);
+}

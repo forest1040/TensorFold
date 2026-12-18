@@ -55,4 +55,60 @@ extern "C" __global__ void tf_kv_write_at(const void* src, void* cache, int kind
     else static_cast<uint16_t*>(cache)[to] = static_cast<const uint16_t*>(src)[i];
 }
 
+// Q8_g32 value cache write (host pos0): 1 wave per (row, kv_head), quantizing each 32-elem group to int8 + f16 scale.
+extern "C" __global__ void __launch_bounds__(256) tf_kv_write_q8(const void* src, int8_t* cache_q8, uint16_t* cache_s,
+                                                                 int kind, int len, int kv_heads, int d, int total,
+                                                                 int pos0) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int g = blockIdx.x * 8 + wave;
+    if (g >= len * kv_heads) return;
+    const int r = g / kv_heads;
+    const int h = g % kv_heads;
+    const int p = pos0 + r;
+    const int groups = d >> 5;
+    const long long src_base = static_cast<long long>(g) * d;
+    const long long dst_base = (static_cast<long long>(h) * total + p) * d;
+    const long long sc_base = (static_cast<long long>(h) * total + p) * groups;
+    for (int grp = 0; grp < groups; ++grp) {
+        const float val = load(src, kind, src_base + grp * 32 + lane);
+        float amax = fabsf(val);
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) amax = fmaxf(amax, __shfl_xor(amax, mask, 32));
+        const float sc = amax * (1.0f / 127.0f);
+        const float inv_sc = amax > 1e-12f ? (127.0f / amax) : 0.f;
+        int iv = __float2int_rn(val * inv_sc);
+        iv = iv < -127 ? -127 : (iv > 127 ? 127 : iv);
+        cache_q8[dst_base + grp * 32 + lane] = static_cast<int8_t>(iv);
+        if (lane == 0) cache_s[sc_base + grp] = __half_as_ushort(__float2half_rn(sc));
+    }
+}
+
+// Graph-safe Q8_g32 value cache write reading the first slot from device `pos`.
+extern "C" __global__ void __launch_bounds__(256) tf_kv_write_at_q8(const void* src, int8_t* cache_q8,
+                                                                    uint16_t* cache_s, int kind, int len, int kv_heads,
+                                                                    int d, int total, const int* pos) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int g = blockIdx.x * 8 + wave;
+    if (g >= len * kv_heads) return;
+    const int r = g / kv_heads;
+    const int h = g % kv_heads;
+    const int p = *pos + r;
+    const int groups = d >> 5;
+    const long long src_base = static_cast<long long>(g) * d;
+    const long long dst_base = (static_cast<long long>(h) * total + p) * d;
+    const long long sc_base = (static_cast<long long>(h) * total + p) * groups;
+    for (int grp = 0; grp < groups; ++grp) {
+        const float val = load(src, kind, src_base + grp * 32 + lane);
+        float amax = fabsf(val);
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) amax = fmaxf(amax, __shfl_xor(amax, mask, 32));
+        const float sc = amax * (1.0f / 127.0f);
+        const float inv_sc = amax > 1e-12f ? (127.0f / amax) : 0.f;
+        int iv = __float2int_rn(val * inv_sc);
+        iv = iv < -127 ? -127 : (iv > 127 ? 127 : iv);
+        cache_q8[dst_base + grp * 32 + lane] = static_cast<int8_t>(iv);
+        if (lane == 0) cache_s[sc_base + grp] = __half_as_ushort(__float2half_rn(sc));
+    }
+}
+
 }  // namespace

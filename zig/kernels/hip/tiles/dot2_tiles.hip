@@ -386,6 +386,81 @@ TF_TILES(5)
 TF_TILES(6)
 TF_TILES(8)
 
+template __global__ void affine_wmma_iu8<4>(Affine);
+template __global__ void affine_wmma_iu8<6>(Affine);
+
+template __global__ void affine_wmma_g64_32k<4>(Affine);
+template __global__ void affine_wmma_g64_32k<6>(Affine);
+template __global__ void affine_wmma_g64_32k<8>(Affine);
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_affine_wmma_iu8_hoisted_4(Affine a, const int8_t* x_i8, const float* x_sc, const float* x_sum) {
+    wmma_iu8_hoisted_tile<MlxDecoder<4>, BF16Act, GemmOut<WmmaBF16>>(a, x_i8, x_sc, x_sum);
+}
+extern "C" __global__ void __launch_bounds__(256)
+tf_affine_wmma_iu8_hoisted_6(Affine a, const int8_t* x_i8, const float* x_sc, const float* x_sum) {
+    wmma_iu8_hoisted_tile<MlxDecoder<6>, BF16Act, GemmOut<WmmaBF16>>(a, x_i8, x_sc, x_sum);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_affine_wmma_m64_4(Affine a) {
+    wmma_m64_tile<MlxDecoder<4>, BF16Act, WmmaBF16, GemmOut<WmmaBF16>>(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_affine_wmma_m64_6(Affine a) {
+    wmma_m64_tile<MlxDecoder<6>, BF16Act, WmmaBF16, GemmOut<WmmaBF16>>(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_affine_wmma_m64_8(Affine a) {
+    wmma_m64_tile<MlxDecoder<8>, BF16Act, WmmaBF16, GemmOut<WmmaBF16>>(a);
+}
+
+#if TF_DOT2_BF16
+#define TF_FN_HC_FUSED(BITS)                                                                                      \
+    extern "C" __global__ void __launch_bounds__(32 * kStreamWaves)                                               \
+    tf_fn_hc_down_gates_mlx_##BITS##_r1(Affine a, int low, float inv_s, int lpc_log2, int gshift) {               \
+        hc_down_gates_body<DotBF16, BITS, 1, 1>(a, low, inv_s, lpc_log2, gshift);                                 \
+    }                                                                                                             \
+    extern "C" __global__ void __launch_bounds__(32 * kStreamWaves)                                               \
+    tf_fn_hc_down_gates_mlx_##BITS##_r2(Affine a, int low, float inv_s, int lpc_log2, int gshift) {               \
+        hc_down_gates_body<DotBF16, BITS, 2, 1>(a, low, inv_s, lpc_log2, gshift);                                 \
+    }                                                                                                             \
+    extern "C" __global__ void __launch_bounds__(32 * kStreamWaves)                                               \
+    tf_fn_hc_down_gates_mlx_##BITS##_r4(Affine a, int low, float inv_s, int lpc_log2, int gshift) {               \
+        hc_down_gates_body<DotBF16, BITS, 4, 1>(a, low, inv_s, lpc_log2, gshift);                                 \
+    }                                                                                                             \
+    extern "C" __global__ void __launch_bounds__(32 * kStreamWaves)                                               \
+    tf_fn_hc_down_gates_mlx_##BITS##_r8(Affine a, int low, float inv_s, int lpc_log2, int gshift) {               \
+        hc_down_gates_body<DotBF16, BITS, 8, 1>(a, low, inv_s, lpc_log2, gshift);                                 \
+    }                                                                                                             \
+    extern "C" __global__ void __launch_bounds__(128)                                                             \
+    tf_fn_hc_up_mix_mlx_##BITS##_r1(Affine a, const uint16_t* x_in, uint16_t* mixed, int hidden, int gshift) {    \
+        hc_up_mix_bf16_body<BITS, 1>(a, x_in, mixed, hidden, gshift);                                             \
+    }                                                                                                             \
+    extern "C" __global__ void __launch_bounds__(128)                                                             \
+    tf_fn_hc_up_mix_mlx_##BITS##_r2(Affine a, const uint16_t* x_in, uint16_t* mixed, int hidden, int gshift) {    \
+        hc_up_mix_bf16_body<BITS, 2>(a, x_in, mixed, hidden, gshift);                                             \
+    }                                                                                                             \
+    extern "C" __global__ void __launch_bounds__(128)                                                             \
+    tf_fn_hc_up_mix_mlx_##BITS##_r4(Affine a, const uint16_t* x_in, uint16_t* mixed, int hidden, int gshift) {    \
+        hc_up_mix_bf16_body<BITS, 4>(a, x_in, mixed, hidden, gshift);                                             \
+    }                                                                                                             \
+    extern "C" __global__ void __launch_bounds__(128)                                                             \
+    tf_fn_hc_up_mix_mlx_##BITS##_r8(Affine a, const uint16_t* x_in, uint16_t* mixed, int hidden, int gshift) {    \
+        hc_up_mix_bf16_body<BITS, 8>(a, x_in, mixed, hidden, gshift);                                             \
+    }
+TF_FN_HC_FUSED(4)
+TF_FN_HC_FUSED(6)
+TF_FN_HC_FUSED(8)
+#endif
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_affine_wmma_item_gu_silu_4(Affine a, float limit) {
+    wmma_item_gu_silu_4_body(a, limit);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_affine_wmma_item_down_4(Affine a) {
+    wmma_item_down_4_body(a);
+}
+
 // The BF16 dense GEMM on every build (its body traps where there is no BF16 dot2), so every image has the symbol.
 template __global__ void dense_gemm_block<DotBF16, GemmShape<DotBF16>::rt>(Affine);
 template __global__ void dense_decode_wave<DotBF16, 1>(Affine);

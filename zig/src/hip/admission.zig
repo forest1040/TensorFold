@@ -36,14 +36,14 @@ pub fn contextWindow(requested: ?i64, native: i64, default: i64) error{ Negative
     return r;
 }
 
-/// The bytes of the checkpoint's safetensors files: what its weights need on the device, near enough to refuse early.
+/// The bytes of the checkpoint's safetensors and SiOQ (.sioq) shards: what its weights need on the device.
 pub fn weightBytes(io: std.Io, dir: []const u8) u64 {
     var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return 0;
     defer d.close(io);
     var total: u64 = 0;
     var it = d.iterate();
     while (it.next(io) catch null) |e| {
-        if (!std.mem.endsWith(u8, e.name, ".safetensors")) continue;
+        if (!std.mem.endsWith(u8, e.name, ".safetensors") and !std.mem.endsWith(u8, e.name, ".sioq")) continue;
         const st = d.statFile(io, e.name, .{}) catch continue;
         total += st.size;
     }
@@ -147,12 +147,31 @@ pub fn sourceOf(integrated: bool, card: MemInfo, vram: ?u64) Source {
 }
 
 /// The device's dedicated VRAM from sysfs (mem_info_vram_total under its PCI address), null when unreadable.
-fn vramBytes(gpa: Allocator, io: std.Io, ctx: Context) ?u64 {
+pub fn vramBytes(gpa: Allocator, io: std.Io, ctx: Context) ?u64 {
+    return sysfsMemFile(gpa, io, ctx, "mem_info_vram_total");
+}
+
+/// The device's GTT shared-memory ceiling from sysfs (mem_info_gtt_total), null when unreadable.
+pub fn gttTotalBytes(gpa: Allocator, io: std.Io, ctx: Context) ?u64 {
+    return sysfsMemFile(gpa, io, ctx, "mem_info_gtt_total");
+}
+
+/// The device's currently used GTT bytes from sysfs (mem_info_gtt_used), null when unreadable.
+pub fn gttUsedBytes(gpa: Allocator, io: std.Io, ctx: Context) ?u64 {
+    return sysfsMemFile(gpa, io, ctx, "mem_info_gtt_used");
+}
+
+/// The device's currently used dedicated VRAM bytes from sysfs (mem_info_vram_used), null when unreadable.
+pub fn vramUsedBytes(gpa: Allocator, io: std.Io, ctx: Context) ?u64 {
+    return sysfsMemFile(gpa, io, ctx, "mem_info_vram_used");
+}
+
+fn sysfsMemFile(gpa: Allocator, io: std.Io, ctx: Context, leaf: []const u8) ?u64 {
     const domain = ctx.attribute(.pci_domain_id) catch return null;
     const bus = ctx.attribute(.pci_bus_id) catch return null;
     const dev = ctx.attribute(.pci_device_id) catch return null;
-    var buf: [96]u8 = undefined;
-    const path = vramPath(&buf, domain, bus, dev) catch return null;
+    var buf: [128]u8 = undefined;
+    const path = sysfsPath(&buf, domain, bus, dev, leaf) catch return null;
     const text = procText(gpa, io, path) orelse return null;
     defer gpa.free(text);
     return std.fmt.parseInt(u64, std.mem.trim(u8, text, " \n"), 10) catch null;
@@ -160,9 +179,13 @@ fn vramBytes(gpa: Allocator, io: std.Io, ctx: Context) ?u64 {
 
 /// sysfs's dedicated-VRAM file for the GPU at PCI domain:bus:device, function 0.
 pub fn vramPath(buf: []u8, domain: c_int, bus: c_int, dev: c_int) ![]const u8 {
+    return sysfsPath(buf, domain, bus, dev, "mem_info_vram_total");
+}
+
+pub fn sysfsPath(buf: []u8, domain: c_int, bus: c_int, dev: c_int, leaf: []const u8) ![]const u8 {
     if (domain < 0 or bus < 0 or dev < 0) return error.Invalid;
-    const fmt = "/sys/bus/pci/devices/{x:0>4}:{x:0>2}:{x:0>2}.0/mem_info_vram_total";
-    const at = .{ @as(u32, @intCast(domain)), @as(u32, @intCast(bus)), @as(u32, @intCast(dev)) };
+    const fmt = "/sys/bus/pci/devices/{x:0>4}:{x:0>2}:{x:0>2}.0/{s}";
+    const at = .{ @as(u32, @intCast(domain)), @as(u32, @intCast(bus)), @as(u32, @intCast(dev)), leaf };
     return std.fmt.bufPrint(buf, fmt, at);
 }
 
