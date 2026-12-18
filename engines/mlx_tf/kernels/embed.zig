@@ -1,6 +1,7 @@
 //! Embedded Metal shader sources so TensorFold mlx_tf is a completely self-contained binary / dylib.
 const std = @import("std");
 pub const qk = @embedFile("qk.metal") ++ @embedFile("moe_nax_swiglu.metal");
+pub const qk8 = @embedFile("qk8.metal");
 pub const qk_prefill = qk ++ @embedFile("qk_nosplit.metal") ++ @embedFile("qk_moe_batched.metal");
 pub const qk_universal = @embedFile("qk_universal.metal");
 pub const norm_ops = @embedFile("norm_ops.metal");
@@ -17,6 +18,9 @@ pub const attn_nax_prefill = @embedFile("attn_nax_prefill.metal");
 pub const tfq3 = @embedFile("tfq3.metal") ++ @embedFile("tfq3_split_prefill.metal");
 pub const tfq3_encode = @embedFile("tfq3_encode.metal");
 pub const tfq5 = @embedFile("tfq5.metal") ++ @embedFile("tfq5_gemm_moe.metal") ++ @embedFile("tfq5_moe_batched.metal");
+pub const tfq5_nax = @embedFile("tfq5_moe_nax.metal");
+pub const sioq7_moe = @embedFile("sioq7_moe.metal");
+pub const sioq7_moe_nax = @embedFile("sioq7_moe_nax.metal");
 /// Ergo's router workgroup arrays: one entry per expert, and one per pick; the config refuses an Ergo config wider.
 pub const ergo_max_router_experts = 512;
 pub const ergo_max_router_topk = 16;
@@ -24,5 +28,6 @@ pub const ergo = std.fmt.comptimePrint("#define ERGO_MAX_ROUTER_EXPERTS {d}\n#de
     ergo_max_router_experts,
     ergo_max_router_topk,
 }) ++ @embedFile("ergo.metal") ++ @embedFile("ergo_moe.metal");
+pub const ergo_m5 = @embedFile("ergo_m5.metal");
 pub const ergo_dspark = @embedFile("ergo_dspark.metal");
 pub const vision = @embedFile("vision.metal");

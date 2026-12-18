@@ -184,7 +184,8 @@ fn finishLoad(context: Construction, r: *Run) !*Engine {
     if (r.tp == null and try platform.environment.read(bool, "TF_FLASHNEXT_BATCH_GDN_WIDE", false)) {
         r.batch_gdn_wide = r.gdn_pipe orelse try fz.gdn_step.compile(r, false);
     }
-    const index_file = try r.mapFile(try std.fmt.allocPrintSentinel(arena, "{s}/model.safetensors.index.json", .{model_dir}, 0));
+    const index_file = r.mapFile(try std.fmt.allocPrintSentinel(arena, "{s}/model.sioq.index.json", .{model_dir}, 0)) catch
+        try r.mapFile(try std.fmt.allocPrintSentinel(arena, "{s}/model.safetensors.index.json", .{model_dir}, 0));
 
     if (index_file.size > index_format.max_bytes) return error.BadIndex;
     const index = try std.json.parseFromSliceLeaky(std.json.Value, arena, index_file.bytes[0..index_file.size], .{ .allocate = .alloc_always });

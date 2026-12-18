@@ -12,6 +12,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const Collective = @import("cuda_collective.zig").NS(S).Collective;
         const wt = @import("cuda_prompt_wt.zig").NS(S);
         const mtp = @import("cuda_mtp.zig").NS(S);
+        const dflash_verify = @import("cuda_dflash2_verify.zig").NS(S);
         const verify_rows = @import("cuda_rank_verify.zig").NS(S);
 
         pub const Identity = extern struct {
@@ -50,11 +51,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             } else checkpoint = try @import("core").checkpoint_identity.fullIdentity(a, io, dir);
             const config = try std.fs.path.join(a, &.{ dir, "config.json" });
             defer a.free(config);
-            const index = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-            defer a.free(index);
+            const sioq_index = try std.fs.path.join(a, &.{ dir, "model.sioq.index.json" });
+            defer a.free(sioq_index);
+            const sf_index = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
+            defer a.free(sf_index);
+            const index_hash = fileHash(io, sioq_index) catch |err| switch (err) {
+                error.FileNotFound => try fileHash(io, sf_index),
+                else => return err,
+            };
             const program = try std.process.executablePathAlloc(io, a);
             defer a.free(program);
-            return .{ .config = try fileHash(io, config), .index = try fileHash(io, index), .program = try fileHash(io, program), .checkpoint = checkpoint, .context = context, .chunk = chunk, .decode_graph = @intFromBool(@import("cuda_round_graph.zig").NS(S).enabled()), .head_sharded = @intFromBool(try @import("cuda_head.zig").enabled()), .dense_split = @intFromBool(try @import("cuda_dense_split.zig").NS(S).appliesDir(a, io, dir, world)), .world = world };
+            return .{ .config = try fileHash(io, config), .index = index_hash, .program = try fileHash(io, program), .checkpoint = checkpoint, .context = context, .chunk = chunk, .decode_graph = @intFromBool(@import("cuda_round_graph.zig").NS(S).enabled()), .head_sharded = @intFromBool(try @import("cuda_head.zig").enabled()), .dense_split = @intFromBool(try @import("cuda_dense_split.zig").NS(S).appliesDir(a, io, dir, world)), .world = world };
         }
 
         /// How long a rank waits for its peer: a minute, or 30 while hashing.
@@ -168,6 +175,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 s.benchmark_group = try @import("core").benchmark_group.cuda(s.gpa, io, ctx, &s.collective, stream);
                 const cap = try @import("cuda_collective.zig").NS(S).roceBytes((@import("sys").environment.Process{}).get("TF_ROCE_MAX_KB"));
                 try s.collective.openRoce(s.gpa, io, ctx.d, stream, cap);
+                try s.collective.openShm(s.gpa, ctx.d, stream, s.engine.batch_k.native_lane.mod, s.engine.batch_k.pdl);
             }
 
             pub fn command(s: *Session, input: wire.Header, payload: []const u8) !wire.Header {
@@ -189,14 +197,24 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             pub fn create(s: *Session, cap: usize) !prompt.Seq {
+                return s.createWithLora(cap, false);
+            }
+
+            pub fn createWithAdapter(s: *Session, cap: usize, adapter_id: u8) !prompt.Seq {
                 var q = try s.engine.newSeq(cap);
                 errdefer q.deinit(s.gpa);
+                q.lora_active = adapter_id > 0;
+                q.adapter_id = adapter_id;
                 const id = s.next_object;
                 s.next_object = std.math.add(u64, id, 1) catch return error.BadRankFrame;
-                const h = try s.command(.{ .kind = .create, .object = id, .arg = cap }, &.{});
+                const h = try s.command(.{ .kind = .create, .object = id, .arg = cap, .flags = @as(u32, adapter_id) }, &.{});
                 try s.ack(h);
                 q.rank_id = id;
                 return q;
+            }
+
+            pub fn createWithLora(s: *Session, cap: usize, lora_active: bool) !prompt.Seq {
+                return s.createWithAdapter(cap, if (lora_active) 1 else 0);
             }
 
             pub fn drop(s: *Session, q: *prompt.Seq) void {
@@ -251,7 +269,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try s.ack(h);
             }
 
+            /// Both ranks verify in lockstep while rank 0 captures DFlash2 taps locally (zero extra wire bytes).
+            pub fn verifyWithTaps(s: *Session, comptime Tri: type, tri: Tri, q: *prompt.Seq, d: *mtp.Draft, taps: prompt.batch.Taps, ids: []const u32) !void {
+                if (!s.drafting or ids.len == 0 or ids.len > mtp.max_rows or q.fed + ids.len > q.cap) return error.UnsupportedRankOperation;
+                try tokenIds(ids);
+                const h = try s.command(.{ .kind = .verify, .object = q.rank_id, .bytes = @intCast(ids.len * 4) }, std.mem.sliceAsBytes(ids));
+                errdefer s.poison();
+                try dflash_verify.verify(Tri, tri, s.engine, s.engine.stream.*, q, d, taps, ids);
+                try s.ack(h);
+            }
+
             pub const verifyMany = verify_rows.send;
+            pub const verifyManyWithTaps = verify_rows.sendWithTaps;
 
             pub fn keep(s: *Session, comptime Tri: type, tri: Tri, q: *prompt.Seq, d: *mtp.Draft, count: usize) !void {
                 if (!s.drafting or count == 0 or count > d.rows) return error.CannotRewind;
@@ -259,7 +288,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer s.poison();
                 const ops: mtp.Ops(Tri) = .{ .e = s.engine, .tri = tri, .h = undefined };
                 try ops.rollback(q, d, count);
-                try s.collective.finish(s.engine.stream.*);
+                if (d.log == null) {
+                    try s.collective.finish(s.engine.stream.*);
+                } else if (s.collective.roce) |g| {
+                    try g.check();
+                }
                 try s.ack(h);
             }
 
@@ -338,6 +371,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         q.* = try s.engine.newSeq(@intCast(h.arg));
                         errdefer q.deinit(s.gpa);
                         q.rank_id = h.object;
+                        q.adapter_id = @truncate(h.flags & 0xff);
+                        q.lora_active = q.adapter_id != 0;
                         try s.seqs.put(s.gpa, h.object, q);
                     },
                     .media => {
@@ -381,7 +416,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         const d = s.windows.getPtr(h.object) orelse return error.CannotRewind;
                         const ops: mtp.Ops(Tri) = .{ .e = s.engine, .tri = tri, .h = undefined };
                         try ops.rollback(q, d, @intCast(h.arg));
-                        try s.collective.finish(s.engine.stream.*);
+                        if (d.log == null) {
+                            try s.collective.finish(s.engine.stream.*);
+                        } else if (s.collective.roce) |g| {
+                            try g.check();
+                        }
                     },
                     .drop_seq => {
                         s.engine.round_graph.clear();
@@ -445,7 +484,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// Refuse malformed operations before looking up an owner or touching the GPU.
         pub fn shape(h: wire.Header) !void {
             switch (h.kind) {
-                .create => if (h.object == 0 or h.arg == 0 or h.arg > prompt.max_tokens or h.bytes != 0 or h.flags != 0) return error.BadRankFrame,
+                .create => if (h.object == 0 or h.arg == 0 or h.arg > prompt.max_tokens or h.bytes != 0 or h.flags > 1) return error.BadRankFrame,
                 .media => if (h.object == 0 or h.arg == 0 or h.arg > prompt.max_tokens or h.flags != 0 or h.bytes == 0 or h.bytes % 12 != 0 or h.bytes / 12 > 64) return error.BadRankFrame,
                 .forward => if (h.object == 0 or h.arg != 0 or h.bytes == 0 or h.bytes % 4 != 0 or (h.flags != @backingInt(prompt.batch.Logits.last) and h.flags != @backingInt(prompt.batch.Logits.none))) return error.BadRankFrame,
                 .verify => if (h.object == 0 or h.arg != 0 or h.flags != 0 or h.bytes == 0 or h.bytes % 4 != 0 or h.bytes / 4 > mtp.max_rows) return error.BadRankFrame,

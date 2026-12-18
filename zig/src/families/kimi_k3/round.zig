@@ -16,6 +16,8 @@ pub const Scratch = struct {
     rows_max: u32,
     rows: u32 = 0,
     nseg: u32 = 0,
+    max_pos: u32 = 0,
+    delta2_pending: bool = false,
     ids: mtl.Buffer,
     kseg: mtl.Buffer,
     mrows: mtl.Buffer,
@@ -36,15 +38,27 @@ pub const Scratch = struct {
     qlat: mtl.Buffer,
     partial: mtl.Buffer,
     olat: mtl.Buffer,
+    idx_q: mtl.Buffer,
+    idx_k: mtl.Buffer,
+    idx_w: mtl.Buffer,
+    idx_score: mtl.Buffer,
+    idx_list: mtl.Buffer,
     rlogits: mtl.Buffer,
     tids: mtl.Buffer,
     tw: mtl.Buffer,
     slots: mtl.Buffer,
     nslots: mtl.Buffer,
+    hot_slots: mtl.Buffer,
+    hot_nslots: mtl.Buffer,
+    nax_slots: mtl.Buffer,
+    nax_nslots: mtl.Buffer,
+    ind: mtl.Buffer,
     pairs: mtl.Buffer,
     where: mtl.Buffer,
     lat: mtl.Buffer,
+    lat_rot: mtl.Buffer,
     act: mtl.Buffer,
+    act_rot: mtl.Buffer,
     xout: mtl.Buffer,
     ysum: mtl.Buffer,
     ynorm: mtl.Buffer,
@@ -62,10 +76,16 @@ pub const Scratch = struct {
         const W: usize = c.kdaWidth();
         const P = R * c.topk;
         const heads: usize = c.mla_heads;
+        const dsa_h: usize = if (c.dsa) |d| d.heads else 1;
+        const dsa_d: usize = if (c.dsa) |d| d.dim else 1;
+        const dsa_k: usize = if (c.dsa) |d| d.topk else 1;
+        const dsa_ctx: usize = if (c.dsa != null) @import("dsa_config.zig").prefix_limit else 1;
         var s: Scratch = undefined;
         s.rows_max = rows_max;
         s.rows = 0;
         s.nseg = 0;
+        s.max_pos = 0;
+        s.delta2_pending = false;
         const sizes = .{
             .{ "ids", R * 4 },                                                    .{ "kseg", R * @sizeOf(kernels.KdaSeg) },
             .{ "mrows", R * @sizeOf(kernels.MlaRow) },                            .{ "prefix", R * H * 2 },
@@ -77,11 +97,17 @@ pub const Scratch = struct {
             .{ "qan", R * c.q_lora * 2 },                                         .{ "q", R * heads * c.qHead() * 2 },
             .{ "kv", R * (c.kv_lora + c.rope) * 2 },                              .{ "qlat", R * heads * c.kv_lora * 4 },
             .{ "partial", R * heads * kernels.mla_splits * (c.kv_lora + 2) * 4 }, .{ "olat", R * heads * c.kv_lora * 4 },
-            .{ "rlogits", R * c.experts * 4 },                                    .{ "tids", P * 4 },
-            .{ "tw", P * 4 },                                                     .{ "slots", c.experts * 3 * 4 },
-            .{ "nslots", 16 },                                                    .{ "pairs", P * 4 },
+            .{ "idx_q", R * dsa_h * dsa_d * 2 },                                  .{ "idx_k", R * dsa_d * 2 },
+            .{ "idx_w", R * dsa_h * 2 },                                          .{ "idx_score", R * dsa_ctx * 4 },
+            .{ "idx_list", R * dsa_k * 4 },                                       .{ "rlogits", R * c.experts * 4 },
+            .{ "tids", P * 4 },                                                   .{ "tw", P * 4 },
+            .{ "slots", c.experts * 3 * 4 },                                      .{ "nslots", 16 },
+            .{ "hot_slots", c.experts * 3 * 4 },                                  .{ "hot_nslots", 16 },
+            .{ "nax_slots", c.experts * 3 * 4 },                                  .{ "nax_nslots", 16 },
+            .{ "ind", 96 },                                                       .{ "pairs", P * 4 },
             .{ "where", P * 4 },                                                  .{ "lat", R * c.latent * 2 },
-            .{ "act", P * c.moe_inter * 2 },                                      .{ "xout", P * c.latent * 2 },
+            .{ "lat_rot", R * c.latent * 2 },                                     .{ "act", P * c.moe_inter * 2 },
+            .{ "act_rot", P * c.moe_inter * 2 },                                  .{ "xout", P * c.latent * 2 },
             .{ "ysum", R * c.latent * 2 },                                        .{ "ynorm", R * c.latent * 2 },
             .{ "up", R * H * 2 },                                                 .{ "sact", R * c.shared_inter * 2 },
             .{ "sh", R * H * 2 },                                                 .{ "dact", R * c.dense_inter * 2 },
@@ -106,18 +132,26 @@ pub const Scratch = struct {
         @memcpy(s.ids.slice(u32, rows), tokens);
         const ks = s.kseg.slice(kernels.KdaSeg, segs.len);
         const mr = s.mrows.slice(kernels.MlaRow, rows);
+        const topk: u32 = if (state.cfg.dsa) |d| d.topk else 2048;
         var first: u32 = 0;
+        var max_pos: u32 = 0;
         for (segs, 0..) |g, j| {
             const st = state.streams[g.slot];
             try state.cfg.checkEnd(st.pos, g.rows);
             if (!g.commit and g.rows > state.limits.log_rows) return error.WindowTooLarge;
             if (st.pos + g.rows > state.limits.max_ctx) return error.ContextFull;
             ks[j] = .{ .first = first, .rows = g.rows, .kept = st.kept, .flags = if (g.commit) kernels.seg_commit else 0, .slot = g.slot };
-            for (0..g.rows) |r| mr[first + r] = .{ .slot = g.slot, .pos = st.pos + @as(u32, @intCast(r)) };
+            for (0..g.rows) |r| {
+                const pos = st.pos + @as(u32, @intCast(r));
+                if (pos > max_pos) max_pos = pos;
+                mr[first + r] = .{ .slot = g.slot, .pos = pos, .list = (first + @as(u32, @intCast(r))) * topk, .nkeys = 0 };
+            }
             first += g.rows;
         }
         s.rows = rows;
         s.nseg = @intCast(segs.len);
+        s.max_pos = max_pos;
+        s.delta2_pending = false;
     }
 
     pub fn ref(s: *const Scratch, comptime name: []const u8) Ref {

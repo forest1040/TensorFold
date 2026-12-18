@@ -112,7 +112,30 @@ pub const Methods = struct {
         if (self.prefix_cache) |*pc| pc.invalidate();
         const fe = try self.ensureForkEngine(n);
 
-        var ws_ctx = WaveSseCtx{ .a = self.a, .fd = fd, .tok = self.tok, .labels = stream_labels };
+        const WaveSseWrap = struct {
+            inner: WaveSseCtx,
+            model: ?*const @import("model.zig").Model,
+
+            fn deinit(s: *@This()) void {
+                s.inner.deinit();
+            }
+
+            fn emit(raw: ?*anyopaque, sidx: usize, tok_id: u32) void {
+                const ptr = raw orelse return;
+                const s: *@This() = @ptrCast(@alignCast(ptr));
+                if (server.isSuppressedEosToken(s.inner.tok, s.model, tok_id)) return;
+                WaveSseCtx.emit(&s.inner, sidx, tok_id);
+            }
+
+            fn finish(s: *@This()) void {
+                s.inner.finish();
+            }
+        };
+
+        var ws_ctx = WaveSseWrap{
+            .inner = .{ .a = self.a, .fd = fd, .tok = self.tok, .labels = stream_labels },
+            .model = self.model,
+        };
         defer ws_ctx.deinit();
         if (stream_sse) {
             _ = writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
@@ -125,13 +148,13 @@ pub const Methods = struct {
             self.a.free(out_lists);
         }
 
-        const cb: ?batch_mod.StreamTokenCallback = if (stream_sse) WaveSseCtx.emit else null;
+        const cb: ?batch_mod.StreamTokenCallback = if (stream_sse) WaveSseWrap.emit else null;
         var stats = try fe.runWave(shared_ids, specs, out_lists, self.a, cb, &ws_ctx);
         defer stats.deinit(self.a);
 
         if (stream_sse) {
             ws_ctx.finish();
-            if (ws_ctx.broken) return;
+            if (ws_ctx.inner.broken) return;
             const summary = try std.fmt.allocPrint(self.a, "data: {{\"done\":true,\"num_streams\":{d},\"prefix_tokens\":{d},\"cached_tokens\":{d},\"total_generated\":{d},\"decode_tok_per_sec\":{d:.1},\"e2e_tok_per_sec\":{d:.1}}}\n\ndata: [DONE]\n\n", .{
                 stats.num_streams, stats.prefix_tokens, stats.cached_tokens, stats.total_generated, stats.decodeTokPerSec(), stats.e2eTokPerSec(),
             });
@@ -143,18 +166,18 @@ pub const Methods = struct {
         var json_buf: std.ArrayList(u8) = .empty;
         defer json_buf.deinit(self.a);
         try json_buf.appendSlice(self.a, "{\"object\":\"stream_parallel.wave\",\"streams\":[");
+        const eos_slice: []const u32 = if (self.model) |m| m.c.eos_ids[0..m.c.eos_count] else &.{};
         for (0..n) |i| {
             if (i > 0) try json_buf.append(self.a, ',');
-            var tb: std.ArrayList(u8) = .empty;
-            defer tb.deinit(self.a);
-            for (out_lists[i].items) |tid| try tb.appendSlice(self.a, self.tok.decodeToken(tid));
+            const tb = try self.tok.decodeResponseText(self.a, out_lists[i].items, eos_slice);
+            defer self.a.free(tb);
 
             const pre = try std.fmt.allocPrint(self.a, "{{\"index\":{d},\"id\":\"", .{i});
             defer self.a.free(pre);
             try json_buf.appendSlice(self.a, pre);
             try appendJsonEscaped(self.a, &json_buf, stream_labels[i]);
             try json_buf.appendSlice(self.a, "\",\"text\":\"");
-            try appendJsonEscaped(self.a, &json_buf, tb.items);
+            try appendJsonEscaped(self.a, &json_buf, tb);
             const post = try std.fmt.allocPrint(self.a, "\",\"completion_tokens\":{d}}}", .{stats.per_stream_tokens[i]});
             defer self.a.free(post);
             try json_buf.appendSlice(self.a, post);

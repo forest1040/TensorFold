@@ -4,12 +4,218 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
     return struct {
         //! Multi-rank (TP=2 or TP=4) NCCL owner; nonblocking init and collectives observe peers and deadlines.
         const std = @import("std");
+        const builtin = @import("builtin");
         const cuda = @import("cuda");
         const wire = @import("cuda_rank_wire.zig");
         const nccl = cuda.nccl;
 
+        /// Mapped-host zero-copy /dev/shm Pow2-FP16 all-reduce for single-host non-P2P TP=2 (Volta PCIe).
+        /// CUDA-Graph safe via GPU-resident d_epoch (zero host-baked epoch constants).
+        pub const ShmTp = struct {
+            pub const header_bytes: usize = 20480; // 16384B cache-line padded flags + 4096B abort/pad
+            pub const slot_bytes: usize = 16 * 1024 * 1024; // 16 MiB per rank per slot (4 slots x 2 ranks = 128 MiB)
+            pub const total_bytes: usize = header_bytes + 4 * 2 * slot_bytes;
+            pub const default_max_bytes: usize = 64 * 1024 * 1024; // covers up to 8192-row prefill chunks
+
+            d: *const cuda.Driver,
+            host: []align(std.heap.page_size_min) u8,
+            dev: u64,
+            func: cuda.Function,
+            bump_fn: cuda.Function,
+            d_epoch: cuda.DeviceBuffer,
+            rank: usize,
+            max_bytes: usize = default_max_bytes,
+            pdl: bool = false,
+
+            const InitMsg = extern struct {
+                ok: u32 = 0,
+                pad: u32 = 0,
+                path: [64]u8 = @splat(0),
+            };
+
+            const ReadyMsg = extern struct {
+                ok: u32 = 0,
+            };
+
+            fn enabled() bool {
+                if (comptime builtin.os.tag != .linux) return false;
+                if (std.c.getenv("TF_FLASHNEXT_SHM_TP")) |raw| {
+                    const s = std.mem.span(raw);
+                    if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
+                    if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
+                }
+                return cuda.kernels.built_sm != null and cuda.kernels.built_sm.? == 70;
+            }
+
+            fn maxBytes() usize {
+                if (std.c.getenv("TF_FLASHNEXT_SHM_MAX_KB")) |raw| {
+                    const s = std.mem.span(raw);
+                    if (std.fmt.parseInt(usize, s, 10)) |kb| {
+                        if (kb > 0 and kb <= 1024 * 1024) return kb * 1024;
+                    } else |_| {}
+                }
+                return default_max_bytes;
+            }
+
+            pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, c: *Collective, stream: cuda.Stream, batch_mod: cuda.Module, pdl: bool) !?*ShmTp {
+                if (comptime builtin.os.tag != .linux) return null;
+                if (!enabled()) return null;
+                const func = batch_mod.function("fn_shm_sum_f32_pow2") catch return null;
+                const bump_fn = batch_mod.function("fn_shm_bump_epoch") catch return null;
+                var mine: InitMsg = .{};
+                var fd: std.posix.fd_t = -1;
+                var mapped: ?[]align(std.heap.page_size_min) u8 = null;
+                var registered = false;
+                var dev_ptr: u64 = 0;
+                var created_path: ?[:0]const u8 = null;
+                var path_buf: [64]u8 = @splat(0);
+
+                errdefer {
+                    if (registered and mapped != null) _ = d.api.cuMemHostUnregister(mapped.?.ptr);
+                    if (mapped) |m| std.posix.munmap(m);
+                    if (fd >= 0) _ = std.c.close(fd);
+                    if (created_path) |p| _ = std.c.unlink(p.ptr);
+                }
+
+                if (c.rank == 0) {
+                    const pid = std.c.getpid();
+                    const ts: u64 = @intCast(wire.now());
+                    const raw = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/dev/shm/tf_shm_tp_{d}_{x}", .{ pid, ts }) catch "";
+                    if (raw.len > 0) {
+                        path_buf[raw.len] = 0;
+                        const slice: [:0]const u8 = path_buf[0..raw.len :0];
+                        const ofd = std.c.open(slice.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+                        if (ofd >= 0) {
+                            fd = ofd;
+                            created_path = slice;
+                            if (std.c.ftruncate(fd, @intCast(total_bytes)) == 0) {
+                                if (std.posix.mmap(null, total_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0)) |m| {
+                                    mapped = m;
+                                    @memset(m[0..header_bytes], 0);
+                                    const reg_flags: c_uint = cuda.abi.host_register_devicemap | 1;
+                                    if (d.api.cuMemHostRegister_v2(m.ptr, total_bytes, reg_flags) == cuda.abi.success) {
+                                        registered = true;
+                                        if (d.api.cuMemHostGetDevicePointer_v2(&dev_ptr, m.ptr, 0) == cuda.abi.success) {
+                                            mine.ok = 1;
+                                            @memcpy(mine.path[0..slice.len], slice);
+                                        }
+                                    }
+                                } else |_| {}
+                            }
+                        }
+                    }
+                }
+
+                var msgs: [2]InitMsg = undefined;
+                try c.gatherHost(InitMsg, d, stream, mine, &msgs);
+
+                var r1_ok: ReadyMsg = .{ .ok = if (c.rank == 0) mine.ok else 0 };
+                if (c.rank == 1 and msgs[0].ok == 1) {
+                    const p: [*:0]const u8 = @ptrCast(&msgs[0].path);
+                    const ofd = std.c.open(p, .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+                    if (ofd >= 0) {
+                        fd = ofd;
+                        if (std.posix.mmap(null, total_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0)) |m| {
+                            mapped = m;
+                            const reg_flags: c_uint = cuda.abi.host_register_devicemap | 1;
+                            if (d.api.cuMemHostRegister_v2(m.ptr, total_bytes, reg_flags) == cuda.abi.success) {
+                                registered = true;
+                                if (d.api.cuMemHostGetDevicePointer_v2(&dev_ptr, m.ptr, 0) == cuda.abi.success) {
+                                    r1_ok.ok = 1;
+                                }
+                            }
+                        } else |_| {}
+                    }
+                }
+
+                var ready: [2]ReadyMsg = undefined;
+                try c.gatherHost(ReadyMsg, d, stream, r1_ok, &ready);
+
+                if (created_path) |p| {
+                    _ = std.c.unlink(p.ptr);
+                    created_path = null;
+                }
+                if (fd >= 0) {
+                    _ = std.c.close(fd);
+                    fd = -1;
+                }
+
+                if (ready[0].ok != 1 or ready[1].ok != 1 or mapped == null or !registered) {
+                    if (registered and mapped != null) _ = d.api.cuMemHostUnregister(mapped.?.ptr);
+                    if (mapped) |m| std.posix.munmap(m);
+                    return null;
+                }
+
+                const init_ep: u64 = 1;
+                var d_epoch = cuda.DeviceBuffer.fromHost(d, std.mem.asBytes(&init_ep)) catch {
+                    if (registered and mapped != null) _ = d.api.cuMemHostUnregister(mapped.?.ptr);
+                    if (mapped) |m| std.posix.munmap(m);
+                    return null;
+                };
+                errdefer d_epoch.free();
+                const s = try gpa.create(ShmTp);
+                s.* = .{
+                    .d = d,
+                    .host = mapped.?,
+                    .dev = dev_ptr,
+                    .func = func,
+                    .bump_fn = bump_fn,
+                    .d_epoch = d_epoch,
+                    .rank = c.rank,
+                    .max_bytes = maxBytes(),
+                    .pdl = pdl,
+                };
+                if (c.rank == 0) {
+                    std.log.info("flashnext: TP=2 mapped-host /dev/shm Pow2-FP16 all-reduce active (slot={d} KiB, cap={d} KiB, device-epoch Graph-safe)", .{ slot_bytes / 1024, s.max_bytes / 1024 });
+                }
+                return s;
+            }
+
+            pub fn signalAbort(s: *ShmTp) void {
+                const hdr: [*]volatile u64 = @ptrCast(@alignCast(s.host.ptr));
+                hdr[2048] = 1;
+            }
+
+            pub fn deinit(s: *ShmTp, gpa: std.mem.Allocator) void {
+                s.signalAbort();
+                s.d_epoch.free();
+                _ = s.d.api.cuMemHostUnregister(s.host.ptr);
+                std.posix.munmap(s.host);
+                gpa.destroy(s);
+            }
+
+            pub fn sumF32(s: *ShmTp, stream: cuda.Stream, values: u64, count: usize) !bool {
+                const bytes = count * 4;
+                if (bytes > s.max_bytes or values % 16 != 0) return false;
+                // Pow2-FP16 packs 256 floats -> 528 bytes (~2.0625 B/elem); fallback FP32 uses 4 B/elem.
+                const max_grps = slot_bytes / 528;
+                const chunk_elems: usize = if (count >= 256 and (count % 256) == 0) max_grps * 256 else slot_bytes / 4;
+                var off: usize = 0;
+                while (off < count) {
+                    const n = @min(count - off, chunk_elems);
+                    var a: cuda.Args = .{};
+                    a.add(values + off * 4);
+                    a.add(s.dev);
+                    a.add(@as(c_int, @intCast(n)));
+                    a.add(@as(c_int, @intCast(s.rank)));
+                    a.add(s.d_epoch.ptr);
+                    a.add(@as(c_int, @intCast(slot_bytes)));
+                    const threads: u32 = if (n <= 1024) 256 else 512;
+                    const blocks: u32 = if (n <= 4096) 1 else if (n <= 32768) 4 else 16;
+                    try cuda.launch.launch(s.func, .{ .pdl = s.pdl, .grid = .{ .x = blocks }, .block = .{ .x = threads } }, stream, &a);
+                    if (blocks > 1) {
+                        var b: cuda.Args = .{};
+                        b.add(s.d_epoch.ptr);
+                        try cuda.launch.launch(s.bump_fn, .{ .pdl = s.pdl, .grid = .{ .x = 1 }, .block = .{ .x = 1 } }, stream, &b);
+                    }
+                    off += n;
+                }
+                return true;
+            }
+        };
+
         const Advanced = struct {
-            ncclCommInitRankConfig: *const fn (*nccl.Comm, c_int, nccl.UniqueId, c_int, *nccl.Config) callconv(.c) nccl.Result,
+            ncclCommInitRankConfig: *const fn (*nccl.Comm, c_int, nccl.UniqueId, c_int, *const anyopaque) callconv(.c) nccl.Result,
             ncclCommAbort: *const fn (nccl.Comm) callconv(.c) nccl.Result,
             ncclCommGetAsyncError: *const fn (nccl.Comm, *nccl.Result) callconv(.c) nccl.Result,
             ncclReduceScatter: @FieldType(nccl.Api, "ncclAllReduce"),
@@ -28,6 +234,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             failed: bool = false,
             round_graph: ?*@import("cuda_round_graph.zig").NS(S).Cache = null,
             roce: ?*cuda.roce.Gather = null,
+            shm: ?*ShmTp = null,
+            shm_gpa: ?std.mem.Allocator = null,
 
             /// `link` has completed the two-rank handshake; it stays owned by the caller.
             pub fn init(link: wire.Link, rank: usize, timeout_ms: u64) !Collective {
@@ -61,9 +269,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     try c.lib.check(c.lib.api.ncclGetUniqueId(&id), "ncclGetUniqueId");
                     for (peers.slice()) |l| try l.send(std.mem.asBytes(&id), until);
                 } else try peers.leader().receive(std.mem.asBytes(&id), until);
+                const loaded_ver = try c.lib.version();
                 var config: nccl.Config = .{};
+                var config227: nccl.ConfigV227 = .{ .version = @intCast(loaded_ver) };
+                const cfg_ptr: *const anyopaque = if (loaded_ver >= 23000) @ptrCast(&config) else @ptrCast(&config227);
                 errdefer c.abort();
-                try c.submitted(c.api.ncclCommInitRankConfig(&c.comm, @intCast(world), id, @intCast(rank), &config));
+                try c.submitted(c.api.ncclCommInitRankConfig(&c.comm, @intCast(world), id, @intCast(rank), cfg_ptr));
                 try c.wait(null, until);
                 cuda.p2p_report.afterInit(&diag, .{ .lib = &c.lib, .comm = c.comm }); // no driver here: no probe
                 return c;
@@ -76,6 +287,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             pub fn abort(c: *Collective) void {
                 c.failed = true;
+                if (c.shm) |s| s.signalAbort();
                 if (c.round_graph) |graph| {
                     c.round_graph = null;
                     graph.clear();
@@ -92,6 +304,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (c.roce) |g| {
                     c.roce = null;
                     g.deinit();
+                }
+                if (c.shm) |s| {
+                    c.shm = null;
+                    s.deinit(c.shm_gpa.?);
                 }
                 c.lib.close();
             }
@@ -134,6 +350,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (c.roce != null or try cuda.peer_fabric_policy.forceHost()) return;
                 c.roce = try cuda.roce.Gather.initOver(gpa, io, d, c, stream, cuda.roce.wanted(c.world), max_bytes);
                 if (c.roce) |r| try cuda.peer_fabric_roce.verify(d, &c.lib, c.comm, c.rank, c.world, r);
+            }
+
+            /// Single-host mapped-host /dev/shm FP32 all-reduce fallback when RoCE is not present (e.g. Volta PCIe).
+            pub fn openShm(c: *Collective, gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, batch_mod: cuda.Module, pdl: bool) !void {
+                if (c.failed or c.comm == null) return error.RankDisconnected;
+                if (c.roce != null or c.shm != null) return;
+                c.shm = try ShmTp.init(gpa, d, c, stream, batch_mod, pdl);
+                if (c.shm != null) c.shm_gpa = gpa;
             }
 
             /// Host-value all-gather over the nonblocking NCCL communicator (used by RoCE QP metadata exchange).
@@ -217,6 +441,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (c.roce) |g| {
                     errdefer c.abort();
                     if (try g.sumF32(stream.handle, values, count * 4)) return;
+                }
+                if (c.shm) |s| {
+                    errdefer c.abort();
+                    if (try s.sumF32(stream, values, count)) return;
                 }
                 errdefer c.abort();
                 try c.checkPeers();

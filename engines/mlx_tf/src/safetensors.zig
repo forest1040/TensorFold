@@ -1,5 +1,6 @@
-//! Zero-copy mmap safetensors loader for single-file and sharded HuggingFace checkpoints.
+//! Zero-copy mmap safetensors + native `non_moe.sioq` (SIOQ0001) loader for single-file and sharded checkpoints.
 const std = @import("std");
+const sioq = @import("sioq_loader.zig");
 
 extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
 extern "c" fn close(fd: c_int) c_int;
@@ -84,10 +85,21 @@ pub const Checkpoint = struct {
     tensors: std.StringHashMapUnmanaged(Tensor) = .empty,
     maps: std.ArrayList([]const u8) = .empty,
 
-    /// Open either an indexed multi-shard checkpoint directory or a single model.safetensors directory.
+    /// Open a canonical `non_moe.sioq` (SIOQ0001 native BF16/F16/F32 shard), an indexed
+    /// multi-shard safetensors directory, or a single `model.safetensors` directory.
     pub fn openDir(a: std.mem.Allocator, dir: []const u8) !Checkpoint {
         var ckpt = Checkpoint{ .a = a };
         errdefer ckpt.close();
+
+        const non_moe_path = try std.fs.path.join(a, &.{ dir, "non_moe.sioq" });
+        defer a.free(non_moe_path);
+        if (mapFile(a, non_moe_path)) |sioq_bytes| {
+            try ckpt.addSioqNativeBytes(sioq_bytes);
+            return ckpt;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
 
         const index_path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
         defer a.free(index_path);
@@ -128,6 +140,69 @@ pub const Checkpoint = struct {
         errdefer ckpt.close();
         try ckpt.addShard(path);
         return ckpt;
+    }
+
+    fn addSioqNativeBytes(self: *Checkpoint, file: []const u8) !void {
+        try self.maps.append(self.a, file);
+        if (file.len < @sizeOf(sioq.FileHeader)) return error.InvalidCheckpoint;
+
+        var hdr: sioq.FileHeader = undefined;
+        @memcpy(std.mem.asBytes(&hdr), file[0..@sizeOf(sioq.FileHeader)]);
+        const valid_magic =
+            (hdr.magic == sioq.MAGIC_V6 and (hdr.version_major == sioq.VERSION_MAJOR_V6 or
+                hdr.version_major == sioq.VERSION_MAJOR_V7 or
+                hdr.version_major == sioq.VERSION_MAJOR_V8 or
+                hdr.version_major == sioq.VERSION_MAJOR_V9));
+        if (!valid_magic or hdr.header_bytes != @sizeOf(sioq.FileHeader)) return error.InvalidCheckpoint;
+
+        const stored_crc = hdr.header_crc32;
+        hdr.header_crc32 = 0;
+        if (sioq.crc32c(std.mem.asBytes(&hdr), 0) != stored_crc) return error.InvalidCheckpoint;
+        if (hdr.shard_index != 0 or hdr.shard_count != 1 or hdr.tensor_count == 0) return error.InvalidCheckpoint;
+
+        const align_b: usize = if (hdr.payload_align_bytes != 0) @intCast(hdr.payload_align_bytes) else 16384;
+        if (align_b == 0 or (align_b & (align_b - 1)) != 0) return error.InvalidCheckpoint;
+        const table_off: usize = @intCast(hdr.tensor_table_offset);
+        const table_bytes = std.math.mul(usize, hdr.tensor_count, @sizeOf(sioq.TensorDesc)) catch return error.InvalidCheckpoint;
+        const payload_off: usize = @intCast(hdr.payload_offset);
+        const payload_bytes: usize = @intCast(hdr.payload_bytes);
+        if (table_off < @sizeOf(sioq.FileHeader) or table_off + table_bytes > payload_off) return error.InvalidCheckpoint;
+        if ((payload_off & (align_b - 1)) != 0 or payload_off > file.len or payload_bytes > file.len - payload_off) return error.InvalidCheckpoint;
+
+        for (0..hdr.tensor_count) |ti| {
+            var desc: sioq.TensorDesc = undefined;
+            @memcpy(std.mem.asBytes(&desc), file[table_off + ti * @sizeOf(sioq.TensorDesc) ..][0..@sizeOf(sioq.TensorDesc)]);
+            if (desc.shard_index != 0) return error.InvalidCheckpoint;
+            const dt: DType = switch (desc.tier) {
+                @backingInt(sioq.Tier.native_bf16) => .bf16,
+                @backingInt(sioq.Tier.native_fp16) => .f16,
+                @backingInt(sioq.Tier.native_fp32) => .f32,
+                else => return error.InvalidCheckpoint,
+            };
+            const d_off: usize = @intCast(desc.data_offset);
+            const d_len: usize = @intCast(desc.data_bytes);
+            if (d_off < payload_off or (d_off & (align_b - 1)) != 0 or d_off > file.len or d_len > file.len - d_off) {
+                return error.InvalidCheckpoint;
+            }
+
+            var t = Tensor{ .bytes = file[d_off .. d_off + d_len], .dtype = dt };
+            if (desc.cols == 0) {
+                t.rank = 1;
+                t.shape[0] = desc.rows;
+            } else {
+                t.rank = 2;
+                t.shape[0] = desc.rows;
+                t.shape[1] = desc.cols;
+            }
+            var need: usize = dt.byteSize();
+            for (t.shape[0..t.rank]) |d| need = std.math.mul(usize, need, d) catch return error.InvalidCheckpoint;
+            if (t.bytes.len != need) return error.InvalidCheckpoint;
+
+            const name = desc.nameSlice();
+            if (name.len == 0) return error.InvalidCheckpoint;
+            const key_copy = try self.a.dupe(u8, name);
+            try self.tensors.put(self.a, key_copy, t);
+        }
     }
 
     fn addShard(self: *Checkpoint, path: []const u8) !void {
@@ -593,6 +668,91 @@ test "safetensors: duplicate keys, OOM, bad index, and extra offsets refuse clea
 test "mapFile refuses a missing path, and maps nothing on Windows" {
     const want: anyerror = if (@import("builtin").os.tag == .windows) error.MapFailed else error.FileNotFound;
     try std.testing.expectError(want, mapFile(std.testing.allocator, "tf-no-such-dir/model.safetensors"));
+}
+
+test "safetensors: Checkpoint.openDir loads 16 KiB-aligned SIOQ0001 non_moe.sioq and rejects bad CRC" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const align_b: usize = 16384;
+    const payload_off: usize = align_b;
+    const t0_off: usize = payload_off;
+    const t1_off: usize = payload_off + align_b;
+    const total_len: usize = payload_off + 2 * align_b;
+
+    const buf = try a.alloc(u8, total_len);
+    defer a.free(buf);
+    @memset(buf, 0);
+
+    // Tensor 0: 1D F32 [4] = {1.0, 2.0, 3.0, 4.0}
+    const f32_vals = [4]f32{ 1.0, 2.0, 3.0, 4.0 };
+    @memcpy(buf[t0_off .. t0_off + 16], std.mem.asBytes(&f32_vals));
+    // Tensor 1: 2D BF16 [2, 4]
+    const bf16_vals = [8]u16{ 0x3F80, 0x4000, 0x4040, 0x4080, 0xBF80, 0xC000, 0xC040, 0xC080 };
+    @memcpy(buf[t1_off .. t1_off + 16], std.mem.asBytes(&bf16_vals));
+
+    var d0: sioq.TensorDesc = std.mem.zeroes(sioq.TensorDesc);
+    @memcpy(d0.name[0.."norm.weight".len], "norm.weight");
+    d0.tier = @backingInt(sioq.Tier.native_fp32);
+    d0.rows = 4;
+    d0.cols = 0;
+    d0.data_offset = t0_off;
+    d0.data_bytes = 16;
+    d0.payload_crc32 = sioq.crc32c(buf[t0_off .. t0_off + 16], 0);
+
+    var d1: sioq.TensorDesc = std.mem.zeroes(sioq.TensorDesc);
+    @memcpy(d1.name[0.."output.weight".len], "output.weight");
+    d1.tier = @backingInt(sioq.Tier.native_bf16);
+    d1.rows = 2;
+    d1.cols = 4;
+    d1.data_offset = t1_off;
+    d1.data_bytes = 16;
+    d1.payload_crc32 = sioq.crc32c(buf[t1_off .. t1_off + 16], 0);
+
+    @memcpy(buf[256..512], std.mem.asBytes(&d0));
+    @memcpy(buf[512..768], std.mem.asBytes(&d1));
+
+    var hdr: sioq.FileHeader = std.mem.zeroes(sioq.FileHeader);
+    hdr.magic = sioq.MAGIC_V6;
+    hdr.version_major = sioq.VERSION_MAJOR_V8;
+    hdr.header_bytes = @sizeOf(sioq.FileHeader);
+    hdr.shard_index = 0;
+    hdr.shard_count = 1;
+    hdr.tensor_count = 2;
+    hdr.tensor_table_offset = 256;
+    hdr.payload_offset = payload_off;
+    hdr.payload_bytes = 2 * align_b;
+    hdr.flags = sioq.HdrFlags.INLINE_NON_EXPERT;
+    hdr.layout_abi = @backingInt(sioq.LayoutAbi.apple_nax);
+    hdr.payload_align_bytes = align_b;
+    hdr.header_crc32 = sioq.crc32c(std.mem.asBytes(&hdr), 0);
+    @memcpy(buf[0..256], std.mem.asBytes(&hdr));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "non_moe.sioq", .data = buf });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    var ck = try Checkpoint.openDir(a, dir_path);
+    defer ck.close();
+    const t0 = try ck.get("norm.weight");
+    try std.testing.expectEqual(DType.f32, t0.dtype);
+    try std.testing.expectEqual(@as(usize, 1), t0.rank);
+    try std.testing.expectEqual(@as(usize, 4), t0.shape[0]);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&f32_vals), t0.bytes);
+
+    const t1 = try ck.get("output.weight");
+    try std.testing.expectEqual(DType.bf16, t1.dtype);
+    try std.testing.expectEqual(@as(usize, 2), t1.rank);
+    try std.testing.expectEqual(@as(usize, 2), t1.shape[0]);
+    try std.testing.expectEqual(@as(usize, 4), t1.shape[1]);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&bf16_vals), t1.bytes);
+
+    // Corrupt header CRC -> fail closed
+    buf[70] ^= 0xFF;
+    try tmp.dir.writeFile(io, .{ .sub_path = "non_moe.sioq", .data = buf });
+    try std.testing.expectError(error.InvalidCheckpoint, Checkpoint.openDir(a, dir_path));
 }
 
 test {

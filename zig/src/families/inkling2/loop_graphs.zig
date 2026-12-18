@@ -3,7 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const gc = cuda.graph_cache;
 
-pub const max_graphs = 8;
+pub const max_graphs = 16;
 /// A topology identity, not a value one: positions, token IDs, tile counts and page tables are staged again every hit.
 pub const Key = struct {
     widths: [16]u8 = @splat(0),
@@ -14,6 +14,9 @@ pub const Key = struct {
     record: bool,
     dspark: bool,
     dflash: bool,
+    n_groups: u8 = 0,
+    n_spans: u8 = 0,
+    layout_sig: u64 = 0,
 };
 
 /// Decoding keeps at most sixteen rows per chain and 128 total; wider prompt shapes stay direct.
@@ -70,7 +73,7 @@ pub const Graphs = struct {
                 return body.run(body.ctx, stream);
             };
             fresh.engine = .{ .d = d };
-            fresh.cache = gc.Cache(Key).init(gpa, fresh.engine.refreshing(), settings);
+            fresh.cache = gc.Cache(Key).init(gpa, fresh.engine.engine(), settings);
             fresh.cache.name = "inkling2 decode";
             g.state = fresh;
             break :setup fresh;

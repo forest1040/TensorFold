@@ -127,9 +127,13 @@ pub fn Engine(comptime G: type) type {
             defer if (hc_plan) |*hp| hp.deinit(a);
 
             const use_exl3 = e.c.quant.mode == .exl3;
-            const use_tfp6 = if (@hasDecl(G, "usesTfp6")) !use_exl3 and e.c.experts > 0 and G.usesTfp6(a, io, dir) else false;
+            const use_sioq_pop25 = if (@hasDecl(G, "usesSioqPop25")) !use_exl3 and e.c.experts > 0 and G.usesSioqPop25(a, io, dir) else false;
+            const use_tfp6 = if (@hasDecl(G, "usesTfp6")) !use_exl3 and !use_sioq_pop25 and e.c.experts > 0 and G.usesTfp6(a, io, dir) else false;
             // A named packed shard must fail before opening the dense checkpoint.
-            const packed_expert_bytes: ?usize = if (use_tfp6) blk: {
+            const packed_expert_bytes: ?usize = if (use_sioq_pop25) blk: {
+                if (!@hasDecl(G, "sioqPop25Bytes")) return error.Qwen4RoutedLayer;
+                break :blk try G.sioqPop25Bytes(a, io, dir, &e.c, try admission.maxBatchRows(o), p);
+            } else if (use_tfp6) blk: {
                 if (!@hasDecl(G, "tfp6Bytes")) return error.Qwen4RoutedLayer;
                 break :blk try G.tfp6Bytes(b, a, io, dir, &e.c, try admission.maxBatchRows(o), p);
             } else null;
@@ -139,7 +143,10 @@ pub fn Engine(comptime G: type) type {
             if (comptime (G.kind == .metal and @hasDecl(G, "has_ane") and G.has_ane)) {
                 e.o.ane_columns = try @import("ane_policy.zig").columns((@import("sys").environment.Process{}).get("TF_ANE_COLUMNS"), e.c.intermediate);
             }
-            const placement = try Placed.measureFor(a, &e.reader, &e.c, o.embedding_residency, p);
+            const use_sioq_hi = if (@hasDecl(G, "usesSioqHi")) !use_exl3 and G.usesSioqHi(a, io, dir) else false;
+            var sioq_hi_idx: ?@import("metal_sioq_hi.zig").Index = if (use_sioq_hi) try @import("metal_sioq_hi.zig").Index.open(a, io, dir, p) else null;
+            defer if (sioq_hi_idx) |*idx| idx.deinit();
+            const placement = try Placed.measureForSioqHi(a, &e.reader, &e.c, o.embedding_residency, if (sioq_hi_idx) |*idx| idx else null, p);
             const bytes = placement.device;
             // EXLR8 routed experts come only through the core interface, after every other tensor is admitted.
             const exlr8 = !use_exl3 and packed_expert_bytes == null and e.c.experts > 0 and @import("exlr8_release.zig").is(io, dir);
@@ -159,7 +166,8 @@ pub fn Engine(comptime G: type) type {
                 if (!@hasDecl(G, "bf16MoeBytes")) return error.Qwen4RoutedLayer;
                 break :blk try G.bf16MoeBytes(&e.reader, &e.c, p);
             } else try @import("moe_quant.zig").residentBytes(G, a, io, dir, &e.c, o, p);
-            const total = try std.math.add(usize, bytes, expert_bytes);
+            const sioq_hi_bytes: usize = if (sioq_hi_idx) |idx| @intCast(idx.file_bytes) else 0;
+            const total = try std.math.add(usize, try std.math.add(usize, bytes, expert_bytes), sioq_hi_bytes);
             var placed_options = e.o;
             placed_options.embedding = placement.embedding;
             const mapped = if (G.kind == .metal and o.mapped != null)
@@ -189,11 +197,17 @@ pub fn Engine(comptime G: type) type {
                     return err;
                 };
             };
-            e.weights = Placed.openFor(a, b, &e.reader, &e.c, e.plan.weights, o.embedding_residency, p) catch |err| {
+            e.weights = Placed.openForSioqHi(a, b, &e.reader, &e.c, e.plan.weights, o.embedding_residency, if (sioq_hi_idx) |*idx| idx else null, p) catch |err| {
                 if (o.embedding_residency != .auto) @import("input_embedding.zig").refusal(p, placement.embedding, e.plan.device, o.budget, o.pinned_budget);
                 return err;
             };
             e.stage = .weights;
+            if (sioq_hi_idx) |idx| {
+                std.log.info("qwen4: zero-copy SiOQ Family H replaced {d} dense matrices ({d:.2} GiB mmap, 0 B BF16 duplicate VRAM)", .{
+                    idx.by_stem.count(),
+                    @as(f64, @floatFromInt(idx.file_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                });
+            }
             e.model = try Model.init(a, &e.weights, p);
             e.stage = .model;
             if (G.kind == .cuda and !use_exl3 and !use_safetensors_moe) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
@@ -201,12 +215,18 @@ pub fn Engine(comptime G: type) type {
             if (e.reader.lazy) e.reader.checkpoint.unmapLazy(0);
             e.gpu = try loader.load(a, b, &e.c, p);
             e.stage = .gpu;
+            if (use_sioq_hi) {
+                if (@hasDecl(G, "loadSioqHi")) try e.gpu.loadSioqHi(a, dir, e.plan.rows, p);
+            }
             if (use_exl3) {
                 if (!@hasDecl(G, "loadExl3")) return error.Qwen4RoutedLayer;
                 try e.gpu.loadExl3(a, &e.reader, &e.weights.matrices, e.plan.rows, p);
                 @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
             } else if (e.c.experts > 0) {
-                if (use_tfp6) {
+                if (use_sioq_pop25) {
+                    if (!@hasDecl(G, "loadSioqPop25")) return error.Qwen4RoutedLayer;
+                    try e.gpu.loadSioqPop25(a, dir, e.plan.rows, p);
+                } else if (use_tfp6) {
                     if (!@hasDecl(G, "loadTfp6")) return error.Qwen4RoutedLayer;
                     try e.gpu.loadTfp6(a, io, dir, e.plan.rows, @intCast(e.plan.weights - bytes), p);
                 } else if (units) |*s| {

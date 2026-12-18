@@ -66,9 +66,21 @@ pub fn Kernels(comptime M: type) type {
         const NaxPipes = struct {
             gemm: M.Pipeline,
             gemm_sn: M.Pipeline,
+            gemm_m16n32: ?M.Pipeline = null,
+            gemm_m32n32: ?M.Pipeline = null,
+            gemm_m64n32: ?M.Pipeline = null,
+            gemm_m16n128: ?M.Pipeline = null,
+            gemm_m32n128: ?M.Pipeline = null,
             gu_swiglu: M.Pipeline,
+            gu_swiglu_m16n16: ?M.Pipeline = null,
             hc_up_mix: M.Pipeline,
+            hc_up_mix_m16n32: ?M.Pipeline = null,
+            hc_up_mix_m32n32: ?M.Pipeline = null,
+            hc_up_mix_m64n32: ?M.Pipeline = null,
             hc_down_inject: M.Pipeline,
+            hc_down_inject_m16n16: ?M.Pipeline = null,
+            mode: u32 = 1,
+            min_rows: u32 = 16,
             fn load(device: M.Device, metal4: bool) ?NaxPipes {
                 if (comptime !@hasDecl(M.Device, "tensorUnits") or !@hasDecl(M.Library, "fromSourceNoLog") or !@hasDecl(M.Pipeline, "initOptional")) return null;
                 if (!metal4 or !device.tensorUnits()) return null;
@@ -85,9 +97,49 @@ pub fn Kernels(comptime M: type) type {
                 const hc_down_inject = M.Pipeline.initOptional(device, lib, "qwen4_hc_down_inject_nax", false) catch return null;
                 errdefer hc_down_inject.deinit();
                 if (gemm.maxThreads() < 128 or gemm_sn.maxThreads() < 128 or gu_swiglu.maxThreads() < 128 or hc_up_mix.maxThreads() < 128 or hc_down_inject.maxThreads() < 128) return null;
-                return .{ .gemm = gemm, .gemm_sn = gemm_sn, .gu_swiglu = gu_swiglu, .hc_up_mix = hc_up_mix, .hc_down_inject = hc_down_inject };
+                const gemm_m16n32 = M.Pipeline.initOptional(device, lib, "qwen4_bf16_nax_gemm_m16n32", false) catch null;
+                const gemm_m32n32 = M.Pipeline.initOptional(device, lib, "qwen4_bf16_nax_gemm_m32n32", false) catch null;
+                const gemm_m64n32 = M.Pipeline.initOptional(device, lib, "qwen4_bf16_nax_gemm_m64n32", false) catch null;
+                const gemm_m16n128 = M.Pipeline.initOptional(device, lib, "qwen4_bf16_nax_gemm_m16n128", false) catch null;
+                const gemm_m32n128 = M.Pipeline.initOptional(device, lib, "qwen4_bf16_nax_gemm_m32n128", false) catch null;
+                const gu_swiglu_m16n16 = M.Pipeline.initOptional(device, lib, "qwen4_bf16_gu_swiglu_nax_m16n16", false) catch null;
+                const hc_up_mix_m16n32 = M.Pipeline.initOptional(device, lib, "qwen4_hc_up_mix_nax_m16n32", false) catch null;
+                const hc_up_mix_m32n32 = M.Pipeline.initOptional(device, lib, "qwen4_hc_up_mix_nax_m32n32", false) catch null;
+                const hc_up_mix_m64n32 = M.Pipeline.initOptional(device, lib, "qwen4_hc_up_mix_nax_m64n32", false) catch null;
+                const hc_down_inject_m16n16 = M.Pipeline.initOptional(device, lib, "qwen4_hc_down_inject_nax_m16n16", false) catch null;
+                const mode: u32 = if (std.c.getenv("TF_QWEN4_BF16_NAX_MODE")) |v| std.fmt.parseInt(u32, std.mem.span(v), 10) catch 1 else 1;
+                const min_rows: u32 = if (std.c.getenv("TF_QWEN4_BF16_NAX_MIN")) |v| std.fmt.parseInt(u32, std.mem.span(v), 10) catch 16 else (if (mode == 0) 32 else 16);
+                return .{
+                    .gemm = gemm,
+                    .gemm_sn = gemm_sn,
+                    .gemm_m16n32 = gemm_m16n32,
+                    .gemm_m32n32 = gemm_m32n32,
+                    .gemm_m64n32 = gemm_m64n32,
+                    .gemm_m16n128 = gemm_m16n128,
+                    .gemm_m32n128 = gemm_m32n128,
+                    .gu_swiglu = gu_swiglu,
+                    .gu_swiglu_m16n16 = gu_swiglu_m16n16,
+                    .hc_up_mix = hc_up_mix,
+                    .hc_up_mix_m16n32 = hc_up_mix_m16n32,
+                    .hc_up_mix_m32n32 = hc_up_mix_m32n32,
+                    .hc_up_mix_m64n32 = hc_up_mix_m64n32,
+                    .hc_down_inject = hc_down_inject,
+                    .hc_down_inject_m16n16 = hc_down_inject_m16n16,
+                    .mode = mode,
+                    .min_rows = min_rows,
+                };
             }
             fn deinit(n: *NaxPipes) void {
+                if (n.hc_down_inject_m16n16) |p| p.deinit();
+                if (n.hc_up_mix_m64n32) |p| p.deinit();
+                if (n.hc_up_mix_m32n32) |p| p.deinit();
+                if (n.hc_up_mix_m16n32) |p| p.deinit();
+                if (n.gu_swiglu_m16n16) |p| p.deinit();
+                if (n.gemm_m32n128) |p| p.deinit();
+                if (n.gemm_m16n128) |p| p.deinit();
+                if (n.gemm_m64n32) |p| p.deinit();
+                if (n.gemm_m32n32) |p| p.deinit();
+                if (n.gemm_m16n32) |p| p.deinit();
                 n.hc_down_inject.deinit();
                 n.hc_up_mix.deinit();
                 n.gu_swiglu.deinit();
@@ -182,20 +234,84 @@ pub fn Kernels(comptime M: type) type {
                 .act_mode = act_mode,
                 .streams = streams,
             };
-            if (rows >= 32 and n >= 32 and (y_off & 7) == 0) if (k.nax) |nax| {
-                const small_n = n <= 512;
-                enc.setPipeline(if (small_n) nax.gemm_sn else nax.gemm);
-                enc.setBuffer(x_buf, x_off, 0);
-                enc.setBuffer(w_buf, 0, 1);
-                enc.setBuffer(y_buf, y_off, 2);
-                enc.setBytes(std.mem.asBytes(&args), 3);
-                if (small_n) {
-                    enc.dispatchGroups(M.Size.of((@as(usize, n) + 63) / 64, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
-                } else {
-                    enc.dispatchGroups(M.Size.of((@as(usize, n) + 127) / 128, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
+            if (k.nax) |nax| if (rows >= nax.min_rows and n >= 32 and (y_off & 7) == 0) {
+                if (nax.mode != 0 and rows < 128) {
+                    // For small-N large-K (HC/router) at rows < 128, k-split GEMV has 256-1024 TGs vs 8-32 NAX TGs.
+                    const ksplit_better = (nax.mode == 1 or nax.mode == 2 or nax.mode == 4) and (n <= 640 and kdim >= 1024);
+                    if (!ksplit_better) {
+                        if (n > 8192) {
+                            if (rows <= 16) {
+                                if (nax.gemm_m16n128) |p16| {
+                                    enc.setPipeline(p16);
+                                    enc.setBuffer(x_buf, x_off, 0);
+                                    enc.setBuffer(w_buf, 0, 1);
+                                    enc.setBuffer(y_buf, y_off, 2);
+                                    enc.setBytes(std.mem.asBytes(&args), 3);
+                                    enc.dispatchGroups(M.Size.of((@as(usize, n) + 127) / 128, (@as(usize, rows) + 15) / 16, 1), M.Size.of(128, 1, 1));
+                                    if (with_barrier) enc.barrier();
+                                    return;
+                                }
+                            } else if (rows <= 32) {
+                                if (nax.gemm_m32n128) |p32| {
+                                    enc.setPipeline(p32);
+                                    enc.setBuffer(x_buf, x_off, 0);
+                                    enc.setBuffer(w_buf, 0, 1);
+                                    enc.setBuffer(y_buf, y_off, 2);
+                                    enc.setBytes(std.mem.asBytes(&args), 3);
+                                    enc.dispatchGroups(M.Size.of((@as(usize, n) + 127) / 128, (@as(usize, rows) + 31) / 32, 1), M.Size.of(128, 1, 1));
+                                    if (with_barrier) enc.barrier();
+                                    return;
+                                }
+                            }
+                        } else if (nax.mode == 4 and rows > 32) {
+                            if (nax.gemm_m64n32) |p64| {
+                                enc.setPipeline(p64);
+                                enc.setBuffer(x_buf, x_off, 0);
+                                enc.setBuffer(w_buf, 0, 1);
+                                enc.setBuffer(y_buf, y_off, 2);
+                                enc.setBytes(std.mem.asBytes(&args), 3);
+                                enc.dispatchGroups(M.Size.of((@as(usize, n) + 31) / 32, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
+                                if (with_barrier) enc.barrier();
+                                return;
+                            }
+                        } else if ((nax.mode == 2 or nax.mode == 4) and rows > 16) {
+                            if (nax.gemm_m32n32) |p32| {
+                                enc.setPipeline(p32);
+                                enc.setBuffer(x_buf, x_off, 0);
+                                enc.setBuffer(w_buf, 0, 1);
+                                enc.setBuffer(y_buf, y_off, 2);
+                                enc.setBytes(std.mem.asBytes(&args), 3);
+                                enc.dispatchGroups(M.Size.of((@as(usize, n) + 31) / 32, (@as(usize, rows) + 31) / 32, 1), M.Size.of(64, 1, 1));
+                                if (with_barrier) enc.barrier();
+                                return;
+                            }
+                        } else if (nax.gemm_m16n32) |p16| {
+                            enc.setPipeline(p16);
+                            enc.setBuffer(x_buf, x_off, 0);
+                            enc.setBuffer(w_buf, 0, 1);
+                            enc.setBuffer(y_buf, y_off, 2);
+                            enc.setBytes(std.mem.asBytes(&args), 3);
+                            enc.dispatchGroups(M.Size.of((@as(usize, n) + 31) / 32, (@as(usize, rows) + 15) / 16, 1), M.Size.of(32, 1, 1));
+                            if (with_barrier) enc.barrier();
+                            return;
+                        }
+                    }
                 }
-                if (with_barrier) enc.barrier();
-                return;
+                if (rows >= 32 and !(nax.mode != 0 and rows < 128 and (nax.mode == 1 or nax.mode == 2 or nax.mode == 4) and n <= 640 and kdim >= 1024)) {
+                    const small_n = n <= 512;
+                    enc.setPipeline(if (small_n) nax.gemm_sn else nax.gemm);
+                    enc.setBuffer(x_buf, x_off, 0);
+                    enc.setBuffer(w_buf, 0, 1);
+                    enc.setBuffer(y_buf, y_off, 2);
+                    enc.setBytes(std.mem.asBytes(&args), 3);
+                    if (small_n) {
+                        enc.dispatchGroups(M.Size.of((@as(usize, n) + 63) / 64, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
+                    } else {
+                        enc.dispatchGroups(M.Size.of((@as(usize, n) + 127) / 128, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
+                    }
+                    if (with_barrier) enc.barrier();
+                    return;
+                }
             };
             if (k.q8) |*q8| if (q8.tryEncodeAct(enc, p, x_buf, x_off, w_buf, y_buf, y_off, ldy, col_off, act_mode, streams, with_barrier)) return;
             const use_ksplit = n <= 640 and kdim >= 1024;
@@ -228,16 +344,32 @@ pub fn Kernels(comptime M: type) type {
             const rows: u32 = @intCast(p.rows);
             const n: u32 = @intCast(p.n);
             const args: Args = .{ .rows = rows, .n = n, .k = @intCast(p.k), .ldy = n, .col_off = 0 };
-            if (rows >= 32 and n >= 32 and (act_off & 7) == 0) if (k.nax) |nax| {
-                enc.setPipeline(nax.gu_swiglu);
-                enc.setBuffer(x_buf, x_off, 0);
-                enc.setBuffer(wg_buf, 0, 1);
-                enc.setBuffer(wu_buf, 0, 2);
-                enc.setBuffer(act_buf, act_off, 3);
-                enc.setBytes(std.mem.asBytes(&args), 4);
-                enc.dispatchGroups(M.Size.of((@as(usize, n) + 63) / 64, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
-                if (with_barrier) enc.barrier();
-                return;
+            if (k.nax) |nax| if (rows >= nax.min_rows and n >= 32 and (act_off & 7) == 0) {
+                if (nax.mode != 0 and rows < 128) {
+                    if (nax.mode != 2) {
+                        if (nax.gu_swiglu_m16n16) |p16| {
+                            enc.setPipeline(p16);
+                            enc.setBuffer(x_buf, x_off, 0);
+                            enc.setBuffer(wg_buf, 0, 1);
+                            enc.setBuffer(wu_buf, 0, 2);
+                            enc.setBuffer(act_buf, act_off, 3);
+                            enc.setBytes(std.mem.asBytes(&args), 4);
+                            enc.dispatchGroups(M.Size.of((@as(usize, n) + 15) / 16, (@as(usize, rows) + 15) / 16, 1), M.Size.of(32, 1, 1));
+                            if (with_barrier) enc.barrier();
+                            return;
+                        }
+                    }
+                } else if (rows >= 32) {
+                    enc.setPipeline(nax.gu_swiglu);
+                    enc.setBuffer(x_buf, x_off, 0);
+                    enc.setBuffer(wg_buf, 0, 1);
+                    enc.setBuffer(wu_buf, 0, 2);
+                    enc.setBuffer(act_buf, act_off, 3);
+                    enc.setBytes(std.mem.asBytes(&args), 4);
+                    enc.dispatchGroups(M.Size.of((@as(usize, n) + 63) / 64, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
+                    if (with_barrier) enc.barrier();
+                    return;
+                }
             };
             if (k.q8) |*q8| if (q8.tryGuSwiglu(enc, p, x_buf, x_off, wg_buf, wu_buf, act_buf, act_off, with_barrier)) return;
             const pipe_idx: usize = 20 + @as(usize, if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3);
@@ -281,17 +413,35 @@ pub fn Kernels(comptime M: type) type {
                 .ldy_inj = @intCast(ldy_inj),
                 .streams = streams,
             };
-            if (rows >= 32 and n_down >= 32 and n_inj <= 64 and (y_down_off & 7) == 0 and (y_inj_off & 7) == 0) if (k.nax) |nax| {
-                enc.setPipeline(nax.hc_down_inject);
-                enc.setBuffer(x_buf, x_off, 0);
-                enc.setBuffer(w_down, 0, 1);
-                enc.setBuffer(w_inj, 0, 2);
-                enc.setBuffer(y_down, y_down_off, 3);
-                enc.setBuffer(y_inj, y_inj_off, 4);
-                enc.setBytes(std.mem.asBytes(&args), 5);
-                enc.dispatchGroups(M.Size.of((@as(usize, n_down) + 63) / 64 + 1, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
-                enc.barrier();
-                return;
+            if (k.nax) |nax| if (rows >= nax.min_rows and n_down >= 32 and n_inj <= 64 and (y_down_off & 7) == 0 and (y_inj_off & 7) == 0) {
+                if (nax.mode != 0 and rows < 128) {
+                    // mode 3: compact 16x16 NAX; mode 1/2: k-split r16 (260 * ceil(rows/16) TGs fills all 80 cores)
+                    if (nax.mode == 3) {
+                        if (nax.hc_down_inject_m16n16) |p16| {
+                            enc.setPipeline(p16);
+                            enc.setBuffer(x_buf, x_off, 0);
+                            enc.setBuffer(w_down, 0, 1);
+                            enc.setBuffer(w_inj, 0, 2);
+                            enc.setBuffer(y_down, y_down_off, 3);
+                            enc.setBuffer(y_inj, y_inj_off, 4);
+                            enc.setBytes(std.mem.asBytes(&args), 5);
+                            enc.dispatchGroups(M.Size.of((@as(usize, n_down) + 15) / 16 + 1, (@as(usize, rows) + 15) / 16, 1), M.Size.of(32, 1, 1));
+                            enc.barrier();
+                            return;
+                        }
+                    }
+                } else if (rows >= 32) {
+                    enc.setPipeline(nax.hc_down_inject);
+                    enc.setBuffer(x_buf, x_off, 0);
+                    enc.setBuffer(w_down, 0, 1);
+                    enc.setBuffer(w_inj, 0, 2);
+                    enc.setBuffer(y_down, y_down_off, 3);
+                    enc.setBuffer(y_inj, y_inj_off, 4);
+                    enc.setBytes(std.mem.asBytes(&args), 5);
+                    enc.dispatchGroups(M.Size.of((@as(usize, n_down) + 63) / 64 + 1, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
+                    enc.barrier();
+                    return;
+                }
             };
             if (k.q8) |*q8| if (q8.tryHcDownInject(enc, down_p, inj_p, x_buf, x_off, w_down, w_inj, y_down, y_down_off, ldy_down, y_inj, y_inj_off, ldy_inj, streams)) return;
             if (n_down <= 640 and kdim >= 1024) {
@@ -325,16 +475,55 @@ pub fn Kernels(comptime M: type) type {
 
         pub fn hcUpMix(k: *Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, kdim: usize, streams: usize, low_buf: M.Buffer, low_off: usize, w_buf: M.Buffer, normed_buf: M.Buffer, normed_off: usize, y_buf: M.Buffer, y_off: usize) void {
             const args: HcUpMixArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .k = @intCast(kdim), .streams = @intCast(streams) };
-            if (rows >= 32 and hidden >= 32) if (k.nax) |nax| {
-                enc.setPipeline(nax.hc_up_mix);
-                enc.setBuffer(low_buf, low_off, 0);
-                enc.setBuffer(w_buf, 0, 1);
-                enc.setBuffer(normed_buf, normed_off, 2);
-                enc.setBuffer(y_buf, y_off, 3);
-                enc.setBytes(std.mem.asBytes(&args), 4);
-                enc.dispatchGroups(M.Size.of((hidden + 63) / 64, (rows + 63) / 64, 1), M.Size.of(128, 1, 1));
-                enc.barrier();
-                return;
+            if (k.nax) |nax| if (rows >= nax.min_rows and hidden >= 32) {
+                if (nax.mode != 0 and rows < 128) {
+                    if (nax.mode == 4 and rows > 32) {
+                        if (nax.hc_up_mix_m64n32) |p64| {
+                            enc.setPipeline(p64);
+                            enc.setBuffer(low_buf, low_off, 0);
+                            enc.setBuffer(w_buf, 0, 1);
+                            enc.setBuffer(normed_buf, normed_off, 2);
+                            enc.setBuffer(y_buf, y_off, 3);
+                            enc.setBytes(std.mem.asBytes(&args), 4);
+                            enc.dispatchGroups(M.Size.of((hidden + 31) / 32, (rows + 63) / 64, 1), M.Size.of(128, 1, 1));
+                            enc.barrier();
+                            return;
+                        }
+                    } else if (nax.mode == 4 and rows > 16) {
+                        if (nax.hc_up_mix_m32n32) |p32| {
+                            enc.setPipeline(p32);
+                            enc.setBuffer(low_buf, low_off, 0);
+                            enc.setBuffer(w_buf, 0, 1);
+                            enc.setBuffer(normed_buf, normed_off, 2);
+                            enc.setBuffer(y_buf, y_off, 3);
+                            enc.setBytes(std.mem.asBytes(&args), 4);
+                            enc.dispatchGroups(M.Size.of((hidden + 31) / 32, (rows + 31) / 32, 1), M.Size.of(64, 1, 1));
+                            enc.barrier();
+                            return;
+                        }
+                    }
+                    if (nax.hc_up_mix_m16n32) |p16| {
+                        enc.setPipeline(p16);
+                        enc.setBuffer(low_buf, low_off, 0);
+                        enc.setBuffer(w_buf, 0, 1);
+                        enc.setBuffer(normed_buf, normed_off, 2);
+                        enc.setBuffer(y_buf, y_off, 3);
+                        enc.setBytes(std.mem.asBytes(&args), 4);
+                        enc.dispatchGroups(M.Size.of((hidden + 31) / 32, (rows + 15) / 16, 1), M.Size.of(32, 1, 1));
+                        enc.barrier();
+                        return;
+                    }
+                } else if (rows >= 32) {
+                    enc.setPipeline(nax.hc_up_mix);
+                    enc.setBuffer(low_buf, low_off, 0);
+                    enc.setBuffer(w_buf, 0, 1);
+                    enc.setBuffer(normed_buf, normed_off, 2);
+                    enc.setBuffer(y_buf, y_off, 3);
+                    enc.setBytes(std.mem.asBytes(&args), 4);
+                    enc.dispatchGroups(M.Size.of((hidden + 63) / 64, (rows + 63) / 64, 1), M.Size.of(128, 1, 1));
+                    enc.barrier();
+                    return;
+                }
             };
             if (k.q8) |*q8| if (q8.tryHcUpMix(enc, rows, hidden, kdim, streams, low_buf, low_off, w_buf, normed_buf, normed_off, y_buf, y_off)) return;
             const pipe_idx: usize = if (rows == 1) 9 else if (rows <= 4) 10 else if (rows <= 8) 11 else 12;

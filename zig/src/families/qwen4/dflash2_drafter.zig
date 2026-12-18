@@ -30,7 +30,7 @@ pub fn Drafter(comptime L: type) type {
     return struct {
         const Self = @This();
         /// A stream's draft context: committed taps [begin, end); its pending token sits at `end`.
-        const Entry = struct { stream: ?*L.Stream = null, context: op.Context = .{ .cache = 0, .begin = 0, .end = 0 }, held: [15]u32 = undefined, count: u32 = 0 };
+        const Entry = struct { stream: ?*L.Stream = null, context: op.Context = .{ .cache = 0, .begin = 0, .end = 0 }, held: [15]u32 = undefined, chances: [15]f64 = @splat(0), count: u32 = 0 };
         gpa: std.mem.Allocator,
         ops: op.Ops,
         graph: *const dw.Graph,
@@ -39,6 +39,10 @@ pub fn Drafter(comptime L: type) type {
         step_ms: f64,
         /// Draft only in rounds of one live stream (shared Qwen4 MoE rounds run faster plain, as default MTP).
         lone_only: bool = false,
+        /// Expose certainty-weighted cumulative landing probabilities to lanes (default on; override via TF_QWEN4_DFLASH2_CHANCES=0).
+        chances_enabled: bool = true,
+        /// Optional hard cumulative probability floor (TF_QWEN4_DFLASH2_CONF; null uses lanes' cost-priced adaptive depth).
+        confidence_floor: ?f64 = null,
         /// Ops supports batched `encodeStacked` + `encodeStreams` + `lattices` in one frame.
         batched: bool = false,
         /// Rows a reader in a round of exactly two drafting readers (0: off, every round keeps the stock block).
@@ -54,7 +58,19 @@ pub fn Drafter(comptime L: type) type {
             if (streams == 0) return error.DFlash2Streams;
             const entries = try gpa.alloc(Entry, streams);
             @memset(entries, .{});
-            return .{ .gpa = gpa, .ops = ops, .graph = graph, .source = source, .depth = depth, .step_ms = step_ms, .entries = entries };
+            var chances_on = true;
+            var conf_floor: ?f64 = null;
+            if (!@import("builtin").is_test) {
+                if (std.c.getenv("TF_QWEN4_DFLASH2_CHANCES")) |raw| {
+                    if (std.mem.eql(u8, std.mem.span(raw), "0")) chances_on = false;
+                }
+                if (std.c.getenv("TF_QWEN4_DFLASH2_CONF")) |raw| {
+                    if (std.fmt.parseFloat(f64, std.mem.span(raw))) |v| {
+                        if (std.math.isFinite(v) and v > 0.0 and v < 1.0) conf_floor = v;
+                    } else |_| {}
+                }
+            }
+            return .{ .gpa = gpa, .ops = ops, .graph = graph, .source = source, .depth = depth, .step_ms = step_ms, .chances_enabled = chances_on, .confidence_floor = conf_floor, .entries = entries };
         }
         pub fn deinit(d: *Self) void {
             d.gpa.free(d.entries);
@@ -62,7 +78,7 @@ pub fn Drafter(comptime L: type) type {
         pub fn drafter(d: *Self) dr.Drafter {
             return .{ .kind = "DFlash2", .ptr = d, .vtable = &vtable };
         }
-        const vtable: dr.Drafter.VTable = .{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .draft_round = draftRound, .held = held, .release = release };
+        const vtable: dr.Drafter.VTable = .{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .draft_round = draftRound, .held = held, .chances = chances, .release = release };
         fn of(p: *anyopaque) *Self {
             return @ptrCast(@alignCast(p));
         }
@@ -71,7 +87,18 @@ pub fn Drafter(comptime L: type) type {
         }
         fn facts(p: *anyopaque) dr.Facts {
             const d = of(p);
-            return .{ .fixed_block = true, .depth = d.depth, .step_ms = d.step_ms, .plain_guard = false, .batched = d.batched, .shared_heads = !d.lone_only, .prompt_reach = d.graph.config.span() - 1 };
+            return .{
+                .fixed_block = true,
+                .depth = d.depth,
+                .step_ms = d.step_ms,
+                .plain_guard = false,
+                .batched = d.batched,
+                .shared_heads = !d.lone_only,
+                .prompt_reach = d.graph.config.span() - 1,
+                .chances = d.chances_enabled,
+                .confidence_floor = d.confidence_floor,
+                .slack = if (d.chances_enabled) d.depth else 0,
+            };
         }
         fn entry(d: *Self, s: *const L.Stream) !*Entry {
             for (d.entries) |*e| if (e.stream == s) return e;
@@ -134,10 +161,12 @@ pub fn Drafter(comptime L: type) type {
             };
             var tree = try selector.propose(d.gpa, d.graph, lattice, pending, position, opts);
             defer tree.deinit();
-            // one child a node: a chain, each draft under the one before it
-            for (tree.tokens, tree.parents, 0..) |token, parent, i| {
+            // one child a node: a chain, each draft under the one before it; scores are cumulative log-probs.
+            for (tree.tokens, tree.parents, tree.scores, 0..) |token, parent, score, i| {
                 if (parent != @as(i32, @intCast(i)) - 1) break;
                 e.held[i] = token;
+                const p = @exp(score);
+                e.chances[i] = if (std.math.isFinite(p)) std.math.clamp(p, 0.0, 1.0) else 0.0;
                 e.count += 1;
             }
         }
@@ -319,6 +348,14 @@ pub fn Drafter(comptime L: type) type {
                 if (o.len > e.count) return error.DFlash2HeldFewer;
                 @memcpy(o, e.held[0..o.len]);
             }
+        }
+        fn chances(p: *anyopaque, s: *L.Stream, out: []f64) !bool {
+            const d = of(p);
+            if (!d.chances_enabled) return false;
+            const e = d.entry(s) catch return false;
+            if (e.count == 0 or out.len > e.count) return false;
+            @memcpy(out, e.chances[0..out.len]);
+            return true;
         }
         fn release(p: *anyopaque, s: *L.Stream) void {
             const e = of(p).entry(s) catch return;

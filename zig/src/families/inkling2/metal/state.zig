@@ -71,9 +71,25 @@ pub fn globalStride(capacity: usize) usize {
     return @max(@as(usize, ap.sliding_chunk / ap.tile_keys + 2), std.math.divCeil(usize, capacity, ap.global_chunk) catch unreachable);
 }
 
+pub const q8_row_bytes: usize = 136;
+
+/// Symmetric per-32 Q8 KV on the 8 global attention layers (40 SWA/ShortConv layers remain untouched BF16).
+/// Disable with TF_INK2_KV_Q8=0 for BF16 KV A/B verification.
+pub fn q8GlobalKv() bool {
+    if (std.c.getenv("TF_INK2_KV_Q8")) |raw| {
+        if (std.mem.eql(u8, std.mem.span(raw), "0")) return false;
+    }
+    return true;
+}
+
+pub fn globalRowBytes() usize {
+    return if (q8GlobalKv()) q8_row_bytes else ap.head_dim * 2;
+}
+
 pub fn kvBytes(capacity: usize) usize {
-    const row_bytes = kv_width * 2;
-    return 40 * sliding_ring * 2 * row_bytes + 8 * globalSlots(capacity) * 2 * row_bytes;
+    const swa_row_bytes = kv_width * 2;
+    const global_kv_row_bytes = (kv_width / ap.head_dim) * globalRowBytes();
+    return 40 * sliding_ring * 2 * swa_row_bytes + 8 * globalSlots(capacity) * 2 * global_kv_row_bytes;
 }
 
 pub fn cacheBytes(capacity: usize) usize {
@@ -126,6 +142,7 @@ pub const Cache = struct {
     value_at: [visit_slots]usize,
     rings: [visit_slots]u32,
     globals: [visit_slots]bool,
+    global_q8: bool = false,
     capacity: usize,
     len: usize = 0,
     pending: ?usize = null,
@@ -150,16 +167,20 @@ pub const Cache = struct {
             .globals = undefined,
             .capacity = capacity,
         };
+        const global_q8 = q8GlobalKv();
+        out.global_q8 = global_q8;
         var at: usize = 0;
         for (0..visit_slots) |slot| {
             const global = schedule.at(schedule.visit(@intCast(slot)).layer).kind == .global;
             const ring_size = if (global) globalSlots(capacity) else sliding_ring;
+            const row_bytes = if (global and global_q8) q8_row_bytes else ap.head_dim * 2;
+            const kv_row_bytes = (kv_width / ap.head_dim) * row_bytes;
             out.globals[slot] = global;
             out.rings[slot] = @intCast(ring_size);
             out.key_at[slot] = at;
-            at += ring_size * kv_width * 2;
+            at += ring_size * kv_row_bytes;
             out.value_at[slot] = at;
-            at += ring_size * kv_width * 2;
+            at += ring_size * kv_row_bytes;
         }
         std.debug.assert(at == kvBytes(capacity));
         out.kv = try device.buffer(@max(at, 16), mtl.ResourceOptions.private);
@@ -334,7 +355,7 @@ pub const Cache = struct {
                 kv_args.value_at[slot] = @intCast(c.value_at[slot]);
             }
             @memcpy(kv_args.path[0..path.len], path);
-            tree.keepKv(ops, e, .{ .buf = c.kv }, kv_args);
+            if (c.global_q8) tree.keepKvQ8(ops, e, .{ .buf = c.kv }, kv_args) else tree.keepKv(ops, e, .{ .buf = c.kv }, kv_args);
         }
         tree.keepConv(ops, e, .{ .buf = c.taps }, .{ .buf = c.conv }, .{ .src = convHistorySrc(path), .tap_rows = stage_rows });
     }

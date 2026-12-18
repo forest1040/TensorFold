@@ -390,8 +390,8 @@ fn loadWeights(gpa: std.mem.Allocator, device: mtl.Device, dir: []const u8) !Wei
     var names: std.StringHashMapUnmanaged(Src) = .empty;
     var prefix: []const u8 = undefined;
     {
-        const path = try std.fmt.allocPrintSentinel(arena, "{s}/model.safetensors.index.json", .{dir}, 0);
-        const f = try mtl.MappedFile.open(path);
+        const sioq_path = try std.fmt.allocPrintSentinel(arena, "{s}/model.sioq.index.json", .{dir}, 0);
+        const f = mtl.MappedFile.open(sioq_path) catch try mtl.MappedFile.open(try std.fmt.allocPrintSentinel(arena, "{s}/model.safetensors.index.json", .{dir}, 0));
         defer f.deinit();
         if (f.size > st.index.max_bytes) return error.BadIndex;
         const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, f.bytes[0..f.size], .{ .allocate = .alloc_always });
@@ -401,26 +401,28 @@ fn loadWeights(gpa: std.mem.Allocator, device: mtl.Device, dir: []const u8) !Wei
         prefix = try tally.tower();
         var files: std.StringArrayHashMapUnmanaged(void) = .empty;
         for (map.keys(), map.values()) |k, v| if (std.mem.startsWith(u8, k, prefix)) try files.put(arena, v.string, {});
+        const ReadWrap = struct {
+            fn exact(fd: std.c.fd_t, dest: []u8, at: usize) !void {
+                return readAll(fd, dest, @intCast(at));
+            }
+        };
         for (files.keys()) |name| {
             const full = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, name }, 0);
             const fd = std.c.open(full, .{ .ACCMODE = .RDONLY });
             if (fd < 0) return error.OpenFailed;
             defer _ = std.c.close(fd);
-            var head: [8]u8 = undefined;
-            try readAll(fd, &head, 0);
             const end = std.c.lseek(fd, 0, std.c.SEEK.END);
             if (end < 8) return error.BadSafetensors;
             const size = std.math.cast(usize, end) orelse return error.BadSafetensors;
-            const hlen = try st.headerSize(std.mem.readInt(u64, &head, .little), size);
-            const header = try arena.alloc(u8, hlen);
-            try readAll(fd, header, 8);
-            const entries = try st.parseHeaderPrefix(arena, header, size - 8 - hlen, prefix);
+            const span = try st.readHeaderWith(arena, gpa, size, fd, ReadWrap.exact);
+            const entries = try st.parseHeaderPrefix(arena, span.json, span.data_len, prefix);
+            try st.validateSpanEntries(span, entries);
             for (entries.keys(), entries.values()) |tensor_name, entry| {
                 const slot = try names.getOrPut(arena, tensor_name);
                 if (slot.found_existing) return error.DuplicateTensor;
                 slot.value_ptr.* = .{
                     .path = full,
-                    .off = 8 + hlen + entry.begin,
+                    .off = span.data_offset + entry.begin,
                     .len = entry.end - entry.begin,
                     .dtype = entry.dtype,
                     .shape = try arena.dupe(usize, entry.shape[0..entry.rank]),

@@ -131,11 +131,18 @@ pub const Tower = struct {
     fn readShards(checkpoint: *ck.Checkpoint, io: std.Io, dir: []const u8, device: mtl.Device, mlx: bool) !void {
         const prefix = if (mlx) "model.vision_tower." else "model.visual.";
         const gpa = checkpoint.allocator;
-        const index_path = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
-        defer gpa.free(index_path);
-        const index = std.Io.Dir.cwd().readFileAlloc(io, index_path, gpa, .limited(256 << 20)) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return err,
+        const index = blk: {
+            for ([_][]const u8{ "model.sioq.index.json", "model.safetensors.index.json" }) |idx_name| {
+                const index_path = try std.fs.path.join(gpa, &.{ dir, idx_name });
+                defer gpa.free(index_path);
+                if (std.Io.Dir.cwd().readFileAlloc(io, index_path, gpa, .limited(256 << 20))) |idx_bytes| {
+                    break :blk idx_bytes;
+                } else |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => return err,
+                }
+            }
+            break :blk null;
         };
         var files: std.ArrayList([]const u8) = .empty;
         defer files.deinit(gpa);
@@ -155,7 +162,12 @@ pub const Tower = struct {
                 } else false;
                 if (!seen) try files.append(gpa, name);
             }
-        } else try files.append(gpa, "model.safetensors");
+        } else {
+            const single_sioq = try std.fs.path.join(gpa, &.{ dir, "model.sioq" });
+            defer gpa.free(single_sioq);
+            const has_sioq = if (std.Io.Dir.cwd().access(io, single_sioq, .{})) |_| true else |_| false;
+            try files.append(gpa, if (has_sioq) "model.sioq" else "model.safetensors");
+        }
         if (files.items.len == 0) return error.NoVisionTensors;
         for (files.items) |name| {
             const joined = try std.fs.path.join(gpa, &.{ dir, name });

@@ -134,6 +134,13 @@ pub const Head = struct {
 /// The DeltaNet's q and k normalization as RMS norms: constant fp32 weights (key dim wide) and their eps.
 pub const Qk = struct { q: u64, k: u64, eps: f32 };
 
+/// Runtime rank-2 post-branch projection overlay (OpenUncensored edit.safetensors).
+pub const Rank2View = struct {
+    b_ptr: u64,
+    row_active: u64,
+    layers: []const @import("../rank2_edit.zig").LayerSlot,
+};
+
 pub const Model = struct {
     dims: Dims,
     qk: Qk = undefined,
@@ -153,6 +160,8 @@ pub const Model = struct {
     gdn: ?*@import("gdn_replay.zig").Slots = null,
     /// A drafter's tapped layers: each tapped layer's attention-entry mix lands in the stream's tap ring.
     taps: serve.draft_config.Taps = .{},
+    /// Optional per-request runtime rank-2 post-branch orthogonal projection overlay.
+    rank2: ?Rank2View = null,
 };
 
 test "a rank's dimensions: heads, value heads and the vocabulary split, the kv heads held two ranks a head" {

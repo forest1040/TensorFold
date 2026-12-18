@@ -6,6 +6,7 @@ const KvCompactParams = owner_mod.KvCompactParams;
 const Model = owner_mod.Model;
 const nowMs = owner_mod.nowMs;
 const verify_exec = @import("verify_tree_exec.zig");
+const tree_steps = @import("tree_steps.zig");
 const keep_stage = @import("commit_keep_stage.zig");
 
 /// Verify rows index the embedding table on the GPU like prefill rows, so a draft id past the vocab refuses first.
@@ -15,18 +16,102 @@ fn checkVerifyTokens(self: anytype, tokens: []const u32) error{TokenOutOfRange}!
 
 pub const Methods = struct {
     pub fn verifyChain(self: *Model, tokens: []const u32) ![]const u32 {
+        return verifyChainOpt(self, tokens, true);
+    }
+
+    pub fn verifyChainGreedy(self: *Model, tokens: []const u32) ![]const u32 {
+        return verifyChainOpt(self, tokens, false);
+    }
+
+    fn verifyChainOpt(self: *Model, tokens: []const u32, need_full_logits: bool) ![]const u32 {
         if (tokens.len == 0) return error.EmptyPrompt;
         if (tokens.len > self.verify_rows) return error.BatchTooLarge;
         const rows: u32 = @intCast(tokens.len);
         var parents: [128]i32 = undefined;
         for (0..rows) |r| parents[r] = @as(i32, @intCast(r)) - 1;
-        return self.verifyTree(tokens, parents[0..rows], false);
+        return verifyTreeOpt(self, tokens, parents[0..rows], false, need_full_logits);
     }
 
     pub fn verifyTree(self: *Model, tokens: []const u32, parents: []const i32, is_tree: bool) ![]const u32 {
         try checkVerifyTokens(self, tokens);
         try @import("owner_lifecycle.zig").admitStaging(self);
         return verify_exec.verifyTree(self, tokens, parents, is_tree, nowMs());
+    }
+
+    fn verifyTreeOpt(self: *Model, tokens: []const u32, parents: []const i32, is_tree: bool, need_full_logits: bool) ![]const u32 {
+        if (need_full_logits) return verifyTree(self, tokens, parents, is_tree);
+        try checkVerifyTokens(self, tokens);
+        try @import("owner_lifecycle.zig").admitStaging(self);
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (tokens.len > self.verify_rows or parents.len != tokens.len) return error.BatchTooLarge;
+        if (tokens.len > tree_steps.max_rows) return error.TreeTooLarge;
+        const rows: u32 = @intCast(tokens.len);
+        if (@as(usize, self.pos) + rows > self.max_context) return error.ContextLengthExceeded;
+
+        var compiled_steps: [tree_steps.max_rows]u32 = undefined;
+        const slots_needed: u32 = if (is_tree)
+            try tree_steps.compileTreeSteps(parents, compiled_steps[0..rows])
+        else blk: {
+            if (parents[0] != -1) return error.BadParent;
+            for (1..rows) |r| {
+                if (parents[r] != @as(i32, @intCast(r)) - 1) return error.BadParent;
+            }
+            for (0..rows) |r| compiled_steps[r] = @intCast(r);
+            break :blk 0;
+        };
+
+        const t_start = nowMs();
+
+        const tok_dst = self.tokens_buf.slice(u32, rows);
+        const pos_dst = self.positions_buf.slice(u32, rows);
+        const slot_dst = self.kv_slots_buf.slice(u32, rows);
+        const seq_dst = self.seq_lens_buf.slice(u32, rows);
+        const mask_dst = self.tree_masks_buf.slice([4]u32, rows);
+        const win_dst = self.conv_windows_buf.slice([4]u32, rows);
+        const step_dst = self.scan_steps_buf.slice(u32, rows);
+
+        // Compute depth, positions, KV slots, 128-bit ancestor masks, and 4-tap conv windows
+        var depths: [tree_steps.max_rows]u32 = undefined;
+        for (0..rows) |r| {
+            const p = parents[r];
+            depths[r] = if (p < 0) 0 else depths[@intCast(p)] + 1;
+            tok_dst[r] = tokens[r];
+            pos_dst[r] = self.pos + depths[r];
+            slot_dst[r] = self.pos + @as(u32, @intCast(r));
+            seq_dst[r] = self.pos + @as(u32, @intCast(r)) + 1;
+
+            // Ancestor mask for FlashAttention
+            var mask: [4]u32 = .{ 0, 0, 0, 0 };
+            var cur: i32 = @intCast(r);
+            while (cur >= 0) {
+                const uc: u32 = @intCast(cur);
+                mask[uc >> 5] |= (@as(u32, 1) << @intCast(uc & 31));
+                cur = parents[uc];
+            }
+            mask_dst[r] = mask;
+
+            // 4-tap causal conv window walking 3 steps back along tree parents
+            var w: [4]u32 = undefined;
+            var node: i32 = @intCast(r);
+            var back_from_root: u32 = 0;
+            var tap_i: usize = 4;
+            while (tap_i > 0) {
+                tap_i -= 1;
+                if (node >= 0) {
+                    w[tap_i] = 3 + @as(u32, @intCast(node));
+                    node = parents[@intCast(node)];
+                } else {
+                    // 1 step before root -> history[2], 2 steps -> history[1], 3 steps -> history[0]
+                    w[tap_i] = if (back_from_root < 3) 2 - back_from_root else 0;
+                    back_from_root += 1;
+                }
+            }
+            win_dst[r] = w;
+            step_dst[r] = compiled_steps[r];
+        }
+
+        try self.executeForward(rows, true, false, true, need_full_logits, is_tree, slots_needed, t_start);
+        return self.out_tok_buf.slice(u32, rows);
     }
 
     /// `accepted_rows` must be strictly increasing rows of the last verify; anything else refuses before staging.

@@ -81,15 +81,23 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// Column tiles keep their own reduction order; each gathered row restores global vocabulary order.
         pub fn projectHead(self: anytype, out: u64, n: usize) !void {
             const s = self.s;
+            const mixed_f16_ptr: u64 = if (self.mixed_f16 and n <= 32) (if (self.k.native_lane.sm70_cublas) |sc| sc.f16Mixed() else 0) else 0;
             if (self.m.head.n == vocab) {
-                _ = try self.lane(s.mixed, s.xsm, self.m.head, out, s.dummy, n, 1);
+                _ = try self.laneF16(s.mixed, mixed_f16_ptr, s.xsm, self.m.head, out, s.dummy, n, 1);
                 return;
             }
             const c = self.m.collective orelse return error.TensorParallelUnavailable;
             if ((c.world != 2 and c.world != 4) or vocab % c.world != 0) return error.UnexpectedTensor;
             const shard = vocab / c.world;
             if (self.m.head.n != shard or n > s.cap or n > s.head_rows) return error.UnexpectedTensor;
-            _ = try self.lane(s.mixed, s.xsm, self.m.head, s.head_local, s.dummy, n, 1);
+            _ = try self.laneF16(s.mixed, mixed_f16_ptr, s.xsm, self.m.head, s.head_local, s.dummy, n, 1);
+            // Multi-row gathers fit in head_local behind the local slice: one collective, then column copies.
+            if (n > 1 and 2 * (c.world + 1) * n <= c.world * s.head_rows) {
+                const gathered = s.head_local + n * shard * 2;
+                try c.gather(self.stream, s.head_local, gathered, n * shard);
+                for (0..c.world) |rank| try self.copyCols(gathered + rank * n * shard * 2, shard, out + rank * shard * 2, vocab, shard, n);
+                return;
+            }
             for (0..n) |r| try c.gather(self.stream, s.head_local + r * shard * 2, out + r * vocab * 2, shard);
         }
     };

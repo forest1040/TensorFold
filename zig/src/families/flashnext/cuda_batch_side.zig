@@ -40,42 +40,69 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
             const s = pass.s;
             const glue = pass.tri.own orelse return error.NativeGlueRequired;
+            const sm70 = pass.k.native_lane.sm70_cublas;
+            const mixed_f16: u64 = if (sm70) |sc| (if (pass.mixed_f16 and n <= 32) sc.f16Mixed() else 0) else 0;
+            if (sm70) |sc| if (sc.w6_f16 and mixed_f16 != 0 and n <= 8 and native.shared_width <= 1024) {
+                if (native.shared[0].native) |wg| if (native.shared[1].native) |wu| {
+                    if (wg.mode == .e2m3 and wu.mode == .e2m3 and wg.n == wu.n and wg.k == wu.k and wg.npad == wu.npad and wg.n == native.shared_width and wg.k == dims and (dims % 32) == 0) {
+                        const sh_act_f16 = sc.f16ShAct();
+                        try sc.runQpn6SharedGuSwiGlu(st, wg, wu, mixed_f16, s.shared_act, sh_act_f16, n);
+                        return downF16(pass, st, s.shared_act, sh_act_f16, native, n);
+                    }
+                };
+            };
             if (native.shared[0].native != null and native.shared[1].native != null) {
                 const many = [_]cuda.qmmf.Many{
                     .{ .w = native.shared[0].native.?, .out = s.shared_gate },
                     .{ .w = native.shared[1].native.?, .out = s.shared_up },
                 };
-                if (cuda.qmmf.manyEligible(pass.k.native_lane, n, &many)) {
+                if (mixed_f16 == 0 and cuda.qmmf.manyEligible(pass.k.native_lane, n, &many)) {
                     try pass.k.native_lane.matmulMany(st, s.mixed, dims, n, &many, s.native_part);
                 } else {
-                    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
-                    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+                    try pass.k.nativeMatmulF16(st, s.mixed, mixed_f16, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+                    try pass.k.nativeMatmulF16(st, s.mixed, mixed_f16, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
                 }
             } else {
-                try pass.k.projectionMatmul(st, s.mixed, dims, n, native.shared[0], s.shared_gate, s.native_part, .bf16);
-                try pass.k.projectionMatmul(st, s.mixed, dims, n, native.shared[1], s.shared_up, s.native_part, .bf16);
+                try pass.k.projectionMatmulF16(st, s.mixed, mixed_f16, dims, n, native.shared[0], s.shared_gate, s.native_part, .bf16);
+                try pass.k.projectionMatmulF16(st, s.mixed, mixed_f16, dims, n, native.shared[1], s.shared_up, s.native_part, .bf16);
             }
-            try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
-            try down(pass, st, s.shared_act, native, n);
+            var sh_act_f16: u64 = 0;
+            if (sm70) |sc| {
+                if (sc.w6_f16 and n <= 32 and native.shared_width <= 1024) {
+                    sh_act_f16 = sc.f16ShAct();
+                    try sc.runSharedSwiGluF16(st, s.shared_gate, s.shared_up, s.shared_act, sh_act_f16, n, native.shared_width);
+                } else {
+                    try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
+                }
+            } else {
+                try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
+            }
+            try downF16(pass, st, s.shared_act, sh_act_f16, native, n);
         }
 
         /// The whole shared down into y's slot at eligible rows; else scatter.
         pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usize) !void {
+            return downF16(pass, st, input, 0, native, n);
+        }
+
+        pub fn downF16(pass: anytype, st: cuda.Stream, input: u64, input_f16: u64, native: anytype, n: usize) !void {
             const s = pass.s;
-            if (native.shared[2].native) |w| {
-                if (w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, native.shared_width, s.slots * dims))
-                    return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
+            if (input_f16 == 0) {
+                if (native.shared[2].native) |w| {
+                    if (w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, native.shared_width, s.slots * dims))
+                        return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
+                }
             }
             if (native.shared[2].affine8) |a8| if (a8.n != dims) return error.UnexpectedTensor;
             const glue = pass.tri.own orelse return error.NativeGlueRequired;
-            try pass.k.projectionMatmul(st, input, native.shared_width, n, native.shared[2], s.shared_out, s.native_part, .f32);
+            try pass.k.projectionMatmulF16(st, input, input_f16, native.shared_width, n, native.shared[2], s.shared_out, s.native_part, .f32);
             try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);
         }
 
-        /// After y is cleared: the shared expert forked onto the side stream on a single GPU, or null.
+        /// After y is cleared: the shared expert forked onto the side stream (rank 0, unsplit shared), or null.
         pub fn fork(pass: anytype, native: anytype, n: usize) !?Side {
             const x = pass.s.side orelse return null;
-            if (native.rank != 0 or native.world != 1) return null;
+            if (native.rank != 0 or native.split_shared) return null;
             try x.fork.record(pass.stream);
             try x.stream.wait(x.fork);
             try run(pass, x.stream, native, n);

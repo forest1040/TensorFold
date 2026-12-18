@@ -216,7 +216,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
                 /// The draft at `position` and its temperature-1 probability (Python Engine.sample_draft).
                 pub fn pick(o: Self, d: *Draft, position: u64, sm: ?Sampling) !Pick {
-                    return @import("cuda_draft_draw.zig").NS(S).single(o.h, o.stream(), o.e.gpa, d, position, sm, o.h.draw_batch.on and o.main == null);
+                    return @import("cuda_draft_draw.zig").NS(S).single(o.h, o.stream(), o.e.gpa, d, position, sm, o.h.draw_batch.on);
                 }
 
                 /// One shared verify group completes its reductions before drawing in stream order.
@@ -397,6 +397,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     for (o.e.layers[0..o.e.n_layers], 0..) |*lw, layer| {
                         if (!lw.linear) continue;
                         defer li += 1;
+                        const h = lw.heads;
+                        const g = try o.e.batch_k.gdnSet(h);
                         const lk = d.keep.layers[layer];
                         var a: cuda.Args = .{};
                         a.add(@as(u64, 0));
@@ -408,7 +410,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         a.add(seq.state[li].ptr);
                         a.add(cint(0));
                         a.add(@as(u64, 0));
-                        try cuda.launch.launch(o.e.batch_k.chain_late, .{ .grid = .{ .x = gdn.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, st, &a);
+                        try cuda.launch.launch(g.chain_late, .{ .grid = .{ .x = h.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, st, &a);
                     }
                     // --loop-adapter: each extra pass DeltaNet slot applies its log rows (same control word)
                     if (d.loop) |*x| for (0..x.slots.len) |j| {

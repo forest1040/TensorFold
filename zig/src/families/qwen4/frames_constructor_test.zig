@@ -9,7 +9,7 @@ const fitq_index_bytes = @sizeOf(@FieldType(@import("core").checkpoint.Checkpoin
 const main_record = if (@import("builtin").os.tag == .windows)
     "7ff49b1d1ae8a079f1a73ee80f636eb9d7e4f8de29ae71ec1e0f0399d73a9408"
 else
-    "54283c62243e3e2b592f7a3bdb1d274d2c861d2b489bc905d6346785ce401992";
+    "e63e6eb979dae30d7f692f4c5da30f6862388cb51eedc703449b1b174a44da56";
 const Host = struct {
     sha: std.crypto.hash.sha2.Sha256 = .init(.{}),
     live: usize = 0,
@@ -81,7 +81,7 @@ test "Qwen4 frames: default constructor matches main host allocations and failur
     try t.expectEqual(@as(usize, 0), b.held);
     const hex = std.fmt.bytesToHex(h.sha.finalResult(), .lower);
     std.debug.print("default constructor State={d} Slot={d} host_calls={d} device_calls={d} record={s}\n", .{ @sizeOf(E.State), @sizeOf(E.Slot), calls, device_calls, hex });
-    try t.expectEqual(@as(usize, 75), calls);
+    try t.expectEqual(@as(usize, 76), calls);
     try t.expectEqual(@as(usize, 56), device_calls);
     try t.expectEqualStrings(main_record, &hex);
     for (1..calls + 1) |fail_at| {

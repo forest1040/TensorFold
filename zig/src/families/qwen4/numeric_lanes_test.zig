@@ -105,3 +105,40 @@ test "Qwen4 fused greedy: a kept feature ring holds the rows of a greedy forward
     try t.expect(f.e.gpu.fused_calls > 0);
     for (tokens.len - @min(tokens.len, f.e.featureRows())..tokens.len) |pos| _ = try f.e.featureRow(slot, pos);
 }
+test "Qwen4 native logprobs: first_row and verify rows match plain tokens with valid top-k distribution" {
+    var f = try @import("numeric_engine_test.zig").Fixture.open();
+    defer f.deinit();
+    f.e.gpu.fused_argmax = true;
+    var drawer: D = .{};
+    drawer.output = std.mem.sliceAsBytes(&drawer.out);
+    const A = @import("lanes_adapter.zig").Adapter(E, D, L);
+    var adapter = try A.init(a, f.e, &drawer);
+    defer adapter.deinitDrained();
+    var config = try L.Config.init(a, adapter.facts(), 4, 3);
+    defer config.deinit(a);
+    config.timed = false;
+    var clock: L.backend.WallClock = .{ .io = std.testing.io };
+    var core = L.Engine.init(a, &config, adapter.backend(), clock.clock());
+    defer core.deinit();
+    var plain = try L.Stream.init(a, .{ .id = "plain", .prompt = f.doc.value.tokens, .max_new = 4, .drafts = false });
+    defer plain.deinit(a);
+    var lp = try L.Stream.init(a, .{ .id = "lp", .prompt = f.doc.value.tokens, .max_new = 4, .drafts = false, .logprobs = 5 });
+    defer lp.deinit(a);
+    try core.addStream(&plain);
+    try core.addStream(&lp);
+    var steps: usize = 0;
+    while (core.activeCount() > 0) {
+        try t.expect(steps < 32);
+        try core.step();
+        steps += 1;
+    }
+    try t.expectEqualSlices(u32, plain.emitted(), lp.emitted());
+    try t.expectEqual(@as(usize, 4), lp.rows.items.len);
+    for (lp.rows.items, lp.emitted()) |row, tok| {
+        try t.expectEqual(tok, row.token);
+        try t.expectEqual(@as(u8, 5), row.count);
+        try t.expect(std.math.isFinite(row.logprob) and row.logprob <= 0.0);
+        try t.expectEqual(tok, row.ids[0]);
+        for (1..row.count) |i| try t.expect(row.logprobs[i - 1] >= row.logprobs[i]);
+    }
+}

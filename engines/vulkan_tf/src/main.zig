@@ -6,6 +6,7 @@ const model_mod = @import("model.zig");
 const tok_mod = @import("tokenizer.zig");
 const samp_mod = @import("sampler.zig");
 const bench_mod = @import("bench.zig");
+const bench_sioq = @import("bench_sioq.zig");
 const srv_mod = @import("server.zig");
 const drafter_mod = @import("drafter.zig");
 const vision_mod = @import("vision.zig");
@@ -55,6 +56,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (std.mem.eql(u8, cmd, "bench")) {
         return cmdBench(a, args[2..]);
+    }
+    if (std.mem.eql(u8, cmd, "sioq-bench")) {
+        return cmdSioqBench(a, args[2..]);
     }
     if (std.mem.eql(u8, cmd, "convert")) {
         if (args.len < 4) {
@@ -153,6 +157,27 @@ fn cmdBench(a: std.mem.Allocator, rest: []const [:0]const u8) !u8 {
         return bench_mod.runHwInteropBench(a, &ctx, dump_isa);
     }
     return bench_mod.runBench(a, &ctx, dump_isa);
+}
+
+fn cmdSioqBench(a: std.mem.Allocator, rest: []const [:0]const u8) !u8 {
+    var sioq_dir: ?[]const u8 = null;
+    var json_path: ?[]const u8 = null;
+    var dev_idx: ?u32 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (std.mem.eql(u8, rest[i], "--device") and i + 1 < rest.len) {
+            i += 1;
+            dev_idx = try std.fmt.parseInt(u32, rest[i], 10);
+        } else if (std.mem.eql(u8, rest[i], "--json") and i + 1 < rest.len) {
+            i += 1;
+            json_path = rest[i];
+        } else if (rest[i].len > 0 and rest[i][0] != '-') {
+            sioq_dir = rest[i];
+        }
+    }
+    var ctx = try gpu.Context.init(a, dev_idx);
+    defer ctx.deinit();
+    return bench_sioq.runSioqBench(a, &ctx, sioq_dir, json_path);
 }
 
 fn cmdConvert(a: std.mem.Allocator, src_dir: []const u8, dst_dir: []const u8, rest: []const [:0]const u8) !u8 {

@@ -35,7 +35,9 @@ const Lane = struct {
     end: u64 = 0, // context rows absorbed: positions [from, end)
     from: u64 = 0, // the first position held (a resumed prompt's drafter context starts there)
     held: [max_block]u32 = @splat(0),
+    chances: [max_block]f64 = @splat(0),
     held_len: u32 = 0,
+    chances_valid: bool = false,
 };
 
 /// The drafter's pipelines, in `Kernel` order (the contract's roll call reads them).
@@ -60,6 +62,8 @@ pub const Drafter = struct {
     lanes: std.AutoHashMapUnmanaged(*Stream, *Lane) = .empty,
     follow: ?mtl.ResidencySet.Follow = null,
     step_ms: f64 = 0,
+    chances_enabled: bool = true,
+    confidence_floor: ?f64 = null,
     s: [fields.len]mtl.Buffer = undefined,
 
     /// The drafter's config.json, checked against `target` before any weight is read.
@@ -77,6 +81,14 @@ pub const Drafter = struct {
         const d = try gpa.create(Drafter);
         errdefer gpa.destroy(d);
         d.* = .{ .gpa = gpa, .target = target, .config = config, .checkpoint = ck.Checkpoint.init(gpa), .w = undefined, .pipes = undefined };
+        if (std.c.getenv("TF_RICURSIVE_DFLASH2_CHANCES")) |raw| {
+            if (std.mem.eql(u8, std.mem.span(raw), "0")) d.chances_enabled = false;
+        }
+        if (std.c.getenv("TF_RICURSIVE_DFLASH2_CONF")) |raw| {
+            if (std.fmt.parseFloat(f64, std.mem.span(raw))) |v| {
+                if (std.math.isFinite(v) and v > 0.0 and v < 1.0) d.confidence_floor = v;
+            } else |_| {}
+        }
         errdefer d.checkpoint.deinit();
         const files = try shards.shardFiles(gpa, io, dir);
         defer shards.freeShardFiles(gpa, files);
@@ -174,7 +186,7 @@ pub const Drafter = struct {
     }
 
     pub fn drafter(d: *Drafter) dr.Drafter {
-        return .{ .kind = "DFlash2", .ptr = d, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn } };
+        return .{ .kind = "DFlash2", .ptr = d, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .chances = chancesFn, .release = releaseFn } };
     }
 
     fn cast(ptr: *anyopaque) *Drafter {
@@ -187,7 +199,25 @@ pub const Drafter = struct {
 
     fn factsFn(ptr: *anyopaque) dr.Facts {
         const d = cast(ptr);
-        return .{ .depth = d.config.block - 1, .step_ms = d.step_ms, .plain_guard = true, .stream_bytes = laneBytes(&d.config) };
+        return .{
+            .fixed_block = true,
+            .depth = d.config.block - 1,
+            .step_ms = d.step_ms,
+            .plain_guard = true,
+            .chances = d.chances_enabled,
+            .confidence_floor = d.confidence_floor,
+            .slack = if (d.chances_enabled) d.config.block - 1 else 0,
+            .stream_bytes = laneBytes(&d.config),
+        };
+    }
+
+    fn chancesFn(ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
+        const d = cast(ptr);
+        if (!d.chances_enabled) return false;
+        const l = d.lanes.get(s) orelse return false;
+        if (!l.chances_valid or l.held_len == 0 or out.len > l.held_len) return false;
+        @memcpy(out, l.chances[0..out.len]);
+        return true;
     }
 
     /// A lane with its ring made (warm's).
@@ -313,6 +343,7 @@ pub const Drafter = struct {
             }
             l.end = end;
             l.held_len = 0;
+            l.chances_valid = false;
         }
         e.end();
         cb.commit();
@@ -417,6 +448,38 @@ pub const Drafter = struct {
                 y.* = x;
             }
             l.held_len = it.depth;
+            l.chances_valid = false;
+            if (d.chances_enabled) {
+                const top: usize = @min(@as(usize, c.top), 32);
+                const uv = d.buf("uv").slice(f32, @as(usize, c.block - 1) * 32);
+                const ui = d.buf("ui").slice(u32, @as(usize, c.block - 1) * 32);
+                var reach: f64 = 1.0;
+                for (0..it.depth) |slot_idx| {
+                    const row_v = uv[slot_idx * 32 ..][0..top];
+                    const row_i = ui[slot_idx * 32 ..][0..top];
+                    const chosen = seq[1 + slot_idx];
+                    var max_v: f64 = -std.math.inf(f64);
+                    var chosen_v: f64 = -std.math.inf(f64);
+                    for (0..top) |j| {
+                        const v: f64 = row_v[j];
+                        if (!std.math.isFinite(v)) continue;
+                        if (v > max_v) max_v = v;
+                        if (row_i[j] == chosen and v > chosen_v) chosen_v = v;
+                    }
+                    var p_step: f64 = 0.0;
+                    if (std.math.isFinite(max_v) and std.math.isFinite(chosen_v)) {
+                        var sum_exp: f64 = 0.0;
+                        for (0..top) |j| {
+                            const v: f64 = row_v[j];
+                            if (std.math.isFinite(v)) sum_exp += @exp(v - max_v);
+                        }
+                        if (sum_exp > 0.0) p_step = std.math.clamp(@exp(chosen_v - max_v) / sum_exp, 0.0, 1.0);
+                    }
+                    reach *= p_step;
+                    l.chances[slot_idx] = reach;
+                }
+                l.chances_valid = true;
+            }
         }
     }
 

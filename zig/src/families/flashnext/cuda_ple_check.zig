@@ -46,9 +46,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (history.len != hash.n - 1 or out.len != hash.heads * hash.dh or xs.len != out.len / 32) return error.UnexpectedTensor;
             var ids: [max_heads]i64 = undefined;
             try lastIds(hash, history, @intCast(token), ids[0..hash.heads]);
-            const index_path = try std.fs.path.join(gpa, &.{ model_dir, "model.safetensors.index.json" });
-            defer gpa.free(index_path);
-            const text = try std.Io.Dir.cwd().readFileAlloc(io, index_path, gpa, .limited(1 << 26));
+            const text = try core.safetensors.index.readIndexRequired(gpa, io, model_dir);
             defer gpa.free(text);
             const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
             defer parsed.deinit();
@@ -116,9 +114,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var ids: [max_heads]i64 = undefined;
             try lastIds(hash, history[0 .. hash.n - 1], token, ids[0..hash.heads]);
 
-            const index_path = try std.fs.path.join(gpa, &.{ model_dir, "model.safetensors.index.json" });
-            defer gpa.free(index_path);
-            const text = try std.Io.Dir.cwd().readFileAlloc(io, index_path, gpa, .limited(1 << 26));
+            const text = try core.safetensors.index.readIndexRequired(gpa, io, model_dir);
             defer gpa.free(text);
             const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
             defer parsed.deinit();

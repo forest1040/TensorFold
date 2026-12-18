@@ -13,10 +13,7 @@ pub fn Ops(comptime G: type) type {
         const Self = @This();
         pub const Tensor = Scratch.Tensor;
         pub const EmbedPatch = struct { dst_row: usize, src: B.Buffer, src_row: usize, count: usize };
-        pub const FusedArgmax = struct {
-            out_buffer: B.Buffer,
-            out_offset: usize,
-        };
+        pub const FusedArgmax = struct { out_buffer: B.Buffer, out_offset: usize };
         gpu: *G,
         model: *Model,
         scratch: *Scratch,
@@ -68,8 +65,9 @@ pub fn Ops(comptime G: type) type {
         fn projectTwo(o: *Self, a: Model.Matrix, b: Model.Matrix, x: Tensor) ![2]Tensor {
             if (comptime @hasDecl(G, "projectPair")) {
                 const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
-                const eligible = a.exl3_halves != 0 and b.exl3_halves != 0 and o.trace == null;
-                if (eligible and x.rows != 0 and x.rows <= most and x.rows <= 16 and x.kind == .bf16 and x.width == a.params.k and x.width == b.params.k) {
+                const eligible = ((a.exl3_halves != 0 and b.exl3_halves != 0) or (a.sioq_hi_id != 0 and b.sioq_hi_id != 0)) and o.trace == null;
+                const pair_rows_ok = if (a.sioq_hi_id != 0) x.rows <= most else x.rows <= most and x.rows <= 16;
+                if (eligible and x.rows != 0 and pair_rows_ok and x.kind == .bf16 and x.width == a.params.k and x.width == b.params.k) {
                     const mark = o.scratch.used;
                     const ya = try o.take(x.rows, @intCast(a.params.n));
                     const yb = try o.take(x.rows, @intCast(b.params.n));
@@ -285,6 +283,7 @@ pub fn Ops(comptime G: type) type {
             o.pre_normed = false;
             try o.gpu.writeback(h, branch, injection, h);
             try o.note(o.trace_layer, o.trace_scope, "residual", h);
+            if (comptime G.kind == .cuda) try o.scratch.rewind(o.layer_mark);
             return h;
         }
         pub fn writebackNext(o: *Self, h: Tensor, branch: Tensor, injection: Tensor, next_layer: usize, next_b: graph.Boundary) !Tensor {

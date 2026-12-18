@@ -15,7 +15,8 @@ pub fn refusalFor(o: anytype, backend: @import("native_admission.zig").Backend) 
     if (o.mtp_confidence != null) return "Qwen4: --mtp-confidence is unsupported; the MTP head drafts at a fixed depth";
     if (o.mtp_drafts) |n| if (n > 15) return "Qwen4: --mtp-drafts must be 0 (off) through 15";
     if (o.slide) return "Qwen4: --slide is unsupported";
-    if (o.learn != null or o.learn_conversations) return "Qwen4: --learn and --learn-conversations are unsupported";
+    const auto_sioq_kv = o.learn != null and o.learn_min_free_gib == 0.25 and std.c.getenv("TF_SIOQ_KV_DIR") != null;
+    if ((o.learn != null or o.learn_conversations) and !auto_sioq_kv) return "Qwen4: --learn and --learn-conversations are unsupported";
     if (o.recall or o.record != null) return "Qwen4: --recall and --record are unsupported";
     if (o.speed_up != null or o.policy.len != 0) return "Qwen4: --speed-up and --policy are unsupported";
     if (o.segments) |n| if (n != 1) return "Qwen4: --segments must be 1; shared windows already pack independent streams";
@@ -43,6 +44,24 @@ pub fn configureDflash(drafter: anytype, target: anytype, shared_two: bool) void
     const priced = target.shared_costs.len > 0 or (!target.window_costs_lone and target.window_costs.len > 0);
     drafter.lone_only = !shared_two and !priced;
     drafter.pair_block = if (shared_two) @import("dflash2_drafter.zig").pair_rows else 0;
+}
+
+/// Prompt-cache chunk granularity on Metal: uncapped to 2048 by default (env-overridable via
+/// `TF_QWEN4_CACHE_CHUNK`, clamped to `16..8192` and `<= prefill_window`). Non-Metal keeps 256.
+/// Zero device scratch buffers are sized by `cache_chunk`; all scratch uses `native_admission.maxBatchRows`.
+pub fn resolveCacheChunk(prefill_window: usize, backend: @import("native_admission.zig").Backend, env_raw: ?[]const u8) u32 {
+    const base = @max(prefill_window, 16);
+    if (backend != .metal) return @intCast(@min(base, 256));
+    var cap: usize = 2048;
+    if (env_raw) |raw| {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len > 0) {
+            if (std.fmt.parseInt(usize, s, 10)) |v| {
+                if (v >= 16) cap = @min(v, 8192);
+            } else |_| {}
+        }
+    }
+    return @intCast(@min(base, cap));
 }
 
 pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
@@ -134,6 +153,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             _ = try @import("native_admission.zig").check(&c, E.Gpu.kind, p);
             const uses_tfp6 = if (@hasDecl(E.Gpu, "usesTfp6")) c.experts > 0 and E.Gpu.usesTfp6(a, io, o.dir) else false;
             const tfp6_rows: usize = if ((comptime E.Gpu.kind == .metal) and uses_tfp6) try @import("tfp6_prefill_rows.zig").read() else 0;
+            const uses_sioq_pop25 = if (@hasDecl(E.Gpu, "usesSioqPop25")) c.experts > 0 and E.Gpu.usesSioqPop25(a, io, o.dir) else false;
+            const uses_sioq_hi = if (@hasDecl(E.Gpu, "usesSioqHi")) E.Gpu.usesSioqHi(a, io, o.dir) else false;
             // --no-drafts never drafts, so it never reads --drafter's files (missing or not, they refuse nothing)
             if (o.drafts) if (o.drafter) |dir| {
                 // the reader layout the engine will use: packed TFP6 shared experts where the device takes them
@@ -162,7 +183,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 null;
             var streams: usize = o.lanes;
             while (streams > 0) : (streams -= 1) {
-                const rows = @min(@as(usize, 128), streams * 16);
+                const rows = @min(@as(usize, 256), streams * 16);
                 const vis_bytes: u64 = if (comptime has_vision and @hasDecl(P, "visionBytes"))
                     if (o.vision) |vo| try platform.visionBytes(a, io, o.dir, c.hidden, streams, vo, p) else 0
                 else
@@ -178,9 +199,9 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 const pinned: u64 = if (mode == .host) if (@hasDecl(P, "pinnedRoom")) platform.pinnedRoom(a, io) catch return p.reject("--embedding-residency host: available host memory cannot be measured") else 0 else 0;
                 const shared_pool = if (mode == .host) if (@hasDecl(P, "sharedPool")) try platform.sharedPool() else false else false;
                 const is_metal4 = if (@hasDecl(P, "isMetal4")) platform.isMetal4() else false;
-                const wide_prefill = (comptime E.Gpu.kind == .metal) and is_metal4 and c.experts > 0 and c.quant.mode == .exl3 and !uses_tfp6;
+                const wide_prefill = (comptime E.Gpu.kind == .metal) and is_metal4 and c.experts > 0 and (c.quant.mode == .exl3 or uses_sioq_pop25 or uses_sioq_hi) and !uses_tfp6;
                 const metal_pw = [_]usize{ 8192, 4096, 2048, 1024, 512, 256, 0 };
-                const pw_memory: usize = if (room >= @as(u64, 64) << 30) 0 else if (room >= @as(u64, 32) << 30) 1 else if (room >= @as(u64, 16) << 30) 2 else 6;
+                const pw_memory: usize = if (room >= @as(u64, 64) << 30) 0 else if (room >= @as(u64, 32) << 30) 1 else if (room >= @as(u64, 16) << 30) 2 else if (room >= @as(u64, 8) << 30) 3 else if (room >= @as(u64, 4) << 30) 4 else 5;
                 const pw_start = if (wide_prefill) @max(pw_memory, try @import("prefill_invariant.zig").windowStart(a, io, &metal_pw)) else pw_memory;
                 const prefill_candidates = @import("tfp6_prefill_rows.zig").candidates(if (wide_prefill) metal_pw[pw_start..] else null, if (is_metal4) tfp6_rows else 0);
                 var opened = false;
@@ -211,7 +232,12 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 h.adapter.vision = h.vis.?.hook();
                 vision_offer = h.vis.?.offer();
             }
-            h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
+            const cache_chunk_env: ?[]const u8 = if (comptime E.Gpu.kind == .metal)
+                (if (std.c.getenv("TF_QWEN4_CACHE_CHUNK")) |raw| std.mem.span(raw) else null)
+            else
+                null;
+            const cache_chunk: u32 = resolveCacheChunk(@import("native_admission.zig").prefillWindow(e.o), E.Gpu.kind, cache_chunk_env);
+            h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = cache_chunk, .warm = .on }, cache);
             h.store_ready = true;
             if (o.keep) |n| h.store.most = @intCast(n);
             var facts = h.adapter.facts();
@@ -259,7 +285,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             state.pos = 1;
             const draft_sources: Api.DraftSources = if (has_draft and h.dflash != null) .{ .drafter = .{ .kind = "DFlash2", .name = o.drafter_name orelse o.drafter.? } } else .{};
             const prefill_step: u32 = @intCast(@import("prompt_rows.zig").rows(e));
-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(e.o.capacity), .context_fitted = e.o.capacity != cap, .structures = true, .penalties = @hasDecl(D, "penalize"), .prefill_step = prefill_step, .vision = vision_offer, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .draft_sources = draft_sources, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = policyOf(&c, e) });
+            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(e.o.capacity), .context_fitted = e.o.capacity != cap, .structures = true, .logprobs = true, .penalties = @hasDecl(D, "penalize"), .prefill_step = prefill_step, .vision = vision_offer, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .draft_sources = draft_sources, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = policyOf(&c, e) });
             h.host.health = .{ .ctx = h, .read = healthy };
             h.host.explain = .{ .ctx = h, .text = explain };
             h.host.cache = if (cache > 0) &h.store else null;
@@ -275,6 +301,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
         }
         fn policyOf(c: *const cfg.Config, e: anytype) []const u8 {
             if (c.quant.mode == .exl3) return "Qwen4 MoE, EXL3 projections and experts with disk-mapped n-gram rows";
+            if (comptime @hasField(@TypeOf(e.gpu), "sioq_pop25")) if (e.gpu.sioq_pop25 != null) return "Qwen4 MoE, SiOQ POP25 trellis routed experts with bf16 activations";
             if (e.reader.stats.shared_expert == .tfp6) return "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8";
             if (comptime @hasField(E, "expert_identity")) if (e.expert_identity != null) return "Qwen4 MoE, EXLR8 routed units with bf16 activations";
             if (comptime @hasField(@TypeOf(e.reader.stats), "routed")) switch (e.reader.stats.routed) {
@@ -299,7 +326,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             return switch (err) {
                 error.Qwen4Context => "the prompt and reply exceed --context",
                 error.Qwen4TextOnly => "Qwen4 serves text only",
-                error.Qwen4LogprobsUnsupported => "Qwen4 logprobs are not available",
+                error.Qwen4LogprobsUnsupported => "Qwen4 prompt_logprobs are not available",
                 error.Qwen4EngineFailed => "Qwen4 stopped after a device failure; restart the engine",
                 else => null,
             };
@@ -374,4 +401,17 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             a.destroy(h);
         }
     };
+}
+
+test "Qwen4 native host: resolveCacheChunk Metal default 2048 and TF_QWEN4_CACHE_CHUNK override" {
+    try std.testing.expectEqual(@as(u32, 2048), resolveCacheChunk(8192, .metal, null));
+    try std.testing.expectEqual(@as(u32, 2048), resolveCacheChunk(2048, .metal, null));
+    try std.testing.expectEqual(@as(u32, 1024), resolveCacheChunk(1024, .metal, null));
+    try std.testing.expectEqual(@as(u32, 16), resolveCacheChunk(16, .metal, null));
+    try std.testing.expectEqual(@as(u32, 256), resolveCacheChunk(8192, .metal, "256"));
+    try std.testing.expectEqual(@as(u32, 4096), resolveCacheChunk(8192, .metal, "4096"));
+    try std.testing.expectEqual(@as(u32, 8192), resolveCacheChunk(8192, .metal, "16384"));
+    try std.testing.expectEqual(@as(u32, 2048), resolveCacheChunk(8192, .metal, "bad"));
+    try std.testing.expectEqual(@as(u32, 256), resolveCacheChunk(8192, .cuda, "2048"));
+    try std.testing.expectEqual(@as(u32, 16), resolveCacheChunk(16, .cuda, null));
 }

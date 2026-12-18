@@ -18,7 +18,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// A drafted window on one GPU as a graph; true once run.
         pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *Seq, ids: []const u32, hooks: batch.Hooks) !bool {
             if (!window_graph.enabled() or hooks.logits != .all or hooks.host_logits or hooks.moe_add != null) return false;
-            if (ids.len > @import("cuda_mtp.zig").NS(S).max_rows or ids.len > p.s.cap or e.collective != null or seq.media != null or p.m.pocket != null) return false;
+            if (ids.len > @import("cuda_mtp.zig").NS(S).max_rows or ids.len > p.s.cap or (e.collective != null and e.collective.?.shm == null) or seq.media != null or p.m.pocket != null) return false;
             // --loop-adapter: scratch and extra pass Keeps (spare states, logs) join key (cuda_loop_graphs.zig)
             if (e.loop != null and !loop_graphs.graphsOn()) return false;
             var key = window_graph.Key.init(seq, seq.fed, ids.len, p.s, p.seq.scores, @intFromPtr(p.m.layers.ptr), hooks);
@@ -75,6 +75,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const reads = pocket.reads(untaught, scales);
             defer e.taught_rows = 0;
             if (reads == .some and e.pockets.mask() != 0) e.taught_rows = try e.pockets.rowScales(e.driver, e.stream, scales);
+            if (e.rank2) |*r2| {
+                const lora_flags = try e.gpa.alloc(u8, total);
+                defer e.gpa.free(lora_flags);
+                var la: usize = 0;
+                for (wins) |w| {
+                    @memset(lora_flags[la..][0..w.ids.len], if (w.seq.adapter_id > 0) w.seq.adapter_id else @intFromBool(w.seq.lora_active));
+                    la += w.ids.len;
+                }
+                try r2.setRows(e.stream.*, lora_flags);
+            }
             var p: batch.Pass(Tri) = .{
                 .gpa = e.gpa,
                 .io = e.io,
@@ -90,7 +100,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const media = for (wins) |w| {
                 if (w.seq.media != null) break true;
             } else false;
-            if (window_graph.enabled() and reads == .none and p.m.pocket == null and e.collective == null and !media and (e.loop == null or loop_graphs.graphsOn())) {
+            if (window_graph.enabled() and reads == .none and p.m.pocket == null and (e.collective == null or e.collective.?.shm != null) and !media and (e.loop == null or loop_graphs.graphsOn())) {
                 // on one GPU: staged, then the pass as a graph keyed by every lane's buffers
                 const attn = @import("cuda_batch_lanes.zig").NS(S).useAttn(&p, ids.len);
                 var key = window_graph.SharedKey.initTaps(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, taps);

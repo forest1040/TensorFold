@@ -30,6 +30,8 @@ pub const Kernels = struct {
     tfq3: ?cuda.tfq3.Kernels = null,
     tfq5: ?cuda.tfq5.Kernels = null,
     draft: ?dspark.Kernels = null,
+    qmmf_mod: ?cuda.Module = null,
+    sm70_cublas: ?*cuda.qmmf.Sm70Cublas = null,
     pub fn load(ctx: *const cuda.Context) !Kernels {
         return loadWith(ctx, false, false, 0, 0, 0);
     }
@@ -62,6 +64,23 @@ pub const Kernels = struct {
             try tk.reserveMoe(256 * topk * expert_inter);
             tfq5 = tk;
         }
+        var qmmf_mod: ?cuda.Module = null;
+        var sm70_cublas: ?*cuda.qmmf.Sm70Cublas = null;
+        errdefer if (sm70_cublas) |sc| sc.deinit();
+        errdefer if (qmmf_mod) |*qm| qm.unload();
+        if (cuda.kernels.built_sm == 70) {
+            if (cuda.Module.load(d, cuda.kernels.qmmf)) |qm| {
+                if (cuda.qmmf.Sm70Cublas.tryInit(d, qm)) |sc| {
+                    qmmf_mod = qm;
+                    sm70_cublas = sc;
+                    glue.sm70_cublas = sc;
+                    lm.sm70_cublas = sc;
+                } else {
+                    var qm_drop = qm;
+                    qm_drop.unload();
+                }
+            } else |_| {}
+        }
         return .{
             .glue = glue,
             .attn = attn,
@@ -72,9 +91,13 @@ pub const Kernels = struct {
             .grammar_mask = try sample_mod.function("tf_grammar_mask"),
             .tfq3 = tfq3,
             .tfq5 = tfq5,
+            .qmmf_mod = qmmf_mod,
+            .sm70_cublas = sm70_cublas,
         };
     }
     pub fn deinit(k: *Kernels) void {
+        if (k.sm70_cublas) |sc| sc.deinit();
+        if (k.qmmf_mod) |*qm| qm.unload();
         if (k.tfq5) |*tk| tk.unload();
         if (k.tfq3) |*tk| tk.unload();
         k.sample_mod.unload();

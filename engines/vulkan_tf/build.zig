@@ -62,12 +62,20 @@ pub fn build(b: *std.Build) void {
     const weights_moe_safety_run = b.addRunArtifact(b.addTest(.{ .root_module = weights_moe_safety_mod }));
     b.step("test-weights-moe-safety-host", "Verify quantized weight geometry, MoE loaders, shard map ownership, and scratch layout without a GPU").dependOn(&weights_moe_safety_run.step);
 
+    const sioq_loader_mod = b.createModule(.{
+        .root_source_file = b.path("../../zig/src/core/sioq_loader.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
+    exe_mod.addImport("sioq_loader", sioq_loader_mod);
     linkPlatformLibs(exe_mod, target.result.os.tag);
 
     const exe = b.addExecutable(.{
@@ -83,6 +91,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    lib_mod.addImport("sioq_loader", sioq_loader_mod);
     linkPlatformLibs(lib_mod, target.result.os.tag);
 
     const lib = b.addLibrary(.{
@@ -167,6 +176,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     tests_mod.addImport("mla_published_fixture", mla_fixture);
+    tests_mod.addImport("sioq_loader", sioq_loader_mod);
     linkPlatformLibs(tests_mod, target.result.os.tag);
     const host_compile = b.addTest(.{ .root_module = tests_mod });
     const tests = b.addRunArtifact(host_compile);

@@ -74,6 +74,148 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             return projection.mxfp8(a, d, .{ .dtype = .f8_e4m3, .rank = 2, .shape = .{ value.n, value.k, 1, 1, 1 }, .bytes = value.codes }, .{ .dtype = .u8, .rank = 2, .shape = .{ value.n, value.k / 32, 1, 1, 1 }, .bytes = value.scales });
         }
 
+        pub const E2m3 = struct {
+            n: usize,
+            k: usize,
+            codes: []u8,
+            scales: []u8,
+            fp6_split_4_2: bool = false,
+
+            pub fn deinit(self: *E2m3, a: std.mem.Allocator) void {
+                a.free(self.codes);
+                a.free(self.scales);
+                self.* = undefined;
+            }
+        };
+
+        /// True when `prefix` stores pre-packed SiOQ row-major FP6 E2M3 (`[n, k*3/4]` U8 + `[n, k/32]` UE8M0).
+        pub fn isE2m3(store: anytype, prefix: []const u8, w: core.safetensors.Tensor) !bool {
+            if (w.dtype != .u8 or w.rank != 2 or w.dim(0) == 0 or w.dim(1) == 0) return false;
+            var buf: [512]u8 = undefined;
+            const s = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{prefix}));
+            return (s.dtype == .u8 or s.dtype == .f8_e8m0) and s.rank == 2 and s.dim(0) == w.dim(0) and s.dim(1) > 0 and w.dim(1) == s.dim(1) * 24;
+        }
+
+        pub fn readE2m3(a: std.mem.Allocator, store: anytype, prefix: []const u8) !E2m3 {
+            var buf: [512]u8 = undefined;
+            const w = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}));
+            if (w.dtype != .u8 or w.rank != 2 or w.dim(0) == 0 or w.dim(1) == 0) return error.UnexpectedTensor;
+            const n = w.dim(0);
+            const row_bytes = w.dim(1);
+            if (w.bytes.len != try std.math.mul(usize, n, row_bytes)) return error.UnexpectedTensor;
+            const codes = try a.dupe(u8, w.bytes);
+            errdefer a.free(codes);
+            const s = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{prefix}));
+            if (s.rank != 2 or (s.dtype != .u8 and s.dtype != .f8_e8m0) or s.dim(0) != n or s.dim(1) == 0)
+                return error.UnexpectedTensor;
+            const k = try std.math.mul(usize, s.dim(1), 32);
+            if (k % 64 != 0 or row_bytes != (k / 4) * 3 or s.bytes.len != try std.math.mul(usize, n, k / 32))
+                return error.UnexpectedTensor;
+            return .{ .n = n, .k = k, .codes = codes, .scales = try a.dupe(u8, s.bytes), .fp6_split_4_2 = w.fp6_split_4_2 };
+        }
+
+        pub fn readStitchedE2m3(a: std.mem.Allocator, store: anytype, prefix: []const u8, names: []const []const u8) !E2m3 {
+            if (names.len == 0 or names.len > 6) return error.UnexpectedTensor;
+            var parts: [6]E2m3 = undefined;
+            var held: usize = 0;
+            defer for (parts[0..held]) |*part| part.deinit(a);
+            var n: usize = 0;
+            var k: usize = 0;
+            var split_flag: bool = false;
+            var buf: [512]u8 = undefined;
+            for (names) |name| {
+                parts[held] = try readE2m3(a, store, try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, name }));
+                held += 1;
+                const part = parts[held - 1];
+                if (k != 0) {
+                    if (k != part.k or split_flag != part.fp6_split_4_2) return error.UnexpectedTensor;
+                } else {
+                    k = part.k;
+                    split_flag = part.fp6_split_4_2;
+                }
+                n = try std.math.add(usize, n, part.n);
+            }
+            const row_bytes = (k / 4) * 3;
+            const codes = try a.alloc(u8, try std.math.mul(usize, n, row_bytes));
+            errdefer a.free(codes);
+            const scales = try a.alloc(u8, try std.math.mul(usize, n, k / 32));
+            var row: usize = 0;
+            for (parts[0..held]) |part| {
+                @memcpy(codes[row * row_bytes ..][0..part.codes.len], part.codes);
+                @memcpy(scales[row * (k / 32) ..][0..part.scales.len], part.scales);
+                row += part.n;
+            }
+            return .{ .n = n, .k = k, .codes = codes, .scales = scales, .fp6_split_4_2 = split_flag };
+        }
+
+        pub fn cutE2m3(a: std.mem.Allocator, v: E2m3, cut: Cut, axis: Axis) !E2m3 {
+            if (v.n == 0 or v.k == 0 or v.k % 64 != 0) return error.UnexpectedTensor;
+            const row_bytes = (v.k / 4) * 3;
+            if (v.codes.len != try std.math.mul(usize, v.n, row_bytes) or v.scales.len != try std.math.mul(usize, v.n, v.k / 32))
+                return error.UnexpectedTensor;
+            const lim = if (axis == .rows) v.n else v.k;
+            if (cut.from >= cut.to or cut.to > lim) return error.UnexpectedTensor;
+            const w = cut.width();
+            const rows = if (axis == .rows) w else v.n;
+            const cols = if (axis == .rows) v.k else w;
+            if (axis == .cols and (w % 64 != 0 or cut.from % 32 != 0)) return error.UnexpectedTensor;
+            const out_row_bytes = (cols / 4) * 3;
+            const codes = try a.alloc(u8, try std.math.mul(usize, rows, out_row_bytes));
+            errdefer a.free(codes);
+            const scales = try a.alloc(u8, try std.math.mul(usize, rows, cols / 32));
+            switch (axis) {
+                .rows => {
+                    @memcpy(codes, v.codes[cut.from * row_bytes ..][0 .. w * row_bytes]);
+                    @memcpy(scales, v.scales[cut.from * (v.k / 32) ..][0 .. w * (v.k / 32)]);
+                },
+                .cols => for (0..v.n) |r| {
+                    if (v.fp6_split_4_2) {
+                        const in_lo = r * row_bytes;
+                        const in_hi = in_lo + v.k / 2;
+                        const out_lo = r * out_row_bytes;
+                        const out_hi = out_lo + w / 2;
+                        @memcpy(codes[out_lo..][0 .. w / 2], v.codes[in_lo + cut.from / 2 ..][0 .. w / 2]);
+                        @memcpy(codes[out_hi..][0 .. w / 4], v.codes[in_hi + cut.from / 4 ..][0 .. w / 4]);
+                    } else {
+                        @memcpy(codes[r * out_row_bytes ..][0..out_row_bytes], v.codes[r * row_bytes + (cut.from / 4) * 3 ..][0..out_row_bytes]);
+                    }
+                    @memcpy(scales[r * (w / 32) ..][0 .. w / 32], v.scales[r * (v.k / 32) + cut.from / 32 ..][0 .. w / 32]);
+                },
+            }
+            return .{ .n = rows, .k = cols, .codes = codes, .scales = scales, .fp6_split_4_2 = v.fp6_split_4_2 };
+        }
+
+        pub fn stitchCutE2m3(a: std.mem.Allocator, store: anytype, prefix: []const u8, parts: []const []const u8, ranges: []const Ranges, n: usize, k: usize) !E2m3 {
+            if (parts.len == 0 or parts.len != ranges.len or k % 64 != 0) return error.UnexpectedTensor;
+            const row_bytes = (k / 4) * 3;
+            const codes = try a.alloc(u8, try std.math.mul(usize, n, row_bytes));
+            errdefer a.free(codes);
+            const scales = try a.alloc(u8, try std.math.mul(usize, n, k / 32));
+            errdefer a.free(scales);
+            var buf: [512]u8 = undefined;
+            var cat: usize = 0;
+            var sat: usize = 0;
+            var split_flag: ?bool = null;
+            for (parts, ranges) |name, kept| {
+                var v = try readE2m3(a, store, try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, name }));
+                defer v.deinit(a);
+                if (v.k != k) return error.UnexpectedTensor;
+                if (split_flag) |sf| {
+                    if (sf != v.fp6_split_4_2) return error.UnexpectedTensor;
+                } else {
+                    split_flag = v.fp6_split_4_2;
+                }
+                cat += try copyRanges(codes[cat..], v.codes, row_bytes, kept);
+                sat += try copyRanges(scales[sat..], v.scales, k / 32, kept);
+            }
+            if (cat != codes.len or sat != scales.len) return error.UnexpectedTensor;
+            return .{ .n = n, .k = k, .codes = codes, .scales = scales, .fp6_split_4_2 = split_flag orelse false };
+        }
+
+        fn uploadE2m3(a: std.mem.Allocator, d: *const cuda.Driver, value: E2m3) !wt.Q4 {
+            return projection.e2m3(a, d, .{ .dtype = .u8, .rank = 2, .shape = .{ value.n, (value.k / 4) * 3, 1, 1, 1 }, .bytes = value.codes, .fp6_split_4_2 = value.fp6_split_4_2 }, .{ .dtype = .u8, .rank = 2, .shape = .{ value.n, value.k / 32, 1, 1, 1 }, .bytes = value.scales });
+        }
+
         pub const Nvfp4 = struct {
             n: usize,
             k: usize,
@@ -211,6 +353,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     return uploadMicro(a, d, value);
                 },
                 .u8 => {
+                    if (try isE2m3(store, prefix, t)) {
+                        var value = try readE2m3(a, store, prefix);
+                        defer value.deinit(a);
+                        if (value.n != n or value.k != k) return error.UnexpectedTensor;
+                        return uploadE2m3(a, d, value);
+                    }
                     var value = try readNvfp4(a, store, prefix);
                     defer value.deinit(a);
                     if (value.n != n or value.k != k) return error.UnexpectedTensor;
@@ -241,10 +389,65 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 return uploadMicro(a, d, value);
             }
             if (first.dtype == .u8) {
-                var parts = try readNvfp4Parts(a, store, prefix, names);
-                defer parts.deinit(a);
-                if (parts.n != n or parts.k != k) return error.UnexpectedTensor;
-                return uploadNvfp4Parts(a, d, parts, null);
+                if (names.len > 6) return error.UnexpectedTensor;
+                var part_e2m3: [6]bool = @splat(false);
+                var any_e2m3 = false;
+                var all_e2m3 = true;
+                for (names, 0..) |name, i| {
+                    const part_prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, name });
+                    const pt = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, name }));
+                    const e2 = try isE2m3(store, part_prefix, pt);
+                    part_e2m3[i] = e2;
+                    if (e2) any_e2m3 = true else all_e2m3 = false;
+                }
+                if (all_e2m3) {
+                    var value = try readStitchedE2m3(a, store, prefix, names);
+                    defer value.deinit(a);
+                    if (value.n != n or value.k != k) return error.UnexpectedTensor;
+                    return uploadE2m3(a, d, value);
+                }
+                if (!any_e2m3) {
+                    var parts = try readNvfp4Parts(a, store, prefix, names);
+                    defer parts.deinit(a);
+                    if (parts.n != n or parts.k != k) return error.UnexpectedTensor;
+                    return uploadNvfp4Parts(a, d, parts, null);
+                }
+                // Mixed E2M3 + NVFP4 stitched parts (e.g. GDN in_proj_{qkv,z} NVFP4 + in_proj_{b,a} E2M3):
+                // contiguous E2M3 parts merge into one part; NVFP4 parts preserve their own weight_scale_2.
+                var p = wt.Q4.empty(d);
+                p.n = n;
+                p.k = k;
+                p.native = .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 0, .k = @intCast(k), .npad = 0 };
+                errdefer p.free();
+                var idx: usize = 0;
+                var total_n: usize = 0;
+                while (idx < names.len) {
+                    if (p.parts_len >= p.parts.len) return error.UnexpectedTensor;
+                    if (part_e2m3[idx]) {
+                        var end = idx + 1;
+                        while (end < names.len and part_e2m3[end]) : (end += 1) {}
+                        var v = try readStitchedE2m3(a, store, prefix, names[idx..end]);
+                        defer v.deinit(a);
+                        if (v.k != k) return error.UnexpectedTensor;
+                        const sub = try uploadE2m3(a, d, v);
+                        p.parts[p.parts_len] = .{ .w = sub.w, .s = sub.s, .weight = sub.native.? };
+                        p.parts_len += 1;
+                        total_n += v.n;
+                        idx = end;
+                    } else {
+                        const part_prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, names[idx] });
+                        var v = try readNvfp4(a, store, part_prefix);
+                        defer v.deinit(a);
+                        if (v.k != k) return error.UnexpectedTensor;
+                        const sub = try uploadNvfp4(a, d, v);
+                        p.parts[p.parts_len] = .{ .w = sub.w, .s = sub.s, .weight = sub.native.? };
+                        p.parts_len += 1;
+                        total_n += v.n;
+                        idx += 1;
+                    }
+                }
+                if (total_n != n) return error.UnexpectedTensor;
+                return p;
             }
             if (first.dtype == .bf16) {
                 const bytes = try a.alloc(u8, try std.math.mul(usize, try std.math.mul(usize, n, k), 2));
@@ -371,6 +574,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     return value;
                 },
                 .u8 => {
+                    if (try isE2m3(store, prefix, t)) {
+                        var v = try readE2m3(a, store, prefix);
+                        defer v.deinit(a);
+                        if (v.n != n or v.k != k) return error.UnexpectedTensor;
+                        var sliced = try cutE2m3(a, v, cut, axis);
+                        defer sliced.deinit(a);
+                        var value = try uploadE2m3(a, d, sliced);
+                        if (axis == .rows) value.native.?.sk = cuda.qmmf.splitK(n, k);
+                        return value;
+                    }
                     var v = try readNvfp4(a, store, prefix);
                     defer v.deinit(a);
                     if (v.n != n or v.k != k) return error.UnexpectedTensor;
@@ -515,9 +728,65 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     return p;
                 },
                 .u8 => {
-                    var sliced = try cutNvfp4Parts(a, store, prefix, parts, ranges, n, k);
-                    defer sliced.deinit(a);
-                    return uploadNvfp4Parts(a, d, sliced, view.sk);
+                    if (parts.len > 6) return error.UnexpectedTensor;
+                    var part_e2m3: [6]bool = @splat(false);
+                    var any_e2m3 = false;
+                    var all_e2m3 = true;
+                    for (parts, 0..) |name, i| {
+                        const part_prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, name });
+                        const pt = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, name }));
+                        const e2 = try isE2m3(store, part_prefix, pt);
+                        part_e2m3[i] = e2;
+                        if (e2) any_e2m3 = true else all_e2m3 = false;
+                    }
+                    if (all_e2m3) {
+                        var v = try stitchCutE2m3(a, store, prefix, parts, ranges, n, k);
+                        defer v.deinit(a);
+                        var p = try uploadE2m3(a, d, v);
+                        p.native.?.sk = view.sk;
+                        return p;
+                    }
+                    if (!any_e2m3) {
+                        var sliced = try cutNvfp4Parts(a, store, prefix, parts, ranges, n, k);
+                        defer sliced.deinit(a);
+                        return uploadNvfp4Parts(a, d, sliced, view.sk);
+                    }
+                    var p = wt.Q4.empty(d);
+                    p.n = n;
+                    p.k = k;
+                    p.native = .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 0, .k = @intCast(k), .npad = 0 };
+                    errdefer p.free();
+                    var idx: usize = 0;
+                    var total_n: usize = 0;
+                    while (idx < parts.len) {
+                        if (p.parts_len >= p.parts.len) return error.UnexpectedTensor;
+                        if (part_e2m3[idx]) {
+                            var end = idx + 1;
+                            var run_n: usize = ranges[idx].rows();
+                            while (end < parts.len and part_e2m3[end]) : (end += 1) run_n += ranges[end].rows();
+                            var v = try stitchCutE2m3(a, store, prefix, parts[idx..end], ranges[idx..end], run_n, k);
+                            defer v.deinit(a);
+                            const sub = try uploadE2m3(a, d, v);
+                            var w = sub.native.?;
+                            w.sk = cuda.qmmf.splitK(run_n, k);
+                            p.parts[p.parts_len] = .{ .w = sub.w, .s = sub.s, .weight = w };
+                            p.parts_len += 1;
+                            total_n += run_n;
+                            idx = end;
+                        } else {
+                            var sliced = try cutNvfp4Parts(a, store, prefix, parts[idx .. idx + 1], ranges[idx .. idx + 1], ranges[idx].rows(), k);
+                            defer sliced.deinit(a);
+                            const sub = try uploadNvfp4(a, d, sliced.items[0].value);
+                            var w = sub.native.?;
+                            w.sk = cuda.qmmf.splitK(sliced.items[0].whole_n, k);
+                            p.parts[p.parts_len] = .{ .w = sub.w, .s = sub.s, .weight = w };
+                            p.parts_len += 1;
+                            total_n += sliced.items[0].value.n;
+                            idx += 1;
+                        }
+                    }
+                    if (total_n != n) return error.UnexpectedTensor;
+                    return p;
                 },
                 else => return error.UnsupportedQuantization,
             }
@@ -534,6 +803,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     return projection.dequantMicroBf16(a, v.codes, v.scales, n, k, ids);
                 },
                 .u8 => {
+                    if (try isE2m3(store, prefix, t)) {
+                        var v = try readE2m3(a, store, prefix);
+                        defer v.deinit(a);
+                        if (v.n != n or v.k != k) return error.UnexpectedTensor;
+                        return projection.dequantE2m3Bf16(a, v.codes, v.scales, n, k, ids, v.fp6_split_4_2);
+                    }
                     var v = try readNvfp4(a, store, prefix);
                     defer v.deinit(a);
                     if (v.n != n or v.k != k) return error.UnexpectedTensor;

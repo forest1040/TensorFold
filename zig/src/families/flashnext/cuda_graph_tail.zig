@@ -7,19 +7,24 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const cuda = @import("cuda");
         const mtp = @import("cuda_mtp.zig").NS(S);
 
-        /// The switch; default off. The startup check refused every malformed value already.
+        /// The switch; enabled by default on Volta sm_70 so verify tail copies + row-best run inside the window graph.
         pub fn on() bool {
-            return @import("sys").environment.read(bool, "TF_FLASHNEXT_GRAPH_TAIL", false) catch false;
+            const default_on = cuda.kernels.built_sm == 70;
+            return @import("sys").environment.read(bool, "TF_FLASHNEXT_GRAPH_TAIL", default_on) catch default_on;
         }
 
         /// One device copy of `n` bytes (none when n is 0).
         pub const Copy = struct { dst: u64 = 0, src: u64 = 0, n: usize = 0 };
+
+        pub const BestFn = *const fn (*const anyopaque, cuda.Stream, u64, usize, usize, usize, u64) anyerror!void;
 
         /// A verify's work around its pass, in its order: `before`, pass, `after`, row best.
         pub const Tail = struct {
             before: Copy = .{},
             after: Copy = .{},
             head: ?*const mtp.Head = null,
+            best_ctx: ?*const anyopaque = null,
+            best_fn: ?BestFn = null,
             scores: u64 = 0,
             vocab: usize = 0,
             rows: usize = 0,
@@ -27,7 +32,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             /// The host values a graph of it holds, for the window key: zero where a part is absent.
             pub fn values(t: *const Tail) [8]u64 {
-                return .{ t.before.dst, t.before.src, t.before.n, t.after.dst, t.after.n, @intFromBool(t.head != null), t.scores, t.best };
+                return .{ t.before.dst, t.before.src, t.before.n, t.after.dst, t.after.n, @intFromBool(t.head != null or t.best_fn != null), t.scores, t.best };
             }
 
             pub fn first(t: *const Tail, s: cuda.Stream) !void {
@@ -39,7 +44,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 var after = t.after;
                 after.src = ple_nrow;
                 try copy(s, after);
-                if (t.head) |h| try h.best(s, t.scores, t.vocab, t.vocab, t.rows, t.best);
+                if (t.head) |h| {
+                    try h.best(s, t.scores, t.vocab, t.vocab, t.rows, t.best);
+                } else if (t.best_fn) |bfn| {
+                    try bfn(t.best_ctx.?, s, t.scores, t.vocab, t.vocab, t.rows, t.best);
+                }
             }
         };
 

@@ -222,9 +222,9 @@ pub fn isQwen4Moe(s: Shape) bool {
     return s.experts == qwen4_moe.experts and s.dims == qwen4_moe.dims;
 }
 
-/// What the qwen4_moe shape serves: NVFP4 or TFQ checkpoints on one GPU with our own glue; text, images and video.
+/// What the qwen4_moe shape serves: NVFP4, EXL3 or TFQ checkpoints on one or two GPUs with our own glue; text, images and video.
 pub fn qwen4MoeServes(format: bool, tp: usize, slide: bool, captured: bool) bool {
-    return format and tp == 1 and !slide and !captured;
+    return format and (tp == 1 or tp == 2) and !slide and !captured;
 }
 
 comptime {
@@ -271,10 +271,11 @@ test "hasFp8Export is true only for qwen4_moe" {
     try std.testing.expect(isQwen4Moe(qwen4_moe));
 }
 
-test "qwen4MoeServes admits ModelOpt NVFP4 or TFQ on one GPU, images included, and nothing else" {
+test "qwen4MoeServes admits ModelOpt NVFP4 or TFQ on one or two GPUs, images included, and nothing else" {
     try std.testing.expect(qwen4MoeServes(true, 1, false, false));
     try std.testing.expect(!qwen4MoeServes(false, 1, false, false));
-    try std.testing.expect(!qwen4MoeServes(true, 2, false, false));
+    try std.testing.expect(qwen4MoeServes(true, 2, false, false));
+    try std.testing.expect(!qwen4MoeServes(true, 4, false, false));
     try std.testing.expect(!qwen4MoeServes(true, 1, true, false));
     try std.testing.expect(!qwen4MoeServes(true, 1, false, true));
 }

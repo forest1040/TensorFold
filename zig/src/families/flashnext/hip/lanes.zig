@@ -132,7 +132,7 @@ pub const Fx = struct {
             f.gpa,
             .{
                 .ptr = f,
-                .vtable = &.{ .bytes = states.bytes, .save = states.save, .restore = states.restore, .drop = states.drop },
+                .vtable = &.{ .bytes = states.bytes, .save = states.save, .restore = states.restore, .drop = states.drop, .rows = &states.image },
             },
             .{ .lookahead = 1, .planned = true, .grid = 64 },
             budget,
@@ -171,6 +171,8 @@ pub const Fx = struct {
             .release = releaseFn,
             .prepare_features = prepareFeaturesFn,
             .features = featuresFn,
+            .mount_adapter = mountAdapterFn,
+            .unmount_adapter = unmountAdapterFn,
         } };
     }
 
@@ -179,8 +181,8 @@ pub const Fx = struct {
         const drafting = e.weights.model.mtp != null and f.drafts > 0;
         var facts_ = facts_mod.factsFor(cache.max_window, f.streams, drafting, f.drafts);
         if (drafting) {
-            const layout = cache.Layout.of(e.weights.model.mtp.?.dims, &.{false}, e.o.capacity, e.act);
-            facts_.draft_kv = .{ .bytes = 2 * layout.kv_bytes, .dtype = if (e.act == .bf16) .bf16 else .f16, .scope = .stream_limit };
+            const layout = cache.Layout.ofWith(e.weights.model.mtp.?.dims, &.{false}, e.o.capacity, e.act, false);
+            facts_.draft_kv = .{ .bytes = 2 * (layout.kv_bytes + layout.kv_scale_bytes), .dtype = if (e.act == .bf16) .bf16 else .f16, .scope = .stream_limit };
         }
         return facts_;
     }
@@ -256,16 +258,19 @@ pub const Fx = struct {
         const m = &e.weights.model;
         var slot: u32 = 0;
         while (f.slotBusy(slot, gop.key_ptr.*)) slot += 1;
-        const caches = try e.lease(slot);
+        var caches = try e.lease(slot);
         errdefer e.unlease(caches);
+        caches.lora_active = s.lora_active or s.adapter_id > 0;
+        caches.adapter_id = if (s.adapter_id > 0) s.adapter_id else @intFromBool(s.lora_active);
         if (caches.paged) |pg| try pg.admit(total, prompt.len); // LaneMemory: the request waits for pages
-        var head: ?cache.Caches = if (m.taps.n == 0) if (m.mtp) |*h| try head_mod.caches(
+        var head: ?cache.Caches = if (m.taps.n == 0) if (m.mtp) |*h| try head_mod.cachesQ8(
             f.gpa,
             &e.driver,
             h,
             total,
             e.act,
             e.eos,
+            false,
         ) else null else null;
         errdefer if (head) |*h| h.deinit(f.gpa);
         var streams = try hip.DeviceBuffer.alloc(&e.driver, cache.max_window * m.dims.wide() * m.act.size());
@@ -576,6 +581,37 @@ pub const Fx = struct {
         const f = of(ptr);
         const lane = f.lanes.get(s) orelse return error.UnknownStream;
         return lanes_taps.features(f, lane, taps, start, count);
+    }
+
+    fn mountAdapterFn(ptr: *anyopaque, _: u8, bytes: []const u8) anyerror!void {
+        const f = of(ptr);
+        const e = f.e;
+        const eng = @import("engine.zig");
+        e.stream.synchronize() catch {};
+        if (e.rank2) |*r2| {
+            r2.deinit(e.gpa);
+            e.rank2 = null;
+            e.weights.model.rank2 = null;
+        }
+        e.rank2 = try eng.Rank2Device.initFromBytes(e.gpa, &e.driver, e.weights.model.layers.len, e.weights.model.dims.hidden, bytes);
+        if (e.rank2) |*r2| e.weights.model.rank2 = r2.view();
+        // Reset cached HIP graphs so newly captured graphs include the rank-2 projection nodes.
+        e.graphs.deinit();
+        e.graphs = eng.Graphs.init(e.gpa);
+    }
+
+    fn unmountAdapterFn(ptr: *anyopaque, _: u8) void {
+        const f = of(ptr);
+        const e = f.e;
+        const eng = @import("engine.zig");
+        e.stream.synchronize() catch {};
+        if (e.rank2) |*r2| {
+            r2.deinit(e.gpa);
+            e.rank2 = null;
+            e.weights.model.rank2 = null;
+        }
+        e.graphs.deinit();
+        e.graphs = eng.Graphs.init(e.gpa);
     }
 };
 

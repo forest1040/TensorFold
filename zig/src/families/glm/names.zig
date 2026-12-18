@@ -34,10 +34,14 @@ pub fn original(buf: []u8, name: []const u8, mtp_layer: u32) error{NoSpaceLeft}!
     return try std.fmt.bufPrint(buf, lm ++ "{s}{s}", .{ head, short });
 }
 
+fn readAllFd(fd: platform.c.fd_t, dest: []u8, at: usize) !void {
+    return load_fix.readAll(fd, dest, @intCast(at));
+}
+
 /// The index and every shard's header: each language-model tensor's shard and byte range, by its original name.
 pub fn read(gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: []const u8, mtp_layer: u32, shards: *std.ArrayList([:0]const u8), names: *std.StringHashMapUnmanaged(Src)) !void {
-    const path = try std.fmt.allocPrintSentinel(arena, "{s}/model.safetensors.index.json", .{dir}, 0);
-    const f = try mtl.MappedFile.open(path);
+    const sioq_path = try std.fmt.allocPrintSentinel(arena, "{s}/model.sioq.index.json", .{dir}, 0);
+    const f = mtl.MappedFile.open(sioq_path) catch try mtl.MappedFile.open(try std.fmt.allocPrintSentinel(arena, "{s}/model.safetensors.index.json", .{dir}, 0));
     defer f.deinit();
     if (f.size > st.index.max_bytes) return error.BadIndex;
     const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, f.bytes[0..f.size], .{ .allocate = .alloc_always });
@@ -51,16 +55,13 @@ pub fn read(gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: []const u8, m
         const fd = platform.c.open(full, .{ .ACCMODE = .RDONLY });
         if (fd < 0) return error.OpenFailed;
         defer _ = platform.c.close(fd);
-        var head: [8]u8 = undefined;
-        try load_fix.readAll(fd, &head, 0);
         const end = platform.c.lseek(fd, 0, platform.c.SEEK.END);
         if (end < 8) return error.BadSafetensors;
         const size = std.math.cast(usize, end) orelse return error.BadSafetensors;
-        const hlen = try st.headerSize(std.mem.readInt(u64, &head, .little), size);
-        const header = try arena.alloc(u8, hlen);
-        try load_fix.readAll(fd, header, 8);
-        const data = 8 + hlen;
-        const entries = try st.parseHeaderPrefixes(arena, header, size - data, &.{ lm, "language_model.", "lm_head." });
+        const span = try st.readHeaderWith(arena, gpa, size, fd, readAllFd);
+        const data = span.data_offset;
+        const entries = try st.parseHeaderPrefixes(arena, span.json, span.data_len, &.{ lm, "language_model.", "lm_head." });
+        try st.validateSpanEntries(span, entries);
         for (entries.keys(), entries.values()) |name_in_file, entry| {
             // the index's shard only: a combined checkpoint's shards hold tensors it takes from elsewhere
             const listed = map.get(name_in_file) orelse continue;

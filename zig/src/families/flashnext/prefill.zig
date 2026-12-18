@@ -15,9 +15,19 @@ pub fn shareOf(flag: ?f64, env_set: bool) ?f64 {
     return flag orelse if (env_set) null else decode_share;
 }
 
-/// Rows a prompt's `beside`th step beside decoders may take.
+/// Optional explicit `TF_QWEN4_PREFILL_DECODE_ROWS` cap beside active decoders (0 or unset: no override).
+fn decodeRowsCap() u32 {
+    const raw = std.c.getenv("TF_QWEN4_PREFILL_DECODE_ROWS") orelse return 0;
+    const v = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (v.len == 0) return 0;
+    return std.fmt.parseInt(u32, v, 10) catch 0;
+}
+
+/// Rows a prompt's `beside`th step beside decoders may take (respects optional TF_QWEN4_PREFILL_DECODE_ROWS cap).
 pub fn besideRows(beside: u32, grows: bool) u32 {
-    return if (grows and beside > waited_steps) waited_rows else decode_rows;
+    const base: u32 = if (grows and beside > waited_steps) waited_rows else decode_rows;
+    const cap = decodeRowsCap();
+    return if (cap == 0) base else @min(base, cap);
 }
 
 pub const State = struct {
@@ -59,7 +69,12 @@ pub fn step(b: anytype, s: *Stream, max_rows: u32) !bool {
         const past: usize = if (b.taps) @import("marks.zig").MARKS else 0; // marks a call keeps at without ending there
         if (p.reuse_next + past < s.reuse.marks.len) end = @min(end, s.reuse.marks[p.reuse_next + past]);
         if (max_rows > 0) {
-            end = @min(end, p.at + @min(max_rows, end - p.at)); // promptRows still bounds it by the prompt step
+            var cap = max_rows;
+            if (b.decoding()) {
+                const env_cap = decodeRowsCap();
+                if (env_cap > 0) cap = @min(cap, env_cap);
+            }
+            end = @min(end, p.at + @min(cap, end - p.at)); // promptRows still bounds it by the prompt step
         } else if (b.decoding()) {
             p.beside +|= 1;
             end = @min(end, p.at + @min(besideRows(p.beside, b.fill_grows), end - p.at));

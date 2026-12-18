@@ -14,6 +14,10 @@ pub fn Gpu(comptime M: type) type {
     const Exl3 = if (@hasDecl(core, "exl3_projection")) @import("metal_exl3.zig").Weights(M, core.exl3_projection) else void;
     const bf16_moe = @import("metal_bf16_moe.zig");
     const Bf16Moe = if (@hasDecl(M, "Pipeline")) bf16_moe.Experts(M) else void;
+    const sioq_pop25_moe = @import("metal_sioq_pop25_moe.zig");
+    const SioqPop25 = if (@hasDecl(M, "Pipeline") and @hasDecl(M, "MappedFile")) sioq_pop25_moe.Experts(M) else void;
+    const sioq_hi_mod = @import("metal_sioq_hi.zig");
+    const SioqHi = if (@hasDecl(M, "Pipeline") and @hasDecl(M, "MappedFile")) sioq_hi_mod.DenseHi(M) else void;
     const Bf16 = if (@hasDecl(M, "Pipeline")) @import("metal_bf16.zig").Kernels(M) else void;
     const Q8 = if (@hasDecl(M, "Pipeline")) @import("metal_q8.zig").Cache(M) else void;
     const fast_ops = @import("metal_gpu_fast.zig");
@@ -46,6 +50,8 @@ pub fn Gpu(comptime M: type) type {
         exlr8: ?Exlr8 = null,
         exl3: ?Exl3 = null,
         bf16_moe: ?Bf16Moe = null,
+        sioq_pop25: ?SioqPop25 = null,
+        sioq_hi: ?SioqHi = null,
         backend: *B,
         c: *const cfg.Config,
         rounding: core.hc_pointwise.Rounding,
@@ -69,6 +75,8 @@ pub fn Gpu(comptime M: type) type {
         hc_cascade: ?HcCascade = null,
         /// TF_PLE_READAHEAD: advise the pages of a window's PLE rows before reading them (0 turns it off; default on).
         ple_readahead: bool = true,
+        /// TF_QWEN4_HC_FAST_BARRIER (default on; =0 disables): lift 128-row hcActivation barrier cap and overlap inj_p with hi.encodeLinear(down).
+        hc_fast_barrier: bool = true,
         rope: ?M.Buffer = null,
         trace: ?@import("node_trace.zig").Sink(B) = null,
         profile: ?@import("profile.zig").Profile = null,
@@ -128,6 +136,13 @@ pub fn Gpu(comptime M: type) type {
                 out.rope = try b.upload(std.mem.sliceAsBytes(table));
             }
             if (c.ple_count > 0) out.lexical = try Ple.load(a, b.device, c);
+            out.hc_fast_barrier = blk: {
+                const env_raw = std.c.getenv("TF_QWEN4_HC_FAST_BARRIER") orelse break :blk true;
+                const s = std.mem.trim(u8, std.mem.span(env_raw), " \t\r\n");
+                if (s.len == 0) break :blk true;
+                if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) break :blk false;
+                break :blk true;
+            };
             try @import("prefill_invariant.zig").apply(&out);
             return out;
         }
@@ -158,6 +173,29 @@ pub fn Gpu(comptime M: type) type {
             if (Bf16Moe == void) return error.Qwen4RoutedLayer;
             g.bf16_moe = try Bf16Moe.load(a, reader, g, p);
         }
+        pub fn usesSioqPop25(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+            return SioqPop25 != void and sioq_pop25_moe.hasFile(a, io, dir);
+        }
+        pub fn sioqPop25Bytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, rows: usize, p: *cfg.Problem) !usize {
+            if (SioqPop25 == void) return error.Qwen4RoutedLayer;
+            return sioq_pop25_moe.bytes(a, io, dir, c, rows, p);
+        }
+        pub fn loadSioqPop25(g: *Self, a: std.mem.Allocator, dir: []const u8, rows: usize, p: *cfg.Problem) !void {
+            if (SioqPop25 == void) return error.Qwen4RoutedLayer;
+            g.sioq_pop25 = try SioqPop25.load(a, dir, g, rows, p);
+        }
+        pub fn usesSioqHi(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+            return SioqHi != void and sioq_hi_mod.hasContainer(a, io, dir);
+        }
+        pub fn tagSioqHi(a: std.mem.Allocator, io: std.Io, dir: []const u8, matrices: anytype, p: *cfg.Problem) !usize {
+            if (SioqHi == void) return 0;
+            return sioq_hi_mod.tagMatrices(a, io, dir, matrices, p);
+        }
+        pub fn loadSioqHi(g: *Self, a: std.mem.Allocator, dir: []const u8, rows: usize, p: *cfg.Problem) !void {
+            if (SioqHi == void) return error.Qwen4RoutedLayer;
+            const max_k = @max(g.c.hidden, @max(g.c.intermediate, g.c.wide()));
+            g.sioq_hi = try SioqHi.load(a, dir, g.backend.device, rows, max_k, p);
+        }
         pub fn usesTfp6(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
             return Tfp6 != void and packed_moe.hasFirst(a, io, dir);
         }
@@ -186,6 +224,8 @@ pub fn Gpu(comptime M: type) type {
         pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
             if (Exl3 != void) if (g.exl3) |*v|
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, y);
+            if (SioqPop25 != void) if (g.sioq_pop25) |*v|
+                return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Bf16Moe != void) if (g.bf16_moe) |*v|
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Exlr8 != void) if (g.exlr8) |*v|
@@ -204,6 +244,8 @@ pub fn Gpu(comptime M: type) type {
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
             if (Exl3 != void) if (g.exl3) |*e| e.deinit(g.backend);
             if (Bf16Moe != void) if (g.bf16_moe) |*e| e.deinit(g.backend);
+            if (SioqPop25 != void) if (g.sioq_pop25) |*e| e.deinit();
+            if (SioqHi != void) if (g.sioq_hi) |*h| h.deinit();
             if (Q8 != void) if (g.q8) |*k| k.deinit();
             if (Bf16 != void) if (g.bf16) |*k| k.deinit();
             inline for (.{ "hc_cascade", "loop4hc", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
@@ -270,6 +312,10 @@ pub fn Gpu(comptime M: type) type {
                 const exl3 = if (g.exl3) |*v| v else return error.Qwen4RoutedLayer;
                 return exl3.project(try g.encoder(), w, x, y);
             }
+            if (SioqHi != void and w.sioq_hi_id != 0) {
+                const hi = if (g.sioq_hi) |*v| v else return error.Qwen4RoutedLayer;
+                return hi.project(try g.encoder(), w.sioq_hi_id - 1, x, y);
+            }
             if (comptime Bf16 != void) if (g.bf16) |*fast| if (Bf16.canHandle(p, x.offset)) {
                 fast.encode(try g.encoder(), p, x.buffer, x.offset, w.weight, y.buffer, y.offset, y.width, 0, true);
                 return;
@@ -307,6 +353,7 @@ pub fn Gpu(comptime M: type) type {
             return if (comptime Bf16 != void) fast_ops.routedFused(g, layer, router_w, shared_router_w, dense, x, logits, shared_gate, shared_act, shared, picks, weights, y) else false;
         }
         pub fn supportsFusedArgmax(g: *const Self, w: Model.Matrix) bool {
+            if (w.sioq_hi_id != 0) return false;
             const proj = g.projection orelse return false;
             return proj.supportsFusedArgmax(w.params);
         }
@@ -341,10 +388,19 @@ pub fn Gpu(comptime M: type) type {
             }
         }
         pub fn hcActivation(g: *Self, x: Tensor, y: Tensor, streams: usize, injection: bool) !void {
+            const step: usize = if (g.hc_fast_barrier) @intCast(core.hc_activation.max_rows) else 128;
             var from: usize = 0;
-            while (from < x.rows) : (from += 128) {
-                const n = @min(@as(usize, 128), x.rows - from);
+            while (from < x.rows) : (from += step) {
+                const n = @min(step, x.rows - from);
                 try g.activation.?.encode(try g.encoder(), .{ .rows = @intCast(n), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, try x.subRows(from, n)), try view(Activation.View, try y.subRows(from, n)));
+            }
+        }
+        pub fn hcActivationNoBarrier(g: *Self, x: Tensor, y: Tensor, streams: usize, injection: bool) !void {
+            const step: usize = @intCast(core.hc_activation.max_rows);
+            var from: usize = 0;
+            while (from < x.rows) : (from += step) {
+                const n = @min(step, x.rows - from);
+                try g.activation.?.encodeNoBarrier(try g.encoder(), .{ .rows = @intCast(n), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, try x.subRows(from, n)), try view(Activation.View, try y.subRows(from, n)));
             }
         }
         pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, _: Tensor) !void {

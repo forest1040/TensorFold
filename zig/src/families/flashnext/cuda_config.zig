@@ -137,7 +137,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var buf: [256]u8 = undefined;
             for (0..wt.layers_n) |layer| {
                 const routed = std.fmt.bufPrint(&buf, "model.language_model.layers.{d}.mlp.experts", .{layer}) catch unreachable;
-                if (!projection(entries, routed, "NVFP4", 16)) return "quantization_config.routed_experts";
+                if (!projection(entries, routed, "NVFP4", 16) and !projection(entries, routed, "FP6_E2M3", 32)) return "quantization_config.routed_experts";
                 const p = object(entries, routed).?;
                 if (given(p, "weight_scale_encoding")) |encoding| if (!holds(encoding, .{ .word = "csf" })) return "quantization_config.weight_scale_encoding";
                 // each projection MXFP8/32, NVFP4/16 or unlisted (BF16); a stitched group must share one format
@@ -147,7 +147,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const linear = wt.linearLayer(layer);
                 const prefix = if (linear) "linear_attn" else "self_attn";
                 const stitched: []const []const u8 = if (linear) &.{ "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a" } else &.{ "q_proj", "k_proj", "v_proj", "indexer.index_qk_proj" };
-                if (declared(entries, layer, prefix, stitched) == null) return "quantization_config.attention_projection";
+                const proj_ok = if (linear)
+                    (declared(entries, layer, prefix, stitched) != null or
+                        (declared(entries, layer, prefix, &.{ "in_proj_qkv", "in_proj_z" }) != null and
+                            declared(entries, layer, prefix, &.{ "in_proj_b", "in_proj_a" }) != null))
+                else
+                    (declared(entries, layer, prefix, stitched) != null);
+                if (!proj_ok) return "quantization_config.attention_projection";
                 if (declared(entries, layer, prefix, &.{if (linear) "out_proj" else "o_proj"}) == null) return "quantization_config.attention_projection";
                 for ([_][]const u8{ "attn_hyper_connection", "mlp_hyper_connection" }) |hc_kind| {
                     if (!layerHcOk(entries, layer, hc_kind)) return "quantization_config.hyper_connection";

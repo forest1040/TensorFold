@@ -22,19 +22,70 @@ fn checkErgoHeadDim(c: ModelConfig) error{UnsupportedHeadDim}!void {
     if (c.arch == .ergo and c.head_dim != 128) return error.UnsupportedHeadDim;
 }
 
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
+fn ergoKvI8Enabled(opt: bool) bool {
+    if (opt) return true;
+    if (getenv("MLX_TF_ERGO_KV_I8")) |raw| {
+        const s = std.mem.span(raw);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "i8") or std.mem.eql(u8, s, "q8");
+    }
+    return false;
+}
+
+fn ergoMaxSlots(opt: u32) u32 {
+    var s: u32 = @max(opt, 1);
+    if (getenv("MLX_TF_ERGO_SLOTS")) |raw| {
+        const str = std.mem.span(raw);
+        if (std.fmt.parseInt(u32, str, 10)) |v| {
+            s = @max(s, v);
+        } else |_| {}
+    }
+    return @min(s, 8);
+}
+
+fn ergoDefaultMaxRows(req: u32) u32 {
+    if (getenv("MLX_TF_ERGO_CHUNK")) |raw| {
+        const s = std.mem.span(raw);
+        if (std.fmt.parseInt(u32, s, 10)) |v| {
+            if (v >= 32 and v <= 4096) return v;
+        } else |_| {}
+    }
+    return if (req == 128) 2048 else req;
+}
+
 pub const Methods = struct {
     pub fn init(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, opts: Options) !Model {
         const c = try ModelConfig.load(a, model_dir);
         try checkErgoHeadDim(c);
         var w = try ModelWeights.load(a, ctx, c, model_dir);
         errdefer w.deinit();
-        var p = try Pipelines.compile(ctx, c.arch, w.tfq3_store != null, w.tfq5_store != null, c.moe_style == .swiglu_softmax);
+        var p = try Pipelines.compile(ctx, c.arch, w.tfq3_store != null, w.tfq5_store != null or w.sioq_store != null, w.sioq7_store != null, c.moe_style == .swiglu_softmax);
         errdefer p.deinit();
         const fence = try ctx.createFence();
         errdefer fence.deinit();
 
-        const max_rows: u32 = if (opts.max_rows != 0) opts.max_rows else if (c.arch == .nemotron_h or c.moe_style == .swiglu_softmax) 1024 else if (c.hidden_size >= 4096) 256 else 512;
+        const max_rows: u32 = if (c.arch == .ergo)
+            ergoDefaultMaxRows(if (opts.max_rows == 0) 128 else opts.max_rows)
+        else if (opts.max_rows != 0)
+            opts.max_rows
+        else if (c.arch == .nemotron_h or c.moe_style == .swiglu_softmax)
+            1024
+        else if (c.hidden_size >= 4096)
+            256
+        else
+            512;
         const verify_rows = @min(max_rows, 128);
+        const ergo_kv_i8 = (c.arch == .ergo) and ergoKvI8Enabled(opts.ergo_kv_i8);
+        const ergo_slots: u32 = if (c.arch == .ergo) ergoMaxSlots(opts.ergo_max_slots) else 1;
+        const ergo_slot_local_ring: u32 = if (c.arch == .ergo) @intCast(c.local_attention_window + 512) else 0;
+        const ergo_slot0_local_ring: u32 = if (c.arch == .ergo) @intCast(c.local_attention_window + max_rows) else 0;
+        const ergo_total_local_rows: usize = if (c.arch == .ergo)
+            @as(usize, ergo_slot0_local_ring) + @as(usize, ergo_slots - 1) * @as(usize, ergo_slot_local_ring)
+        else
+            0;
+        const global_kv_elem_bytes: usize = if (ergo_kv_i8) 1 else 2;
+        const ergo_kv_deq_max_seq: u32 = if (ergo_kv_i8) @min(opts.max_context, 65536) else 0;
         const sums_stride = ((max_rows + 15) / 16) * 16;
         const gdn_all_n = c.gdnQkvDim() + c.gdnValDim() + 2 * c.gdn_v_heads;
         const attn_qkv_n = c.maxAttnQkvOut();
@@ -44,7 +95,7 @@ pub const Methods = struct {
             @max(@max(c.first_dense_intermediate_size, attn_qkv_n), shared_moe.inter)
         else
             @max(@max(2 * c.intermediate_size, gdn_all_n), @max(attn_qkv_n, @max(c.mambaInProjOut(), 2 * shared_moe.inter)));
-        const max_act_dim = @max(@max(c.intermediate_size, c.gdnValDim()), @max(c.maxAttnOutDim(), @max(c.mambaInterDim(), shared_moe.inter)));
+        const max_act_dim = @max(@max(c.intermediate_size, c.gdnValDim()), @max(c.maxAttnOutDim(), @max(c.mambaInterDim(), @max(shared_moe.inter, c.first_dense_intermediate_size))));
         const max_groups = @max(@as(usize, 1), layout.groupsForDim(@max(@max(c.hidden_size, max_act_dim), @max(c.q_lora_rank, c.kv_lora_rank))));
         const chunks: usize = (c.vocab_size + 1023) / 1024;
 
@@ -103,7 +154,7 @@ pub const Methods = struct {
             .v_cache_buf = undefined,
             .gdn_state_stride = align256(c.gdn_v_heads * c.gdn_v_dim * c.gdn_k_dim * 4),
             .gdn_hist_stride = align256(3 * c.gdnQkvDim() * 2),
-            .kv_layer_stride = align256(@as(usize, opts.max_context) * c.maxKvWidth() * 2),
+            .kv_layer_stride = align256(@as(usize, opts.max_context) * c.maxKvWidth() * global_kv_elem_bytes),
             .mamba_state_buf = undefined,
             .mamba_hist_buf = undefined,
             .mamba_hist_alt_buf = undefined,
@@ -131,10 +182,19 @@ pub const Methods = struct {
             .ergo_res_buf = undefined,
             .ergo_expert_f32_buf = undefined,
             .ergo_moe_tiles_buf = undefined,
+            .ergo_sparse_idx_buf = undefined,
+            .ergo_sparse_val_buf = undefined,
+            .ergo_sparse_cnt_buf = undefined,
             .ergo_local_k_buf = undefined,
             .ergo_local_v_buf = undefined,
-            .ergo_local_ring_size = if (c.arch == .ergo) @intCast(c.local_attention_window + max_rows) else 0,
-            .ergo_local_kv_stride = if (c.arch == .ergo) align256((c.local_attention_window + max_rows) * c.kvProjOut() * 2) else 0,
+            .ergo_local_ring_size = ergo_slot0_local_ring,
+            .ergo_local_kv_stride = if (c.arch == .ergo) align256(ergo_total_local_rows * c.kvProjOut() * 2) else 0,
+            .ergo_max_slots = ergo_slots,
+            .ergo_slot_local_ring = ergo_slot_local_ring,
+            .ergo_slot_global_cap = if (c.arch == .ergo) opts.max_context / ergo_slots else 0,
+            .ergo_kv_i8 = ergo_kv_i8,
+            .ergo_kv_sc_stride = if (ergo_kv_i8) align256(@as(usize, opts.max_context) * c.num_kv_heads * 2) else 0,
+            .ergo_kv_deq_max_seq = ergo_kv_deq_max_seq,
             .splice_idx_buf = undefined,
             .mamba_state_stride = align256(c.mamba_num_heads * c.mamba_head_dim * c.ssm_state_size * 4),
             .mamba_hist_stride = align256(3 * c.mambaConvDim() * 2),
@@ -145,7 +205,11 @@ pub const Methods = struct {
         m.h_buf = try m.allocScratch(@as(usize, max_rows) * c.hidden_size * 2);
         m.normed_buf = try m.allocScratch(@as(usize, max_rows) * c.hidden_size * 2);
         m.sums_buf = try m.allocScratch(max_groups * sums_stride * 4);
-        m.proj_big_buf = try m.allocScratch(@as(usize, max_rows) * max_proj_out * 2);
+        const proj_big_bytes: usize = @max(
+            @as(usize, max_rows) * max_proj_out * 2,
+            if (c.arch == .ergo) @min(@as(usize, max_rows), 16) * c.num_experts_per_tok * c.hidden_size * 4 else 0,
+        );
+        m.proj_big_buf = try m.allocScratch(proj_big_bytes);
         m.delta_buf = try m.allocScratch(@as(usize, max_rows) * c.hidden_size * 2);
         m.act_buf = try m.allocScratch(@as(usize, max_rows) * max_act_dim * 2);
 
@@ -168,9 +232,10 @@ pub const Methods = struct {
         m.kv_tmp_k_buf = try m.allocScratch(@as(usize, verify_rows) * c.maxKvWidth() * 2);
         m.kv_tmp_v_buf = try m.allocScratch(@as(usize, verify_rows) * c.maxKvWidth() * 2);
 
-        // Batched logits & argmax buffers (sized for verify_rows <= 128; prefill writes only 1 row!)
-        const argmax_slots = @max(@as(usize, verify_rows) * chunks, w.lm_head.tiles32());
-        m.logits_buf = try m.allocScratch(@as(usize, verify_rows) * c.vocab_size * 2);
+        // Batched logits & argmax buffers (sized for verify_rows <= 128, or <= 32 for Ergo; prefill writes only 1 row!)
+        const logit_rows_cap: usize = if (c.arch == .ergo) @min(@as(usize, verify_rows), 32) else @as(usize, verify_rows);
+        const argmax_slots = @max(logit_rows_cap * chunks, (if (c.arch == .ergo) @min(logit_rows_cap, 16) else @as(usize, 1)) * w.lm_head.tiles32());
+        m.logits_buf = try m.allocScratch(logit_rows_cap * c.vocab_size * 2);
         m.argmax_val_buf = try m.allocScratch(argmax_slots * 4);
         m.argmax_idx_buf = try m.allocScratch(argmax_slots * 4);
         m.out_tok_buf = try m.allocScratch(@as(usize, max_rows) * 4);
@@ -185,6 +250,15 @@ pub const Methods = struct {
         m.gdn_hist_alt_buf = try m.allocScratch(@max(@as(usize, 256), n_lin * m.gdn_hist_stride));
         m.k_cache_buf = try m.allocScratch(@max(@as(usize, 256), n_full * m.kv_layer_stride));
         m.v_cache_buf = try m.allocScratch(@max(@as(usize, 256), n_full * m.kv_layer_stride));
+        m.ergo_global_k_sc_buf = try m.allocScratch(@max(@as(usize, 256), if (ergo_kv_i8) n_full * m.ergo_kv_sc_stride else 0));
+        m.ergo_global_v_sc_buf = try m.allocScratch(@max(@as(usize, 256), if (ergo_kv_i8) n_full * m.ergo_kv_sc_stride else 0));
+        const deq_bytes: usize = if (ergo_kv_i8) align256(@as(usize, ergo_kv_deq_max_seq) * c.kvProjOut() * 2) else 0;
+        m.ergo_kv_deq_k_buf = try m.allocScratch(@max(@as(usize, 256), deq_bytes));
+        m.ergo_kv_deq_v_buf = try m.allocScratch(@max(@as(usize, 256), deq_bytes));
+        if (ergo_kv_i8) {
+            const kv_mib = @as(f64, @floatFromInt(n_full * (2 * m.kv_layer_stride + 2 * m.ergo_kv_sc_stride) + 2 * deq_bytes)) / (1024.0 * 1024.0);
+            std.debug.print("Ergo Q8 (INT8) global KV cache active: max_ctx={d}, {d:.1} MiB total (49% smaller than BF16 KV)\n", .{ opts.max_context, kv_mib });
+        }
 
         const n_mamba = c.numMambaLayers();
         const is_nem = (c.arch == .nemotron_h);
@@ -199,12 +273,12 @@ pub const Methods = struct {
         m.moe_inds_buf = try m.allocScratch(moe_sb.inds);
         m.moe_weights_buf = try m.allocScratch(moe_sb.weights);
         m.moe_act_buf = try m.allocScratch(moe_sb.act);
-        m.moe_out_buf = try m.allocScratch(moe_sb.out);
-        m.moe_offsets_buf = try m.allocScratch(moe_sb.offsets);
-        m.moe_counts_buf = try m.allocScratch(moe_sb.counts);
+        m.moe_out_buf = try m.allocScratch(if (is_ergo) 256 else moe_sb.out);
+        m.moe_offsets_buf = try m.allocScratch(if (is_ergo) 256 else moe_sb.offsets);
+        m.moe_counts_buf = try m.allocScratch(if (is_ergo) 256 else moe_sb.counts);
         m.moe_buckets_buf = try m.allocScratch(moe_sb.buckets);
-        m.moe_x_buf = try m.allocScratch(moe_sb.x);
-        m.moe_sums_buf = try m.allocScratch(moe_sb.sums);
+        m.moe_x_buf = try m.allocScratch(if (is_ergo) 256 else moe_sb.x);
+        m.moe_sums_buf = try m.allocScratch(if (is_ergo) 256 else moe_sb.sums);
         m.moe_shared_gate_buf = try m.allocScratch(moe_sb.shared_gate);
         m.moe_shared_out_buf = try m.allocScratch(moe_sb.shared_out);
         m.mla_q_raw_buf = try m.allocScratch(@max(@as(usize, 256), if (c.use_mla and c.q_lora_rank > 0) @as(usize, max_rows) * c.q_lora_rank * 2 else 0));
@@ -215,10 +289,29 @@ pub const Methods = struct {
         m.lfm_hist_buf = try m.allocScratch(@max(@as(usize, 256), c.numShortConvLayers() * m.lfm_hist_stride));
         m.ergo_res_buf = try m.allocScratch(@max(@as(usize, 256), if (is_ergo) @as(usize, max_rows) * c.hidden_size * 4 else 0));
         m.ergo_expert_f32_buf = try m.allocScratch(@max(@as(usize, 256), if (is_ergo) @as(usize, max_rows) * c.num_experts_per_tok * c.hidden_size * 4 else 0));
-        m.ergo_moe_tiles_buf = try m.allocScratch(@max(@as(usize, 256), if (is_ergo) tfq5_mod.moeMaxTilesUsize(max_rows, c.num_experts_per_tok, c.n_routed_experts) * @sizeOf(tfq5_mod.MoeTile) else 0));
+        const ergo_max_tiles: usize = if (is_ergo) @max(
+            @max(
+                tfq5_mod.moeMaxTilesUsize(max_rows, c.num_experts_per_tok, c.n_routed_experts),
+                (@as(usize, max_rows) * c.num_experts_per_tok + 15) / 16 + c.n_routed_experts,
+            ),
+            (@min(@as(usize, max_rows), 16) * c.num_experts_per_tok + 1) / 2 + c.n_routed_experts,
+        ) else 0;
+        m.ergo_moe_tiles_buf = try m.allocScratch(@max(@as(usize, 256), ergo_max_tiles * @sizeOf(tfq5_mod.MoeTile)));
+        const ergo_sparse_w = @max(c.moe_shared_intermediate_size, c.first_dense_intermediate_size);
+        const ergo_sparse_rows: usize = @min(@as(usize, max_rows), 16);
+        const ergo_sparse_elems: usize = @max(ergo_sparse_rows * ergo_sparse_w, ergo_sparse_rows * c.num_experts_per_tok * c.moe_intermediate_size);
+        const ergo_sparse_cnts: usize = @max(ergo_sparse_rows, ergo_sparse_rows * c.num_experts_per_tok);
+        m.ergo_sparse_idx_buf = try m.allocScratch(@max(@as(usize, 256), if (is_ergo) ergo_sparse_elems * 4 else 0));
+        m.ergo_sparse_val_buf = try m.allocScratch(@max(@as(usize, 256), if (is_ergo) ergo_sparse_elems * 2 else 0));
+        m.ergo_sparse_cnt_buf = try m.allocScratch(@max(@as(usize, 256), if (is_ergo) ergo_sparse_cnts * 4 else 0));
         const n_ergo_local = c.numErgoLocalLayers();
         m.ergo_local_k_buf = try m.allocScratch(@max(@as(usize, 256), n_ergo_local * m.ergo_local_kv_stride));
         m.ergo_local_v_buf = try m.allocScratch(@max(@as(usize, 256), n_ergo_local * m.ergo_local_kv_stride));
+        m.ergo_row_kv_descs_buf = try m.allocScratch(@max(@as(usize, 256), if (is_ergo) @as(usize, max_rows) * @sizeOf(owner_mod.ErgoRowKvDesc) else 0));
+        if (is_ergo and ergo_slots > 1) {
+            const loc_mib = @as(f64, @floatFromInt(n_ergo_local * 2 * m.ergo_local_kv_stride)) / (1024.0 * 1024.0);
+            std.debug.print("Ergo multi-stream KV slots active: slots={d}, global_cap/slot={d}, local_kv={d:.1} MiB\n", .{ ergo_slots, m.ergo_slot_global_cap, loc_mib });
+        }
         m.splice_idx_buf = try m.allocScratch(@as(usize, max_rows) * 4);
 
         if (opts.capture_taps) {
@@ -291,6 +384,13 @@ pub const Methods = struct {
         }
         if (is_ergo) {
             owner_mod.ergo_mod.fillInvFreq(m.ergo_inv_freq[0 .. c.head_dim / 2], c.head_dim, c.rope_theta);
+        }
+
+        if (c.arch == .ergo) {
+            m.ergo_ane = owner_mod.ergo_ane_mod.ErgoAneShare.tryInit(a, ctx, c, &m.w) catch |err| blk: {
+                std.debug.print("Ergo ANE init skipped ({s}), staying on GPU\n", .{@errorName(err)});
+                break :blk null;
+            };
         }
 
         ctx.commitResidency();

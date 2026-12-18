@@ -43,9 +43,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 return (2 * h.q + 2 * h.kv) * wt.head_dim + wt.index_heads * wt.index_dim + wt.index_dim;
             }
 
-            /// Bytes of one position's keys (or values) in the bf16 attention cache.
+            /// TF_FLASHNEXT_KV_FP4=1: store QSA K/V caches in native fp4_e4m3_block16 (144 B/head vs 512 B BF16 = 3.56x smaller).
+            pub fn kvFp4() bool {
+                if (@inComptime()) return false;
+                const raw = std.c.getenv("TF_FLASHNEXT_KV_FP4") orelse return false;
+                const s = std.mem.span(raw);
+                return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+            }
+
+            /// Bytes of one position's keys (or values) in the attention cache (512 B/head BF16, 144 B/head fp4_e4m3_block16).
             pub fn kvRow(h: Heads) usize {
-                return h.kv * wt.head_dim * 2;
+                return if (kvFp4()) h.kv * 144 else h.kv * wt.head_dim * 2;
             }
 
             /// What each of `world` ranks computes of a layer the head split cuts.

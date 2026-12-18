@@ -2,10 +2,14 @@
 const weights = @import("weights.zig");
 const mtl = @import("metal4.zig");
 const pcache = @import("pack_cache.zig");
+const ergo_pcache = @import("ergo_pack_cache.zig");
 const st = @import("safetensors.zig");
 const std = @import("std");
 const tfq3_mod = @import("tfq3.zig");
 const tfq5_mod = @import("tfq5.zig");
+const sioq_mod = @import("sioq_store.zig");
+const sioq7_mod = @import("sioq7_store.zig");
+const ergo_dyn_mod = @import("ergo_sioq_dynamoe.zig");
 const Buffer = weights.Buffer;
 const LayerWeights = weights.LayerWeights;
 const ModelConfig = weights.ModelConfig;
@@ -47,8 +51,12 @@ pub const Methods = struct {
         const tfq3_opt = try tfq3_mod.Store.open(a, ctx, model_dir);
         var tfq5_opt = try tfq5_mod.Store.open(a, ctx, model_dir);
         errdefer if (tfq5_opt) |*t5| t5.deinit();
-        var ckpt = try st.Checkpoint.openDir(a, model_dir);
-        defer ckpt.close();
+        var sioq_opt = try sioq_mod.Store.open(a, ctx, model_dir);
+        errdefer if (sioq_opt) |*sq| sq.deinit();
+        var sioq7_opt = try sioq7_mod.Store.open(a, ctx, model_dir);
+        errdefer if (sioq7_opt) |*s7| s7.deinit();
+        var ergo_dyn_opt = try ergo_dyn_mod.Store.open(a, ctx, c, model_dir);
+        errdefer if (ergo_dyn_opt) |dm| dm.deinit();
 
         var w = ModelWeights{
             .a = a,
@@ -58,20 +66,40 @@ pub const Methods = struct {
             .layers = try a.alloc(LayerWeights, c.num_layers),
             .tfq3_store = tfq3_opt,
             .tfq5_store = tfq5_opt,
+            .sioq_store = sioq_opt,
+            .sioq7_store = sioq7_opt,
+            .ergo_dynamoe_store = ergo_dyn_opt,
         };
         tfq5_opt = null;
+        sioq_opt = null;
+        sioq7_opt = null;
+        ergo_dyn_opt = null;
         if (w.tfq3_store) |*ts| w.total_bytes += ts.total_bytes;
         if (w.tfq5_store) |*t5| w.total_bytes += t5.total_bytes;
+        if (w.sioq_store) |*sq| w.total_bytes += sq.total_bytes;
+        if (w.sioq7_store) |*s7| w.total_bytes += s7.total_bytes;
+        if (w.ergo_dynamoe_store) |dm| w.total_bytes += dm.total_bytes;
         errdefer w.deinit();
 
         const ts_ptr: ?*const tfq3_mod.Store = if (w.tfq3_store) |*ts| ts else null;
         const t5_ptr: ?*const tfq5_mod.Store = if (w.tfq5_store) |*t5| t5 else null;
-        const keep_bf16 = preferBf16() or c.has_quant_config or (ts_ptr != null) or (t5_ptr != null);
+        const sq_ptr: ?*const sioq_mod.Store = if (w.sioq_store) |*sq| sq else null;
+        const s7_ptr: ?*const sioq7_mod.Store = if (w.sioq7_store) |*s7| s7 else null;
+        const keep_bf16 = preferBf16() or c.has_quant_config or (ts_ptr != null) or (t5_ptr != null) or (sq_ptr != null) or (s7_ptr != null);
 
         if (c.arch == .ergo) {
-            try loadErgo(&w, ctx, c, &ckpt, t5_ptr);
+            const dense_mode = weights.ergoDenseMode();
+            if (ergo_pcache.tryLoad(&w, ctx, c, model_dir, dense_mode, t5_ptr, sq_ptr, s7_ptr)) {
+                return w;
+            }
+            var ckpt_ergo = try st.Checkpoint.openDir(a, model_dir);
+            defer ckpt_ergo.close();
+            try loadErgo(&w, ctx, c, &ckpt_ergo, t5_ptr, sq_ptr, s7_ptr);
+            ergo_pcache.save(a, c, model_dir, dense_mode, &w) catch {};
             return w;
         }
+        var ckpt = try st.Checkpoint.openDir(a, model_dir);
+        defer ckpt.close();
         if (c.arch == .nemotron_h) {
             try loadNemotronH(&w, ctx, c, &ckpt, ts_ptr, keep_bf16);
             if (w.isPureQk4(c)) pcache.save(a, c, model_dir, &w) catch {};
@@ -117,9 +145,10 @@ pub const Methods = struct {
             if (es_opt != null and eb_opt != null) {
                 const es = es_opt.?;
                 const eb = eb_opt.?;
-                const e_p = try st.checkPackedEmbed(ew, es, eb, c.vocab_size, c.hidden_size);
-                const e_bits = e_p.bits;
-                const e_gs = e_p.group_size;
+                const e_groups = es.shape[es.rank - 1];
+                const e_gs: u16 = @intCast(c.hidden_size / e_groups);
+                const e_words = ew.bytes.len / (c.vocab_size * 4);
+                const e_bits: u8 = @intCast((e_words * 32) / c.hidden_size);
                 const e_sbd = SbDType.fromSt(es.dtype);
                 const total = align64(ew.bytes.len) + align64(es.bytes.len) + align64(eb.bytes.len);
                 const buf = try allocTracked(&w, ctx, total);

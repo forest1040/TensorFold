@@ -15,9 +15,11 @@ pub const fit_candidates = @import("fit_candidates.zig");
 
 /// The checkpoint's identity for a peer: its config and weight index, hashed.
 pub fn modelHash(gpa: std.mem.Allocator, dir: []const u8, config: []const u8) !u64 {
-    const path = try std.fmt.allocPrintSentinel(gpa, "{s}/model.safetensors.index.json", .{dir}, 0);
-    defer gpa.free(path);
-    const f = try mtl.MappedFile.open(path);
+    const sioq_path = try std.fmt.allocPrintSentinel(gpa, "{s}/model.sioq.index.json", .{dir}, 0);
+    defer gpa.free(sioq_path);
+    const sf_path = try std.fmt.allocPrintSentinel(gpa, "{s}/model.safetensors.index.json", .{dir}, 0);
+    defer gpa.free(sf_path);
+    const f = mtl.MappedFile.open(sioq_path) catch try mtl.MappedFile.open(sf_path);
     defer f.deinit();
     var h = std.hash.Wyhash.init(0x474c4d);
     h.update(config);

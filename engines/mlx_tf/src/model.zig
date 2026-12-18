@@ -14,10 +14,14 @@ const w_mod = @import("weights.zig");
 pub const samp_mod = @import("sampler.zig");
 const tfq5_mod = @import("tfq5.zig");
 pub const ergo_mod = @import("ergo.zig");
+pub const ergo_ane_mod = @import("ergo_ane.zig");
 
 pub const ModelConfig = cfg_mod.ModelConfig;
 pub const ModelWeights = w_mod.ModelWeights;
 pub const QkMatrix = w_mod.QkMatrix;
+pub const Qk8Matrix = w_mod.Qk8Matrix;
+pub const Qk6Matrix = w_mod.Qk6Matrix;
+pub const SparseQ8NmMatrix = w_mod.SparseQ8NmMatrix;
 pub const AffineMatrix = w_mod.AffineMatrix;
 pub const Bf16Matrix = w_mod.Bf16Matrix;
 pub const Tfq3Matrix = w_mod.Tfq3Matrix;
@@ -145,12 +149,28 @@ pub const ErgoResidualNormParams = @import("model_params.zig").ErgoResidualNormP
 pub const ErgoQkRopeParams = @import("model_params.zig").ErgoQkRopeParams;
 
 pub const ErgoAttnParams = @import("model_params.zig").ErgoAttnParams;
+pub const ErgoM5AttnParams = @import("model_params.zig").ErgoM5AttnParams;
+
+pub const ErgoSplitAttnParams = @import("model_params.zig").ErgoSplitAttnParams;
+pub const ErgoRowKvDesc = @import("model_params.zig").ErgoRowKvDesc;
 
 pub const ErgoRouterParams = @import("model_params.zig").ErgoRouterParams;
 
 pub const ErgoExpertCombineParams = @import("model_params.zig").ErgoExpertCombineParams;
+pub const ErgoRowSumsParams = @import("model_params.zig").ErgoRowSumsParams;
+pub const ErgoAneLayoutParams = @import("model_params.zig").ErgoAneLayoutParams;
+
+pub const Q8Params = @import("model_params.zig").Q8Params;
+
+pub const SparseIndexParams = @import("model_params.zig").SparseIndexParams;
+
+pub const SparseNmParams = @import("model_params.zig").SparseNmParams;
+
+pub const Sioq7MoeParams = @import("model_params.zig").Sioq7MoeParams;
 
 pub const ErgoPipes = @import("model_pipes.zig").ErgoPipes;
+
+pub const Sioq7Pipes = @import("model_pipes.zig").Sioq7Pipes;
 
 pub const Pipelines = @import("model_pipelines.zig").Pipelines;
 
@@ -159,6 +179,8 @@ pub const Options = struct {
     max_context: u32 = 8192,
     gu_parts: u32 = 0, // 0 = auto (4 on >=27B, 1 on smaller models)
     capture_taps: bool = false,
+    ergo_kv_i8: bool = false,
+    ergo_max_slots: u32 = 1,
 };
 
 pub const PassTiming = struct {
@@ -279,12 +301,37 @@ pub const Model = struct {
     ergo_res_buf: Buffer,
     ergo_expert_f32_buf: Buffer,
     ergo_moe_tiles_buf: Buffer,
+    ergo_sparse_idx_buf: Buffer,
+    ergo_sparse_val_buf: Buffer,
+    ergo_sparse_cnt_buf: Buffer,
     ergo_local_k_buf: Buffer,
     ergo_local_v_buf: Buffer,
     ergo_local_ring_size: u32 = 0,
     ergo_local_kv_stride: usize = 0,
+    ergo_max_slots: u32 = 1,
+    ergo_slot_local_ring: u32 = 640,
+    ergo_slot_global_cap: u32 = 0,
+    ergo_batched_mode: bool = false,
+    ergo_row_kv_descs_buf: Buffer = undefined,
+    ergo_kv_i8: bool = false,
+    ergo_kv_sc_stride: usize = 0,
+    ergo_kv_deq_max_seq: u32 = 0,
+    ergo_global_k_sc_buf: Buffer = undefined,
+    ergo_global_v_sc_buf: Buffer = undefined,
+    ergo_kv_deq_k_buf: Buffer = undefined,
+    ergo_kv_deq_v_buf: Buffer = undefined,
     ergo_tap_layers: [5]u32 = .{ 1, 16, 31, 46, 61 },
     ergo_tap_count: usize = 5,
+    ergo_ane: ?*ergo_ane_mod.ErgoAneShare = null,
+    // Dual-Die 32-core ANE Ergo-dspark context projector (fires async after Layer 61 tap!)
+    ane_dspark_ctx: ?*anyopaque = null,
+    ane_dspark_ev: ?mtl.SharedEvent = null,
+    ane_dspark_ev_val: u64 = 0,
+    ane_dspark_kv_ptr: ?[*]u16 = null,
+    ane_dspark_kv_stride_elems: usize = 0,
+    ane_dspark_pending: bool = false,
+    ane_dspark_active: bool = false,
+    ane_dspark_last_rows: u32 = 0,
     ergo_inv_freq: [256]f32 = @splat(0),
     // Multimodal VLM embedding splice state (active only during prefillWithEmbeddings)
     splice_idx_buf: Buffer,
@@ -308,7 +355,9 @@ pub const Model = struct {
     pub const init = @import("model_init.zig").Methods.init;
 
     pub fn deinit(self: *Model) void {
-        _ = @import("owner_lifecycle.zig").deinitModel(self, 30_000);
+        if (@import("owner_lifecycle.zig").deinitModel(self, 30_000)) {
+            if (self.ergo_ane) |ea| ea.deinit();
+        }
     }
 
     pub fn allocScratch(self: *Model, len: usize) !Buffer {
@@ -344,6 +393,22 @@ pub const Model = struct {
     /// Speculatively verify a linear chain `tokens[0..rows]` without committing GDN state or `pos`.
     /// Returns the slice of target greedy picks `picks[0..rows]` (in shared memory, valid until next call).
     pub const verifyChain = @import("model_verify.zig").Methods.verifyChain;
+    pub const verifyChainGreedy = @import("model_verify.zig").Methods.verifyChainGreedy;
+    pub const forwardErgoBatch = @import("model_ergo_forward.zig").Methods.forwardErgoBatch;
+    pub const prefillErgoSlot = @import("model_ergo_forward.zig").Methods.prefillErgoSlot;
+
+    pub fn ergoSlotLocalBase(self: *const Model, slot_id: u32) u32 {
+        if (slot_id == 0) return 0;
+        return self.ergo_local_ring_size + (slot_id - 1) * self.ergo_slot_local_ring;
+    }
+
+    pub fn ergoSlotLocalRing(self: *const Model, slot_id: u32) u32 {
+        return if (slot_id == 0) self.ergo_local_ring_size else self.ergo_slot_local_ring;
+    }
+
+    pub fn ergoSlotGlobalBase(self: *const Model, slot_id: u32) u32 {
+        return slot_id * self.ergo_slot_global_cap;
+    }
 
     /// Speculatively verify a draft tree (`parents[0] == -1`, `parents[r] < r`) without committing GDN state or `pos`.
     /// Returns greedy picks `picks[0..rows]`. Call `commitKeep` afterwards with the accepted row indices!
@@ -374,6 +439,11 @@ pub const Model = struct {
     pub const dispatchAffine = @import("model_linear.zig").Methods.dispatchAffine;
 
     pub const dispatchBf16 = @import("model_linear.zig").Methods.dispatchBf16;
+
+    pub const dispatchQk8 = @import("model_linear.zig").Methods.dispatchQk8;
+    pub const dispatchQk6 = @import("model_linear.zig").Methods.dispatchQk6;
+
+    pub const dispatchSparseQ8Nm = @import("model_linear.zig").Methods.dispatchSparseQ8Nm;
 
     pub const dispatchTfq3FwhtX = @import("model_linear.zig").Methods.dispatchTfq3FwhtX;
 

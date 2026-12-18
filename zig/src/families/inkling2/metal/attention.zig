@@ -12,6 +12,86 @@ pub const Cache = struct { k: Ref, v: Ref };
 pub const BatchedCache = struct { k: Ref, v: Ref, row0: i32, n: i32, p0: i32, ring: u32 };
 pub const RowMeta = struct { pos: Ref, seg_of: Ref, segs: Ref, prompt_segs: ?Ref = null };
 
+pub const Q8Kernels = struct {
+    scalar_lib: mtl.Library,
+    prompt_lib: mtl.Library,
+    prep: mtl.Pipeline,
+    prep_tree: mtl.Pipeline,
+    prep_batched: mtl.Pipeline,
+    decode: mtl.Pipeline,
+    decode_cached: mtl.Pipeline,
+    decode_gqa: mtl.Pipeline,
+    decode_gqa_cached: mtl.Pipeline,
+    decode_gqa_batched: mtl.Pipeline,
+    decode_tree: mtl.Pipeline,
+    prompt: mtl.Pipeline,
+    depth_raw: mtl.Pipeline,
+
+    pub fn init(a: std.mem.Allocator, device: mtl.Device, units: bool) !Q8Kernels {
+        var slib = try mtl.Library.fromSource(device, src.attention_q8, mtl.CompileOptions.mlx());
+        errdefer slib.deinit();
+        const psrc = try a.dupe(u8, if (units) src.prompt_attention_q8 else src.prompt_attention_q8_pre_m5);
+        defer a.free(psrc);
+        var plib = try mtl.Library.fromSource(device, psrc, mtl.CompileOptions.mlx());
+        errdefer plib.deinit();
+        var pipes: [11]mtl.Pipeline = undefined;
+        var made: usize = 0;
+        errdefer for (pipes[0..made]) |p| p.deinit();
+        const libs = [_]mtl.Library{ slib, slib, slib, slib, slib, slib, slib, slib, slib, plib, plib };
+        const names = [_][]const u8{
+            "tf_ink2_prep_q8",
+            "tf_ink2_prep_tree_q8",
+            "tf_ink2_prep_batched_q8",
+            "tf_ink2_attn_decode_fast_q8",
+            "tf_ink2_attn_decode_fast_cached_q8",
+            "tf_ink2_attn_scalar_gqa_q8",
+            "tf_ink2_attn_scalar_gqa_cached_q8",
+            "tf_ink2_attn_scalar_gqa_batched_q8",
+            "tf_ink2_attn_scalar_tree_q8",
+            "tf_ink2_attn_prompt_q8",
+            "tf_ink2_attn_depth_raw_q8",
+        };
+        const reqs = [_]usize{ 32, 32, 32, 128, 128, 32, 32, 32, 32, 256, 256 };
+        for (libs, names, reqs, &pipes) |lib, name, req, *pipe| {
+            pipe.* = try mtl.Pipeline.init(device, lib, name, false);
+            made += 1;
+            if (pipe.maxThreads() < req) return error.AttentionThreads;
+        }
+        return .{
+            .scalar_lib = slib,
+            .prompt_lib = plib,
+            .prep = pipes[0],
+            .prep_tree = pipes[1],
+            .prep_batched = pipes[2],
+            .decode = pipes[3],
+            .decode_cached = pipes[4],
+            .decode_gqa = pipes[5],
+            .decode_gqa_cached = pipes[6],
+            .decode_gqa_batched = pipes[7],
+            .decode_tree = pipes[8],
+            .prompt = pipes[9],
+            .depth_raw = pipes[10],
+        };
+    }
+
+    pub fn deinit(q: *Q8Kernels) void {
+        q.depth_raw.deinit();
+        q.prompt.deinit();
+        q.decode_tree.deinit();
+        q.decode_gqa_batched.deinit();
+        q.decode_gqa_cached.deinit();
+        q.decode_gqa.deinit();
+        q.decode_cached.deinit();
+        q.decode.deinit();
+        q.prep_batched.deinit();
+        q.prep_tree.deinit();
+        q.prep.deinit();
+        q.prompt_lib.deinit();
+        q.scalar_lib.deinit();
+        q.* = undefined;
+    }
+};
+
 pub const Kernels = struct {
     scalar_lib: mtl.Library,
     prompt_lib: mtl.Library,
@@ -26,12 +106,14 @@ pub const Kernels = struct {
     decode_cached: mtl.Pipeline,
     decode_gqa_cached: mtl.Pipeline,
     sliding_prompt: mtl.Pipeline,
+    sliding_prompt_nax: ?mtl.Pipeline = null,
     merge: mtl.Pipeline,
     prompt: mtl.Pipeline,
     prompt_tree_prefix: mtl.Pipeline,
     prompt_tree_tail: mtl.Pipeline,
     depth_raw: mtl.Pipeline,
     depth_fold: mtl.Pipeline,
+    q8: ?Q8Kernels = null,
     units: bool,
 
     pub fn init(a: std.mem.Allocator, device: mtl.Device) !Kernels {
@@ -76,6 +158,22 @@ pub const Kernels = struct {
             made += 1;
             if (pipe.maxThreads() < req_threads) return error.AttentionThreads;
         }
+        const sliding_prompt_nax: ?mtl.Pipeline = if (units and std.c.getenv("TF_INK2_SLIDE_LEGACY") == null) blk: {
+            const slide_lib = try mtl.Library.fromSource(device, src.prompt_attention_sliding_nax, mtl.CompileOptions.mlx());
+            defer slide_lib.deinit();
+            const sp = try mtl.Pipeline.init(device, slide_lib, "tf_ink2_attn_sliding_prompt_nax", false);
+            errdefer sp.deinit();
+            if (sp.maxThreads() < 256) return error.AttentionThreads;
+            break :blk sp;
+        } else null;
+        const q8_global_on = blk: {
+            if (std.c.getenv("TF_INK2_KV_Q8")) |raw| {
+                if (std.mem.eql(u8, std.mem.span(raw), "0")) break :blk false;
+            }
+            break :blk true;
+        };
+        var q8_k: ?Q8Kernels = if (q8_global_on) try Q8Kernels.init(a, device, units) else null;
+        errdefer if (q8_k) |*q| q.deinit();
         return .{
             .scalar_lib = scalar_lib,
             .prompt_lib = prompt_lib,
@@ -87,6 +185,7 @@ pub const Kernels = struct {
             .decode_gqa = pipes[5],
             .decode_gqa_batched = pipes[6],
             .sliding_prompt = pipes[7],
+            .sliding_prompt_nax = sliding_prompt_nax,
             .merge = pipes[8],
             .prompt = pipes[9],
             .prompt_tree_prefix = pipes[10],
@@ -96,10 +195,12 @@ pub const Kernels = struct {
             .decode_gqa_cached = pipes[14],
             .depth_raw = pipes[15],
             .depth_fold = pipes[16],
+            .q8 = q8_k,
             .units = units,
         };
     }
     pub fn deinit(k: *Kernels) void {
+        if (k.q8) |*q| q.deinit();
         k.depth_fold.deinit();
         k.depth_raw.deinit();
         k.rel_table.deinit();
@@ -109,6 +210,7 @@ pub const Kernels = struct {
         k.prompt_tree_prefix.deinit();
         k.prompt.deinit();
         k.merge.deinit();
+        if (k.sliding_prompt_nax) |sp| sp.deinit();
         k.sliding_prompt.deinit();
         k.decode_gqa_batched.deinit();
         k.decode_gqa.deinit();
@@ -138,23 +240,34 @@ fn prepLaunch(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: planning.Rows, l: pl
 
 /// raw holds independent q/k/v rows followed by q-side relative rows; gated sliding visits never infer K or V from Q.
 pub fn prep(k: *const Kernels, e: mtl.ComputeEncoder, r: planning.Rows, l: planning.Layer, c: planning.Prep, meta: RowMeta, raw: [4]Ref, scales: [2]Ref, q: Ref, rel: Ref, kv: Cache) void {
-    prepLaunch(k.prep, e, r, l, c, meta, raw, scales, q, rel, kv);
+    const pipe = if (l.tau) (if (k.q8) |*q8| q8.prep else k.prep) else k.prep;
+    prepLaunch(pipe, e, r, l, c, meta, raw, scales, q, rel, kv);
 }
 
 pub fn prepTree(k: *const Kernels, e: mtl.ComputeEncoder, r: planning.Rows, l: planning.Layer, c: planning.Prep, meta: RowMeta, raw: [4]Ref, scales: [2]Ref, q: Ref, rel: Ref, kv: Cache) void {
-    prepLaunch(k.prep_tree, e, r, l, c, meta, raw, scales, q, rel, kv);
+    const pipe = if (l.tau) (if (k.q8) |*q8| q8.prep_tree else k.prep_tree) else k.prep_tree;
+    prepLaunch(pipe, e, r, l, c, meta, raw, scales, q, rel, kv);
 }
 
 fn partialsImpl(k: *const Kernels, e: anytype, r: planning.Rows, l: planning.Layer, stride: u32, slots: usize, meta: RowMeta, q: Ref, kv: Cache, rel: Ref, proj: Ref, part_o: Ref, part_ml: Ref, cached: ?Ref) !planning.Launch {
     const launch = try planning.attend(r, l, stride, slots);
     explain.reportAttention(launch, r.rows);
     const scale: f32 = 1.0 / @sqrt(@as(f32, planning.head_dim));
+    const use_q8 = l.window == 0 and k.q8 != null;
     switch (launch.path) {
         .decode, .decode_gqa => {
-            e.setPipeline(if (cached != null)
-                (if (launch.path == .decode_gqa) k.decode_gqa_cached else k.decode_cached)
-            else
-                (if (launch.path == .decode_gqa) k.decode_gqa else k.decode));
+            if (use_q8) {
+                const q8 = &k.q8.?;
+                e.setPipeline(if (cached != null)
+                    (if (launch.path == .decode_gqa) q8.decode_gqa_cached else q8.decode_cached)
+                else
+                    (if (launch.path == .decode_gqa) q8.decode_gqa else q8.decode));
+            } else {
+                e.setPipeline(if (cached != null)
+                    (if (launch.path == .decode_gqa) k.decode_gqa_cached else k.decode_cached)
+                else
+                    (if (launch.path == .decode_gqa) k.decode_gqa else k.decode));
+            }
             bind(e, &.{ q, kv.k, kv.v, rel, proj, meta.segs, part_o, part_ml, meta.pos, meta.seg_of }, 0);
             const args = planning.AttnArgs{ .heads = r.heads, .kv_heads = r.kv_heads, .ring = l.ring, .window = l.window, .chunk = l.chunk, .c0 = 0, .chunks = launch.partials_rh, .scale = scale };
             if (cached) |tab| {
@@ -164,13 +277,24 @@ fn partialsImpl(k: *const Kernels, e: anytype, r: planning.Rows, l: planning.Lay
         },
         .sliding_prompt => {
             const sliding_segs = meta.prompt_segs orelse meta.segs;
+            if (k.sliding_prompt_nax) |nax_pipe| {
+                if (r.rows > planning.split_rows and l.chunk > 0 and l.chunk % 64 == 0 and l.ring > 0 and l.ring % 64 == 0 and r.kv_heads > 0 and r.heads % r.kv_heads == 0) {
+                    const SlidingNaxArgs = extern struct { heads: u32, kv_heads: u32, ring: u32, window: u32, chunk: u32, c0: u32, chunks: u32, scale: f32 };
+                    e.setPipeline(nax_pipe);
+                    bind(e, &.{ q, kv.k, kv.v, rel, proj, sliding_segs, part_o, part_ml }, 0);
+                    e.setValue(SlidingNaxArgs{ .heads = r.heads, .kv_heads = r.kv_heads, .ring = l.ring, .window = l.window, .chunk = l.chunk, .c0 = launch.c0, .chunks = launch.partials_rh, .scale = scale }, 8);
+                    const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), planning.prompt_pairs) catch unreachable;
+                    e.dispatchGroups(mtl.Size.of(blocks, r.kv_heads, launch.grid[2]), mtl.Size.of(planning.prompt_threads, 1, 1));
+                    return launch;
+                }
+            }
             e.setPipeline(k.sliding_prompt);
             bind(e, &.{ q, kv.k, kv.v, rel, proj, sliding_segs, part_o, part_ml, meta.pos, meta.seg_of }, 0);
             e.setValue(planning.AttnArgs{ .heads = r.heads, .kv_heads = r.kv_heads, .ring = l.ring, .window = l.window, .chunk = l.chunk, .c0 = launch.c0, .chunks = launch.partials_rh, .scale = scale }, 10);
         },
         .prompt => {
             const prompt_segs = meta.prompt_segs orelse meta.segs;
-            e.setPipeline(k.prompt);
+            e.setPipeline(if (use_q8) k.q8.?.prompt else k.prompt);
             bind(e, &.{ q, kv.k, kv.v, rel, proj, prompt_segs, part_o, part_ml }, 0);
             e.setValue(planning.PromptArgs{ .heads = r.heads, .kv_heads = r.kv_heads, .ring = l.ring, .chunk = l.chunk, .c0 = launch.c0, .chunks = launch.partials_rh, .scale = scale, .window = l.window }, 8);
         },
@@ -202,7 +326,8 @@ pub fn projectRelTable(k: *const Kernels, e: anytype, r: planning.Rows, pos: Ref
 
 /// Store main's raw states, replay their folds, then call the unchanged chunk/sink/gate merge.
 pub fn encodeDepth(k: anytype, e: anytype, r: planning.Rows, l: planning.Layer, launch: depth.Plan, meta: RowMeta, q: Ref, kv: Cache, rel: Ref, proj: Ref, part_o: Ref, part_ml: Ref, sink: Ref, gate: Ref, out: Ref) void {
-    e.setPipeline(k.depth_raw);
+    const raw_pipe = if (l.window == 0 and @hasField(@TypeOf(k.*), "q8")) (if (k.q8) |*q8| q8.depth_raw else k.depth_raw) else k.depth_raw;
+    e.setPipeline(raw_pipe);
     bind(e, &.{ q, kv.k, kv.v, rel, proj, meta.prompt_segs orelse meta.segs, part_o, part_ml }, 0);
     e.setValue(planning.PromptArgs{ .heads = r.heads, .kv_heads = r.kv_heads, .ring = l.ring, .chunk = depth.raw_chunk, .c0 = 0, .chunks = launch.raw_stride, .scale = 1.0 / @sqrt(@as(f32, planning.head_dim)) }, 8);
     e.dispatchGroups(mtl.Size.of(launch.raw_grid[0], launch.raw_grid[1], launch.raw_grid[2]), mtl.Size.of(planning.prompt_threads, 1, 1));
@@ -283,7 +408,7 @@ fn fillBatchedSegs(e: mtl.ComputeEncoder, caches: []const BatchedCache, usage: u
 pub fn prepBatched(k: *const Kernels, e: mtl.ComputeEncoder, r: planning.Rows, tau: bool, c: planning.Prep, pos: Ref, seg_of: Ref, caches: []const BatchedCache, raw: [4]Ref, scales: [2]Ref, q: Ref, rel: Ref) !void {
     var seg_buf: [planning.max_batched_segments]planning.BatchedSeg = undefined;
     const segs = try fillBatchedSegs(e, caches, mtl.ResourceUsage.read | mtl.ResourceUsage.write, &seg_buf);
-    e.setPipeline(k.prep_batched);
+    e.setPipeline(if (tau and k.q8 != null) k.q8.?.prep_batched else k.prep_batched);
     bind(e, &raw, 0);
     bind(e, &scales, 4);
     bind(e, &.{ pos, seg_of }, 6);
@@ -298,7 +423,7 @@ pub fn attendBatched(k: *const Kernels, e: mtl.ComputeEncoder, launch: planning.
     explain.reportBatched(launch);
     const segs = try fillBatchedSegs(e, caches, mtl.ResourceUsage.read, &seg_buf);
     const scale: f32 = 1.0 / @sqrt(@as(f32, planning.head_dim));
-    e.setPipeline(k.decode_gqa_batched);
+    e.setPipeline(if (launch.window == 0 and k.q8 != null) k.q8.?.decode_gqa_batched else k.decode_gqa_batched);
     bind(e, &.{ q, rel, proj }, 0);
     e.setBytes(std.mem.sliceAsBytes(segs), 3);
     bind(e, &.{ part_o, part_ml, pos, seg_of }, 4);
@@ -325,7 +450,12 @@ pub fn treePrefix(k: *const Kernels, e: mtl.ComputeEncoder, launch: planning.Tre
 
 pub fn treePartials(k: *const Kernels, e: mtl.ComputeEncoder, launch: planning.TreeLaunch, r: planning.Rows, l: planning.Layer, meta: RowMeta, tree_paths: Ref, tail_o: Ref, tail_ml: Ref, q: Ref, kv: Cache, rel: Ref, proj: Ref, part_o: Ref, part_ml: Ref) void {
     const scale: f32 = 1.0 / @sqrt(@as(f32, planning.head_dim));
-    if (launch.global) {
+    if (l.window == 0 and k.q8 != null) {
+        e.setPipeline(k.q8.?.decode_tree);
+        bind(e, &.{ q, kv.k, kv.v, rel, proj, meta.segs, part_o, part_ml, meta.pos, meta.seg_of, tree_paths }, 0);
+        e.setValue(planning.AttnArgs{ .heads = r.heads, .kv_heads = r.kv_heads, .ring = l.ring, .window = l.window, .chunk = l.chunk, .c0 = 0, .chunks = launch.partials_rh, .scale = scale }, 11);
+        e.dispatchGroups(mtl.Size.of(r.rows * r.heads, launch.partials_rh, 1), mtl.Size.of(planning.decode_threads, 1, 1));
+    } else if (launch.global) {
         const prompt_segs = meta.prompt_segs orelse meta.segs;
         const args = planning.PromptTreeArgs{ .heads = r.heads, .kv_heads = r.kv_heads, .ring = l.ring, .chunk = l.chunk, .c0 = 0, .chunks = launch.partials_rh, .scale = scale, .p_tile = launch.p_tile, .c_off = launch.c_off, .max_pos = r.last_pos };
         e.setPipeline(k.prompt_tree_tail);

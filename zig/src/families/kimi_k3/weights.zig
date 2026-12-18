@@ -21,7 +21,7 @@ pub const Mla = struct {
     indexer: ?Indexer = null,
 };
 pub const Dense = struct { gate: Tensor, up: Tensor, down: Tensor };
-pub const Moe = struct { router: Tensor, bias: Tensor, down: Tensor, norm: Tensor, up: Tensor, sh_gate: Tensor, sh_up: Tensor, sh_down: Tensor, table: mtl.Buffer };
+pub const Moe = struct { router: Tensor, bias: Tensor, down: Tensor, norm: Tensor, up: Tensor, sh_gate: Tensor, sh_up: Tensor, sh_down: Tensor, table: mtl.Buffer, is_sioq: bool = false };
 
 pub const Layer = struct {
     in_norm: Tensor,
@@ -160,8 +160,51 @@ pub fn layer(c: *const Config, i: u32, src: store.Source, device: mtl.Device, gp
         return l;
     }
     var m: Moe = undefined;
+    m.is_sioq = false;
     const ef = .{ .{ "router", "moe.gate.weight" }, .{ "bias", "moe.gate.e_score_correction_bias" }, .{ "down", "moe.routed_expert_down_proj.weight" }, .{ "norm", "moe.routed_expert_norm.weight" }, .{ "up", "moe.routed_expert_up_proj.weight" }, .{ "sh_gate", "shared_experts.gate_proj.weight" }, .{ "sh_up", "shared_experts.up_proj.weight" }, .{ "sh_down", "shared_experts.down_proj.weight" } };
     inline for (ef) |f| @field(m, f[0]) = try fetch(src, sp, f[1]);
+
+    // Check for SiOQ v0.9.2 stacked POP25 experts before falling back to 5,376 per-expert MXFP4 tensors
+    const pop_prefix = try std.fmt.allocPrint(a, "layers.{d}.block_sparse_moe.experts.", .{i});
+    const w1p_name = try std.mem.concat(a, u8, &.{ pop_prefix, "pop25_w1p" });
+    if (src.get(w1p_name, .u8, &.{ c.experts, c.moe_inter, c.latent / 8 })) |w1p| {
+        const w1s = try src.get(try std.mem.concat(a, u8, &.{ pop_prefix, "pop25_w1s" }), .f16, &.{ c.experts, c.moe_inter });
+        const w3p = try src.get(try std.mem.concat(a, u8, &.{ pop_prefix, "pop25_w3p" }), .u8, &.{ c.experts, c.moe_inter, c.latent / 8 });
+        const w3s = try src.get(try std.mem.concat(a, u8, &.{ pop_prefix, "pop25_w3s" }), .f16, &.{ c.experts, c.moe_inter });
+        const w2p = try src.get(try std.mem.concat(a, u8, &.{ pop_prefix, "pop25_w2p" }), .u8, &.{ c.experts, c.latent, c.moe_inter / 8 });
+        const w2s = try src.get(try std.mem.concat(a, u8, &.{ pop_prefix, "pop25_w2s" }), .f16, &.{ c.experts, c.latent });
+        m.table = try device.buffer(@as(usize, c.experts) * @sizeOf(kernels.SioqExpertSlot), mtl.ResourceOptions.shared);
+        errdefer m.table.deinit();
+        const stbl = m.table.slice(kernels.SioqExpertSlot, c.experts);
+        @memset(stbl, std.mem.zeroes(kernels.SioqExpertSlot));
+        const w13_p_stride: u64 = @as(u64, c.moe_inter) * (c.latent / 8);
+        const w13_s_stride: u64 = @as(u64, c.moe_inter) * 2;
+        const w2_p_stride: u64 = @as(u64, c.latent) * (c.moe_inter / 8);
+        const w2_s_stride: u64 = @as(u64, c.latent) * 2;
+        const b_w1p = kernels.addr(w1p.ref);
+        const b_w1s = kernels.addr(w1s.ref);
+        const b_w3p = kernels.addr(w3p.ref);
+        const b_w3s = kernels.addr(w3s.ref);
+        const b_w2p = kernels.addr(w2p.ref);
+        const b_w2s = kernels.addr(w2s.ref);
+        for (first..last) |e| {
+            const eu: u64 = @intCast(e);
+            stbl[e] = .{
+                .w1p = b_w1p + eu * w13_p_stride,
+                .w1s = b_w1s + eu * w13_s_stride,
+                .w3p = b_w3p + eu * w13_p_stride,
+                .w3s = b_w3s + eu * w13_s_stride,
+                .w2p = b_w2p + eu * w2_p_stride,
+                .w2s = b_w2s + eu * w2_s_stride,
+                .tier = 0,
+                .pad = 0,
+            };
+        }
+        m.is_sioq = true;
+        l.mlp = .{ .moe = m };
+        return l;
+    } else |_| {}
+
     m.table = try device.buffer(@as(usize, c.experts) * @sizeOf(kernels.ExpertPtrs), mtl.ResourceOptions.shared);
     errdefer m.table.deinit();
     const table = m.table.slice(kernels.ExpertPtrs, c.experts);

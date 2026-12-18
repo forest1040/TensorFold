@@ -43,9 +43,7 @@ fn readU16(raw: []const u8, i: usize) u16 {
 }
 
 fn shardPath(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
-    const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
-    defer gpa.free(index);
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26));
+    const text = try core.safetensors.index.readIndexRequired(gpa, io, dir);
     defer gpa.free(text);
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
     defer parsed.deinit();

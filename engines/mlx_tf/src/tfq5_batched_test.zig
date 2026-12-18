@@ -33,6 +33,13 @@ test "Metal GPU live verification: bit-exact batched Ergo MoE prefill (all rates
     const p_dn_bat = try ctx.makePipeline(lib, "tfq5_moe_down_batched_f32");
     defer p_dn_bat.deinit();
 
+    const nax_lib: ?mtl.Library = if (ctx.has_metal4) (ctx.compileSourceM4(shaders.tfq5_nax, .fast) catch null) else null;
+    defer if (nax_lib) |l| l.deinit();
+    const p_up_nax: ?mtl.Pipeline = if (nax_lib) |l| (ctx.makePipeline(l, "tfq5_moe_up_relu2_nax_bf16") catch null) else null;
+    defer if (p_up_nax) |p| p.deinit();
+    const p_dn_nax: ?mtl.Pipeline = if (nax_lib) |l| (ctx.makePipeline(l, "tfq5_moe_down_nax_f32") catch null) else null;
+    defer if (p_dn_nax) |p| p.deinit();
+
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5EED_B47C_E260);
     const rand = prng.random();
@@ -318,6 +325,76 @@ test "Metal GPU live verification: bit-exact batched Ergo MoE prefill (all rates
         const y_b = b_y_bat.slice(u32, @as(usize, M) * top_k * orig_H);
         for (y_d, y_b) |d, b| {
             try std.testing.expectEqual(d, b);
+        }
+
+        // Metal 4.1 NAX MoE prefill verification (tile_bm = 32) vs bit-exact reference!
+        if (p_up_nax != null and p_dn_nax != null) {
+            const b_act_nax = try ctx.allocBuffer(@as(usize, M) * top_k * orig_I * 2);
+            defer b_act_nax.deinit();
+            const b_y_nax = try ctx.allocBuffer(@as(usize, M) * top_k * orig_H * 4);
+            defer b_y_nax.deinit();
+            ctx.commitResidency();
+
+            var cb2 = ctx.beginCommandBuffer();
+            var enc2 = cb2.beginCompute();
+            enc2.setPipeline(p_bucket);
+            enc2.setBuffer(b_inds, 0, 0);
+            enc2.setBuffer(b_tiles, 0, 1);
+            enc2.setBuffer(b_buck, 0, 2);
+            enc2.setValue(MoeBucketParams{ .rows = M, .top_k = top_k, .n_experts = E, .pad0 = 32 }, 3);
+            enc2.dispatchGroups(.{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            enc2.barrier();
+
+            enc2.setPipeline(p_up_nax.?);
+            enc2.setBuffer(b_w, 0, 0);
+            enc2.setBuffer(b_sc, 0, 1);
+            enc2.setBuffer(b_susv, 0, 2);
+            enc2.setBuffer(b_lut, 0, 3);
+            enc2.setBuffer(b_rbr, 0, 4);
+            enc2.setBuffer(b_rbw, 0, 5);
+            enc2.setBuffer(b_ud, 0, 6);
+            enc2.setBuffer(b_x, 0, 7);
+            enc2.setBuffer(b_tiles, 0, 8);
+            enc2.setBuffer(b_buck, 0, 9);
+            enc2.setBuffer(b_act_nax, 0, 10);
+            enc2.setValue(up_p, 11);
+            enc2.dispatchGroups(.{ .width = max_tiles, .height = n_rb_I, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            enc2.barrier();
+
+            enc2.setPipeline(p_dn_nax.?);
+            enc2.setBuffer(b_w, 0, 0);
+            enc2.setBuffer(b_sc, 0, 1);
+            enc2.setBuffer(b_susv, 0, 2);
+            enc2.setBuffer(b_lut, 0, 3);
+            enc2.setBuffer(b_rbr, 0, 4);
+            enc2.setBuffer(b_rbw, 0, 5);
+            enc2.setBuffer(b_dd, 0, 6);
+            enc2.setBuffer(b_act_nax, 0, 7);
+            enc2.setBuffer(b_tiles, 0, 8);
+            enc2.setBuffer(b_buck, 0, 9);
+            enc2.setBuffer(b_y_nax, 0, 10);
+            enc2.setValue(dn_p, 11);
+            enc2.dispatchGroups(.{ .width = max_tiles, .height = n_rb_H, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+            enc2.end();
+            cb2.commit();
+            try ctx.waitIdle();
+
+            const act_n = b_act_nax.slice(u16, @as(usize, M) * top_k * orig_I);
+            for (act_d, act_n) |d, n| {
+                const fd: f32 = @bitCast(@as(u32, d) << 16);
+                const fnx: f32 = @bitCast(@as(u32, n) << 16);
+                try std.testing.expect(!std.math.isNan(fnx));
+                const tol = @max(@as(f32, 0.05), @abs(fd) * 0.02);
+                try std.testing.expect(@abs(fnx - fd) <= tol);
+            }
+            const y_df = b_y_dec.slice(f32, @as(usize, M) * top_k * orig_H);
+            const y_nf = b_y_nax.slice(f32, @as(usize, M) * top_k * orig_H);
+            for (y_df, y_nf) |d, n| {
+                try std.testing.expect(!std.math.isNan(n));
+                const tol = @max(@as(f32, 0.05), @abs(d) * 0.02);
+                try std.testing.expect(@abs(n - d) <= tol);
+            }
         }
     }
 }
