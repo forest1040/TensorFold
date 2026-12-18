@@ -48,7 +48,10 @@ fn checkpointMode(h: anytype, a: Allocator, io: std.Io, dir: []const u8, root: ?
     const digest_cache: digests.Cache = .{ .root = root };
     if (selection == .serving) try promptFiles(h, a, io, dir);
     var indexed: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for ([_][]const u8{ "config.json", "model.safetensors.index.json" }) |name| {
+    var index_seen = false;
+    for ([_][]const u8{ "config.json", "model.sioq.index.json", "model.safetensors.index.json" }) |name| {
+        const is_idx = std.mem.eql(u8, name, "model.sioq.index.json") or std.mem.eql(u8, name, "model.safetensors.index.json");
+        if (is_idx and index_seen) continue;
         const path = try std.fs.path.join(scratch, &.{ dir, name });
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(1 << 26)) catch |e| switch (e) {
             error.FileNotFound => continue,
@@ -56,9 +59,18 @@ fn checkpointMode(h: anytype, a: Allocator, io: std.Io, dir: []const u8, root: ?
         };
         h.update(name);
         h.update(bytes);
-        if (std.mem.eql(u8, name, "model.safetensors.index.json")) {
-            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{});
-            const map = try @import("checkpoint_index.zig").weightMap(parsed);
+        if (is_idx) {
+            index_seen = true;
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{}) catch |err| {
+                if (std.mem.eql(u8, name, "model.sioq.index.json")) continue;
+                return err;
+            };
+            const map = @import("checkpoint_index.zig").weightMap(parsed) catch |err| {
+                // SiOQ container indexes may carry a SiOQ shard manifest rather than HF weight_map;
+                // the index bytes are already hashed above and the .sioq directory scan hashes all shards.
+                if (std.mem.eql(u8, name, "model.sioq.index.json") and err == error.BadIndex) continue;
+                return err;
+            };
             for (map.values()) |value| try indexed.put(scratch, value.string, {});
         }
     }
@@ -77,7 +89,7 @@ fn checkpointMode(h: anytype, a: Allocator, io: std.Io, dir: []const u8, root: ?
         try names.appendSlice(scratch, indexed.keys());
         var it = d.iterate();
         while (try it.next(io)) |e| {
-            if (std.mem.endsWith(u8, e.name, ".safetensors") or std.mem.endsWith(u8, e.name, ".tffpw"))
+            if (std.mem.endsWith(u8, e.name, ".safetensors") or std.mem.endsWith(u8, e.name, ".sioq") or std.mem.endsWith(u8, e.name, ".tffpw"))
                 try names.append(scratch, try scratch.dupe(u8, e.name));
             if (std.mem.endsWith(u8, e.name, ".tffpw")) tfq3_records = true;
         }

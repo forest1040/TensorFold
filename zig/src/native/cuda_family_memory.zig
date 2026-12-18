@@ -21,9 +21,11 @@ pub fn poolSettled(a: Allocator, io: std.Io, ctx: *const cuda.Context, problem: 
 const Sources = struct {
     pub const procText = budget.procText;
     pub const env = getenv;
-    /// Between a pool's readings while its host's free figure still climbs.
+    /// Between a pool's readings while its host's free figure still climbs (50 ms fast poll for SiOQ-Switch; fixes B11).
     pub fn settle(io: std.Io) void {
-        std.Io.sleep(io, .fromMilliseconds(settle_interval_ms), .awake) catch {};
+        const fast = if (getenv("TF_SIOQ_FAST_SETTLE")) |s| !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) else true;
+        const ms: i64 = if (fast) 50 else @intCast(settle_interval_ms);
+        std.Io.sleep(io, .fromMilliseconds(ms), .awake) catch {};
     }
 };
 /// The served pool decision with only the OS and host probes supplied by a fixture.

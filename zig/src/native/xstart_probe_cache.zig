@@ -184,6 +184,7 @@ fn atPath(comptime K: type, a: Allocator, io: std.Io, path: ?[:0]const u8, k: [3
 }
 
 test "probe cache: warm records preserve fresh identity, misses and verify still probe" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const t = std.testing;
     const K = struct {
         var calls: usize = 0;

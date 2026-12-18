@@ -356,6 +356,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_ATTN_SPLIT` | tool, test | other |
 | `TF_DSV41_BATCH_SHORT` | tool, test | other |
 | `TF_DSV41_BIAS_VL` | tool, test | other |
+| `TF_DSV41_BLOCK_UNION` | tool, test | other |
 | `TF_DSV41_BOOT_GROWTH_GIB` | tool, test | other |
 | `TF_DSV41_BOOT_MEASURED` | tool, test | other |
 | `TF_DSV41_BOOT_TRACE` | tool, test | logs |
@@ -379,16 +380,19 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_CONTEXT` | tool, test | other |
 | `TF_DSV41_COPY_DRAFTER` | tool, test | other |
 | `TF_DSV41_COPY_LOGISTIC` | tool, test | other |
+| `TF_DSV41_CSA2_NAX` | release, tool, test | other |
 | `TF_DSV41_CSA2_SGMM` | release, tool, test | other |
 | `TF_DSV41_DECODE_TP_LANES` | tool | other |
 | `TF_DSV41_DECODE_TP_PREFILL` | tool | other |
 | `TF_DSV41_DECODE_TP_PROF_ROWS` | tool, test | other |
 | `TF_DSV41_DECODE_TP_TOPP` | tool | other |
+| `TF_DSV41_DENSE_MXFP4` | tool, test | other |
 | `TF_DSV41_DEPTH` | tool, test | other |
 | `TF_DSV41_DEPTH_FAIR` | tool, test | other |
 | `TF_DSV41_DEPTH_HOST_MS` | tool, test | other |
 | `TF_DSV41_DEPTH_JOINT` | tool, test | other |
 | `TF_DSV41_DRAFTS` | tool, test | other |
+| `TF_DSV41_DRAFT_AUTOSKIP` | tool, test | other |
 | `TF_DSV41_DRAFT_BATCH_PROJ` | tool, test | other |
 | `TF_DSV41_DRAFT_CAPTURE` | tool, test | other |
 | `TF_DSV41_DRAFT_CHAIN` | tool, test | other |
@@ -449,12 +453,14 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_GRAPH_LOG` | tool, test | logs |
 | `TF_DSV41_GRAPH_ROWS_MAX` | tool, test | other |
 | `TF_DSV41_GREEDY_GPU` | tool, test | other |
+| `TF_DSV41_HEAD_FP8` | tool, test | other |
 | `TF_DSV41_HYBRID_CONTAINS` | tool, test | other |
 | `TF_DSV41_HYBRID_MAX_ROWS` | tool, test | other |
 | `TF_DSV41_HYBRID_SPARK` | tool, test | other |
 | `TF_DSV41_IMAGES` | tool, test | other |
 | `TF_DSV41_INDEX_BOUND` | tool, test | other |
 | `TF_DSV41_INDEX_BUDGET_MIB` | tool, test | other |
+| `TF_DSV41_INDEX_TC` | tool, test | other |
 | `TF_DSV41_JOIN_DRAFTS` | tool, test | other |
 | `TF_DSV41_KV_CHECK_PARK` | tool | other |
 | `TF_DSV41_KV_CHECK_POOL_TOKENS` | tool | other |

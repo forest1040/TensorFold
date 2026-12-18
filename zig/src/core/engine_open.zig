@@ -1,4 +1,5 @@
 //! Startup family declaration and engine open options, split from engine_api.zig.
+const std = @import("std");
 const glp = @import("glp.zig");
 const prompt_cache = @import("prompt_cache.zig");
 const speech_guard = @import("speech_guard.zig");
@@ -18,6 +19,32 @@ pub const Precision = enum { checkpoint, full };
 
 /// Where a supported CUDA family's input embedding rows live while serving.
 pub const EmbeddingResidency = enum { auto, device, host };
+
+/// Opt-in sparse-attention (QSA/DSA) indexer KV cache quantization format (--indexer-kv-dtype, Curvature W6).
+/// Default `bf16` preserves exact 0-ULP behavior; `q8_0` (~47% savings) and `q4_0` (~72% savings) compress indexer VRAM.
+pub const IndexerKvDtype = enum {
+    bf16,
+    fp16,
+    q8_0,
+    q4_0,
+
+    /// Bytes per token row for `heads` indexer KV heads of dimension `head_dim` (fails closed on unaligned group dims).
+    pub fn rowBytes(self: IndexerKvDtype, heads: usize, head_dim: usize) error{InvalidIndexerKvShape}!usize {
+        if (heads == 0 or head_dim == 0) return error.InvalidIndexerKvShape;
+        const per_head: usize = switch (self) {
+            .bf16, .fp16 => head_dim * 2,
+            .q8_0 => blk: {
+                if ((head_dim & 31) != 0) return error.InvalidIndexerKvShape;
+                break :blk (head_dim >> 5) * 34; // 32 x int8 + 2B fp16 scale
+            },
+            .q4_0 => blk: {
+                if ((head_dim & 31) != 0) return error.InvalidIndexerKvShape;
+                break :blk (head_dim >> 5) * 18; // 16B packed int4 + 2B fp16 scale
+            },
+        };
+        return std.math.mul(usize, heads, per_head) catch error.InvalidIndexerKvShape;
+    }
+};
 
 /// Which of --tp and --rank the command line named (a CUDA family's rank aliases fill the rest).
 pub const Given = struct { tp: bool = false, rank: bool = false };
@@ -81,6 +108,7 @@ pub const Open = struct {
     recall: bool = false,
     variant: ?[]const u8 = null, // --variant: a named EXLR8 manifest; null keeps the checkpoint default.
     kv8: bool = false, // --kv-cache fp8: e4m3 attention caches, an fp32 scale a row (families whose Options take kv8)
+    indexer_kv_dtype: IndexerKvDtype = .bf16, // --indexer-kv-dtype: opt-in QSA/DSA sparse indexer KV cache dtype (default bf16)
     prompt_int8: bool = false, // --prompt-precision int8: prompt matmuls on int8 activations (Options taking prompt_int8)
     /// --device and --segments (CUDA); null: the backend's environment fallback, then its default.
     device: ?u32 = null,

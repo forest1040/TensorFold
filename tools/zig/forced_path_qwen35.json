@@ -2275,6 +2275,11 @@
       "name": "TF_METAL_IDLE_RESIDENCY_HOLD",
       "kind": "environment",
       "reason": "Startup gate only: unset or 0 keeps the default path, and the server and both CUDA starts refuse a nonzero hold window by name until live Metal serving is wired; residency never changes weight bytes or tokens."
+    },
+    {
+      "name": "TF_DRAFT_NOISE_WEIGHT",
+      "kind": "environment",
+      "reason": "Tunes keyed Gumbel draft coupling weight in draft_tree.zig; verified target acceptance preserves exact distribution."
     }
   ]
 }

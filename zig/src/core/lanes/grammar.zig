@@ -399,12 +399,28 @@ pub const Constraint = struct {
         }
         var extra: []u32 = &.{};
         if (!forced and !free and !ended and active and room > kept) {
-            const drafts = try a.alloc(u32, room - kept);
+            const cap = room - kept;
+            const drafts = try a.alloc(u32, cap);
             const n = try c.rules.vtable.drafts(c.rules.ptr, drafts);
             for (drafts[0..n]) |t| {
                 if (!try c.rules.vtable.accept(c.rules.ptr, t)) break;
                 taken += 1;
                 try c.fill(try masks.addManyAsSlice(a, c.words), c.leftAt(kept + extra.len, opened));
+                extra = drafts[0 .. extra.len + 1];
+            }
+            // P12 (`gufo #1855`): zero-cost grammar-forced draft tokens whenever the active bitmask has exact popcount == 1
+            // (covers JSON-schema/regex/enum/budget-pruned states even when `vtable.drafts` returns 0).
+            while (extra.len < cap and masks.items.len >= c.words) {
+                const last_mask = masks.items[masks.items.len - c.words ..];
+                const tok = singletonToken(last_mask) orelse break;
+                if (!try c.rules.vtable.accept(c.rules.ptr, tok)) break;
+                if (c.rules.vtable.terminated(c.rules.ptr)) {
+                    try c.rules.vtable.rollback(c.rules.ptr, 1);
+                    break;
+                }
+                taken += 1;
+                try c.fill(try masks.addManyAsSlice(a, c.words), c.leftAt(kept + extra.len, opened));
+                drafts[extra.len] = tok;
                 extra = drafts[0 .. extra.len + 1];
             }
         }
@@ -455,6 +471,18 @@ pub const Constraint = struct {
 pub fn allows(bits: []const u32, token: usize) bool {
     const word = token / 32;
     return word < bits.len and (bits[word] >> @intCast(token % 32)) & 1 == 1;
+}
+
+/// P12 (`gufo #1855`): Returns the unique allowed token ID iff `bits` has exact popcount == 1 (zero-cost forced token).
+pub fn singletonToken(bits: []const u32) ?u32 {
+    var found: ?u32 = null;
+    for (bits, 0..) |w, wi| {
+        if (w == 0) continue;
+        // More than 1 bit set in this word, or a bit was already set in an earlier word -> not forced.
+        if ((w & (w - 1)) != 0 or found != null) return null;
+        found = @intCast(wi * 32 + @ctz(w));
+    }
+    return found;
 }
 
 /// A test grammar over small ids: the tokens of `want` in order, then `stop`; its drafts are the rest of `want`.
@@ -582,6 +610,50 @@ test "a chain grows past its last kept row with the grammar's own drafts, never 
     // forced rows never grow
     const f = try c.window(a, &.{ 9, 5 }, &.{ -1, 0 }, true, 16);
     try std.testing.expectEqual(@as(usize, 0), f.extra.len);
+}
+
+test "P12 grammar-forced zero-cost draft tokens extract singleton bitmasks even when vtable.drafts returns 0" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Verify singletonToken helper across 0, 1, and >1 set bits.
+    try std.testing.expectEqual(@as(?u32, null), singletonToken(&.{ 0, 0 }));
+    try std.testing.expectEqual(@as(?u32, 37), singletonToken(&.{ 0, 1 << 5 }));
+    try std.testing.expectEqual(@as(?u32, null), singletonToken(&.{ 1 << 2, 1 << 5 }));
+    try std.testing.expectEqual(@as(?u32, null), singletonToken(&.{ (1 << 2) | (1 << 3), 0 }));
+
+    // A grammar whose `drafts` callback always returns 0, exposing forced tokens ONLY via singleton bitmasks.
+    const MaskOnly = struct {
+        seq: Sequence,
+        fn noDrafts(_: *anyopaque, _: []u32) anyerror!usize {
+            return 0;
+        }
+        fn rules(m: *@This()) Rules {
+            const base = m.seq.rules();
+            return .{
+                .ptr = &m.seq,
+                .vtable = &.{
+                    .accept = base.vtable.accept,
+                    .rollback = base.vtable.rollback,
+                    .terminated = base.vtable.terminated,
+                    .fill = base.vtable.fill,
+                    .drafts = noDrafts,
+                    .free = base.vtable.free,
+                },
+            };
+        }
+    };
+
+    var m: MaskOnly = .{ .seq = .{ .want = &.{ 5, 6, 7 }, .stop = 2, .gpa = gpa } };
+    defer m.seq.log.deinit(gpa);
+    var c: Constraint = .init(m.rules(), 1, null);
+    const w = try c.window(a, &.{9}, &.{-1}, false, 8);
+    // Must draft all 3 forced singleton tokens [5, 6, 7] at zero model cost and stop cleanly before stop token 2!
+    try std.testing.expectEqualSlices(u32, &.{ 5, 6, 7 }, w.extra);
+    try std.testing.expectEqualSlices(u32, &.{ 1 << 5, 1 << 6, 1 << 7, 1 << 2 }, w.masks);
+    try std.testing.expectEqual(@as(usize, 0), m.seq.at); // cleanly rolled back
 }
 
 test {

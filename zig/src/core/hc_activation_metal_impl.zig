@@ -49,7 +49,14 @@ pub fn Adapter(comptime h: type, comptime metal: type) type {
             pub fn encode(k: *const Kernels, e: metal.ComputeEncoder, p: h.Params, x: View, out: View) !void {
                 return k.testEncode(e, p, x, out, .production, 0);
             }
+            pub fn encodeNoBarrier(k: *const Kernels, e: metal.ComputeEncoder, p: h.Params, x: View, out: View) !void {
+                return k.dispatch(e, p, x, out, .production, 0);
+            }
             pub fn testEncode(k: *const Kernels, e: metal.ComputeEncoder, p: h.Params, x: View, out: View, control: Control, repeat: c_int) !void {
+                try k.dispatch(e, p, x, out, control, repeat);
+                e.barrier();
+            }
+            fn dispatch(k: *const Kernels, e: metal.ComputeEncoder, p: h.Params, x: View, out: View, control: Control, repeat: c_int) !void {
                 if (@backingInt(control) >= k.count) return error.HcActivationControl;
                 if (e.deviceId() != k.device.id) return error.HcActivationContext;
                 const n = try h.validate(p, try x.range(k.device), try out.range(k.device));
@@ -60,7 +67,6 @@ pub fn Adapter(comptime h: type, comptime metal: type) type {
                 e.setBuffer(out.buffer, out.offset, 1);
                 e.setBytes(std.mem.asBytes(&params), 2);
                 e.dispatchGroups(metal.Size.of((n + 255) / 256, 1, 1), metal.Size.of(256, 1, 1));
-                e.barrier();
             }
         };
     };

@@ -31,6 +31,9 @@ const gibBytes = metal_shared.gibBytes;
 pub const backends: []const []const u8 = &.{"metal"};
 pub const metal4 = true;
 pub const planMetal = @import("metal_plan.zig").run;
+const metal_switch_plan = @import("metal_switch_plan.zig");
+pub const plan = metal_switch_plan.plan;
+pub const owned = metal_switch_plan.owned;
 pub const fit = @import("fit_metal.zig");
 /// `tensorfold device`: the share of RAM the load limit grants (cache_fit's ceiling).
 pub const load_share_percent: u64 = cache_fit.SHARE_PERCENT;
@@ -140,33 +143,44 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     if (std.mem.eql(u8, o.model_type, "mistral_contrastive")) return @import("mistral_contrastive_metal.zig").open(a, gpa, io, o, problem);
     if (std.mem.eql(u8, o.model_type, "hy_v4_flash")) return @import("hy4_metal.zig").open(a, gpa, io, o, problem);
     const dense = q27_eng.isSenseNova(o.model_type) or q27_eng.ownsQwen27(a, io, o.model_type, o.dir);
-    if (try refusal(a, o, dense)) |why| {
+    // When TF_SIOQ_KV_DIR auto-wired learn_conversations for SiOQ-Switch, gracefully fall back to
+    // metadata-only KV park on Metal families that do not implement disk conversation imprints
+    // (e.g., Inkling-2-Mini) instead of refusing cross-family switch startup.
+    var open_o = o;
+    if (open_o.learn != null and open_o.learn_min_free_gib == 0.25 and platform.c.getenv("TF_SIOQ_KV_DIR") != null) {
+        if (metal_families.learnRefusalName(open_o.model_type, dense) != null) {
+            open_o.learn = null;
+            open_o.learn_conversations = false;
+        }
+    }
+    if (try refusal(a, open_o, dense)) |why| {
         problem.* = why;
         return null;
     }
-    if (std.mem.eql(u8, o.model_type, "lfm3") or std.mem.eql(u8, o.model_type, "lfm3_vl")) return @import("lfm3.zig").open(a, gpa, io, o, problem);
-    if (dense) return openQwen27(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "qwen4_exp")) return openFlashNext(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "glm5_next")) return openGlm(a, gpa, io, o, problem);
-    if (metal_families.isGemma4(o.model_type)) return @import("gemma4.zig").open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "unlimited-ocr")) return @import("uocr.zig").open(a, gpa, io, o, problem);
-    if (o.vision != null and !metal_families.supportsVision(o.model_type)) {
-        problem.* = try std.fmt.allocPrint(a, "--vision: the native engine reads images for GLM-5.3-Flash, Qwen3.8-27B, Qwen3.8 Flash Next, Gemma 4, Step-5, MiniMax-M3.1-Flash, Inkling 2 Mini and Unlimited-OCR-2 only, not {s} checkpoints", .{o.model_type});
+    if (std.mem.eql(u8, open_o.model_type, "lfm3") or std.mem.eql(u8, open_o.model_type, "lfm3_vl")) return @import("lfm3.zig").open(a, gpa, io, open_o, problem);
+    if (dense) return openQwen27(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "qwen4_exp")) return openFlashNext(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "glm5_next")) return openGlm(a, gpa, io, open_o, problem);
+    if (metal_families.isGemma4(open_o.model_type)) return @import("gemma4.zig").open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "unlimited-ocr")) return @import("uocr.zig").open(a, gpa, io, open_o, problem);
+    if (open_o.vision != null and !metal_families.supportsVision(open_o.model_type) and !std.mem.eql(u8, open_o.model_type, "inkling2")) {
+        problem.* = try std.fmt.allocPrint(a, "--vision: the native engine reads images for GLM-5.3-Flash, Qwen3.8-27B, Qwen3.8 Flash Next, Gemma 4, Step-5, MiniMax-M3.1-Flash, Inkling 2 Mini and Unlimited-OCR-2 only, not {s} checkpoints", .{open_o.model_type});
         return null;
     }
-    if (std.mem.eql(u8, o.model_type, "glm_moe_dsa")) return openGlmDsa(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "qwen3_5")) return @import("qwen35.zig").open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "step5_vl")) return @import("step5.zig").open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "spark2_5")) return @import("spark25.zig").open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "inkling2_loop") or std.mem.eql(u8, o.model_type, "inkling2_loop_text")) return @import("tensorfold").inkling2_native.open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "inkling2")) return @import("tensorfold").inkling2_small_native.open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "minimax_m3_vl")) return @import("minimax_m3.zig").open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "llama") or std.mem.eql(u8, o.model_type, "mistral") or std.mem.eql(u8, o.model_type, "qwen2") or
-        std.mem.eql(u8, o.model_type, "nanbeige")) return @import("llama.zig").open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "flint")) return @import("flint.zig").open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "ricursive")) return @import("ricursive.zig").open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "dory")) return @import("dory_metal.zig").open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "lfm2_moe")) return @import("lfm2_moe.zig").open(a, gpa, io, o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "glm_moe_dsa") and tf.glm_ax.config.isMlx(io, open_o.dir)) return @import("glm_ax.zig").open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "glm_moe_dsa")) return openGlmDsa(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "qwen3_5")) return @import("qwen35.zig").open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "step5_vl")) return @import("step5.zig").open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "spark2_5")) return @import("spark25.zig").open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "inkling2_loop") or std.mem.eql(u8, open_o.model_type, "inkling2_loop_text")) return @import("tensorfold").inkling2_native.open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "inkling2")) return @import("tensorfold").inkling2_small_native.open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "minimax_m3_vl")) return @import("minimax_m3.zig").open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "llama") or std.mem.eql(u8, open_o.model_type, "mistral") or std.mem.eql(u8, open_o.model_type, "qwen2") or
+        std.mem.eql(u8, open_o.model_type, "nanbeige")) return @import("llama.zig").open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "flint")) return @import("flint.zig").open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "ricursive")) return @import("ricursive.zig").open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "dory")) return @import("dory_metal.zig").open(a, gpa, io, open_o, problem);
+    if (std.mem.eql(u8, open_o.model_type, "lfm2_moe")) return @import("lfm2_moe.zig").open(a, gpa, io, open_o, problem);
     if (!std.mem.eql(u8, o.model_type, "nemotron_h") and !std.mem.eql(u8, o.model_type, "nemotron_h_puzzle")) {
         if (o.myelin_day0) return @import("day0_metal.zig").tryOpen(a, gpa, io, o, problem);
         problem.* = try @import("no_backend.zig").message(a, o.model_type);
@@ -241,21 +255,21 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.cache = null;
     var why: []const u8 = "";
     const later = @as(u64, served) * if (paged) |p| p.layout.fixed_bytes else per_stream; // paged: the pages are taken
-    const plan = cache_fit.budgetBeside(o.prompt_cache_gib, o.prompt_cache_over_cap, h.m.device.maxWorkingSet() -| h.m.device.allocated() -| (8 << 30), later, a, &why, "") catch |e| {
+    const cache_plan = cache_fit.budgetBeside(o.prompt_cache_gib, o.prompt_cache_over_cap, h.m.device.maxWorkingSet() -| h.m.device.allocated() -| (8 << 30), later, a, &why, "") catch |e| {
         if (e == error.CacheOverCap) problem.* = why;
         return e;
     };
-    h.host.info_.prompt_cache_plan = plan;
+    h.host.info_.prompt_cache_plan = cache_plan;
     const share = paged != null and try tf.kv_prompts.sharing() > 0; // TF_KV_SHARE: prompts kept as pool pages
     h.prompts = null;
-    if (share and plan.budget_bytes > 0) {
+    if (share and cache_plan.budget_bytes > 0) {
         h.prompts = try prompt_pages.Adapter.openOnGrid(nemotron.snapshot.Shared, gpa, h.metal, @intCast(paged.?.layout.page_tokens), @intCast(h.metal.o.chunk));
         h.host.disk.shared = &h.prompts.?.store; // flushes, imprint asks and moved weights reach its states
         h.host.info_.prompt_cache = true;
-    } else if (plan.budget_bytes > 0) {
+    } else if (cache_plan.budget_bytes > 0) {
         const S = nemotron.snapshot.Cached;
         const L = nemotron.learned_prompts;
-        h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h.metal, .vtable = &.{ .bytes = S.snapBytes, .save = S.snapSave, .restore = S.snapRestore, .drop = S.snapDrop, .write = L.snapWrite, .read = L.snapRead, .forget = L.snapForget, .forget_checked = api.prompt_cache.singleForgetChecked, .reclaim = api.prompt_cache.singleReclaim, .rows = &@import("nemotron_disk.zig").image } }, .{ .lookahead = 1, .planned = true }, plan.budget_bytes);
+        h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h.metal, .vtable = &.{ .bytes = S.snapBytes, .save = S.snapSave, .restore = S.snapRestore, .drop = S.snapDrop, .write = L.snapWrite, .read = L.snapRead, .forget = L.snapForget, .forget_checked = api.prompt_cache.singleForgetChecked, .reclaim = api.prompt_cache.singleReclaim, .rows = &@import("nemotron_disk.zig").image } }, .{ .lookahead = 1, .planned = true }, cache_plan.budget_bytes);
         if (o.confidential_keep_seconds > 0) h.cache.?.confide(); // also wipes any removal record
         h.metal.wipe_kept = o.confidential_keep_seconds > 0;
         h.host.info_.confidential_keep = true;

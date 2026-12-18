@@ -36,7 +36,16 @@ pub const Domain = struct {
 };
 
 /// How a backend proves a closed generation released the bytes it owned; .none refuses a switch.
-pub const Release = enum { none, cuda_process_ledger };
+pub const Release = enum { none, cuda_process_ledger, metal_device_ledger, hip_process_ledger };
+
+/// Process-lifetime allocation pools excluded from per-generation release proofs (R3 N1 owner-tagged ledger).
+pub const PoolKind = enum(u8) {
+    model_gen = 0,
+    lora_bank = 1,
+    kv_park = 2,
+    drafter = 3,
+    persistent_pipelines = 4,
+};
 
 /// A backend's non-loading admission plan for a checkpoint: the placement it resolved and what it needs, per domain.
 pub const Plan = struct {
@@ -60,14 +69,35 @@ pub const Plan = struct {
     unavailable: []const u8 = "",
 };
 
-/// The bytes a process-owned ledger says are live now, per domain.
+/// The bytes a process-owned ledger says are live now, per domain, with R3 N1 named process-pool attribution.
 pub const Owned = struct {
     device: u64 = 0,
     host: u64 = 0,
+    /// Bytes held in named process-lifetime pools (lora_bank, kv_park, drafter, persistent_pipelines).
+    pools_device: u64 = 0,
+    pools_host: u64 = 0,
 
-    /// Per domain, `now` may not exceed the pre-load baseline by more than that domain's documented persistent pools.
+    /// Bytes attributed to model generations only (excluding named process-lifetime pools).
+    pub fn genDevice(o: Owned) u64 {
+        return o.device -| o.pools_device;
+    }
+
+    pub fn genHost(o: Owned) u64 {
+        return o.host -| o.pools_host;
+    }
+
+    /// Per domain, generation-owned bytes may not exceed baseline generation bytes plus documented persistent pools.
     pub fn released(baseline: Owned, now: Owned, persistent: Owned) bool {
-        return now.device <= baseline.device +| persistent.device and now.host <= baseline.host +| persistent.host;
+        return now.genDevice() <= baseline.genDevice() +| persistent.device and
+            now.genHost() <= baseline.genHost() +| persistent.host;
+    }
+
+    /// Exact unreleased bytes above baseline + documented persistent allowance per domain.
+    pub fn residual(baseline: Owned, now: Owned, persistent: Owned) Owned {
+        return .{
+            .device = now.genDevice() -| (baseline.genDevice() +| persistent.device),
+            .host = now.genHost() -| (baseline.genHost() +| persistent.host),
+        };
     }
 
     /// What a close gives back in one domain: what the process owns less that domain's baseline and persistent pools.

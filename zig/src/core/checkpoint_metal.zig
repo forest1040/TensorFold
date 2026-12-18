@@ -105,8 +105,8 @@ pub const Checkpoint = struct {
             break :blk buf;
         };
         defer if (!held) self.allocator.free(snap);
-        const header_len = try st.headerSize(std.mem.readInt(u64, snap[0..8], .little), snap.len);
-        return self.addSourceSplitPrefixes(device, .{ .snapshot = snap }, &held, snap[8..][0..header_len], 8 + header_len, snap.len - 8 - header_len, prefix, prefixes, later);
+        const span = try st.locateHeaderInMemory(snap);
+        return self.addSourceSplitPrefixes(device, .{ .snapshot = snap }, &held, span, prefix, prefixes, later);
     }
 
     /// As addFileSplit, selecting any tensor starting with one of `prefixes` (empty selects all).
@@ -127,36 +127,35 @@ pub const Checkpoint = struct {
         };
         // F_NOCACHE keeps the copy's aligned pages out of the cache; release still clears the unaligned edges.
         if (try loadDirect()) _ = file_cache.bypass(fd);
-        var head: [8]u8 = undefined;
-        try readAll(fd, &head, 0);
         const end = platform.c.lseek(fd, 0, platform.c.SEEK.END);
         if (end < 8) return error.BadSafetensors;
         const file_size = std.math.cast(usize, end) orelse return error.BadSafetensors;
-        const header_len = try st.headerSize(std.mem.readInt(u64, &head, .little), file_size);
-        const header = try self.allocator.alloc(u8, header_len);
-        defer self.allocator.free(header);
-        try readAll(fd, header, 8);
-        return self.addSourceSplitPrefixes(device, .{ .fd = fd }, &held, header, 8 + header_len, file_size - 8 - header_len, prefix, prefixes, later);
+        const span = try st.readHeaderWith(self.allocator, self.allocator, file_size, fd, readAll);
+        defer self.allocator.free(span.json);
+        return self.addSourceSplitPrefixes(device, .{ .fd = fd }, &held, span, prefix, prefixes, later);
     }
 
-    fn addSourceSplitPrefixes(self: *Checkpoint, device: mtl.Device, src: Source, held: *bool, header: []const u8, data_start: usize, data_len: usize, prefix: []const u8, prefixes: []const []const u8, later: ?Later) !void {
+    fn addSourceSplitPrefixes(self: *Checkpoint, device: mtl.Device, src: Source, held: *bool, span: st.HeaderSpan, prefix: []const u8, prefixes: []const []const u8, later: ?Later) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const entries = try st.parseHeaderPrefixes(arena.allocator(), header, data_len, prefixes);
+        const entries = try st.parseHeaderPrefixes(arena.allocator(), span.json, span.data_len, prefixes);
+        try st.validateSpanEntries(span, entries);
         if (entries.count() == 0) return;
-        var begin: usize = if (prefixes.len == 0) 0 else data_len;
-        var limit: usize = if (prefixes.len == 0) data_len else 0;
+        const data_start = span.data_offset;
+        const data_len = span.data_len;
+        var begin: usize = if (prefixes.len == 0 and data_start != 0) 0 else data_len;
+        var limit: usize = if (prefixes.len == 0 and data_start != 0) data_len else 0;
         for (entries.values()) |e| {
             begin = @min(begin, e.begin);
             limit = @max(limit, e.end);
         }
-        const bytes = limit - begin;
+        const bytes = if (limit >= begin) limit - begin else 0;
         self.selected_bytes += bytes;
         if (later) |pick| return self.split(device, src, held, data_start, entries, prefix, pick);
         const buffer = try device.buffer(@max(bytes, 16), mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         var transferred = false;
         errdefer if (!transferred) buffer.deinit();
-        try readSourceParallel(src, buffer.contents()[0..bytes], data_start + begin);
+        if (bytes > 0) try readSourceParallel(src, buffer.contents()[0..bytes], data_start + begin);
         try self.shards.append(self.allocator, .{ .buffer = buffer, .bytes = bytes });
         transferred = true;
         var it = entries.iterator();

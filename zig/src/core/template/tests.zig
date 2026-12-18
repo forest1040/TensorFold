@@ -249,3 +249,38 @@ test "a render leaves only its text and spans in the caller's allocator" {
     try std.testing.expectEqualStrings(want.items, out.s);
     try std.testing.expect(fba.end_index <= out.s.len + (out.spans.len + 1) * @sizeOf(template.Span));
 }
+
+test "DeepSeek-V4.1-Flash-1214 chat template constructs: reasoning_effort, dict(**), sort(attribute), parallel DSML tools" {
+    const src =
+        \\{%- set DSML = "｜DSML｜" -%}
+        \\{%- if thinking_mode is not defined -%}
+        \\  {%- set thinking_mode = "chat" if (reasoning_effort is defined and reasoning_effort == "none") else "thinking" -%}
+        \\{%- endif -%}
+        \\{%- if reasoning_effort is not defined or reasoning_effort is none -%}{%- set reasoning_effort = "high" -%}{%- endif -%}
+        \\{%- set effort_map = {"none": 75, "low": 50, "high": 75, "max": 100} -%}
+        \\{%- if reasoning_effort is string and reasoning_effort in effort_map -%}
+        \\  {%- set budget = effort_map[reasoning_effort] -%}
+        \\{%- elif reasoning_effort is integer and 1 <= reasoning_effort <= 100 -%}
+        \\  {%- set budget = reasoning_effort -%}
+        \\{%- else -%}
+        \\  {{- raise_exception("bad effort") -}}
+        \\{%- endif -%}
+        \\{%- set ts = namespace(schemas=[]) -%}
+        \\{%- for tool in tools or [] -%}
+        \\  {%- set fn = tool.function if tool.function is defined else tool -%}
+        \\  {%- set schema = namespace(d={}) -%}
+        \\  {%- for k, v in fn.items() if k != "namespace" -%}{%- set schema.d = dict(schema.d, **{k: v}) -%}{%- endfor -%}
+        \\  {%- set ts.schemas = ts.schemas + [schema.d | tojson] -%}
+        \\{%- endfor -%}
+        \\{%- set items = [{"id": "b", "_order": 1}, {"id": "a", "_order": 0}] | sort(attribute="_order") -%}
+        \\{{- thinking_mode ~ ":" ~ budget ~ "|" ~ (ts.schemas | join(";")) ~ "|" ~ (items | map(attribute="id") | join(",")) ~ "|<" ~ DSML ~ " calls>" -}}
+    ;
+    try expect(src, "{\"messages\":[],\"reasoning_effort\":42,\"tools\":[{\"function\":{\"name\":\"add\",\"namespace\":\"math\"}}]}", .{
+        .text = "thinking:42|{\"name\": \"add\"}|a,b|<｜DSML｜ calls>",
+        .raised = null,
+    });
+    try expect(src, "{\"messages\":[],\"reasoning_effort\":\"none\"}", .{
+        .text = "chat:75||a,b|<｜DSML｜ calls>",
+        .raised = null,
+    });
+}

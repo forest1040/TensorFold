@@ -9,6 +9,7 @@ pub const tokenizer = struct {
 pub const benchmark_group = @import("core/benchmark_group.zig");
 pub const chunked_write = @import("core/chunked_write.zig");
 pub const safetensors = @import("core/safetensors.zig");
+pub const sioq_dynamoe_proto = @import("core/sioq_dynamoe_proto.zig");
 /// torch.save archives and WAV files: Drama 3's codec and clips, through its `core` shim.
 pub const torch_pth = @import("core/torch_pth.zig");
 pub const wav = @import("core/wav.zig");
@@ -75,6 +76,7 @@ pub const inkling2_metal_host = @import("families/inkling2/metal/metal.zig");
 pub const inkling2_draft_head_q4 = @import("families/inkling2/metal/draft_head_q4.zig");
 pub const inkling2_dspark_host = @import("families/inkling2/metal/dspark_kernels.zig");
 pub const inkling2_dflash2_host = @import("families/inkling2/metal/dflash2_kernels.zig");
+pub const inkling2_dflash2_bf16 = @import("families/inkling2/metal/dflash2_bf16.zig");
 pub const inkling2_small_dspark_host = @import("families/inkling2/metal/small_dspark_kernels.zig");
 pub const segments = @import("core/segments.zig");
 pub const prompt_tail = @import("core/prompt_tail.zig");
@@ -106,6 +108,7 @@ pub const exlr8_prompt = @import("core/exlr8_prompt.zig");
 pub const pair_rows = @import("core/pair_rows.zig");
 pub const pair_rows_layout = @import("core/pair_rows_layout.zig");
 pub const glm_dsa = @import("families/glm_dsa/glm_dsa.zig");
+pub const glm_ax = @import("families/glm_ax/glm_ax.zig");
 /// DeepSeek-V4.1's Metal family in one export: tf.dsv41_metal.NAME (families/deepseek_v41/metal/contract_exports.zig).
 pub const dsv41_metal = @import("families/deepseek_v41/metal/contract_exports.zig");
 pub const nemotron = @import("families/nemotron/nemotron.zig");

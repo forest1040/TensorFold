@@ -15,6 +15,7 @@ pub fn deleting(srv: *const Server, route: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, route, "/v1/slide/fact/")) return "forget a learned fact";
     if (std.mem.eql(u8, route, @import("recall_routes.zig").path)) return "empty the recall record";
     if (srv.config.voice.manage and std.mem.startsWith(u8, route, "/v1/voices/")) return "delete a voice";
+    if (srv.switch_sched != null and std.mem.startsWith(u8, route, "/v1/sioq/adapters/")) return "unmount a SiOQ LoRA adapter";
     return null;
 }
 

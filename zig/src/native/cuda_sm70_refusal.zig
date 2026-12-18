@@ -40,11 +40,38 @@ pub fn startup(
     return product(a, io, o, moss_image, problem);
 }
 
-/// Volta serves single-GPU dense Qwen3.5 MLX affine 4-bit/group-64 text checkpoints (plain or DFlash2).
+/// Volta serves dense Qwen3.5 MLX affine 4-bit/group-64, Qwen4-35B-A3B (qwen4_exp, TP1/TP2 + MTP/DFlash2 + vision),
+/// and Inkling-2-Mini (inkling2_loop, TP1 + DFlash2/DSpark) SiOQ checkpoints.
 pub fn product(a: std.mem.Allocator, io: std.Io, o: api.Open, moss_image: bool, problem: *[]const u8) !bool {
     const model = if (moss_image) "MOSS-Image" else o.model_type;
+    if (std.mem.eql(u8, model, "qwen4_exp") or std.mem.eql(u8, model, "qwen4_moe") or std.mem.eql(u8, model, "qwen4_moe_text")) {
+        if (o.tp < 1 or o.tp > 2 or o.rank >= o.tp) {
+            problem.* = "sm_70 product: Qwen4 MoE supports --tp 1 or --tp 2 on Volta";
+            return true;
+        }
+        if (o.precision == .full) {
+            problem.* = "sm_70 product: --precision full is not qualified; use checkpoint precision";
+            return true;
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, model, "inkling2_loop") or std.mem.eql(u8, model, "ricursive")) {
+        if (o.tp != 1 or o.rank != 0) {
+            problem.* = "sm_70 product: inkling2_loop and ricursive support --tp 1 on Volta";
+            return true;
+        }
+        if (o.vision != null) {
+            problem.* = "sm_70 product: --vision is not qualified; serve text without --vision";
+            return true;
+        }
+        if (o.precision == .full) {
+            problem.* = "sm_70 product: --precision full is not qualified; use checkpoint precision";
+            return true;
+        }
+        return false;
+    }
     if (!std.mem.eql(u8, model, qwen35.native.model_type)) {
-        problem.* = try std.fmt.allocPrint(a, "sm_70 product: {s} is not qualified; serve dense Qwen3.5 MLX affine 4-bit checkpoints", .{model});
+        problem.* = try std.fmt.allocPrint(a, "sm_70 product: {s} is not qualified; serve Qwen4-35B-A3B, Inkling-2-Mini, or dense Qwen3.5 MLX affine 4-bit checkpoints", .{model});
         return true;
     }
     problem.* = if (o.tp != 1 or o.rank != 0)

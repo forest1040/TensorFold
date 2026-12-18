@@ -33,7 +33,7 @@ pub const Rounds = struct {
     pub const Wait = @import("wait_reason.zig").Wait;
     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
+    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, lora_active: bool = false };
 
     pub const VTable = struct {
         /// An admission pass starts (a lane is free and requests wait).
@@ -58,6 +58,7 @@ pub const Rounds = struct {
 pub const Proposers = struct {
     ctx: *anyopaque,
     make: *const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer,
+    make_with_prediction: ?*const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, prediction: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer = null,
     free: *const fn (ctx: *anyopaque, p: lanes.proposer.Proposer) void,
 };
 
@@ -79,7 +80,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
             const job = h.queued.items[i];
             var why: []const u8 = "";
-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
+            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .lora_active = job.request.lora_active or job.request.adapter_id > 0 }, &why);
             switch (v) {
                 .admit => {
                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
@@ -300,6 +301,9 @@ pub fn run(h: *LaneHost, rd: Rounds) void {
 
 fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
     while (true) {
+        h.checkPaused();
+        h.serviceAdapterOp();
+        h.serviceKvXferOp();
         @import("lane_host_backlog.zig").step(h); // holds precede activity: waits are idle
         var activity = @import("lane_activity.zig").Work.enter(h);
         defer activity.end();
@@ -334,7 +338,7 @@ fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
         }
         if (!work) {
             if (@import("lane_activity.zig").idleRows(h, &activity)) continue;
-            if (h.cancels.items.len == 0 and (!memory or h.mem_ops.asks.items.len == 0)) h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+            if (h.cancels.items.len == 0 and h.kv_xfer_op == null and (!memory or h.mem_ops.asks.items.len == 0)) h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
             h.unlock();
             continue;
         }

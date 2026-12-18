@@ -181,6 +181,7 @@ pub const Info = struct {
     prefill_anchor: bool = false,
     prompt_cache: bool = false, // the engine keeps prompt states between requests, so ``prefilled`` counts restored tokens
     cache_salt: bool = false, // requests may carry cache_salt: the prompt cache goes by Request.cacheKey() (the lane host's), apart per salt
+    lora_cache_isolated: bool = false, // backend isolates single-LoRA alias slots from the base prompt cache (e.g. dsv41-metal bypass)
     confidential_keep: bool = false, // --confidential-keep-seconds wires a bound, a wipe and a per-key salt into its kept states
     /// Startup cache budget and the smallest state admitted by the family's existing keep plan.
     prompt_cache_capacity: ?PromptCacheCapacity = null,
@@ -198,6 +199,9 @@ pub const Info = struct {
     plain_only: bool = false,
     /// Available proposals, independent of a request's choice to use them.
     draft_sources: DraftSources = .{},
+    /// OpenAI `prediction` copy-drafting support (0072): when true, chat.prepare tokenizes prediction parts up to `prediction_max` tokens.
+    prediction: bool = false,
+    prediction_max: u32 = 65536,
     /// The immutable retained-prefix plan applied at startup, not a process memory limit or current cache occupancy.
     prompt_cache_plan: ?PromptCachePlan = null,
     /// --decode-share: the reply's share of a fill step's wall time beside live decoders; null: the engine's default.
@@ -253,6 +257,7 @@ const open_types = @import("engine_open.zig");
 pub const Family = open_types.Family;
 pub const Precision = open_types.Precision;
 pub const EmbeddingResidency = open_types.EmbeddingResidency;
+pub const IndexerKvDtype = open_types.IndexerKvDtype;
 pub const Given = open_types.Given;
 pub const Open = open_types.Open;
 
@@ -312,6 +317,31 @@ pub const MemoryOp = memory_api.MemoryOp;
 pub const MemoryResult = memory_api.MemoryResult;
 pub const MemoryController = memory_api.MemoryController;
 pub const MemorySnapHandle = memory_api.SnapHandle;
+/// P18: Cross-backend compact MLA `.sioq-kv` disaggregated prefill export result (caller owns `data` via `gpa`).
+pub const KvXferExport = struct {
+    data: []u8,
+    token_count: u32,
+    prefill_ns: u64 = 0,
+    pack_ns: u64 = 0,
+    adapter_tag: u64 = 0,
+    cache_hit: bool = false,
+};
+/// P18: Cross-backend compact MLA `.sioq-kv` disaggregated decode import receipt.
+pub const KvXferImport = struct {
+    token_count: u32,
+    bytes: usize,
+    unpack_ns: u64 = 0,
+    upload_ns: u64 = 0,
+    entry_id: u32 = 0,
+    duplicate: bool = false,
+    adapter_tag: u64 = 0,
+};
+/// P18: Backend-supplied opt-in callbacks executed on the engine thread between rounds (`TF_SIOQ_KV_XFER=1`).
+pub const KvXferHooks = struct {
+    ctx: *anyopaque,
+    export_kv: ?*const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, lora_active: bool, compact_fp8: bool) anyerror!KvXferExport = null,
+    import_kv: ?*const fn (ctx: *anyopaque, bytes: []const u8, lora_active: bool) anyerror!KvXferImport = null,
+};
 pub const Engine = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
@@ -352,6 +382,16 @@ pub const Engine = struct {
         /// TensorFold Myelin live telemetry and control API when opened with --myelin; null otherwise.
         myelin: ?*const fn (ctx: *anyopaque) ?MyelinApi = null,
         configure_stall: ?*const fn (*anyopaque, stall.Config) anyerror!void = null, // --stall-seconds, once after open; null: refused
+        /// R4 W1: Synchronously mount raw adapter bytes into GPU bank slot `1..16` on the engine thread.
+        mount_adapter: ?*const fn (ctx: *anyopaque, slot_id: u8, bytes: []const u8) anyerror!void = null,
+        /// R4 W1: Synchronously unmount adapter from GPU bank slot `1..16` on the engine thread.
+        unmount_adapter: ?*const fn (ctx: *anyopaque, slot_id: u8) void = null,
+        /// R4 W3 N6: Wave-boundary pause/resume for co-resident preemption & KV park handoff.
+        pause_lanes: ?*const fn (ctx: *anyopaque, timeout_ms: u64) bool = null,
+        resume_lanes: ?*const fn (ctx: *anyopaque) void = null,
+        /// P18: Opt-in cross-backend `.sioq-kv` export/import hooks (`TF_SIOQ_KV_XFER=1`).
+        kv_xfer_export: ?*const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, lora_active: bool, compact_fp8: bool) anyerror!KvXferExport = null,
+        kv_xfer_import: ?*const fn (ctx: *anyopaque, bytes: []const u8, lora_active: bool) anyerror!KvXferImport = null,
     };
     pub fn info(e: Engine) Info {
         var out = e.vtable.info(e.ctx);
@@ -455,6 +495,18 @@ pub const Engine = struct {
     pub fn myelinApi(e: Engine) ?MyelinApi {
         const f = e.vtable.myelin orelse return null;
         return f(e.ctx);
+    }
+
+    /// P18: Export compact `.sioq-kv` state for `prompt` (opt-in, `error.Unsupported` when off).
+    pub fn kvXferExport(e: Engine, gpa: Allocator, prompt: []const u32, lora_active: bool, compact_fp8: bool) anyerror!KvXferExport {
+        const f = e.vtable.kv_xfer_export orelse return error.Unsupported;
+        return f(e.ctx, gpa, prompt, lora_active, compact_fp8);
+    }
+
+    /// P18: Import compact `.sioq-kv` state into this engine's live prompt cache (opt-in, `error.Unsupported` when off).
+    pub fn kvXferImport(e: Engine, bytes: []const u8, lora_active: bool) anyerror!KvXferImport {
+        const f = e.vtable.kv_xfer_import orelse return error.Unsupported;
+        return f(e.ctx, bytes, lora_active);
     }
 };
 

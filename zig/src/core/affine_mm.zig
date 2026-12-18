@@ -6,7 +6,7 @@ const frags = @import("frags.zig");
 const bf16_round = @import("bf16_round");
 
 /// SwiGLU variants for clipped BF16 intermediates, directly rounded SiLU, and compiled MLX SiLU.
-pub const Glu = enum { clipped, clipped_silu, plain };
+pub const Glu = enum { clipped, clipped_silu, plain, glm_ax };
 
 /// The weights' bits (2-6 or 8) and group (32, 64 or 128), the output's type and the GLU epilogue.
 pub const Format = struct {
@@ -19,6 +19,8 @@ pub const Format = struct {
     exact_nonfinite: bool = false,
     /// Scatter and GLU gathers read this batch's active-to-global expert map.
     mapped_experts: bool = false,
+    /// Opt-in Metal 4.1 NAX A8 (int8 x int8 -> int32) on existing Q8_g64 affine weights (ml-explore/mlx #4802).
+    a8_nax: bool = false,
 };
 
 /// The kernel source for `f` (nax.h inlined for this GPU).
@@ -32,14 +34,16 @@ pub fn source(device: mtl.Device, a: std.mem.Allocator, f: Format) ![]u8 {
     const glu = switch (f.glu) {
         .plain => "#define TF_GLU_PLAIN 1\n",
         .clipped_silu => "#define TF_GLU_ROUND_SILU 1\n",
+        .glm_ax => "#define TF_GLU_GLM_AX 1\n",
         .clipped => "",
     };
     const m3 = if (f.glm_m3_fast and !device.tensorUnits()) "#define TF_GLM_M3_FAST 1\n" else "";
     const map = if (f.mapped_experts) "#define TF_AM_MAPPED_EXPERTS 1\n" else "";
     const nonfinite = if (f.exact_nonfinite) "#define TF_AM_EXACT_NONFINITE 1\n" else "";
+    const a8 = if (f.a8_nax and device.tensorUnits() and f.bits == 8 and f.group == 64) "#define TF_AM_A8_NAX 1\n" else "";
     const out = if (f.out_f32) "float" else "bfloat";
-    const head = "#define TF_BITS {d}\n#define TF_GROUP {d}\n#define TF_OUT_T {s}\n{s}{s}{s}{s}{s}";
-    return std.fmt.allocPrint(a, head, .{ f.bits, f.group, out, glu, map, m3, nonfinite, body });
+    const head = "#define TF_BITS {d}\n#define TF_GROUP {d}\n#define TF_OUT_T {s}\n{s}{s}{s}{s}{s}{s}";
+    return std.fmt.allocPrint(a, head, .{ f.bits, f.group, out, glu, map, m3, nonfinite, a8, body });
 }
 
 /// Entry points: row sums, dense matmul, tiled and scattering gathers, ordered expert gate/up into SwiGLU.
@@ -68,7 +72,13 @@ pub fn rowSumsAt(e: mtl.ComputeEncoder, p: Pipes, group: u32, x: anytype, sums: 
     bind(e, 0, x);
     e.setValue(Args{ .rows = @intCast(rows), .n = @intCast(ld), .k = @intCast(k), .experts = 0 }, 5);
     bind(e, 6, sums);
-    e.dispatchThreads(mtl.Size.of(k / group, rows, 1), mtl.Size.of(@min(k / group, 64), 1, 1));
+    // The head-wise prompt products have only three or eight groups along x.
+    // Several rows per threadgroup fill SIMD lanes while each thread preserves
+    // the original serial 64-element reduction within its own group.
+    const gx = k / group;
+    const height: u32 = if (group == 64 and rows >= 4094 and gx <= 8 and
+        std.c.getenv("GLM_AX_PROMPT_SUM_ROWS") != null) 128 / @max(gx, 1) else 1;
+    e.dispatchThreads(mtl.Size.of(gx, rows, 1), mtl.Size.of(@min(gx, 64), height, 1));
 }
 
 /// y = x W^T using group `sums`; x is [rows, q.k], y is [rows, n], n = q.n rounded up to 64 (padded weights).
@@ -90,7 +100,13 @@ pub fn denseBatch(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q:
 /// `denseBatch` with an explicit row-tile height `bm` (32 when compiled with TF_GLM_M3_FAST, 64 otherwise).
 pub fn denseBatchBm(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, y: anytype, rows: u32, batch: u32, s: Strides, bm: u32) void {
     const n = std.mem.alignForward(u32, q.n, 64);
-    e.setPipeline(p[1]);
+    denseBatchGrid(e, p[1], x, sums, q, y, rows, s, mtl.Size.of(n / 64, (rows + bm - 1) / bm, batch));
+}
+
+/// Bind the standard batched affine operands, with the grid layout expected by the supplied kernel.
+pub fn denseBatchGrid(e: mtl.ComputeEncoder, pipeline: mtl.Pipeline, x: anytype, sums: anytype, q: anytype, y: anytype, rows: u32, s: Strides, grid: mtl.Size) void {
+    const n = std.mem.alignForward(u32, q.n, 64);
+    e.setPipeline(pipeline);
     bind(e, 0, x);
     bind(e, 1, q.w);
     bind(e, 2, q.s);
@@ -99,7 +115,7 @@ pub fn denseBatchBm(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, 
     e.setValue(Args{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(q.k), .experts = 0 }, 5);
     bind(e, 6, y);
     e.setValue(s, 7);
-    e.dispatchGroups(mtl.Size.of(n / 64, (rows + bm - 1) / bm, batch), mtl.Size.of(32, 2, 2));
+    e.dispatchGroups(grid, mtl.Size.of(32, 2, 2));
 }
 
 /// y [rows, q.n]: x times its row expert's W^T, rows expert-sorted (`offsets`: experts' first rows); q [experts, n, k].

@@ -31,8 +31,12 @@ pub fn bounded(e: anytype, p: anytype, extra: usize) !Prepared {
     const rows = try a.alloc(u32, 1 + p.tokens.len + history.len);
     rows[0] = p.stream.pending.?;
     @memcpy(rows[1..], if (history.len != 0) history else p.tokens);
-    const grows = p.stream.drafts and p.kind != .forced and e.alone;
-    const room = if (grows) @max(rows.len, e.cfg.family_width) else 1 + p.tokens.len + extra;
+    // gufo #1855: grammar-forced multi-token verification works even without a drafter (AR/backoff),
+    // verifying up to 8 deterministic JSON/tool-schema tokens per pass while preserving 0-byte parity.
+    const grows = p.kind != .forced and e.alone and e.cfg.family_width > 1;
+    const grammar_cap = if (p.stream.drafts) e.cfg.family_width else @min(@as(usize, 8), e.cfg.family_width);
+    const base_room = 1 + p.tokens.len + extra;
+    const room = if (grows) @max(@max(rows.len, base_room), grammar_cap) else base_room;
     const row_parents = try accept.rowParents(a, rows.len, p.parents);
     return .{ .constraint = p.stream.grammar.?, .rows = rows, .parents = row_parents, .room = room, .history = history.len > 0, .forced = p.kind == .forced };
 }

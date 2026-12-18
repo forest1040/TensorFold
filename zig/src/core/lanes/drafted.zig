@@ -65,7 +65,7 @@ pub const Drafted = struct {
         x.firsts.deinit(x.gpa);
     }
 
-    const legacy_vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .probabilities = probabilities, .tree = tree, .release = release };
+    const legacy_vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .probabilities = probabilities, .tree = tree, .release = release, .mount_adapter = mountAdapter, .unmount_adapter = unmountAdapter };
     pub fn backend(x: *Drafted) be.Backend {
         const planned = if (x.drafter.proposal_head) |service| service.mode != .legacy and x.drafter.vtable.hold_planned != null and x.drafter.vtable.clear_proposals != null else false;
         return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft or x.drafter.lazy, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows, x.target.vtable.first_masked != null) };
@@ -103,6 +103,16 @@ pub const Drafted = struct {
     fn cancelPrefill(ptr: *anyopaque, s: *Stream) anyerror!void {
         const target = self(ptr).target;
         try target.vtable.cancel_prefill.?(target.ptr, s);
+    }
+
+    fn mountAdapter(ptr: *anyopaque, slot_id: u8, bytes: []const u8) anyerror!void {
+        const target = self(ptr).target;
+        if (target.vtable.mount_adapter) |f| try f(target.ptr, slot_id, bytes);
+    }
+
+    fn unmountAdapter(ptr: *anyopaque, slot_id: u8) void {
+        const target = self(ptr).target;
+        if (target.vtable.unmount_adapter) |f| f(target.ptr, slot_id);
     }
 
     /// The target's facts with the drafter's depth, step cost, prior, guard, batching and copy match; chains late.
@@ -228,6 +238,10 @@ pub const Drafted = struct {
         errdefer if (!s.drafts) x.uncount(s);
         const step = x.target.vtable.prefill_step.?;
         if (!s.drafts) return step(x.target.ptr, s, max_rows);
+        if (s.images.len > 0 and x.target.vtable.prefill_features != null) {
+            try prefill(ptr, s);
+            return true;
+        }
         errdefer x.dropStream(s);
         const done = try step(x.target.ptr, s, max_rows);
         if (!x.lanes.contains(s)) { // the target's lane is open now: the drafter that keeps its stream's rows finds it
