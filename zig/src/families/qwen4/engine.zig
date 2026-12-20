@@ -224,10 +224,11 @@ pub fn Engine(comptime G: type) type {
             if (e.reader.lazy) e.reader.checkpoint.unmapLazy(0);
             e.gpu = try loader.load(a, b, &e.c, p);
             e.stage = .gpu;
+            if (use_sioq_hi and !use_fitq) {
+                if (@hasDecl(G, "loadSioqHi")) try e.gpu.loadSioqHi(a, dir, e.plan.rows, p);
+            }
             if (use_fitq and @hasDecl(G, "loadFitq")) {
                 try e.gpu.loadFitq(a, &e.reader, e.plan.rows, p);
-            } else if (use_sioq_hi) {
-                if (@hasDecl(G, "loadSioqHi")) try e.gpu.loadSioqHi(a, dir, e.plan.rows, p);
             } else if (use_cuda_sioq) {
                 if (@hasDecl(G, "loadSioq")) try e.gpu.loadSioq(a, &e.reader.sioq.?, e.plan.rows, p);
             } else if (use_exl3) {
