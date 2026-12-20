@@ -58,6 +58,7 @@ pub const Metal = struct {
     scratch: round.Scratch,
     slots: []Slot,
     use_mtp: bool,
+    sioq_tree_mtp: bool = false,
     /// Per-slot last FP32 logits [slots, vocab] f32.
     last: mtl.Buffer,
     /// Per-slot saved prompt-end target h_final [slots, H] bf16 (for initial MTP sync).
@@ -254,6 +255,18 @@ pub const Metal = struct {
         .{ .width = 12, .ms = 16.34 },
         .{ .width = 16, .ms = 18.69 },
     };
+    // Measured SiOQ v0.9.8 (HI6_LUT64/HI6_G128 + MXFP4) Nano-95B verify costs (ms) on M5 Ultra 80c NAX.
+    const sioq_nano_window_costs = [_]lanes.config.Cost{
+        .{ .width = 1, .ms = 11.00 },
+        .{ .width = 2, .ms = 12.75 },
+        .{ .width = 3, .ms = 14.40 },
+        .{ .width = 4, .ms = 16.00 },
+        .{ .width = 5, .ms = 17.85 },
+        .{ .width = 6, .ms = 19.70 },
+        .{ .width = 8, .ms = 23.80 },
+        .{ .width = 12, .ms = 33.50 },
+        .{ .width = 16, .ms = 42.50 },
+    };
     const flash_window_costs = [_]lanes.config.Cost{
         .{ .width = 1, .ms = 29.70 },
         .{ .width = 2, .ms = 33.55 },
@@ -288,9 +301,10 @@ pub const Metal = struct {
         return n;
     }
 
-    pub fn modelFactsEx(hidden: u32, streams: u32, logits_rows_max: u32, use_mtp: bool, is_sioq: bool) lanes.Model {
+    pub fn modelFactsFull(hidden: u32, streams: u32, logits_rows_max: u32, use_mtp: bool, is_sioq: bool, sioq_tree_mtp: bool) lanes.Model {
         const is_large = (hidden >= 4096);
         const batch_rows = sharedBatchRows(logits_rows_max);
+        const linear_sioq_mtp = is_sioq and !sioq_tree_mtp;
         if (use_mtp) {
             return .{
                 .exact_width = window,
@@ -308,10 +322,10 @@ pub const Metal = struct {
                 .plain_guard = is_sioq,
                 .head_trees = false,
                 .shared_trees = false,
-                .drafts = if (is_sioq) 3 else 15,
-                .mtp_step_ms = if (is_large) 1.05 else 0.58,
-                .window_costs = if (is_large) &flash_window_costs else &mtp_window_costs,
-                .lane_costs = if (is_large) &flash_lane_costs else &mtp_lane_costs,
+                .drafts = if (linear_sioq_mtp) 3 else 15,
+                .mtp_step_ms = if (is_large) 1.05 else if (is_sioq) 0.85 else 0.58,
+                .window_costs = if (is_large) &flash_window_costs else if (is_sioq) &sioq_nano_window_costs else &mtp_window_costs,
+                .lane_costs = if (is_large) &flash_lane_costs else if (is_sioq) &sioq_nano_window_costs else &mtp_lane_costs,
                 .draft_prior = &mtp_prior,
             };
         }
@@ -327,12 +341,16 @@ pub const Metal = struct {
         };
     }
 
+    pub fn modelFactsEx(hidden: u32, streams: u32, logits_rows_max: u32, use_mtp: bool, is_sioq: bool) lanes.Model {
+        return modelFactsFull(hidden, streams, logits_rows_max, use_mtp, is_sioq, false);
+    }
+
     pub fn modelFacts(hidden: u32, streams: u32, logits_rows_max: u32, use_mtp: bool) lanes.Model {
-        return modelFactsEx(hidden, streams, logits_rows_max, use_mtp, false);
+        return modelFactsFull(hidden, streams, logits_rows_max, use_mtp, false, false);
     }
 
     pub fn facts(m: *const Metal) lanes.Model {
-        return modelFactsEx(m.graph.c.hidden, @intCast(m.slots.len), m.scratch.logits_rows_max, m.use_mtp, m.graph.model.has_sioq);
+        return modelFactsFull(m.graph.c.hidden, @intCast(m.slots.len), m.scratch.logits_rows_max, m.use_mtp, m.graph.model.has_sioq, m.sioq_tree_mtp);
     }
 
     const vtable: be.Backend.VTable = .{

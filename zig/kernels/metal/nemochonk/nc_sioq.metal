@@ -112,6 +112,79 @@ inline float nc_sioq_e8m0_scaled_fma(float p, uchar e, float acc) {
   out_bf[size_t(tid.y) * a.y_stride + tid.x] = bfloat(v);
 }
 
+// Deterministic top-6 insert matching nc_lbf11_top6_ins (higher value wins; lower token id breaks ties).
+inline void nc_sioq_top6_ins(float v, uint tok, thread float (&bv)[6], thread uint (&bi)[6]) {
+  if (v < bv[5] || (v == bv[5] && tok >= bi[5])) return;
+  int p = 5;
+  while (p > 0 && (v > bv[p - 1] || (v == bv[p - 1] && tok < bi[p - 1]))) {
+    bv[p] = bv[p - 1]; bi[p] = bi[p - 1]; --p;
+  }
+  bv[p] = v; bi[p] = tok;
+}
+
+// Stage 1 Top-6 + online LSE over FP32 logits [rows, V] produced by encodeSioq (reuses nc_lbf11_shortlist_top6_reduce).
+// Grid: (ntg, rows, 1), TG: (128, 1, 1), ntg <= 1024.
+[[kernel, max_total_threads_per_threadgroup(128)]] void nc_sioq_f32_top6_part(
+    const device float* logits [[buffer(0)]],
+    device float* p_vals [[buffer(1)]],   // [rows, ntg, 6]
+    device uint* p_ids [[buffer(2)]],     // [rows, ntg, 6]
+    device float2* p_lse [[buffer(3)]],   // [rows, ntg] (max_v, sum_exp)
+    constant uint& V [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg2 [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sv[128][6];
+  threadgroup uint si[128][6];
+  threadgroup float sm[128], sl[128];
+
+  const uint tg = tgid.x;
+  const uint ntg = ntg2.x;
+  const uint r = tgid.y;
+  const uint chunk = (V + ntg - 1u) / ntg;
+  const uint lo = tg * chunk;
+  const uint hi = metal::min(V, lo + chunk);
+  const device float* row = logits + ulong(r) * V;
+
+  float bv[6] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  uint bi[6] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+  float mv = -INFINITY, lv = 0.0f;
+
+  for (uint i = lo + tid; i < hi; i += 128u) {
+    const float v = row[i];
+    nc_sioq_top6_ins(v, i, bv, bi);
+    const float nm = metal::max(mv, v);
+    lv = fma(lv, (mv == -INFINITY ? 0.0f : precise::exp(mv - nm)), precise::exp(v - nm));
+    mv = nm;
+  }
+
+  for (uint k = 0u; k < 6u; ++k) { sv[tid][k] = bv[k]; si[tid][k] = bi[k]; }
+  sm[tid] = mv;
+  sl[tid] = lv;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint st = 64u; st > 0u; st >>= 1) {
+    if (tid < st) {
+      for (uint k = 0u; k < 6u; ++k) nc_sioq_top6_ins(sv[tid + st][k], si[tid + st][k], bv, bi);
+      for (uint k = 0u; k < 6u; ++k) { sv[tid][k] = bv[k]; si[tid][k] = bi[k]; }
+      const float om = sm[tid + st], ol = sl[tid + st];
+      if (ol > 0.0f) {
+        const float nm = metal::max(mv, om);
+        lv = fma(lv, (mv == -INFINITY ? 0.0f : precise::exp(mv - nm)), ol * precise::exp(om - nm));
+        mv = nm;
+        sm[tid] = mv;
+        sl[tid] = lv;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (tid == 0u) {
+    const ulong ob = (ulong(r) * ntg + tg) * 6ul;
+    for (uint k = 0u; k < 6u; ++k) { p_vals[ob + k] = bv[k]; p_ids[ob + k] = bi[k]; }
+    p_lse[ulong(r) * ntg + tg] = float2(mv, lv);
+  }
+}
+
 // =========================================================================
 // 3. Uniform HI6 (SIOQ_TIER_HI6=23, SIOQ_SCALE_HI_G128_F16=12, I8_BLK128)
 //    Strict 0-ULP parity vs C11 sioq_hi6_gemm_i8_blk128_ref!

@@ -301,9 +301,10 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const is_sioq = family.sioq_weights.dirHasSioq(io, gpa, o.dir);
     const drafter_dir: ?[]const u8 = if (o.drafts) o.drafter else null;
     const use_dflash2 = drafter_dir != null;
-    const use_shortlist = !is_sioq and use_dflash2 and (env.read(bool, "TF_NEMOCHONK_DFLASH2_SHORTLIST", true) catch true);
-    const prefer_lbf11_nax = !is_sioq and (env.read(bool, "TF_NEMOCHONK_DFLASH2_LBF11_NAX", true) catch true);
+    const use_shortlist = use_dflash2 and (env.read(bool, "TF_NEMOCHONK_DFLASH2_SHORTLIST", true) catch true);
+    const prefer_lbf11_nax = env.read(bool, "TF_NEMOCHONK_DFLASH2_LBF11_NAX", true) catch true;
     const use_tree = env.read(bool, "TF_NEMOCHONK_DFLASH2_TREE", true) catch true;
+    const sioq_tree_mtp = env.read(bool, "TF_NEMOCHONK_SIOQ_TREE_MTP", false) catch false;
     const env_mtp: ?bool = env.read(bool, "TF_NEMOCHONK_MTP", c.mtp != null) catch null;
     var use_mtp = false;
     const def_priv = defaultPrivateExperts();
@@ -371,6 +372,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         vis_tokens,
     );
     const m = h.metal.?;
+    m.sioq_tree_mtp = sioq_tree_mtp;
 
     if (drafter_dir) |ddir| {
         h.dflash2 = try family.dflash2.Drafter.init(
@@ -402,7 +404,11 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     h.clock = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.config.?, active_backend, h.clock.clock());
 
-    const policy = if (is_sioq and m.use_mtp)
+    const policy = if (is_sioq and use_dflash2)
+        "Mistral 5 native Metal (SiOQ v0.9.8 zero-copy HI6_LUT64/HI6_G128 dense + lossless MXFP4 experts, DFlash2 drafter)"
+    else if (is_sioq and m.use_mtp and sioq_tree_mtp)
+        "Mistral 5 native Metal (SiOQ v0.9.8 zero-copy HI6_LUT64/HI6_G128 dense + lossless MXFP4 experts, parallel Tree-MTP)"
+    else if (is_sioq and m.use_mtp)
         "Mistral 5 native Metal (SiOQ v0.9.8 zero-copy HI6_LUT64/HI6_G128 dense + lossless MXFP4 experts, linear MTP-3)"
     else if (is_sioq)
         "Mistral 5 native Metal (SiOQ v0.9.8 zero-copy HI6_LUT64/HI6_G128 dense + lossless MXFP4 experts)"

@@ -45,6 +45,7 @@ fn ceilDiv(a: u32, b: u32) u32 {
 pub const Pipelines = struct {
     quant: mtl.Pipeline,
     cast_bf16: mtl.Pipeline,
+    f32_top6_part: mtl.Pipeline,
     hi6_lut64_decode: mtl.Pipeline,
     hi6_lut64_prefill: ?mtl.Pipeline = null,
     hi6_g128_decode: mtl.Pipeline,
@@ -58,6 +59,7 @@ pub const Pipelines = struct {
         return .{
             .quant = try mtl.Pipeline.init(dev, lib, "nc_sioq_bf16_fwht_quant_i8_blk128", false),
             .cast_bf16 = try mtl.Pipeline.init(dev, lib, "nc_sioq_f32_to_bf16", false),
+            .f32_top6_part = try mtl.Pipeline.init(dev, lib, "nc_sioq_f32_top6_part", false),
             .hi6_lut64_decode = try mtl.Pipeline.init(dev, lib, "k_sioq_hi6_lut64_decode", false),
             .hi6_lut64_prefill = if (use_nax) mtl.Pipeline.init(dev, lib, "k_sioq_hi6_lut64_prefill", false) catch null else null,
             .hi6_g128_decode = try mtl.Pipeline.init(dev, lib, "nc_sioq_hi6_g128_decode", false),
@@ -71,6 +73,7 @@ pub const Pipelines = struct {
     pub fn deinit(p: *Pipelines) void {
         p.quant.deinit();
         p.cast_bf16.deinit();
+        p.f32_top6_part.deinit();
         p.hi6_lut64_decode.deinit();
         if (p.hi6_lut64_prefill) |x| x.deinit();
         p.hi6_g128_decode.deinit();
@@ -131,6 +134,62 @@ pub const Scratch = struct {
         try out.append(a, s.dummy_rot);
     }
 };
+
+/// Returns a row-prefix view of `mat` covering `[0, min(mat.n, n_rows))` without pointer adjustment.
+pub fn sliceRows(mat: SioqMat, n_rows: u32) SioqMat {
+    var out = mat;
+    out.n = @min(mat.n, n_rows);
+    return out;
+}
+
+/// Exact SiOQ v0.9.8 Top-6 shortlist (ids + softmax probs) for Tree-MTP drafting (`rows = 1..6`, `v_short <= mat.n`).
+/// Computes FP32 logits `[rows, v_short]` into `logits_buf`, runs `nc_sioq_f32_top6_part`, and reuses `top6_reduce`.
+pub fn encodeShortlistTop6(
+    pipes: *const Pipelines,
+    sc: *const Scratch,
+    top6_reduce: mtl.Pipeline,
+    e: mtl.ComputeEncoder,
+    x: Ref,
+    mat: SioqMat,
+    logits_buf: Ref,
+    p_vals: Ref,
+    p_ids: Ref,
+    p_lse: Ref,
+    out_ids: Ref,
+    out_probs: Ref,
+    rows: u32,
+    K: u32,
+    v_short: u32,
+) void {
+    std.debug.assert(rows > 0 and rows <= 6);
+    std.debug.assert(v_short > 0 and v_short <= mat.n);
+    const mat_s = sliceRows(mat, v_short);
+    encodeSioq(pipes, sc, e, mat_s, x, logits_buf, true, .{
+        .K = K,
+        .N = v_short,
+        .rows = rows,
+        .x_stride = K,
+        .y_stride = v_short,
+    });
+    if (e.dispatchType() == .concurrent) e.barrier();
+    const ntg: u32 = @min(if (rows <= 2) @as(u32, 256) else @as(u32, 128), ceilDiv(v_short, 128));
+    e.setPipeline(pipes.f32_top6_part);
+    e.setBuffer(logits_buf.buf, logits_buf.off, 0);
+    e.setBuffer(p_vals.buf, p_vals.off, 1);
+    e.setBuffer(p_ids.buf, p_ids.off, 2);
+    e.setBuffer(p_lse.buf, p_lse.off, 3);
+    e.setValue(v_short, 4);
+    e.dispatchGroups(mtl.Size.of(ntg, rows, 1), mtl.Size.of(128, 1, 1));
+    if (e.dispatchType() == .concurrent) e.barrier();
+    e.setPipeline(top6_reduce);
+    e.setBuffer(p_vals.buf, p_vals.off, 0);
+    e.setBuffer(p_ids.buf, p_ids.off, 1);
+    e.setBuffer(p_lse.buf, p_lse.off, 2);
+    e.setBuffer(out_ids.buf, out_ids.off, 3);
+    e.setBuffer(out_probs.buf, out_probs.off, 4);
+    e.setValue(ntg, 5);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+}
 
 /// Encodes one SiOQ v0.9.8 `HI6_LUT64` or uniform `HI6_G128` dense projection
 /// `y[rows, N] = x[rows, K] @ W[N, K]^T` with strict `I8_BLK128` 0-ULP semantics.
