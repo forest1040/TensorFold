@@ -129,6 +129,7 @@ pub const Server = struct {
     switch_state: ?*@import("model_switch.zig").Switch = null,
     /// --allow-switch: `switch_state` is this process's own allocation, freed with the server (#4816).
     switch_owned: bool = false,
+    switch_sched: ?*@import("sioq_switch_sched.zig").Scheduler = null,
     tier_residency_status: ?@import("tier_residency_health.zig").Provider = null,
     preparing: std.atomic.Value(i64) = .init(0),
     prompt_memo: @import("prompt_memo.zig").Memo = .{ .gpa = undefined, .enabled = false }, // init turns it on

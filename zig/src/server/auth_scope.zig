@@ -74,7 +74,7 @@ fn validLabel(label: []const u8) bool {
 }
 
 const listing = [_][]const u8{ "/models", "/v1/models", "/v1/voices", "/v1/audio/controls", "/v1/audio/decoders", "/api/tags", "/api/ps", "/api/version" };
-const reading = [_][]const u8{ "/memory", "/v1/memory", "/metrics", "/v1/metrics", "/v1/load", "/stats", "/dashboard", "/myelin", "/v1/myelin/status", "/v1/myelin/events", "/v1/myelin/source", "/v1/myelin/receipts", "/v1/myelin/graph", "/v1/myelin/export-pckg", "/v1/benchmark/manifest", "/api/show", "/v1/execution/witness" };
+const reading = [_][]const u8{ "/memory", "/v1/memory", "/metrics", "/v1/metrics", "/v1/load", "/stats", "/dashboard", "/myelin", "/v1/myelin/status", "/v1/myelin/events", "/v1/myelin/source", "/v1/myelin/receipts", "/v1/myelin/graph", "/v1/myelin/export-pckg", "/v1/benchmark/manifest", "/api/show", "/v1/execution/witness", "/v1/sioq/switch/cost", "/v1/sioq/switch/stats", "/v1/sioq/adapters" };
 const inferring = [_][]const u8{
     "/chat/completions",    "/v1/chat/completions",    "/completions",               "/v1/completions",
     "/messages",            "/v1/messages",            "/messages/count_tokens",     "/v1/messages/count_tokens",
@@ -91,8 +91,9 @@ const inferring = [_][]const u8{
 /// A gated request a key may make: the route as the dispatcher reads it, matched exactly, never by suffix.
 pub fn allows(scopes: Scopes, method: []const u8, raw_path: []const u8) bool {
     const route = routePath(raw_path);
-    // an explicit switch grant reaches only the switch route; an unscoped key's admin bit does not switch
-    if (std.mem.eql(u8, route, "/v1/switch")) return std.mem.eql(u8, method, "POST") and maySwitch(scopes);
+    // an explicit switch grant reaches only switch control routes; an unscoped key's admin bit does not switch
+    if (std.mem.eql(u8, route, "/v1/switch") or std.mem.eql(u8, route, "/v1/switch/prefetch") or std.mem.eql(u8, route, "/v1/sioq/switch/config") or std.mem.eql(u8, route, "/v1/sioq/adapters/load")) return std.mem.eql(u8, method, "POST") and maySwitch(scopes);
+    if (std.mem.startsWith(u8, route, "/v1/sioq/adapters/")) return std.mem.eql(u8, method, "DELETE") and maySwitch(scopes);
     if (scopes.admin) return true;
     if (std.mem.startsWith(u8, route, "/v1/images/jobs/")) {
         if (std.mem.eql(u8, method, "GET")) return scopes.inference or scopes.read;

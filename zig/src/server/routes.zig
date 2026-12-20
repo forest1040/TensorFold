@@ -96,6 +96,10 @@ pub fn dispatch(srv: *Server, conn: *Conn, a: Allocator) void {
             if (videos.path(conn.path)) |node| return videos.delete(srv, conn, a, node);
             return videos.reject(conn, a);
         }
+        if (srv.switch_sched != null and std.mem.startsWith(u8, route, @import("sioq_switch_types.zig").adapter_delete_prefix)) {
+            const alias = route[@import("sioq_switch_types.zig").adapter_delete_prefix.len..];
+            return @import("sioq_switch_http.zig").deleteAdapter(srv, conn, a, alias);
+        }
         if (media_jobs.itemPath(route)) |id| return media_jobs.remove(srv, conn, a, id);
         return responses.delete(srv, conn, a, responses.route(route));
     }
@@ -180,6 +184,9 @@ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
     if (media_jobs.itemPath(route)) |id| return media_jobs.get(srv, conn, a, null, id);
     if (std.mem.eql(u8, route, "/metrics") or std.mem.eql(u8, route, "/v1/metrics")) return status.metrics(srv, conn, a);
     if (std.mem.eql(u8, route, "/v1/load")) return @import("load_metrics.zig").get(srv, conn, a);
+    if (std.mem.eql(u8, route, @import("sioq_switch_types.zig").stats_path)) return @import("sioq_switch_http.zig").getStats(srv, conn, a);
+    if (std.mem.eql(u8, route, @import("sioq_switch_types.zig").cost_path)) return @import("sioq_switch_http.zig").getCost(srv, conn, a);
+    if (std.mem.eql(u8, route, @import("sioq_switch_types.zig").adapters_path)) return @import("sioq_switch_http.zig").getAdapters(srv, conn, a);
     if (std.mem.eql(u8, route, "/dashboard")) return status.dashboard(srv, conn, a);
     if (std.mem.eql(u8, route, "/stats")) return status.stats(srv, conn, a);
     if (std.mem.eql(u8, route, "/myelin")) return myelin_routes.view(srv, conn, a);
@@ -260,6 +267,40 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
             .refused => "",
         } else |_| "";
         return @import("model_switch.zig").post(srv, conn, a, raw);
+    }
+    if (hasSwitchRoute(srv) and std.mem.eql(u8, route, @import("model_switch_prefetch.zig").path)) {
+        const local = @import("keyless_local.zig");
+        if (!local.allows(srv, conn)) return local.refuse(conn, a, "prefetch a switch model", true);
+        const raw: []const u8 = if (http_body.read(conn, a, http_body.limit)) |body| switch (body) {
+            .ok => |b| b,
+            .refused => "",
+        } else |_| "";
+        return @import("model_switch_prefetch.zig").post(srv, conn, a, raw);
+    }
+    if (srv.switch_sched != null and std.mem.eql(u8, route, @import("sioq_switch_types.zig").config_path)) {
+        const local = @import("keyless_local.zig");
+        if (!local.allows(srv, conn)) return local.refuse(conn, a, "reconfigure the SiOQ switch scheduler", true);
+        const raw: []const u8 = if (http_body.read(conn, a, http_body.limit)) |body| switch (body) {
+            .ok => |b| b,
+            .refused => "",
+        } else |_| "";
+        return @import("sioq_switch_http.zig").postConfig(srv, conn, a, raw);
+    }
+    if (srv.switch_sched != null and std.mem.eql(u8, route, @import("sioq_switch_types.zig").adapter_load_path)) {
+        const local = @import("keyless_local.zig");
+        if (!local.allows(srv, conn)) return local.refuse(conn, a, "mount a SiOQ LoRA adapter", true);
+        const raw: []const u8 = if (http_body.read(conn, a, http_body.limit)) |body| switch (body) {
+            .ok => |b| b,
+            .refused => "",
+        } else |_| "";
+        return @import("sioq_switch_http.zig").postAdapterLoad(srv, conn, a, raw);
+    }
+    if (srv.switch_sched != null) {
+        if (std.mem.endsWith(u8, route, "/chat/completions") or std.mem.endsWith(u8, route, "/completions")) {
+            return @import("sioq_switch_http.zig").handleOpenAi(srv, conn, a, std.mem.endsWith(u8, route, "/chat/completions"));
+        }
+        if (anthropic.route(conn.path)) return @import("sioq_switch_http.zig").handleAnthropic(srv, conn, a);
+        if (responses.route(route)) |rid| if (rid.len == 0) return @import("sioq_switch_http.zig").handleResponses(srv, conn, a);
     }
     // token and apply-template routes borrow the text and media expanders: counted, and refused like inference
     for (tokens.paths) |r| if (std.mem.eql(u8, route, r)) {
