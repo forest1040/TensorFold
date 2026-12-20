@@ -138,13 +138,38 @@ pub fn encode(
 
         // Fused Q, K, V, Gate projections from sc.x (BF16 roofline fused kernel, SiOQ, or EXL3 group dispatch)
         if (m.has_sioq) {
-            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.q_proj, sc.ref("q"), false, .{ .K = H, .N = Q, .rows = rows, .x_stride = H, .y_stride = Q });
-            sync(e);
-            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.k_proj, sc.ref("k"), false, .{ .K = H, .N = KV, .rows = rows, .x_stride = H, .y_stride = KV });
-            sync(e);
-            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.v_proj, sc.ref("v"), false, .{ .K = H, .N = KV, .rows = rows, .x_stride = H, .y_stride = KV });
-            sync(e);
-            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.gate_proj, sc.ref("g"), false, .{ .K = H, .N = Q, .rows = rows, .x_stride = H, .y_stride = Q });
+            const sq = opt.sioq_gpu;
+            if (sq != null and sq.?.canFuseQkvg(rows, H) and
+                lay.q_proj == .sioq and lay.k_proj == .sioq and lay.v_proj == .sioq and lay.gate_proj == .sioq)
+            {
+                sq.?.encodeQkvg(
+                    e,
+                    lay.q_proj.sioq,
+                    lay.k_proj.sioq,
+                    lay.v_proj.sioq,
+                    lay.gate_proj.sioq,
+                    sc.ref("x"),
+                    sc.ref("q"),
+                    sc.ref("k"),
+                    sc.ref("v"),
+                    sc.ref("g"),
+                    rows,
+                    H,
+                    H,
+                    Q,
+                    KV,
+                    KV,
+                    Q,
+                );
+            } else {
+                denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.q_proj, sc.ref("q"), false, .{ .K = H, .N = Q, .rows = rows, .x_stride = H, .y_stride = Q });
+                sync(e);
+                denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.k_proj, sc.ref("k"), false, .{ .K = H, .N = KV, .rows = rows, .x_stride = H, .y_stride = KV });
+                sync(e);
+                denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.v_proj, sc.ref("v"), false, .{ .K = H, .N = KV, .rows = rows, .x_stride = H, .y_stride = KV });
+                sync(e);
+                denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.gate_proj, sc.ref("g"), false, .{ .K = H, .N = Q, .rows = rows, .x_stride = H, .y_stride = Q });
+            }
         } else if (!m.has_exl3) {
             k.qkvg(e, sc.ref("x"), lay.q_proj.bf16, lay.k_proj.bf16, lay.v_proj.bf16, lay.gate_proj.bf16, sc.ref("q"), sc.ref("k"), sc.ref("v"), sc.ref("g"), .{
                 .K = H,
@@ -277,11 +302,29 @@ pub fn encode(
 
         // MLP gate + up + SwiGLU activation -> mlp_act
         if (m.has_sioq) {
-            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.mlp_gate, sc.ref("mlp_gate"), false, .{ .K = H, .N = I, .rows = rows, .x_stride = H, .y_stride = I });
-            sync(e);
-            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.mlp_up, sc.ref("mlp_up"), false, .{ .K = H, .N = I, .rows = rows, .x_stride = H, .y_stride = I });
-            sync(e);
-            k.swiglu(e, sc.ref("mlp_gate"), sc.ref("mlp_up"), sc.ref("mlp_act"), rows * I);
+            const sq = opt.sioq_gpu;
+            if (sq != null and lay.mlp_gate == .sioq and lay.mlp_up == .sioq and
+                sq.?.canFuseGateUp(lay.mlp_gate.sioq, lay.mlp_up.sioq, rows, H, I))
+            {
+                sq.?.encodeGateUpSwiglu(
+                    e,
+                    lay.mlp_gate.sioq,
+                    lay.mlp_up.sioq,
+                    sc.ref("x"),
+                    sc.ref("mlp_act"),
+                    rows,
+                    H,
+                    I,
+                    H,
+                    I,
+                );
+            } else {
+                denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.mlp_gate, sc.ref("mlp_gate"), false, .{ .K = H, .N = I, .rows = rows, .x_stride = H, .y_stride = I });
+                sync(e);
+                denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.mlp_up, sc.ref("mlp_up"), false, .{ .K = H, .N = I, .rows = rows, .x_stride = H, .y_stride = I });
+                sync(e);
+                k.swiglu(e, sc.ref("mlp_gate"), sc.ref("mlp_up"), sc.ref("mlp_act"), rows * I);
+            }
         } else if (lay.mlp_gate == .bf16 and lay.mlp_up == .bf16) {
             k.gateUpSwiglu(e, sc.ref("x"), lay.mlp_gate.bf16, lay.mlp_up.bf16, sc.ref("mlp_act"), sc.ref("mlp_gate"), sc.ref("mlp_up"), .{
                 .K = H,

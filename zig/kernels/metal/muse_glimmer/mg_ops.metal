@@ -22,7 +22,7 @@
     float4 xv[7];
     uint cnt = 0u;
     for (uint d4 = t; d4 < D4; d4 += 256u) {
-      const float4 v = mg_bf16x4(src[d4]);
+      const float4 v = mg_load_unaligned_bf16x4(src + ulong(d4) * 8u);
       xv[cnt++] = v;
       ss += dot(v, v);
     }
