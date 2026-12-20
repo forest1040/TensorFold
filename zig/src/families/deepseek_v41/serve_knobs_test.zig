@@ -19,6 +19,7 @@ test {
     _ = @import("pfovl_test.zig");
     _ = @import("pftbo_test.zig");
     _ = @import("streamrb_test.zig");
+    _ = @import("idx_iota_test.zig"); // TF_DSV41_IDX_IOTA on the decode emitter and the top-k twin
 }
 
 const Fake = struct {
@@ -43,6 +44,31 @@ test "router grouping/rotation fusion is explicitly opt-in" {
     Fake.pairs = &.{.{ "TF_DSV41_ROUTER_GROUP_ROT", " 1 " }};
     try testing.expect((try pk.routerGroupRot(&Fake.get)));
     Fake.pairs = &.{};
+}
+
+test "TF_DSV41_ROCE_DIRECT_AG: opt-in default off, strict world=1 no-op guard, TP=2 RoCE only" {
+    defer Fake.pairs = &.{};
+    Fake.pairs = &.{};
+    try testing.expect(!(try pk.roceDirectAg(&Fake.get)));
+    for ([_][]const u8{ "0", "", " " }) |value| {
+        Fake.pairs = &.{.{ "TF_DSV41_ROCE_DIRECT_AG", value }};
+        try testing.expect(!(try pk.roceDirectAg(&Fake.get)));
+    }
+    for ([_][]const u8{ "false", "yes", "2" }) |value| {
+        Fake.pairs = &.{.{ "TF_DSV41_ROCE_DIRECT_AG", value }};
+        try testing.expectError(error.InvalidEnvironment, pk.roceDirectAg(&Fake.get));
+    }
+    Fake.pairs = &.{.{ "TF_DSV41_ROCE_DIRECT_AG", " 1 " }};
+    try testing.expect(try pk.roceDirectAg(&Fake.get));
+
+    // world=1 (single-node) is ALWAYS a no-op even when TF_DSV41_ROCE_DIRECT_AG=1.
+    try testing.expect(!pk.roceDirectAgActive(1, true, true));
+    try testing.expect(!pk.roceDirectAgActive(1, false, true));
+    // world=4 or non-RoCE backend also inactive; only TP=2 + RoCE + opt-in activates Direct-MR.
+    try testing.expect(!pk.roceDirectAgActive(4, true, true));
+    try testing.expect(!pk.roceDirectAgActive(2, false, true));
+    try testing.expect(!pk.roceDirectAgActive(2, true, false));
+    try testing.expect(pk.roceDirectAgActive(2, true, true));
 }
 
 test "pfdense.pick: the override, the table (its small config at few rows), the heuristic; stages must divide K" {

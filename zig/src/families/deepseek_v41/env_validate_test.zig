@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
         counts[@backingInt(group(r))] += 1;
     };
-    try t.expectEqual([4]usize{ 98, 51, 34, 55 }, counts);
+    try t.expectEqual([4]usize{ 122, 69, 38, 63 }, counts);
     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
 }
 
@@ -152,22 +152,28 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
     try check("TF_DSV41_FORESPARK", "1", true);
     try check("TF_DSV41_FORESPARK", "0", true);
     try check("TF_DSV41_FORESPARK", "2", false);
+    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_COPY_SKIP_DRAFT", raw, true);
+    for ([_][]const u8{ "2", "true", "on", "yes" }) |raw| try check("TF_DSV41_COPY_SKIP_DRAFT", raw, false);
+    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_PF_SCRATCH_ALIAS", raw, true);
+    for ([_][]const u8{ "2", "true", "on" }) |raw| try check("TF_DSV41_PF_SCRATCH_ALIAS", raw, false);
+    for ([_][]const u8{ "0", " 1 " }) |raw| try check("TF_DSV41_IDX_IOTA", raw, true);
+    for ([_][]const u8{ "", "2", "on" }) |raw| try check("TF_DSV41_IDX_IOTA", raw, false);
 }
 
 test "DeepSeek strict env: layer ranges, row buckets and image modes refuse ignored tails" {
     for ([_][]const u8{ "0-0", "0-24", "1-2" }) |raw| try check("TF_DSV41_LAYERS", raw, true);
     for ([_][]const u8{ "0", "0-1-tail", "0--1", "2-1", "a-b" }) |raw| try check("TF_DSV41_LAYERS", raw, false);
-    for ([_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "12", "16", "24", "32", "48", "64" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, true);
-    for ([_][]const u8{ "0", "9", "11", "17", "25", "49", "65", "bad" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, false);
+    for ([_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "12", "16", "24", "32", "48", "64", "96", "128" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, true);
+    for ([_][]const u8{ "0", "10", "11", "17", "25", "49", "65", "97", "129", "256", "bad" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, false);
     for ([_][]const u8{ "native", " native ", "0" }) |raw| try check("TF_DSV41_IMAGES", raw, true);
     for ([_][]const u8{ "nativee", "1" }) |raw| try check("TF_DSV41_IMAGES", raw, false);
 }
 
 test "DeepSeek strict env: the row-cap list is exactly the batch's buckets" {
     const only = e.rule("TF_DSV41_ROWS_CAP").only;
-    for (1..65) |n| {
+    for (1..@import("rowtab.zig").rows_max + 2) |n| {
         const rows: u32 = @intCast(n);
-        try t.expectEqual(@import("rowtab.zig").bucketRows(rows, 64) == rows, std.mem.indexOfScalar(u64, only, n) != null);
+        try t.expectEqual(@import("rowtab.zig").bucketRows(rows, @import("rowtab.zig").rows_max) == rows, std.mem.indexOfScalar(u64, only, n) != null);
     }
 }
 
@@ -226,7 +232,7 @@ test "DeepSeek strict env: ForeSpark refuses blanks, word aliases and padding by
 }
 
 test "DeepSeek strict env: opening an Engram directory rejects a present blank cache count only" {
-    try t.expectEqual(@as(u32, 65536), try env_validate.engramCache(null));
+    try t.expectEqual(@as(u32, 4194304), try env_validate.engramCache(null));
     try t.expectEqual(@as(u32, 4096), try env_validate.engramCache("4096"));
     for ([_][]const u8{ "", " ", "\t", " \t\r\n" }) |raw| try t.expectError(error.InvalidEnvironment, env_validate.engramCache(raw));
     // Without ENGRAM_DIR the cache reader is not called and the shared startup blank default remains unchanged.

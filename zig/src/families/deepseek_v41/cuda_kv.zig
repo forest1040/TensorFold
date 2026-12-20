@@ -78,18 +78,19 @@ pub fn closeCarveout(gpa: std.mem.Allocator, c: *cuda.Carveout) void {
 }
 
 /// The boot check's figures for the measured check at the end of boot (`afterBoot`); pool_gib is its device part.
-pub const Boot = struct { rank: u32, at_check: f64, pool_gib: f64, pool_tokens: u64, bytes_a_token: f64, reserve: f64, dip: f64, hard: f64, target: f64, workspace: u64, place: ?kv.placement.Placement = null };
+pub const Boot = struct { rank: u32, at_check: f64, pool_gib: f64, pool_tokens: u64, bytes_a_token: f64, reserve: f64, dip: f64, hard: f64, target: f64, workspace: u64, place: ?kv.placement.Placement = null, ctx: ?*const cuda.Context = null, integrated: bool = false };
 
 /// Before the pool (GB10): refuses a pool that cannot fit at all; growth is measured at boot's end (null: not GB10).
 pub fn bootCheck(gpa: std.mem.Allocator, ctx: *const cuda.Context, cfg: *const Config, o: Options, rank: u32, world: u32) !?Boot {
     const budget = kv.budget;
-    const mi = budget.meminfo() catch |e| {
+    const mi = budget.meminfoCounting() catch |e| {
         if (!quiet) std.log.warn("kv: no /proc/meminfo ({t}): the measured boot check is skipped", .{e});
         return null;
     };
     const dev = try ctx.memInfo();
     const integrated = (ctx.attribute(.integrated) catch 0) != 0;
     if (!budget.measuredApplies(budget.modeFromEnv(), integrated, dev.total, mi.total)) return null;
+    const avail_bytes = budget.integratedAvailable(mi, dev.free, integrated);
     var knobs: budget.Knobs = .{};
     knobs.hard_gib = (try budget.hardFloorGiB());
     // TF_DSV41_FLOOR_GIB (5): the floor target the load plans for (0 < hard <= target)
@@ -103,7 +104,7 @@ pub fn bootCheck(gpa: std.mem.Allocator, ctx: *const cuda.Context, cfg: *const C
     var terms = try budget.zigFromEnv();
     terms.growth += @as(f64, @floatFromInt(o.resident)) / budget.GiB;
     const carved = try carvedBytes(gpa, &layout, o, rank, world);
-    const measured: budget.Measured = .{ .rank = rank, .avail_gib = @as(f64, @floatFromInt(mi.available)) / budget.GiB, .terms = terms, .carved = carved };
+    const measured: budget.Measured = .{ .rank = rank, .avail_gib = @as(f64, @floatFromInt(avail_bytes)) / budget.GiB, .terms = terms, .carved = carved };
     var r = budget.serveCheck(knobs, measured, layout.pool(), world, o.tokens);
     // the hint with a carveout: first-fit placement recomputed at each candidate size, not this pool's carried
     const place = if (o.carve) |c| kv.placement.Placement.of(layout.pool(), world, c.spans) else null;
@@ -117,7 +118,7 @@ pub fn bootCheck(gpa: std.mem.Allocator, ctx: *const cuda.Context, cfg: *const C
         return error.PoolDoesNotFit;
     }
     std.log.info("kv: before the pool: {s}; the boot's growth is measured at its end", .{r.message(&buf)});
-    return .{ .rank = rank, .at_check = r.avail_gib, .pool_gib = r.pool_gib - r.carved_gib, .pool_tokens = o.tokens, .bytes_a_token = r.bytes_a_token, .reserve = try budget.reserveFromEnv(), .dip = terms.dip, .hard = r.hard, .target = target, .workspace = o.workspace, .place = place };
+    return .{ .rank = rank, .at_check = r.avail_gib, .pool_gib = r.pool_gib - r.carved_gib, .pool_tokens = o.tokens, .bytes_a_token = r.bytes_a_token, .reserve = try budget.reserveFromEnv(), .dip = terms.dip, .hard = r.hard, .target = target, .workspace = o.workspace, .place = place, .ctx = ctx, .integrated = integrated };
 }
 
 /// The pool over `layout`: a split layout's residues are the ranks', an unsplit one's is a single residue.
@@ -137,7 +138,12 @@ fn carvedBytes(gpa: std.mem.Allocator, layout: *kv.Layout, o: Options, rank: u32
 /// At boot's end: idle - dip >= the hard floor or the pool is refused; a 4K workspace past it warns (wsAgreed).
 pub fn afterBoot(b: Boot) !void {
     const budget = kv.budget;
-    const idle = @as(f64, @floatFromInt((try budget.meminfo()).available)) / budget.GiB;
+    const mi = try budget.meminfoCounting();
+    const avail_bytes = if (b.ctx) |c|
+        budget.integratedAvailable(mi, if (c.memInfo()) |dev| dev.free else |_| 0, b.integrated)
+    else
+        mi.available;
+    const idle = @as(f64, @floatFromInt(avail_bytes)) / budget.GiB;
     var x = budget.afterBoot(b.at_check, b.pool_gib, idle, b.reserve, b.dip, b.hard, b.pool_tokens, b.bytes_a_token);
     if (b.place) |*p| x.largest = kv.placement.largestAfterBoot(x.worst, b.hard, b.pool_gib, p);
     const msg = "kv: rank {d}: boot growth {d:.2} GiB measured (MemAvailable {d:.2} at the check - pool {d:.2} - {d:.2} now); worst serving point {d:.2} GiB (post-boot reserve {d:.2}, TF_DSV41_POST_BOOT_GIB; dip {d:.2}, TF_DSV41_SERVE_DIP_GIB; hard floor {d:.1})";
@@ -190,7 +196,7 @@ pub const Kv = struct {
     pin_sel: ?cuda.HostBuffer = null,
     pin_up: ?cuda.HostBuffer = null,
 
-    pub const Stats = struct { dense: u64 = 0, unions: u64 = 0, union_rows_max: u64 = 0, bytes: u64 = 0 };
+    pub const Stats = struct { dense: u64 = 0, unions: u64 = 0, union_rows_max: u64 = 0, bytes: u64 = 0, local_gathers: u64 = 0 };
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, ctx: *const cuda.Context, cfg: *const Config, o: Options, runner: *run.Runner, comm: tp.collective.Collective) !*Kv {
         const world: u32 = @intCast(comm.world());
@@ -345,7 +351,32 @@ pub const Kv = struct {
         k.dropBlocks();
         if (std.mem.eql(u8, step, "kx_dense")) return k.dense(r, c);
         if (std.mem.eql(u8, step, "kx_union")) return k.unionOf(r, c);
+        if (std.mem.eql(u8, step, "kx_local")) return k.localGather(r, c);
         return error.BadGlue;
+    }
+
+    /// P10: Single-device local paged-KV split gather (`world = 1`, zero NCCL, 0-ULP exact, CUDA-graph-capturable).
+    /// Splits 584 B paged records into separate contiguous 576 B values (`cvs=576`, div16) + 8 B scales (`css=8`).
+    /// Args: `[sel, comp, pt, local_v, local_s, ltok, psh]`.
+    fn localGather(k: *Kv, r: *run.Runner, c: *const calls.Call) !void {
+        const x = c.args;
+        if (x.len != 7) return error.BadGlue;
+        const sel = x[0].arg.t;
+        const rows: u32 = @intCast(sel.shape[0]);
+        const kk: u32 = @intCast(sel.shape[1]);
+        try r.kernels.others(r.stream).kvLocalSplit(.{
+            .sel = try r.tensorAddr(sel),
+            .rows = rows,
+            .k = kk,
+            .table = try r.tensorAddr(x[2].arg.t),
+            .psh = @intCast(x[6].arg.i),
+            .row_bytes = block.Pool.row_bytes,
+            .base = try r.tensorAddr(x[1].arg.t),
+            .dst_v = try r.tensorAddr(x[3].arg.t),
+            .dst_s = try r.tensorAddr(x[4].arg.t),
+            .tok = try r.tensorAddr(x[5].arg.t),
+        });
+        k.stats.local_gathers += 1;
     }
 
     fn args(r: *run.Runner, c: *const calls.Call) !struct { sel: calls.Tensor, comp: u64, table: u64, send: u64, recv: u64, tok: u64, psh: u32 } {

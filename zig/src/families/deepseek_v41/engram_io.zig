@@ -13,7 +13,7 @@ const merge_gap = engram_rows.merge_gap;
 const page = engram_rows.page;
 
 /// One extent of a batch: file bytes [off, off + len) into the batch buffer at `at`, its rows `first .. + count`.
-const Extent = struct { off: u64, len: u64, at: usize, first: u32, count: u32 };
+pub const Extent = struct { off: u64, len: u64, at: usize, first: u32, count: u32 };
 
 pub const Batch = struct {
     table: u32,
@@ -43,7 +43,9 @@ pub const Batch = struct {
     }
 };
 
-const Entry = union(enum) { ready: u32, pending: u32 };
+pub const RecordMap = @import("engram_map.zig").RecordMap;
+pub const map_prefetch = 32;
+const Entry = RecordMap.Entry;
 const none: u32 = std.math.maxInt(u32);
 
 /// One layer's shard and record cache.
@@ -52,7 +54,7 @@ pub const Table = struct {
     direct: bool,
     h: Header,
     size: u64,
-    map: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
+    map: RecordMap = .empty,
     /// cap records, their ids, and the LRU links (head: most recent)
     recs: []u8,
     ids: []u64,
@@ -61,8 +63,11 @@ pub const Table = struct {
     used: u32 = 0,
     head: u32 = none,
     tail: u32 = none,
-    /// keys removed since the map was last rehashed: each left a tombstone that a missing key's probe walks past
+    /// retained telemetry fields (zero rehashes under backward-shift RecordMap)
     dead: u32 = 0,
+    rehashes: u64 = 0,
+    rehash_ns: u64 = 0,
+    rehash_max_ns: u64 = 0,
 
     pub fn unlink(t: *Table, s: u32) void {
         if (t.prev[s] != none) t.next[t.prev[s]] = t.next[s] else t.head = t.next[s];
@@ -89,13 +94,9 @@ pub const Table = struct {
         return s;
     }
 
-    /// std's tombstones never clear and keys fill 80 %: rehash at a tenth, so a tenth of the map always stays free.
+    /// Backward-shift removal leaves zero tombstones and never triggers a synchronous table rehash.
     pub fn drop(t: *Table, x: u64) void {
-        if (!t.map.remove(x)) return;
-        t.dead += 1;
-        if (@as(u64, t.dead) * 10 < t.map.capacity()) return;
-        t.map.rehash(std.hash_map.AutoContext(u64){});
-        t.dead = 0;
+        _ = t.map.remove(x);
     }
 };
 
@@ -173,6 +174,104 @@ pub fn aioEnv() !bool {
 pub fn reapBatchEnv() !bool {
     return @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_REAP_BATCH", false);
 }
+
+/// TF_DSV41_ENGRAM_KEEPALIVE_MS: active-inference NVMe keepalive interval in ms (default 25; 0 disables).
+pub fn keepaliveMsEnv() !u32 {
+    return @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_KEEPALIVE_MS", 25);
+}
+
+/// Active-inference-only NVMe APST keepalive thread: sleeps indefinitely when idle (zero disk wear),
+/// and issues one 4 KiB O_DIRECT pread every `interval_ns` during active inference if no genuine read ran.
+pub const Keepalive = struct {
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    cv: std.c.pthread_cond_t = .{},
+    fd: linux.fd_t,
+    last_io_ns: *std.atomic.Value(u64),
+    buf: []align(page) u8,
+    interval_ns: u64,
+    hold_ns: u64 = 250 * std.time.ns_per_ms,
+    active_until_ns: u64 = 0,
+    awake: bool = false,
+    stop: bool = false,
+    pings: u64 = 0,
+    errors: u64 = 0,
+    thread: ?std.Thread = null,
+
+    pub fn start(gpa: std.mem.Allocator, fd: linux.fd_t, last_io_ns: *std.atomic.Value(u64), interval_ms: u32) !*Keepalive {
+        const ka = try gpa.create(Keepalive);
+        errdefer gpa.destroy(ka);
+        const buf = try gpa.alignedAlloc(u8, .fromByteUnits(page), page);
+        errdefer gpa.free(buf);
+        ka.* = .{
+            .fd = fd,
+            .last_io_ns = last_io_ns,
+            .buf = buf,
+            .interval_ns = @as(u64, interval_ms) * std.time.ns_per_ms,
+        };
+        ka.thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, keepaliveMain, .{ka});
+        return ka;
+    }
+
+    pub fn touch(ka: *Keepalive, now_ns: u64) void {
+        _ = std.c.pthread_mutex_lock(&ka.mu);
+        const until = now_ns + ka.hold_ns;
+        if (until > ka.active_until_ns) ka.active_until_ns = until;
+        const wake = !ka.awake;
+        _ = std.c.pthread_mutex_unlock(&ka.mu);
+        if (wake) _ = std.c.pthread_cond_signal(&ka.cv);
+    }
+
+    pub fn deinit(ka: *Keepalive, gpa: std.mem.Allocator) void {
+        _ = std.c.pthread_mutex_lock(&ka.mu);
+        ka.stop = true;
+        _ = std.c.pthread_cond_broadcast(&ka.cv);
+        _ = std.c.pthread_mutex_unlock(&ka.mu);
+        if (ka.thread) |t| t.join();
+        if (ka.pings > 0 or ka.errors > 0) {
+            std.log.scoped(.dsv41).info("engram keepalive: {d} pings, {d} errors", .{ ka.pings, ka.errors });
+        }
+        gpa.free(ka.buf);
+        gpa.destroy(ka);
+    }
+
+    fn keepaliveMain(ka: *Keepalive) void {
+        _ = std.c.pthread_mutex_lock(&ka.mu);
+        defer _ = std.c.pthread_mutex_unlock(&ka.mu);
+        while (!ka.stop) {
+            const now = nowNs();
+            if (now >= ka.active_until_ns) {
+                ka.awake = false;
+                _ = std.c.pthread_cond_wait(&ka.cv, &ka.mu);
+                continue;
+            }
+            ka.awake = true;
+            const last = ka.last_io_ns.load(.monotonic);
+            if (last == 0 or now >= last + ka.interval_ns) {
+                _ = std.c.pthread_mutex_unlock(&ka.mu);
+                const rc = dio.pread(ka.fd, ka.buf.ptr, page, 0);
+                const done_ns = nowNs();
+                _ = std.c.pthread_mutex_lock(&ka.mu);
+                if (linux.errno(rc) == .SUCCESS and rc == page) {
+                    ka.last_io_ns.store(done_ns, .monotonic);
+                    ka.pings += 1;
+                } else {
+                    ka.errors += 1;
+                    ka.last_io_ns.store(done_ns, .monotonic);
+                }
+                continue;
+            }
+            const wake_at = @min(ka.active_until_ns, last + ka.interval_ns);
+            const wait_ns = if (wake_at > now) @min(wake_at - now, 50 * std.time.ns_per_ms) else 0;
+            if (wait_ns == 0) continue;
+            var rt: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.REALTIME, &rt);
+            const total_nsec: i64 = @as(i64, @intCast(rt.nsec)) + @as(i64, @intCast(wait_ns));
+            rt.sec += @divTrunc(total_nsec, std.time.ns_per_s);
+            rt.nsec = @mod(total_nsec, std.time.ns_per_s);
+            _ = std.c.pthread_cond_timedwait(&ka.cv, &ka.mu, &rt);
+        }
+    }
+};
 
 /// TF_DSV41_ENGRAM_QD: the reader threads without io_uring (default 64; 0: none, reads serial).
 pub fn poolThreads() !u32 {
@@ -285,11 +384,20 @@ pub fn tableStorage(gpa: std.mem.Allocator, fd: linux.fd_t, direct: bool, h: Hea
     const prev = try gpa.alloc(u32, cap);
     errdefer gpa.free(prev);
     const next = try gpa.alloc(u32, cap);
-    const t: Table = .{ .fd = fd, .direct = direct, .h = h, .size = size, .recs = recs, .ids = ids, .prev = prev, .next = next };
+    errdefer gpa.free(next);
+    var map: RecordMap = .empty;
+    errdefer map.deinit(gpa);
+    if (cap > 0) try map.ensureUnusedCapacity(gpa, cap);
+    const t: Table = .{ .fd = fd, .direct = direct, .h = h, .size = size, .map = map, .recs = recs, .ids = ids, .prev = prev, .next = next };
     return t;
 }
 
 pub fn closeTable(r: *Rows, t: *Table) void {
+    if (t.map.grows > 0 or t.map.max_shifts > 0) {
+        std.log.scoped(.dsv41).info("engram: layer {d} map cap={d}, used={d}, grows={d}, max_shifts={d}, rehashes=0", .{
+            t.h.layer, t.map.capacity(), t.used, t.map.grows, t.map.max_shifts,
+        });
+    }
     _ = linux.close(t.fd);
     t.map.deinit(r.gpa);
     r.gpa.free(t.recs);
@@ -334,9 +442,12 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
         total += @intCast(s1 - s0);
     }
     // extents keep their buffer offsets page aligned (O_DIRECT)
-    const buf = try gpa.alignedAlloc(u8, .fromByteUnits(page), std.mem.alignForward(usize, total, page));
+    const buf_len = std.mem.alignForward(usize, total, page);
+    const buf = if (@hasDecl(@TypeOf(r.*), "acquireBuf")) try r.acquireBuf(buf_len) else try gpa.alignedAlloc(u8, .fromByteUnits(page), buf_len);
     var published = false;
-    errdefer if (!published) gpa.free(buf);
+    errdefer if (!published) {
+        if (@hasDecl(@TypeOf(r.*), "releaseBuf")) r.releaseBuf(buf, false) else gpa.free(buf);
+    };
     const owned = try gpa.dupe(u64, rows_in);
     errdefer if (!published) gpa.free(owned);
     const extents = try ext.toOwnedSlice(gpa);
@@ -351,7 +462,10 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
         const bi = try queued;
         published = true;
         _ = std.c.pthread_cond_broadcast(&p.work);
-        for (owned) |x| t.map.putAssumeCapacity(x, .{ .pending = bi });
+        for (owned, 0..) |x, k| {
+            if (k + map_prefetch < owned.len) t.map.prefetchWrite(owned[k + map_prefetch]);
+            t.map.putAssumeCapacity(x, .{ .pending = bi });
+        }
         return bi;
     }
     const bi = try r.slotFor(b);
@@ -361,7 +475,10 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
         r.drain(bi) catch {};
         if (r.batches.items[bi].left == 0) discard(r, bi);
     }
-    for (owned) |x| t.map.putAssumeCapacity(x, .{ .pending = bi });
+    for (owned, 0..) |x, k| {
+        if (k + map_prefetch < owned.len) t.map.prefetchWrite(owned[k + map_prefetch]);
+        t.map.putAssumeCapacity(x, .{ .pending = bi });
+    }
     const bp = &r.batches.items[bi];
     r.stats.reads += bp.ext.len;
     for (bp.ext) |e| r.stats.bytes += e.len;
@@ -370,25 +487,37 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
     return bi;
 }
 
+fn flushSq(r: *Rows, g: *linux.IoUring) !void {
+    while (g.sq_ready() > 0) {
+        const sub = try g.submit();
+        if (sub == 0) {
+            try r.reap(1);
+        }
+    }
+}
+
 fn submitBatch(r: *Rows, bi: u32) !void {
     const bp = &r.batches.items[bi];
     const t = &r.tables[bp.table];
     if (r.ring) |*g| {
         for (bp.ext, 0..) |e, k| {
             const sqe = g.read(@as(u64, bi) << 32 | k, t.fd, .{ .buffer = bp.buf[e.at..][0..@intCast(e.len)] }, e.off) catch blk: {
-                // a full submission queue: submit what is queued, take finished reads, then the slot is free
-                _ = try g.submit();
-                try r.reap(0);
+                // a full submission queue: flush what is queued and reap ready completions, then retry
+                try flushSq(r, g);
+                try reapReady(r);
                 break :blk try g.read(@as(u64, bi) << 32 | k, t.fd, .{ .buffer = bp.buf[e.at..][0..@intCast(e.len)] }, e.off);
             };
             _ = sqe;
             bp.left += 1;
         }
-        _ = try g.submit();
+        try flushSq(r, g);
+        if (bp.ext.len > 0) r.last_io_ns.store(nowNs(), .monotonic);
     } else if (r.aio != null) {
         try r.aioSubmit(bi, t);
+        if (bp.ext.len > 0) r.last_io_ns.store(nowNs(), .monotonic);
     } else {
         for (bp.ext) |e| try r.readExtent(t, bp.buf[e.at..][0..@intCast(e.len)], e.off);
+        if (bp.ext.len > 0) r.last_io_ns.store(nowNs(), .monotonic);
     }
 }
 
@@ -493,24 +622,38 @@ pub fn aioReap(r: *Rows, at_least: u32) !void {
     }
 }
 
+fn applyCqe(r: *Rows, c: linux.io_uring_cqe) void {
+    const b = &r.batches.items[@intCast(c.user_data >> 32)];
+    const e = b.ext[@intCast(c.user_data & 0xFFFF_FFFF)];
+    const t = &r.tables[b.table];
+    const want = @min(e.len, t.size - e.off);
+    if (c.res < 0 or @as(u64, @intCast(c.res)) < want) b.failed = true;
+    if (!t.direct) _ = linux.fadvise(t.fd, @intCast(e.off), @intCast(e.len), linux.POSIX_FADV.DONTNEED);
+    b.left -= 1;
+}
+
+/// Non-blocking drain of all ready io_uring completions so completed warm batches settle promptly.
+pub fn reapReady(r: *Rows) !void {
+    const g = &(r.ring orelse return);
+    var cqes: [64]linux.io_uring_cqe = undefined;
+    while (true) {
+        const n = try g.copy_cqes(&cqes, 0);
+        if (n == 0) return;
+        for (cqes[0..n]) |c| applyCqe(r, c);
+        if (n < cqes.len) return;
+    }
+}
+
 /// Takes finished reads off the ring (waiting for at least `at_least`).
 pub fn reap(r: *Rows, at_least: u32) !void {
     r.noteReap(at_least);
     if (r.aio != null) return r.aioReap(at_least);
     const g = &(r.ring orelse return);
-    var cqes: [64]linux.io_uring_cqe = undefined;
+    var cqes: [256]linux.io_uring_cqe = undefined;
     var need = at_least;
     while (true) {
         const n = try g.copy_cqes(&cqes, need);
-        for (cqes[0..n]) |c| {
-            const b = &r.batches.items[@intCast(c.user_data >> 32)];
-            const e = b.ext[@intCast(c.user_data & 0xFFFF_FFFF)];
-            const t = &r.tables[b.table];
-            const want = @min(e.len, t.size - e.off);
-            if (c.res < 0 or @as(u64, @intCast(c.res)) < want) b.failed = true;
-            if (!t.direct) _ = linux.fadvise(t.fd, @intCast(e.off), @intCast(e.len), linux.POSIX_FADV.DONTNEED);
-            b.left -= 1;
-        }
+        for (cqes[0..n]) |c| applyCqe(r, c);
         need -|= n;
         if (need == 0) return;
     }
@@ -535,15 +678,18 @@ pub fn discard(r: anytype, bi: u32) void {
     const b = &r.batches.items[bi];
     std.debug.assert(b.in_use and b.left == 0);
     const t = &r.tables[b.table];
-    for (b.rows) |x| if (t.map.get(x)) |entry| switch (entry) {
-        .pending => |owner| if (owner == bi) {
-            t.drop(x);
-        },
-        .ready => {},
-    };
+    for (b.rows, 0..) |x, k| {
+        if (k + map_prefetch < b.rows.len) t.map.prefetchWrite(b.rows[k + map_prefetch]);
+        if (t.map.get(x)) |entry| switch (entry) {
+            .pending => |owner| if (owner == bi) {
+                t.drop(x);
+            },
+            .ready => {},
+        };
+    }
     r.gpa.free(b.rows);
     r.gpa.free(b.ext);
-    r.gpa.free(b.buf);
+    if (@hasDecl(@TypeOf(r.*), "releaseBuf")) r.releaseBuf(b.buf, true) else r.gpa.free(b.buf);
     b.in_use = false;
 }
 

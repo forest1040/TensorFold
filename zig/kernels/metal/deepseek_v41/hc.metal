@@ -44,6 +44,11 @@ inline float tf_hc_tree(float v) {
   return v;
 }
 
+// NaN-preserving [-30, +30] clamp before exp/sigmoid in Sinkhorn/mHC (prevents fast-math overflow/NaN; 0-ULP in FP32).
+inline float tf_hc_clamp30(float z) {
+  return isnan(z) ? z : clamp(z, -30.0f, 30.0f);
+}
+
 // Control 1 turns a non-finite input into 0, so the output's class changes. Over bf16 and fp32 inputs alike.
 template <typename T>
 inline float tf_hc_nv(const device T* p, ulong i) {
@@ -104,13 +109,13 @@ struct TfHcMixArgs {
   // kernel.py:430-435. Control 2 takes the post mix from the pre slot, so the coefficients are the wrong ones.
   float c[TF_HC_MULT][TF_HC_MULT];
   for (uint j = 0; j < TF_HC_MULT; ++j) {
-    PRE[r * TF_HC_MULT + j] = precise::divide(1.0f, 1.0f + precise::exp(-(mix[j] * SCALE[0] + BASE[j]))) + a.hc_eps;
+    PRE[r * TF_HC_MULT + j] = precise::divide(1.0f, 1.0f + precise::exp(-tf_hc_clamp30(mix[j] * SCALE[0] + BASE[j]))) + a.hc_eps;
 #if TF_CTL == 2
     const uint wj = j;
 #else
     const uint wj = 4u + j;
 #endif
-    POST[r * TF_HC_MULT + j] = a.alpha * precise::divide(1.0f, 1.0f + precise::exp(-(mix[wj] * SCALE[1] + BASE[wj])));
+    POST[r * TF_HC_MULT + j] = a.alpha * precise::divide(1.0f, 1.0f + precise::exp(-tf_hc_clamp30(mix[wj] * SCALE[1] + BASE[wj])));
     for (uint k = 0; k < TF_HC_MULT; ++k) c[j][k] = mix[8u + 4u * j + k] * SCALE[2] + BASE[8u + 4u * j + k];
   }
   // O2, then O3. Control 2 also stops before the Sinkhorn has run at all.

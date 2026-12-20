@@ -50,7 +50,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
     const seg_rows = e.n;
     e.n = n;
     defer e.n = seg_rows;
-    if (e.o.format == .release_fp8) return @import("release_moe.zig").body(e, L, n, x, bias, part);
+    if (e.o.format == .release_fp8) return @import("release_moe.zig").bodyPrefill(s, L, n, x, bias, part, seg_rows);
     const D: i64 = e.cfg.hidden;
     const ex = e.cfg.expertsOf(L);
     const topk: i64 = ex.topk;
@@ -62,11 +62,13 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
     const wts = try e.buf("L.wts", .{}, .f32, &.{ n, slots });
     // the router a launch a CHUNK of rows; calls of <= 16 rows the narrow kernel (TF_DSV41_RG_NARROW 2)
     const logits = try e.buf("L.logits", .{}, .f32, &.{ n, Et });
+    const chunk: i64 = if (e.o.rg_tc) prefill.router_tc_chunk else router_chunk;
     var c0: i64 = 0;
-    while (c0 < n) : (c0 += router_chunk) {
-        const m = @min(router_chunk, n - c0);
+    while (c0 < n) : (c0 += chunk) {
+        const m = @min(chunk, n - c0);
         const whole = m == n;
-        const tile: i64 = for ([_]i64{ 1, 2, 4, 8, 16 }) |t| {
+        // TF_DSV41_RG_TC: rt 64 is router_tc.cuh's 64-row tensor-core tile (nw / ew unused)
+        const tile: i64 = if (e.o.rg_tc and m >= prefill.rg_tc_rows) prefill.rg_tc_rows else for ([_]i64{ 1, 2, 4, 8, 16 }) |t| {
             if (t >= @min(m, 16)) break t;
         } else 16;
         const cfg: [2]i64 = if (n <= 16) .{ 2, 0 } else if (m > 16) .{ 8, 2 } else .{ 8, 1 };

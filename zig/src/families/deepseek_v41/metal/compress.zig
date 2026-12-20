@@ -13,6 +13,8 @@ pub const Pipelines = struct {
     pool_segs: mtl.Pipeline,
     rt_segs: mtl.Pipeline,
     pack_segs: mtl.Pipeline,
+    /// P16 opt-in Hadamard H32 + Q5_G32 KV pack with Sink-4 exact BF16 and optional SIQKVMN1 mean centering
+    q5_pack: mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, sources.dsv41.compress);
@@ -29,11 +31,12 @@ pub const Pipelines = struct {
         p.pool_segs = try mtl.Pipeline.init(device, lib, "tf_dsv41_c_pool2_segs", false);
         p.rt_segs = try mtl.Pipeline.init(device, lib, "tf_dsv41_c_fp4rt_segs", false);
         p.pack_segs = try mtl.Pipeline.init(device, lib, "tf_dsv41_c_fp4pack_segs", false);
+        p.q5_pack = try mtl.Pipeline.init(device, lib, "tf_dsv41_c_q5_pack", false);
         return p;
     }
 
     pub fn deinit(p: *Pipelines) void {
-        for ([_]mtl.Pipeline{ p.pool, p.rt, p.pack, p.pool_segs, p.rt_segs, p.pack_segs }) |x| x.deinit();
+        for ([_]mtl.Pipeline{ p.pool, p.rt, p.pack, p.pool_segs, p.rt_segs, p.pack_segs, p.q5_pack }) |x| x.deinit();
     }
 };
 
@@ -101,4 +104,14 @@ pub fn fp4packSegs(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, segs: Ref
     e.setBuffer(segs.buf, segs.off, 5);
     e.setBuffer(slots.buf, slots.off, 6);
     grid(e, k.blocks, rows);
+}
+
+/// P16 opt-in Hadamard H32 + Q5_G32 KV pack (352 B/row for D=512) with Sink-4 exact BF16 and optional SIQKVMN1 mean.
+pub fn q5Pack(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, pool: Ref, sink: Ref, dest: Ref, mu: ?Ref, rows: u32, dim: u32, sink_rows: u32) void {
+    const blocks = dim / 32;
+    const row_bytes = blocks * 22;
+    e.setPipeline(p.q5_pack);
+    bind(e, &.{ x, pool, sink, dest, mu orelse pool });
+    e.setValue([5]u32{ blocks, dim, row_bytes, sink_rows, @intFromBool(mu != null) }, 5);
+    e.dispatchGroups(mtl.Size.of(blocks, rows, 1), mtl.Size.of(32, 1, 1));
 }

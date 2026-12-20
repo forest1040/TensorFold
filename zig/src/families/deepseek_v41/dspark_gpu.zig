@@ -154,7 +154,13 @@ pub const GpuPass = struct {
             } else {
                 // every buffer a graphed pass bakes in, at its largest: the embedding's and exchanges' send
                 _ = try x.device(&x.send, 2 * @as(usize, @intCast(n)) * cfg.hidden);
-                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, k, cfg.hidden, @intCast(n), conf != null, dsd.Dev.regionBytes(@intCast(st.len64()), @intCast(st.len32())), 1, (try @import("partition.zig").share(cfg.vocab, f.opts.rank, world)).lo);
+                const vshare = try @import("partition.zig").share(cfg.vocab, f.opts.rank, world);
+                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, k, cfg.hidden, @intCast(n), conf != null, dsd.Dev.regionBytes(@intCast(st.len64()), @intCast(st.len32())), 1, vshare.lo);
+                try x.dev.?.initFull(r.kernels.others(r.stream).f.ds_markov_scores_full != null);
+                try x.dev.?.initMarkovQ4M256(r, vshare.len, cfg.vocab, cfg.dspark_markov_rank);
+                try x.dev.?.initDistTopK(r, vshare.len);
+                try x.dev.?.initQ2Head(r, vshare.len);
+                try x.dev.?.initLmHeadScreen(r, vshare.len);
                 // the speculative pass from the device pick (needs TF_DSV41_GREEDY_GPU's pick and ds_stage)
                 if (r.kernels.others(r.stream).f.ds_stage != null) {
                     publish_pick = true;
@@ -314,10 +320,16 @@ pub const GpuPass = struct {
         for (rows, 0..) |r, i| if (r != rows[0] + i) return error.NotAPrefix;
         // the device-launched pass already ingested its window's rows (afterPick): the same rows at the same positions
         if (x.dl) |dl| if (start == dl.start and rows[0] == 0 and rows.len <= dl.rows) return;
-        const n: u32 = @intCast(rows.len);
-        const ops = fwd.Forward.dsIngestOp(start, rows[0], n, taps.rows);
+        // P12 (`ReVolta #350`, `ds4 #1213`): trim ingest to the trailing `ingest_rows` (`<= window=128`) rows when taps are present; exact since L40..42 use SWA(128).
+        const dr = @import("dspark_rows.zig");
+        const span: dr.IngestSpan = if (rows.len > x.ingest_rows and @as(u64, rows[0]) + rows.len <= taps.rows)
+            dr.trimIngest(start, rows[0], rows.len, x.ingest_rows)
+        else
+            .{ .start = start, .row0 = rows[0], .n = @intCast(rows.len) };
+        if (span.n == 0) return;
+        const ops = fwd.Forward.dsIngestOp(span.start, span.row0, span.n, taps.rows);
         try x.f.sendDrafter(&ops);
-        try x.doIngest(start, rows[0], n, taps.rows);
+        try x.doIngest(span.start, span.row0, span.n, taps.rows);
     }
 
     fn followIngest(p: *anyopaque, start: u64, row0: u32, n: u32, avail: u32) anyerror!void {

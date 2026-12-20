@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 #include "common/cp_async.cuh"
 #include "common/fold.cuh"
+#include "common/l2_policy.cuh"
 #include "common/reduce.cuh"
 
 namespace dsv41_mhc {
@@ -20,7 +21,7 @@ constexpr int NB = 40;            // column blocks: part of the arithmetic
 constexpr int CB = D / NB;        // 128 columns a block: one FMA chain
 constexpr int G8 = CB / 8;        // 16-byte groups a block row
 constexpr int NMIX = 24;
-constexpr int MAXR = 16;
+constexpr int MAXR = 32;
 constexpr int NT = 128;           // threads a CTA
 constexpr int PB = CB + 8;        // bf16 pitch of a staged row (272 B: conflict-free 16-byte reads)
 constexpr int PF = CB + 4;        // fp32 pitch (fp32 fn)
@@ -108,22 +109,24 @@ __device__ __forceinline__ void post1(const Args& a, int r, int i, const float (
     }
 }
 
-template <bool FN32> struct Smem {
-    static constexpr int MAIN = 2 * MAXR * PB * 2 + (FN32 ? NMIX * PF * 4 : NMIX * PB * 2);
-    static constexpr int BYTES = MAIN > 2 * STAGE4 * 16 ? MAIN : 2 * STAGE4 * 16;
+template <bool FN32, bool MIX = true, bool TAIL = false> struct Smem {
+    static constexpr int MAIN = (!MIX && TAIL)
+        ? (MAXR * PB * 2)
+        : (2 * MAXR * PB * 2 + (FN32 ? NMIX * PF * 4 : NMIX * PB * 2));
+    static constexpr int BYTES = (!MIX && TAIL) ? MAIN : (MAIN > 2 * STAGE4 * 16 ? MAIN : 2 * STAGE4 * 16);
 };
 
-// phase B: NS chains a thread at once (chain c = t + s NT -> row c / K, kind c % K; kind 25 = the collapsed row)
+// phase B: NS chains a thread at once (chain c = base_ch + t + s NT -> row c / K, kind c % K; kind 25 = collapsed row)
 template <int NS, bool FN32, bool MIX>
 __device__ __forceinline__ void chains(const Args& a, const uint16_t* xs, const uint16_t* cs, const void* fns, int K,
-                                       int nch, int b, int jp, int t) {
+                                       int nch, int b, int jp, int t, int base_ch = 0) {
     const uint16_t* src[NS];
     const void* wr[NS];
     int row[NS], kind[NS];
     float acc[NS];
 #pragma unroll
     for (int s = 0; s < NS; ++s) {
-        const int cc = min(t + s * NT, nch - 1);
+        const int cc = min(base_ch + t + s * NT, nch - 1);
         row[s] = cc / K;
         kind[s] = MIX ? cc % K : 25;
         src[s] = (kind[s] == 25 ? cs : xs) + row[s] * PB;
@@ -151,7 +154,22 @@ __device__ __forceinline__ void chains(const Args& a, const uint16_t* xs, const 
     }
 #pragma unroll
     for (int s = 0; s < NS; ++s)
-        if (t + s * NT < nch) a.part[((row[s] * 4 + jp) * NB + b) * PW + kind[s]] = acc[s];
+        if (base_ch + t + s * NT < nch) a.part[((row[s] * 4 + jp) * NB + b) * PW + kind[s]] = acc[s];
+}
+
+template <bool FN32, bool MIX>
+__device__ __forceinline__ void chains_all(const Args& a, const uint16_t* xs, const uint16_t* cs, const void* fns,
+                                           int K, int nch, int b, int jp, int t) {
+    for (int base_ch = 0; base_ch < nch; base_ch += 4 * NT) {
+        const int rem = nch - base_ch;
+        switch (min(4, (rem + NT - 1) / NT)) {
+        case 1: chains<1, FN32, MIX>(a, xs, cs, fns, K, nch, b, jp, t, base_ch); break;
+        case 2: chains<2, FN32, MIX>(a, xs, cs, fns, K, nch, b, jp, t, base_ch); break;
+        case 3: chains<3, FN32, MIX>(a, xs, cs, fns, K, nch, b, jp, t, base_ch); break;
+        case 4: chains<4, FN32, MIX>(a, xs, cs, fns, K, nch, b, jp, t, base_ch); break;
+        default: break;
+        }
+    }
 }
 
 // row r's coefficients on 16 lanes (comb (i, j) at lane bits 3..2, 1..0): _finish_k's ops and butterfly order
@@ -197,48 +215,52 @@ __host__ __device__ constexpr int chunk_entries(int R) {      // partial entries
 template <bool MIX>
 __device__ void finish(const Args& a, float* rowv, float4* st, int t) {
     const int R = a.R;
-    if (MIX) {          // F1: 7 float4 sums a row, a thread each; partials staged through 2 cp.async stages
-        const int ch = chunk_entries(R), nck = NE / ch, per = R * ch * NQ;
-        const int ri = t / NQ, qi = t % NQ;
-        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-        float ssc = 0.0f;
-        auto issue = [&](int c) {
-            float4* dst = st + (c & 1) * STAGE4;
-            for (int i = t; i < per; i += NT) {
-                const int r = i / (ch * NQ), rem = i % (ch * NQ), e = rem / NQ, q = rem % NQ;
-                cp16(dst + i, a.part + (static_cast<long long>(r) * NE + c * ch + e) * PW + q * 4);
-            }
-            cp_commit();
-        };
-        issue(0);
-        if (nck > 1) issue(1);
-        for (int c = 0; c < nck; ++c) {
-            if (c + 1 < nck) cp_wait<1>(); else cp_wait<0>();
-            __syncthreads();
-            if (t < R * NQ) {
-                const float4* src = st + (c & 1) * STAGE4 + ri * ch * NQ + qi;
+    if (MIX) {          // F1: 7 float4 sums a row, a thread each; tiled in <=16-row strips to fit STAGE4 & NT=128
+        for (int r_base = 0; r_base < R; r_base += 16) {
+            const int r_cnt = min(16, R - r_base);
+            const int ch = chunk_entries(r_cnt), nck = NE / ch, per = r_cnt * ch * NQ;
+            const int ri = t / NQ, qi = t % NQ;
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+            float ssc = 0.0f;
+            auto issue = [&](int c) {
+                float4* dst = st + (c & 1) * STAGE4;
+                for (int i = t; i < per; i += NT) {
+                    const int r = r_base + i / (ch * NQ), rem = i % (ch * NQ), e = rem / NQ, q = rem % NQ;
+                    cp16(dst + i, a.part + (static_cast<long long>(r) * NE + c * ch + e) * PW + q * 4);
+                }
+                cp_commit();
+            };
+            issue(0);
+            if (nck > 1) issue(1);
+            for (int c = 0; c < nck; ++c) {
+                if (c + 1 < nck) cp_wait<1>(); else cp_wait<0>();
+                __syncthreads();
+                if (t < r_cnt * NQ) {
+                    const float4* src = st + (c & 1) * STAGE4 + ri * ch * NQ + qi;
 #pragma unroll 5
-                for (int e = 0; e < ch; ++e) {
-                    const float4 v = src[e * NQ];
-                    acc.x = __fadd_rn(acc.x, v.x);
-                    if (qi < 6) {
-                        acc.y = __fadd_rn(acc.y, v.y); acc.z = __fadd_rn(acc.z, v.z); acc.w = __fadd_rn(acc.w, v.w);
-                    } else if (c * ch + e < NB) {
-                        ssc = __fadd_rn(ssc, v.y);            // [25]: stream 0's blocks only
+                    for (int e = 0; e < ch; ++e) {
+                        const float4 v = src[e * NQ];
+                        acc.x = __fadd_rn(acc.x, v.x);
+                        if (qi < 6) {
+                            acc.y = __fadd_rn(acc.y, v.y); acc.z = __fadd_rn(acc.z, v.z); acc.w = __fadd_rn(acc.w, v.w);
+                        } else if (c * ch + e < NB) {
+                            ssc = __fadd_rn(ssc, v.y);            // [25]: stream 0's blocks only
+                        }
                     }
+                }
+                __syncthreads();
+                if (c + 2 < nck) issue(c + 2);
+            }
+            if (t < r_cnt * NQ) {
+                float* rv = rowv + (r_base + ri) * (ROWB / 4);
+                if (qi < 6) {
+                    rv[4 * qi] = acc.x; rv[4 * qi + 1] = acc.y; rv[4 * qi + 2] = acc.z; rv[4 * qi + 3] = acc.w;
+                } else {
+                    rv[24] = acc.x;
+                    rv[25] = tf_common::rms_scale(ssc, D, a.eps);
                 }
             }
             __syncthreads();
-            if (c + 2 < nck) issue(c + 2);
-        }
-        if (t < R * NQ) {
-            float* rv = rowv + ri * (ROWB / 4);
-            if (qi < 6) {
-                rv[4 * qi] = acc.x; rv[4 * qi + 1] = acc.y; rv[4 * qi + 2] = acc.z; rv[4 * qi + 3] = acc.w;
-            } else {
-                rv[24] = acc.x;
-                rv[25] = tf_common::rms_scale(ssc, D, a.eps);
-            }
         }
     } else if (t < R) {  // final: the collapsed row's square sum alone
         const float* p = a.part + static_cast<long long>(t) * NE * PW + 25;
@@ -253,7 +275,7 @@ __device__ void finish(const Args& a, float* rowv, float4* st, int t) {
     const int f3w = MIX ? min(4, (R + 1) / 2) : 0;          // warps with coefficient rows (2 rows a warp a pass)
     if (warp < f3w) {
 #pragma unroll 1
-        for (int p = 0; p < 2 && warp * 2 + 8 * p < R; ++p) {
+        for (int p = 0; warp * 2 + 8 * p < R; ++p) {
             const int r = warp * 2 + (lane >> 4) + 8 * p;
             coefs(a, rowv, min(r, R - 1), r < R, lane & 15);
         }
@@ -284,20 +306,91 @@ __global__ void __launch_bounds__(NT) coef_kernel(const Args a) {
     coef_item(a, blockIdx.x, st, mx, threadIdx.x);
 }
 
+// 0059: Fused deferred mHC projection (kinds 0..24 from BF16 xout + fn16) + bounded-tail parallel coef_item.
+// Runs on the deferred stream after ALL4 MIX=false boundary; disjoint counter a.cnt (w.mhc.proj_cnt).
+__global__ void __launch_bounds__(NT, 4) proj_coef_kernel(const Args a) {
+    static constexpr int PROJ_BYTES = MAXR * PB * 2 + NMIX * PB * 2;
+    static constexpr int COEF_BYTES = NE * NQ * 16;
+    static constexpr int SM_BYTES = PROJ_BYTES > COEF_BYTES ? PROJ_BYTES : COEF_BYTES;
+    __shared__ __align__(16) unsigned char sm[SM_BYTES];
+    __shared__ float mx[32];
+    __shared__ int live, item;
+
+    const int b = blockIdx.x, j = blockIdx.y, t = threadIdx.x, R = a.R;
+    uint16_t* xs = reinterpret_cast<uint16_t*>(sm);
+    uint16_t* fns = xs + MAXR * PB;
+
+    // Prefetch 3 x 16B vectors of fn16 per thread (exact coalesced layout of boundary_kernel<FN32=false>).
+    uint4 fr[3];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int v = t + i * NT, m = v / 16, q = v % 16;
+        fr[i] = ld_stream(static_cast<const char*>(a.fn) +
+                          (static_cast<long long>(m) * 4 * D + j * D + b * CB) * 2 + q * 16);
+    }
+    for (int w = t; w < R * G8; w += NT) {
+        const int r = w / G8, q = w % G8, col = b * CB + q * 8;
+        const uint16_t* xr = a.x + static_cast<long long>(r) * a.xs + j * D + col;
+        *reinterpret_cast<uint4*>(xs + r * PB + q * 8) = ld_plain(xr);
+    }
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int v = t + i * NT, m = v / 16, q = v % 16;
+        reinterpret_cast<uint4*>(fns)[m * (PB / 8) + q] = fr[i];
+    }
+    __syncthreads();
+
+    // Phase B: exact 25 FMA chains/row (kinds 0..23 = fn16 dot, kind 24 = stream square sum).
+    const int nch = R * 25;
+    chains_all<false, true>(a, xs, xs, fns, 25, nch, b, j, t);
+
+    __threadfence();
+    __syncthreads();
+
+    // Only the last R arriving CTAs spin (bounded by a.spin); ticket == total always enters and drains all R items.
+    const int total = static_cast<int>(gridDim.x * gridDim.y);
+    if (t == 0) {
+        int n = atomicAdd(a.cnt, 1) + 1;
+        if (n < total && n > total - R && a.spin > 0) {
+            const long long t0 = clock64();
+            while ((n = ld_acquire(a.cnt)) < total && clock64() - t0 < a.spin) __nanosleep(32);
+        }
+        live = n >= total;
+    }
+    __syncthreads();
+    if (live) {
+        __threadfence();
+        float4* st = reinterpret_cast<float4*>(sm);
+        for (;;) {
+            if (t == 0) item = atomicAdd(a.cnt + 1, 1);
+            __syncthreads();
+            const int it = item;
+            if (it >= R) break;
+            coef_item(a, it, st, mx, t);
+            __syncthreads();
+        }
+    }
+    if (t == 0 && atomicAdd(a.cnt + 2, 1) == total - 1) {
+        atomicExch(a.cnt, 0);
+        atomicExch(a.cnt + 1, 0);
+        atomicExch(a.cnt + 2, 0);
+    }
+}
+
 // POST: post from gathered partials; COLL 1 / 2: c = stream 0 / pre-mix; MIX: next site; ALL4: a CTA writes 4 streams
 template <bool POST, int COLL, bool MIX, bool ALL4, bool FN32, bool TAIL = false>
 __global__ void __launch_bounds__(NT, 4) boundary_kernel(const Args a) {
     extern __shared__ float4 dyn[];                          // R x ROWB: the finish's row sums
-    __shared__ __align__(16) unsigned char sm[Smem<FN32>::BYTES];
+    __shared__ __align__(16) unsigned char sm[Smem<FN32, MIX, TAIL>::BYTES];
     __shared__ int last;
     const int b = blockIdx.x, j = ALL4 ? 0 : blockIdx.y, t = threadIdx.x, R = a.R;
     const bool lead = j == 0;
     uint16_t* xs = reinterpret_cast<uint16_t*>(sm);          // stream j's new values: the chains' input
-    uint16_t* cs = xs + MAXR * PB;                           // the collapsed row (lead)
+    uint16_t* cs = (!MIX && TAIL) ? xs : (xs + MAXR * PB);   // the collapsed row (lead)
     void* fns = cs + MAXR * PB;                              // this CTA's fn columns
     constexpr int FV = FN32 ? 6 : 3;                         // 16-byte fn vectors a thread
     uint4 fr[FV];
-    if (MIX) {                                               // in flight through phase A
+    if (MIX) {                                               // in flight through phase A (static fn weights safe before PDL wait)
 #pragma unroll
         for (int i = 0; i < FV; ++i) {
             const int v = t + i * NT, m = v / (FN32 ? 32 : 16), q = v % (FN32 ? 32 : 16);
@@ -305,6 +398,7 @@ __global__ void __launch_bounds__(NT, 4) boundary_kernel(const Args a) {
                               (static_cast<long long>(m) * 4 * D + j * D + b * CB) * (FN32 ? 4 : 2) + q * 16);
         }
     }
+    tf_common::pdl_wait();
     // ---- phase A: the post, the collapsed row, the taps; 8 columns a thread a step, every row ----
     for (int w = t; w < R * G8; w += NT) {
         const int r = w / G8, q = w % G8, col = b * CB + q * 8;
@@ -385,28 +479,43 @@ __global__ void __launch_bounds__(NT, 4) boundary_kernel(const Args a) {
     }
     __syncthreads();
     // ---- phase B: the FMA chains ----
-    const int K = (MIX ? 25 : 0) + (lead ? 1 : 0);
-    const int nch = R * K;
-    switch ((nch + NT - 1) / NT) {
-    case 1: chains<1, FN32, MIX>(a, xs, cs, fns, K, nch, b, j, t); break;
-    case 2: chains<2, FN32, MIX>(a, xs, cs, fns, K, nch, b, j, t); break;
-    case 3: chains<3, FN32, MIX>(a, xs, cs, fns, K, nch, b, j, t); break;
-    case 4: chains<4, FN32, MIX>(a, xs, cs, fns, K, nch, b, j, t); break;
-    default: break;
+    if constexpr (!MIX) {
+        // Narrow !MIX path (0059): only threads t < R evaluate the 128-element square sum (exact FMA order).
+        if (lead && t < R) {
+            const uint16_t* src = cs + t * PB;
+            float acc = 0.0f;
+#pragma unroll
+            for (int k8 = 0; k8 < G8; ++k8) {
+                float v[8];
+                widen8(*reinterpret_cast<const uint4*>(src + k8 * 8), v);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc = __fmaf_rn(v[i], v[i], acc);
+            }
+            a.part[((t * 4 + j) * NB + b) * PW + 25] = acc;
+        }
+    } else {
+        const int K = 25 + (lead ? 1 : 0);
+        const int nch = R * K;
+        chains_all<FN32, true>(a, xs, cs, fns, K, nch, b, j, t);
     }
     // ---- the ticket: the last CTA runs the finish ----
     __threadfence();
     __syncthreads();
     if (TAIL) {
         tail<MIX>(a, reinterpret_cast<float*>(dyn), reinterpret_cast<float4*>(sm), t);
+        tf_common::pdl_launch();
         return;
     }
     if (t == 0) last = atomicAdd(a.cnt, 1) == static_cast<int>(gridDim.x * gridDim.y) - 1;
     __syncthreads();
-    if (!last) return;
+    if (!last) {
+        tf_common::pdl_launch();
+        return;
+    }
     __threadfence();
     if (t == 0) atomicExch(a.cnt, 0);                        // self-cleaning: the next launch / replay starts at 0
     finish<MIX>(a, reinterpret_cast<float*>(dyn), reinterpret_cast<float4*>(sm), t);
+    tf_common::pdl_launch();
 }
 
 template <bool POST, int COLL, bool MIX, bool ALL4, bool FN32>

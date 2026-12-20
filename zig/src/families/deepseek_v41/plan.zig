@@ -23,11 +23,20 @@ pub const Exl3Form = struct {
 /// The release's FP8 matrix [N][K] (E4M3, one E8M0 scale a 32x32 block) and the rank's rows and columns of it.
 pub const Fp8Form = struct { weight: Info, scale: Info, n: u32, k: u32, rows: partition.Share, cols: partition.Share };
 
+/// W2 P5 dense trunk matrix [N][K] (signed I8, one FP16 scale per 32 of K) and the rank's rows and columns of it.
+pub const Int8G32Form = struct { weight: Info, scale: Info, n: u32, k: u32, rows: partition.Share, cols: partition.Share };
+
+/// SiOQ v0.9.8 HI6 + 64B int8 LUT dense matrix [N][K] (`SIOQ_TIER_HI6=23`, `SIOQ_SCALE_HI6_LUT64_G128=22`).
+pub const Hi6Lut64Form = struct { meta: @import("pack.zig").Hi6Meta, n: u32, k: u32, rows: partition.Share, cols: partition.Share };
+
 /// The release's BF16 matrix [N][K] as stored and the rank's rows and columns of it.
 pub const Bf16Form = struct { weight: Info, n: u32, k: u32, rows: partition.Share, cols: partition.Share };
 
+/// Lossless SC12 ("SC12") packed BF16 matrix [N][K] as stored and the rank's rows and columns of it.
+pub const Bf16C12Form = struct { blob: Info, n: u32, k: u32, rows: partition.Share, cols: partition.Share };
+
 /// How a planned projection stores its weights.
-pub const Form = union(enum) { exl3: Exl3Form, fp8_block: Fp8Form, bf16: Bf16Form };
+pub const Form = union(enum) { exl3: Exl3Form, fp8_block: Fp8Form, int8_g32: Int8G32Form, hi6_lut64: Hi6Lut64Form, bf16: Bf16Form, bf16_c12: Bf16C12Form };
 
 /// One projection of the rank: its stored name, split and form.
 pub const GroupPlan = struct {
@@ -43,7 +52,10 @@ pub const GroupPlan = struct {
         return switch (g.form) {
             .exl3 => |f| f.part.bytes(),
             .fp8_block => |f| @as(u64, f.rows.len) * f.cols.len + @as(u64, f.rows.len / 32) * (f.cols.len / 32),
+            .int8_g32 => |f| @as(u64, f.rows.len) * f.cols.len + 2 * @as(u64, f.rows.len) * (f.cols.len / 32),
+            .hi6_lut64 => |f| @as(u64, f.rows.len) * (f.cols.len / 4) * 3 + 64 + 2 * @as(u64, f.rows.len) * (f.cols.len / 128),
             .bf16 => |f| 2 * @as(u64, f.rows.len) * f.cols.len,
+            .bf16_c12 => |f| 2 * @as(u64, f.rows.len) * f.cols.len,
         };
     }
 };
@@ -54,6 +66,9 @@ pub const NativePlan = struct {
     slice: names.Slice,
     /// bytes of the rank's slice as stored
     bytes: u64,
+    /// True when stored on disk as lossless `"SC12"` (`<name>.c12`, decoded 0-ULP on load)
+    c12: bool = false,
+    c12_shape: [2]usize = .{ 0, 0 },
 };
 
 /// Routed EXL3 experts: each expert's group part, their layout on the device, and the stored prefixes.
@@ -81,11 +96,19 @@ pub const Mx4Experts = struct {
     }
 };
 
+/// SiOQ v0.9.3 Expert-Parallel routed experts held in `moe_pop25-*.sioq` (loaded by sioq_dynamoe_cuda.zig).
+pub const SioqCptExperts = struct {
+    count: u32,
+    ids: partition.Share,
+    n: u32,
+    k: u32,
+};
+
 /// TFQ routed experts loaded from shard files directly into CUDA TFQ storage.
 pub const Tfq6Experts = struct { count: u32, n: u32, k: u32 };
 
 /// How a routed projection's experts are stored.
-pub const ExpertsForm = union(enum) { exl3: Exl3Experts, mxfp4: Mx4Experts, tfq6: Tfq6Experts };
+pub const ExpertsForm = union(enum) { exl3: Exl3Experts, mxfp4: Mx4Experts, sioq_cpt: SioqCptExperts, tfq6: Tfq6Experts };
 
 /// One routed projection of the rank.
 pub const ExpertsPlan = struct {
@@ -109,7 +132,7 @@ pub const LayerPlan = struct {
         for (l.experts) |e| n += switch (e.form) {
             .exl3 => |x| x.layout.trellisBytes(),
             .mxfp4 => |x| x.bytes(),
-            .tfq6 => 0,
+            .sioq_cpt, .tfq6 => 0,
         };
         for (l.groups) |*g| switch (g.proj) {
             .shared_w1, .shared_w2, .shared_w3 => n += switch (g.form) {
@@ -132,7 +155,7 @@ pub const LayerPlan = struct {
                 for (x.parts) |p| n += p.suh.bytes() + p.svh.bytes();
             },
             .mxfp4 => |x| n += x.bytes(),
-            .tfq6 => {},
+            .sioq_cpt, .tfq6 => {},
         };
         return n;
     }
@@ -187,6 +210,10 @@ pub const Options = struct {
     dspark: bool = false,
     /// TF_DSV41_FLOAT_LINEAR: a backbone projection the pack keeps as a float matrix alone is a native, not a group
     float_linear: bool = false,
+    /// SiOQ v0.9.3 `moe_pop25-*.sioq` Expert-Parallel routed experts present alongside the lossless trunk
+    sioq_moe: bool = false,
+    /// SiOQ v0.9.3 `moe_mtp*.sioq` compressed DSpark MTP routed experts (`mtp.0..2`, CPT-FP8 + ROW_U4_G128)
+    mtp_sioq_moe: bool = false,
 };
 
 pub const Builder = struct {
@@ -228,8 +255,29 @@ pub const Builder = struct {
     }
 
     pub fn native(b: *Builder, name: []const u8, spec: names.NativeSpec) !NativePlan {
-        const info = try b.pack.need(name);
         const want = spec.dims();
+        if (b.pack.get(name) == null and spec.store == .half and want.len == 2 and (want[1] % 32) == 0) {
+            var cbuf: [192]u8 = undefined;
+            const cname = try std.fmt.bufPrint(&cbuf, "{s}.c12", .{name});
+            if (b.pack.get(cname)) |cinfo| {
+                if (cinfo.dtype != .u8 or cinfo.rank != 1 or cinfo.nbytes < 20) return error.UnexpectedTensor;
+                try b.mark(cname);
+                const row_cnt: u64 = switch (spec.slice) {
+                    .whole => want[0],
+                    .vocab_rows => (try partition.share(@intCast(want[0]), b.o.rank, b.o.world)).len,
+                    .heads => (partition.outputShare(@intCast(want[0]), b.c.o_groups, b.o.rank, b.o.world) catch return error.SplitNotEven).len,
+                };
+                return .{
+                    .name = try b.dupe(name),
+                    .info = cinfo,
+                    .slice = spec.slice,
+                    .bytes = 2 * row_cnt * @as(u64, want[1]),
+                    .c12 = true,
+                    .c12_shape = .{ want[0], want[1] },
+                };
+            }
+        }
+        const info = try b.pack.need(name);
         var ok = spec.store.accepts(info.dtype) and info.rank == want.len;
         if (ok) for (want, info.dims()) |w, d| {
             ok = ok and w == d;
@@ -329,7 +377,7 @@ pub const Builder = struct {
         while (i > 0) {
             i -= 1;
             const base = try std.fmt.bufPrint(buf, "mtp.{d}.{s}", .{ i, suffix });
-            for ([_][]const u8{ "", ".trellis", ".weight" }) |ext| {
+            for ([_][]const u8{ "", ".c12", ".trellis", ".weight", ".weight.c12" }) |ext| {
                 var nb: [160]u8 = undefined;
                 if (b.pack.has(try std.fmt.bufPrint(&nb, "{s}{s}", .{ base, ext }))) return base;
             }

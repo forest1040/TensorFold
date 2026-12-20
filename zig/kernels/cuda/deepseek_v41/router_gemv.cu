@@ -5,6 +5,7 @@
 
 // DeepSeek-V4.1 MoE router, one GEMV + top-K launch: each logit is one fp32 FMA chain + xor butterfly, any tiling
 #include <cstdint>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include "common/cp_async.cuh"
@@ -111,12 +112,15 @@ __device__ __forceinline__ void select_row(const float* lg, const float* __restr
 #pragma unroll
     for (int i = 0; i < EPL; ++i) {
         const int e = lane + 32 * i;
-        if (e < E) {
-            s[i] = __fsqrt_rn(softplus(__ldcg(lg + e)));
-            ch[i] = __fadd_rn(s[i], bias[e]);
-        } else {
-            s[i] = 0.0f;
-            ch[i] = -INFINITY;
+        s[i] = e < E ? __ldcg(lg + e) : 0.0f;
+        ch[i] = e < E ? __ldg(bias + e) : -INFINITY;
+    }
+#pragma unroll
+    for (int i = 0; i < EPL; ++i) {
+        if (lane + 32 * i < E) {
+            const float sv = __fsqrt_rn(softplus(s[i]));
+            ch[i] = __fadd_rn(sv, ch[i]);
+            s[i] = sv;
         }
     }
     float sp[KMAX];
@@ -222,6 +226,8 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
             a.gid[place] = e;
             gpl[e] = place;
             cpl[place] = gc[e];
+            if (a.maxm <= 16)
+                for (int j = gc[e]; j < a.maxm; ++j) a.gmem[(size_t)place * a.maxm + j] = -1;
             ++place;
         }
     if (tid == 0) a.gcnt[0] = total;
@@ -233,14 +239,14 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
         for (int q = 0; q < i; ++q) rank += psh[q] == e;
         if (rank < a.maxm) a.gmem[(size_t)gpl[e] * a.maxm + rank] = (i / a.slots) * 32 + i % a.slots;
     }
-    for (int q = tid; q < total * a.maxm; q += T)
-        if (q % a.maxm >= cpl[q / a.maxm]) a.gmem[q] = -1;
+    if (a.maxm > 16)
+        for (int q = tid; q < total * a.maxm; q += T)
+            if (q % a.maxm >= cpl[q / a.maxm]) a.gmem[q] = -1;
 }
 
-// Fused tail: the row tile's last CTA selects its rows, groups them (GROUP), resets the counter; sh: TAIL_INTS ints
+// Fused tail body with caller-supplied last-CTA flag storage (lets route_tc_kernel reuse its 48 KiB staged tile).
 template <int NW, bool GROUP>
-__device__ __forceinline__ void tail(const Args& a, int r0, int nr, int tid, int* sh) {
-    __shared__ int last_sh;
+__device__ __forceinline__ void tail_body(const Args& a, int r0, int nr, int tid, int* sh, int& last_sh) {
     int* psh = sh;
     const int lane = tid & 31, warp = tid >> 5;
     __threadfence();                                 // this CTA's logits visible device-wide before its arrival
@@ -262,6 +268,13 @@ __device__ __forceinline__ void tail(const Args& a, int r0, int nr, int tid, int
         group_rows<NW>(a, psh, sh + TAIL_INTS, tid);
     }
     if (tid == 0) a.cnt[blockIdx.y] = 0;             // self-cleaning
+}
+
+// Fused tail: the row tile's last CTA selects its rows, groups them (GROUP), resets the counter; sh: TAIL_INTS ints
+template <int NW, bool GROUP>
+__device__ __forceinline__ void tail(const Args& a, int r0, int nr, int tid, int* sh) {
+    __shared__ int last_sh;
+    tail_body<NW, GROUP>(a, r0, nr, tid, sh, last_sh);
 }
 
 // RT rows a tile (1 .. 16), NW warps a CTA, EW experts a warp.
@@ -352,6 +365,8 @@ __global__ void __launch_bounds__(NW * 32) gemv_kernel(const Args a) {
 }
 
 #include "router_narrow.cuh"
+#include "router_tc.cuh"
+#include "router_gemv_select.cuh"
 
 template <int RT, int NW>
 cudaError_t launch_narrow(const Args& a, cudaStream_t stream) {
@@ -516,3 +531,13 @@ template __global__ void dsv41_rg::narrow_kernel<16, 1>(const dsv41_rg::Args);
 template __global__ void dsv41_rg::narrow_kernel<16, 2>(const dsv41_rg::Args);
 template __global__ void dsv41_rg::narrow_kernel<16, 4>(const dsv41_rg::Args);
 template __global__ void dsv41_rg::narrow_kernel<16, 8>(const dsv41_rg::Args);
+// Dedicated narrow-only RT=9/10/12 specializations (NW=2) avoiding dead-row slots at R=9..12.
+template __global__ void dsv41_rg::narrow_kernel<9, 2>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<10, 2>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<12, 2>(const dsv41_rg::Args);
+// Parallel selection/grouping kernels (bit-exact; launched after select=0 GEMV).
+template __global__ void dsv41_rg::select_group_kernel<1>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::select_group_kernel<2>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::select_group_kernel<4>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::select_group_kernel<8>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::select_group_kernel<16>(const dsv41_rg::Args);

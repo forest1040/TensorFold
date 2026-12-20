@@ -59,6 +59,7 @@ test {
     _ = lookup;
     _ = hybrid_spark;
     _ = @import("lookup_test.zig");
+    _ = @import("copy_skip_test.zig");
     _ = headk4;
     _ = @import("headk4_lanes_test.zig");
     _ = autoskip;

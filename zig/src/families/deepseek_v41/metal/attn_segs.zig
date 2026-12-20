@@ -78,8 +78,12 @@ pub fn attend(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, rat
         }
     }
     const call: attn.Call = .{ .rows = x.rows, .heads = c.heads, .out = .bf16 };
-    if (x.p.attn.sgmm_pipes) |*sp| {
+    if (x.p.attn.sgmm_decode) {
+        const sp = &x.p.attn.sgmm_pipes.?;
         try attn.sgmm.encodeDecodeSegs(sp, e, attn.sgmmBind(b), cv(attn.sgmm.Ref, s.sgmm_parts), cv(attn.sgmm.Ref, tab), cv(attn.sgmm.Ref, segs.rowSlots(x)), attn.sgmmCall(call), if (ratio == 0) 0 else max_keys);
+    } else if (x.p.attn.mla4_decode and (ratio > 0 or x.rows >= 4)) {
+        const sp = &x.p.attn.sgmm_pipes.?;
+        try attn.sgmm.encodeMla4DecodeSegs(sp, e, attn.sgmmBind(b), cv(attn.sgmm.Ref, s.sgmm_parts), cv(attn.sgmm.Ref, tab), cv(attn.sgmm.Ref, segs.rowSlots(x)), attn.sgmmCall(call), if (ratio == 0) 0 else max_keys);
     } else if (ratio == 0) {
         try attn.encodeDecodeSegsSwa(&x.p.attn, e, b, cv(attn.Ref, tab), cv(attn.Ref, segs.rowSlots(x)), call, most <= attn.prefetch_rows);
     } else {

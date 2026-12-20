@@ -225,3 +225,34 @@ test "the logprobs capability follows scored_prompt, as serve_lanes publishes it
     _ = try with.scoredPrompt(0, &.{ 1, 2 }, null, 0, 20, &row, false);
     try std.testing.expectError(error.LogprobsUnsupported, without.scoredPrompt(0, &.{1}, null, 0, 20, &row, false));
 }
+
+test "the structures capability follows Target.first_mask, as serve_lanes publishes it" {
+    const Fixture = struct {
+        fn prefill(_: *anyopaque, _: u32, _: []const u32, _: ?@import("lanes").Sampling, _: u64) anyerror!u32 {
+            return 0;
+        }
+        fn window(_: *anyopaque, _: []const iface.Segment, _: [][]u32) anyerror!void {}
+        fn keep(_: *anyopaque, _: u32, _: []const u32) anyerror!void {}
+        fn taps(_: *anyopaque, _: u32) iface.Taps {
+            return .{ .address = 0, .rows = 0, .stride = 0 };
+        }
+        fn release(_: *anyopaque, _: u32) void {}
+        fn firstMask(_: *anyopaque, _: u32, _: []const u32) void {}
+    };
+    const base: iface.Target.VTable = .{
+        .prefill = Fixture.prefill,
+        .window = Fixture.window,
+        .keep = Fixture.keep,
+        .taps = Fixture.taps,
+        .release = Fixture.release,
+    };
+    var masked_table = base;
+    masked_table.first_mask = Fixture.firstMask;
+    var ptr: u8 = 0;
+    const without: iface.Target = .{ .ptr = &ptr, .vtable = &base };
+    const with: iface.Target = .{ .ptr = &ptr, .vtable = &masked_table };
+    try std.testing.expectEqual(false, without.masks());
+    try std.testing.expectEqual(true, with.masks());
+    try with.firstMask(0, &.{1});
+    try std.testing.expectError(error.StructuresUnsupported, without.firstMask(0, &.{1}));
+}

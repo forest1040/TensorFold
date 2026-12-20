@@ -255,12 +255,12 @@ test "row mode: split KV's dense exchange reads the stacked split table; a union
     try testing.expect(n.dense > 0);
     const big = try block.emit(a, &cfg, &w, o, &backbone, 24, 2040, true);
     try testing.expectError(error.UnionInRows, rowmode.transform(a, big, 24, .{ .slots = S, .rmax = 64, .pts = pts }));
-    // a row window past 16 rows (4 slots' verify windows, TF_DSV41_ROWS_CAP 64) exchanges dense
+    // a row window past 16 rows (4 slots' verify windows, TF_DSV41_ROWS_CAP 64 / 128) exchanges dense
     var ro = o;
     ro.rows = true;
-    for ([_]u32{ 17, 24, 64 }) |R| {
+    for ([_]u32{ 17, 24, 64, 96, 128 }) |R| {
         const wide = try block.emit(a, &cfg, &w, ro, &backbone, R, 2040, true);
-        const wrows = try rowmode.transform(a, wide, R, .{ .slots = S, .rmax = 64, .pts = pts });
+        const wrows = try rowmode.transform(a, wide, R, .{ .slots = S, .rmax = rowtab.rows_max, .pts = pts });
         var dense: usize = 0;
         for (wrows) |c| {
             try testing.expect(!std.mem.eql(u8, c.name, "glue.kx_union"));
@@ -396,7 +396,7 @@ test "row mode at 1M: buckets past 16 rows run backend._blocked's 16-row blocks 
     const o = servedOptions(limit);
     const pts = o.pool.?.pts;
     // these programs' table holds R rows (rmax = R, countsOf)
-    for ([_]u32{ 24, 32, 48, 64 }) |R| {
+    for ([_]u32{ 24, 32, 48, 64, 96, 128 }) |R| {
         const one = try block.emit(a, &cfg, &w, o, &backbone, R, limit - R, true);
         // the blocks: 16 rows each, every one scoring the limit's keys, POS = the block's rows
         var blocks: usize = 0;

@@ -19,6 +19,7 @@ const pool_bufs = @import("pool_bufs.zig");
 const kv = @import("kv.zig");
 const admission = @import("load_admission.zig");
 const eng_st = @import("engram_safetensors.zig");
+const lora_ = @import("lora.zig");
 
 const Config = host.config.Config;
 const eh = host.engram_host;
@@ -88,6 +89,7 @@ pub const Boot = struct {
     st_rows: ?*eng_st.SafetensorsRows = null,
     kit: ?vision.Kit = null,
     vw: ?vw.Weights = null,
+    lora: ?*lora_.Adapter = null,
 
     /// The checkpoint in `dir` loaded and served by a `serve.Metal` (the caller's `serve_lanes.Served` closes it).
     pub fn open(a: Allocator, io: std.Io, dir: []const u8, o: Options) !*serve.Metal {
@@ -101,6 +103,7 @@ pub const Boot = struct {
         b.st_rows = null;
         b.kit = null;
         b.vw = null;
+        b.lora = null;
         b.c = try Config.readBound(a, io, dir, o.bound, o.small);
         const c = &b.c;
         const tail = o.stage_link != null;
@@ -140,7 +143,25 @@ pub const Boot = struct {
         defer pack.deinit();
         const has_tfq6 = try @import("weights_tfq6.zig").detectActive(io, dir, c, first_layer, o.bound != null);
         if (has_tfq6) try b.p.enableTfq6(b.device);
-        b.w = try model_weights.Model.loadRangeWith(a, io, b.device, b.queue, &pack, c, first_layer, null, has_tfq6);
+        const residency_limit: ?u64 = blk: {
+            if (std.c.getenv("TF_DSV41_RESIDENCY_GIB")) |raw_z| {
+                const trimmed = std.mem.trim(u8, std.mem.span(raw_z), " \t\r\n");
+                if (std.fmt.parseInt(u64, trimmed, 10)) |gib| {
+                    if (gib > 0) break :blk gib << 30;
+                } else |_| {}
+            }
+            const ram = mtl.ResidencySet.totalRam() orelse break :blk null;
+            const default_cap = (ram / 100) * mtl.ResidencySet.share_percent;
+            const max_ws = b.device.maxWorkingSet();
+            if (max_ws > default_cap) {
+                const ws_safe = max_ws -| (@as(u64, 16) << 30);
+                const ram_cap = (ram / 100) * 88;
+                const raised = @min(ws_safe, ram_cap);
+                if (raised > default_cap) break :blk raised;
+            }
+            break :blk null;
+        };
+        b.w = try model_weights.Model.loadRangeWith(a, io, b.device, b.queue, &pack, c, first_layer, residency_limit, has_tfq6);
         errdefer b.w.deinit();
         if (ps) |x| try fits(b.device, c, x, slots);
         if (o.drafts and c.mtp_layers > 0) b.ds = try dspark.loadWeights(a, io, b.device, &pack, c);
@@ -154,6 +175,16 @@ pub const Boot = struct {
         if (has_tfq6) try b.s.initTfq6(b.device, c);
         const lookup = if (tail) null else try b.engram(io, dir, &pack, o);
         errdefer b.closeEngram();
+        if (try environment.path("TF_DSV41_LORA_DIR", environment.Process.get(.{}, "TF_DSV41_LORA_DIR"))) |lora_dir| {
+            const scale_raw = environment.Process.get(.{}, "TF_DSV41_LORA_SCALE");
+            const scale_mult: f32 = if (scale_raw) |sr| (std.fmt.parseFloat(f32, std.mem.trim(u8, sr, " \t\r\n")) catch 1.0) else 1.0;
+            const lora_alias = environment.Process.get(.{}, "TF_DSV41_LORA_ALIAS");
+            b.lora = try lora_.Adapter.load(a, io, b.device, c, lora_dir, scale_mult, lora_alias, 4096);
+            if (b.w.resident) |*wr| if (b.lora) |la| {
+                _ = wr.tryAddNow(&.{ la.buf, la.scratch });
+            };
+        }
+        errdefer if (b.lora) |la| la.deinit();
         const front: ?*host.front_rpc.Client = if (o.stage_link) |link_path| blk: {
             std.log.info("dsv41 metal: connecting disaggregated MCDMA RoCE front stage via {s}", .{link_path});
             const cl = try host.front_rpc.Client.open(a, io, link_path);
@@ -167,7 +198,7 @@ pub const Boot = struct {
         const seats = pool.seatWords(&seat_buf, slots, limit, ps, pool_bufs.bytesPerBlock(c));
         std.log.info("dsv41 metal: layers {d}..{d} ({d} shards, {d} MiB mapped, {d} MiB copied), {s}, DSpark {s}", .{ first_layer, c.layers - 1, r.shards, r.shard_bytes >> 20, r.arena_bytes >> 20, seats, if (b.ds != null) "on" else "off" });
         const replay = try @import("prefill_mode.zig").read();
-        const env: target_.Env = .{ .device = b.device, .queue = b.queue, .c = c, .p = &b.p, .tables = &b.tables, .s = &b.s, .model = b.w.view(), .lookup = lookup, .vision = if (b.vw) |*w| .{ .kit = &b.kit.?, .w = w } else null };
+        const env: target_.Env = .{ .device = b.device, .queue = b.queue, .c = c, .p = &b.p, .tables = &b.tables, .s = &b.s, .model = b.w.view(), .lookup = lookup, .vision = if (b.vw) |*w| .{ .kit = &b.kit.?, .w = w } else null, .lora = b.lora };
         const markov_topk = try environment.read(u32, "TF_DSV41_MARKOV_TOPK", 64);
         const front_timing = try environment.read(bool, "TF_DSV41_3NODE_TIMING", false);
         if (o.bound) |bn| try bn.referenced();
@@ -227,7 +258,7 @@ pub const Boot = struct {
             }
             return h.final() | 1;
         }
-        for ([_][]const u8{ "config.json", "model.safetensors.index.json" }) |name| {
+        for ([_][]const u8{ "config.json", "model.sioq.index.json", "model.safetensors.index.json" }) |name| {
             const path = try std.fs.path.join(a, &.{ dir, name });
             defer a.free(path);
             const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26)) catch continue;
@@ -305,6 +336,10 @@ pub const Boot = struct {
     fn close(ctx: *anyopaque) void {
         const b: *Boot = @ptrCast(@alignCast(ctx));
         b.closeEngram();
+        if (b.lora) |la| {
+            if (b.w.resident) |*wr| wr.removeNow(&.{ la.buf, la.scratch });
+            la.deinit();
+        }
         b.s.deinit();
         b.tables.deinit();
         if (b.ds) |*w| w.deinit();

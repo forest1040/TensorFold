@@ -88,7 +88,8 @@ pub const Policy = struct {
             }
             const main = @min(st.?.n, w.rows - 1);
             const conf = try arena.dupe(f64, st.?.conf[0..main]);
-            try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
+            const margin = try arena.dupe(f64, st.?.margin[0..main]);
+            try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .margin = margin, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
             try at.append(arena, i);
         }
         if (p.depth.set.plain_streams > 0 and windows.len >= p.depth.set.plain_streams) {
@@ -118,7 +119,7 @@ pub const Policy = struct {
     fn loneTree(p: *Policy, arena: Allocator, st: *ln.St, ask: depth.Depth.Ask) !lt.Choice {
         var sibs: [tree.max_siblings]f64 = undefined;
         for (st.sib[0..st.n_sib], sibs[0..st.n_sib], 0..) |s, *q, j| q.* = p.sibcal.q(j, s.p);
-        const c = try p.depth.chooseTreeFor(ask.slot, ask.conf, ask.most, sibs[0..st.n_sib], true, ask.first, p.dup, p.sib_rows, ask.sampled);
+        const c = try p.depth.chooseTreeForMargin(ask.slot, ask.conf, ask.margin, ask.most, sibs[0..st.n_sib], true, ask.first, p.dup, p.sib_rows, ask.sampled);
         var lens: [tree.max_siblings]u32 = @splat(0);
         var total: u32 = @intCast(c.k);
         for (lens[0..st.n_sib], c.lens[0..st.n_sib], st.sib_len[0..st.n_sib]) |*l, want, have| {

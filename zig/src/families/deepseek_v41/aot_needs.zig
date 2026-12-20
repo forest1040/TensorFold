@@ -181,17 +181,26 @@ pub const Served = struct {
         o.trace = (try @import("layer_hash.zig").prefixPath(knobs.env("TF_DSV41_LAYER_HASH"))) != null;
         if (try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null)) |v| o.expert_topp = v;
         o.limit = try @import("sys").environment.read(i64, "TF_DSV41_CONTEXT", o.limit);
-        o.rope_rows = o.limit + 2048;
+        o.rope_rows = o.limit + 4096;
         if (try knobs.prefillRows(&knobs.env)) |r| o.prefill_rows = r;
-        // TF_DSV41_PF_4K: 4,096-row segments (their Triton variants at those rows), x3gm v2 as apply has it
-        o.pf4k = try knobs.pf4k(&knobs.env);
+        // TF_DSV41_PF_4K / _PF_8K: 4,096 or 8,064-row segments (Triton variants at those rows), x3gm v2 as apply
+        const big_rows = try knobs.pfBigRows(&knobs.env);
+        o.pf4k = big_rows > 0;
+        o.pf8k = big_rows > knobs.pf4k_rows;
         o.gm_v2 = try @import("gm2pf.zig").mode(&knobs.env);
         // TF_DSV41_PF_OVERLAP: its pieces' projections (their own row counts) where the side stream is on
         o.pf_overlap = try knobs.pfOverlap(&knobs.env);
         o.pf_overlap_site = o.pf_overlap > 0 and try knobs.pfOverlapSite(&knobs.env); // the site pieces' `_finish_k`
         o.stream_rb = try knobs.streamRb(&knobs.env); // TF_DSV41_STREAM_RB: the twin's variants
         o.index_bound = try knobs.indexBound(&knobs.env); // TF_DSV41_INDEX_BOUND: `_scores_b` / `_dtopk_b` variants
+        o.rg_tc = try knobs.rgTc(&knobs.env); // TF_DSV41_RG_TC: prefill's ix_wp leaves `_plain`
+        o.index_tc = try knobs.indexTc(&knobs.env); // P1: TF_DSV41_INDEX_TC: 2D TC throwaway-logit CSA2 prefill indexer
+        o.block_union = try knobs.blockUnion(&knobs.env); // P1: TF_DSV41_BLOCK_UNION: 8-query shared-KV sparse MLA prefill
+        o.short_idx_skip = try knobs.shortIdxSkip(&knobs.env); // TF_DSV41_SHORT_IDX_SKIP: visible-prefix iota_vis
+        o.kv_reuse_gather = try knobs.kvReuseGather(&knobs.env); // P10: TF_DSV41_KV_REUSE_GATHER: 38 -> 8 local gather reuse
         o.mhc_site_rows = try knobs.mhcSiteRows(&knobs.env); // the site pieces' `_finish_k` rows
+        o.mhc_pf_fused = try knobs.mhcPfFused(&knobs.env);
+        o.attn_pf_cuda = try knobs.attnPfCuda(&knobs.env);
         if (o.pf_overlap > 0) o.branches = (try @import("branches.zig").settings()).on;
         if (try knobs.indexBudget(&knobs.env)) |b| o.index_budget = b;
         // TF_DSV41_MHC_PFDEC: its norm is `_finish_k` without COEF at the windows it covers

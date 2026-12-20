@@ -1,4 +1,5 @@
-// DeepSeek V4.1 release projections (ours): FP8 x FP8 block-scaled and BF16 x BF16, one arithmetic for any row count.
+// DeepSeek V4.1 release projections (ours): FP8 x FP8 block-scaled, BF16 x BF16, MXFP4, and INT8-g32, one arithmetic for any row count.
+#include <cuda_fp16.h>
 #include "release_tile.cuh"
 
 // An output is one FP32 accumulator, one mma a K step of its slice in ascending order; padded rows are never stored.
@@ -203,8 +204,13 @@ __device__ __forceinline__ void proj_tile_mxfp4(const RelProj& p, int row0, int 
                     if (ng == KG && (((uintptr_t)ptr & (sizeof(SWord) - 1)) == 0)) {
                         v = *reinterpret_cast<const SWord*>(ptr);
                     } else {
-                        uint8_t* vp = reinterpret_cast<uint8_t*>(&v);
-                        for (int s = 0; s < ng; ++s) vp[s] = ptr[s];
+                        SWord acc_s = 0;
+#pragma unroll
+                        for (int s = 0; s < KG; ++s) {
+                            const SWord b = (s < ng) ? (SWord)ptr[s] : (SWord)0x7fu;
+                            acc_s |= (b << (s * 8));
+                        }
+                        v = acc_s;
                     }
                 }
             } else if (r < NROWS_S) {
@@ -214,8 +220,13 @@ __device__ __forceinline__ void proj_tile_mxfp4(const RelProj& p, int row0, int 
                     if (ng == KG && (((uintptr_t)ptr & (sizeof(SWord) - 1)) == 0)) {
                         v = *reinterpret_cast<const SWord*>(ptr);
                     } else {
-                        uint8_t* vp = reinterpret_cast<uint8_t*>(&v);
-                        for (int s = 0; s < ng; ++s) vp[s] = ptr[s];
+                        SWord acc_s = 0;
+#pragma unroll
+                        for (int s = 0; s < KG; ++s) {
+                            const SWord b = (s < ng) ? (SWord)ptr[s] : (SWord)0x7fu;
+                            acc_s |= (b << (s * 8));
+                        }
+                        v = acc_s;
                     }
                 }
             }
@@ -296,11 +307,10 @@ using Decode4 = rel::Cfg4<16, 64, 1, 4, 3, 8>;
 using Mid4 = rel::Cfg4<64, 64, 2, 4, 3, 4>;
 using Prompt4 = rel::Cfg4<128, 128, 4, 4, 3, 4>;
 
-extern "C" __global__ void __launch_bounds__(Decode4::NT) tf_dsv41_rel_mxfp4(RelProj p) {
+extern "C" __global__ void __launch_bounds__(Decode4::NT, 2) tf_dsv41_rel_mxfp4(RelProj p) {
     extern __shared__ __align__(16) uint8_t smem[];
     rel::proj_tiles_mxfp4<Decode4>(p, smem, threadIdx.x, blockIdx.x, gridDim.x);
 }
-
 extern "C" __global__ void __launch_bounds__(Mid4::NT) tf_dsv41_rel_mxfp4_mid(RelProj p) {
     extern __shared__ __align__(16) uint8_t smem[];
     rel::proj_tiles_mxfp4<Mid4>(p, smem, threadIdx.x, blockIdx.x, gridDim.x);
@@ -335,4 +345,163 @@ extern "C" __global__ void __launch_bounds__(Decode4::NT) tf_dsv41_rel_mxfp4_grp
     p.f32 = g.f32;
     p.pad = 0;
     rel::proj_tiles_mxfp4<Decode4>(p, smem, threadIdx.x, blockIdx.x, gridDim.x);
+}
+
+// Staged cp.async INT8-g32 (SIOQ_TIER_HI8=17 + SIOQ_SCALE_G32_FP16_A8=7): BF16 A x int8 W (1x32 FP16 scale) via BF16 MMA.
+namespace rel {
+
+__device__ __forceinline__ uint32_t i8x2_to_bf16x2(const int8_t* p) {
+    const uint32_t lo = (uint32_t)__bfloat16_as_ushort(__int2bfloat16_rn((int)p[0]));
+    const uint32_t hi = (uint32_t)__bfloat16_as_ushort(__int2bfloat16_rn((int)p[1]));
+    return lo | (hi << 16);
+}
+
+template <int BM_, int BN_, int WM_, int WN_, int ST_, int KG_>
+struct CfgI8 {
+    static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, ST = ST_, KG = KG_;
+    static constexpr int NT = 32 * WM * WN, RM = BM / WM / 16, NW = BN / WN / 8;
+    static constexpr int AR = 64 * KG, WR = 32 * KG;
+    static constexpr int A = BM * AR, W = BN * WR, WS = BN * KG * 2;
+    static constexpr int STAGE = (A + W + WS + 127) & ~127;
+    static constexpr int SMEM = ST * STAGE;
+    static_assert(KG == 2 && RM >= 1 && NW >= 1 && ST >= 2 && STAGE % 128 == 0 && SMEM <= 101376, "CfgI8");
+};
+
+template <class C>
+__device__ __forceinline__ void proj_tile_int8_g32(const RelProj& p, int row0, int col0, int slice, uint8_t* smem,
+                                                   int tid) {
+    constexpr int KG = C::KG;
+    constexpr int RPT = (C::BN + C::NT - 1) / C::NT;
+
+    const int groups = p.k >> 5;
+    const int2 gr = slice_groups(groups, slice, p.s);
+    const int g0 = gr.x, ng_slice = gr.y - gr.x;
+    const int stages = (ng_slice + KG - 1) / KG;
+    const long long lda = p.a_ld * 2, ldw = (long long)p.k;
+    const int valid = min(C::BM, p.m - row0), cvalid = min(C::BN, p.n - col0);
+    const uint8_t* A = p.a + p.a_off + row0 * lda + (long long)g0 * 64;
+    const uint8_t* W = p.w + (long long)col0 * ldw + (long long)g0 * 32;
+    const __half* WS = reinterpret_cast<const __half*>(p.ws) + (long long)col0 * groups + g0;
+    const uint32_t base = (uint32_t)__cvta_generic_to_shared(smem);
+    const int lane = tid & 31, warp = tid >> 5;
+    const Lane l = lane_of(lane);
+    const int wrow = (warp / C::WN) * C::RM * 16, wcol = (warp % C::WN) * C::NW * 8;
+    float acc[C::RM][C::NW][4] = {};
+    uint32_t sv[RPT];
+
+    auto load = [&](int st) {
+        const int slot = st % C::ST, g = KG * st, ng = min(KG, ng_slice - g);
+        const uint32_t sA = base + slot * C::STAGE;
+        stage_rows<128>(sA, A + (long long)g * 64, lda, C::BM, valid, ng * 64, tid, C::NT);
+        stage_rows<64>(sA + C::A, W + (long long)g * 32, ldw, C::BN, cvalid, ng * 32, tid, C::NT);
+#pragma unroll
+        for (int j = 0; j < RPT; ++j) {
+            const int col = tid + j * C::NT;
+            uint32_t v = 0u;
+            if (col < cvalid) {
+                const __half* ptr = WS + (long long)col * groups + g;
+                if (ng == 2 && (((uintptr_t)ptr & 3u) == 0u)) {
+                    v = *reinterpret_cast<const uint32_t*>(ptr);
+                } else {
+                    const uint32_t h0 = (uint32_t)__half_as_ushort(ptr[0]);
+                    const uint32_t h1 = ng > 1 ? (uint32_t)__half_as_ushort(ptr[1]) : 0u;
+                    v = h0 | (h1 << 16);
+                }
+            }
+            sv[j] = v;
+        }
+    };
+    auto store = [&](int st) {
+        uint32_t* S = reinterpret_cast<uint32_t*>(smem + (st % C::ST) * C::STAGE + C::A + C::W);
+#pragma unroll
+        for (int j = 0; j < RPT; ++j) {
+            const int col = tid + j * C::NT;
+            if (col < C::BN) S[col] = sv[j];
+        }
+    };
+
+    for (int st = 0; st < C::ST - 1; ++st) {
+        if (st < stages) {
+            load(st);
+            store(st);
+        }
+        cp_commit();
+    }
+    for (int st = 0; st < stages; ++st) {
+        cp_wait<C::ST - 2>();
+        __syncthreads();
+        const int next = st + C::ST - 1;
+        if (next < stages) load(next);
+        cp_commit();
+        const uint32_t sA = base + (st % C::ST) * C::STAGE;
+        const uint8_t* sW = smem + (st % C::ST) * C::STAGE + C::A;
+        const __half* S = reinterpret_cast<const __half*>(sW + C::W);
+        const int steps = min(KG, ng_slice - KG * st);
+#pragma unroll
+        for (int k = 0; k < KG; ++k) {
+            if (k >= steps) break;
+            uint32_t a0[C::RM][4], a1[C::RM][4];
+#pragma unroll
+            for (int i = 0; i < C::RM; ++i) {
+                frag_rows_shared<128>(sA, wrow + 16 * i, 2 * k, lane, a0[i]);
+                frag_rows_shared<128>(sA, wrow + 16 * i, 2 * k + 1, lane, a1[i]);
+            }
+#pragma unroll
+            for (int j = 0; j < C::NW; ++j) {
+                const int col = wcol + 8 * j + l.g;
+                const int8_t* w0 = reinterpret_cast<const int8_t*>(sW + chunk_at<64>(col, 2 * k));
+                const int8_t* w1 = reinterpret_cast<const int8_t*>(sW + chunk_at<64>(col, 2 * k + 1));
+                const uint32_t b0[2] = {i8x2_to_bf16x2(w0 + 2 * l.t), i8x2_to_bf16x2(w0 + 8 + 2 * l.t)};
+                const uint32_t b1[2] = {i8x2_to_bf16x2(w1 + 2 * l.t), i8x2_to_bf16x2(w1 + 8 + 2 * l.t)};
+                const float sc0 = __half2float(S[(wcol + 8 * j + 2 * l.t) * KG + k]);
+                const float sc1 = __half2float(S[(wcol + 8 * j + 2 * l.t + 1) * KG + k]);
+#pragma unroll
+                for (int i = 0; i < C::RM; ++i) {
+                    float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    mma_bf16(t, a0[i], b0);
+                    mma_bf16(t, a1[i], b1);
+                    acc[i][j][0] = fmaf(t[0], sc0, acc[i][j][0]);
+                    acc[i][j][1] = fmaf(t[1], sc1, acc[i][j][1]);
+                    acc[i][j][2] = fmaf(t[2], sc0, acc[i][j][2]);
+                    acc[i][j][3] = fmaf(t[3], sc1, acc[i][j][3]);
+                }
+            }
+        }
+        if (next < stages) store(next);
+    }
+    cp_wait<0>();
+    __syncthreads();
+    store_acc<C::RM, C::NW>(acc, p.y, p.y_ld, p.y_col, p.part, p.m, p.n, p.s, slice, p.f32 != 0, row0 + wrow,
+                            col0 + wcol, l);
+}
+
+template <class C>
+__device__ __forceinline__ void proj_tiles_int8_g32(const RelProj& p, uint8_t* smem, int tid, int first, int stride) {
+    const int mb = (p.m + C::BM - 1) / C::BM, nb = (p.n + C::BN - 1) / C::BN;
+    const int tiles = p.s * mb * nb;
+    for (int t = first; t < tiles; t += stride) {
+        const int slice = t / (mb * nb), rem = t % (mb * nb);
+        proj_tile_int8_g32<C>(p, (rem / nb) * C::BM, (rem % nb) * C::BN, slice, smem, tid);
+    }
+}
+
+}  // namespace rel
+
+using DecodeI8 = rel::CfgI8<16, 64, 1, 4, 4, 2>;
+using MidI8 = rel::CfgI8<64, 64, 2, 2, 4, 2>;
+using PromptI8 = rel::CfgI8<128, 128, 4, 4, 3, 2>;
+
+extern "C" __global__ void __launch_bounds__(DecodeI8::NT, 2) tf_dsv41_rel_int8_g32(RelProj p) {
+    extern __shared__ __align__(16) uint8_t smem[];
+    rel::proj_tiles_int8_g32<DecodeI8>(p, smem, threadIdx.x, blockIdx.x, gridDim.x);
+}
+
+extern "C" __global__ void __launch_bounds__(MidI8::NT) tf_dsv41_rel_int8_g32_mid(RelProj p) {
+    extern __shared__ __align__(16) uint8_t smem[];
+    rel::proj_tiles_int8_g32<MidI8>(p, smem, threadIdx.x, blockIdx.x, gridDim.x);
+}
+
+extern "C" __global__ void __launch_bounds__(PromptI8::NT) tf_dsv41_rel_int8_g32_prompt(RelProj p) {
+    extern __shared__ __align__(16) uint8_t smem[];
+    rel::proj_tiles_int8_g32<PromptI8>(p, smem, threadIdx.x, blockIdx.x, gridDim.x);
 }

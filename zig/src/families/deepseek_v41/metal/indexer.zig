@@ -50,7 +50,7 @@ pub fn select(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, rat
             }
         }
         const width = @max(keys, 1);
-        top512(x, e, scores, vis, px.row(s.sel, attn_max * 4), px.row(s.bounds, s.chunks * 4), px.rows, width, keys);
+        ix.encodeTopk512Parallel(&x.p.index, x.p.topk512, e, cv(ix.Ref, scores), cv(ix.Ref, vis), cv(ix.Ref, px.row(s.sel, attn_max * 4)), cv(ix.Ref, px.row(s.bscore, s.blocks * 4)), px.rows, width, s.blocks * 4);
     }
     e.barrier();
 }
@@ -75,7 +75,7 @@ fn selectAll(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, rati
             e.barrier();
         }
     }
-    top512(x, e, s.scores, vis, s.sel, s.bounds, x.rows, s.keys, most);
+    ix.encodeTopk512Parallel(&x.p.index, x.p.topk512, e, cv(ix.Ref, s.scores), cv(ix.Ref, vis), cv(ix.Ref, s.sel), cv(ix.Ref, s.bscore), x.rows, s.keys, s.blocks * 4);
     e.barrier();
 }
 

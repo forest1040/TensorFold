@@ -208,7 +208,7 @@ pub fn store(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, c: Costs,
 }
 
 /// TF_DSV41_DRAFT_PLAIN_STREAMS' largest value: the most slots a server runs (TF_DSV41_SLOTS).
-pub const max_plain_streams = 16;
+pub const max_plain_streams = @import("iface.zig").max_slots;
 
 /// The depth's knobs (TF_DSV41_DEPTH, _DRAFT_DEPTH, _DRAFT_SKIP, _DEPTH_JOINT, _DEPTH_FAIR, _DEPTH_HOST_MS, rows cap).
 pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings {
@@ -229,6 +229,8 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
     s.plain_streams = try @import("sys").environment.value(usize, "TF_DSV41_DRAFT_PLAIN_STREAMS", get("TF_DSV41_DRAFT_PLAIN_STREAMS"), s.plain_streams);
     s.sampled_cal = try @import("sys").environment.value(bool, "TF_DSV41_SAMPLED_CAL", get("TF_DSV41_SAMPLED_CAL"), s.sampled_cal);
     s.forespark = try @import("sys").environment.value(bool, "TF_DSV41_FORESPARK", get("TF_DSV41_FORESPARK"), s.forespark);
+    s.batch_draft_cap = try @import("sys").environment.value(usize, "TF_DSV41_BATCH_DRAFT_CAP", get("TF_DSV41_BATCH_DRAFT_CAP"), s.batch_draft_cap);
+    s.batch_draft_min_streams = try @import("sys").environment.value(usize, "TF_DSV41_BATCH_DRAFT_MIN_STREAMS", get("TF_DSV41_BATCH_DRAFT_MIN_STREAMS"), s.batch_draft_min_streams);
     return s;
 }
 

@@ -40,6 +40,11 @@ pub const Widths = struct {
 pub const Options = struct {
     /// how the checkpoint stores its projections (config.json): the emitter's projection bodies follow it
     format: @import("config.zig").Format = .exl3,
+    /// SiOQ v0.9.3 `moe_pop25-*.sioq` Expert-Parallel routed experts on backbone layers (TP2/EP2)
+    sioq_moe: bool = false,
+    /// SiOQ v0.9.3 `moe_mtp*.sioq` compressed DSpark MTP routed experts (`mtp.0..2`, CPT-FP8 + ROW_U4_G128)
+    mtp_sioq_moe: bool = false,
+    has_lora: bool = false,
     /// true when backbone routed experts run on CUDA TFQ shards
     tfq6_moe: bool = false,
     /// TF_DSV41_IMAGES=native: this prefill segment holds image positions, so Engram fuses with a keep vector
@@ -65,6 +70,10 @@ pub const Options = struct {
     mhc_defer_hold: bool = false,
     /// TF_DSV41_COEF_LATE (with MHC_DEFER): a deferred coef launch moves to just before its sublayer's exchange
     coef_late: bool = false,
+    /// TF_DSV41_MHC_PROJ_DEFER (0059): ALL4 MIX=false boundary + single fused deferred proj_coef (0=off, 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch, 5=attn/down)
+    mhc_proj_defer: u8 = 0,
+    /// TF_DSV41_MHC_PROJ_SPIN (0059): bounded tail spin cycles for proj_coef_kernel (default 2048)
+    mhc_proj_spin: i64 = 2048,
     mhc_defer_hold_rows: i64 = 0,
     /// TF_DSV41_MHC_PFDEC (0 = off): mixing sites of windows of at least this many rows on mhc_pf (block_wide.zig)
     mhc_pf_rows: i64 = 0,
@@ -84,14 +93,22 @@ pub const Options = struct {
     front_stage: bool = false,
     /// rows a prefill segment holds at most (forward.pchunk): sizes the SWA staging ring (block_prefill.zig)
     prefill_rows: i64 = 2048,
-    /// TF_DSV41_PF_4K: prefill segments up to 4,096 rows, router in 2,048-row launches; off: 2,048 (longer refused)
+    /// TF_DSV41_PF_4K: prefill segments up to 4,096 rows (or 8,064 with pf8k), router in 2,048-row launches; off: 2,048
     pf4k: bool = false,
+    /// TF_DSV41_PF_8K (with pf4k): widen prefill workspace segments to 8,064 rows (reuses RING=8192 SWA staging)
+    pf8k: bool = false,
     /// TF_DSV41_PF_OVERLAP: a prefill layer's two exchanges in this many row pieces on the side stream (branches, TP=2)
     pf_overlap: i64 = 0,
     /// TF_DSV41_PF_OVERLAP_SITE (with pf_overlap): all exchange pieces on the side stream, the next site in row pieces
     pf_overlap_site: bool = false,
     /// TF_DSV41_MHC_SITE_ROWS (0 off; 256-4,096, multiple of 16): a prefill boundary site in row pieces on main
     mhc_site_rows: i64 = 0,
+    /// TF_DSV41_MHC_PF_FUSED (0 / 1, default 0): fused single-pass prefill mHC site+finish and CUDA post-only
+    mhc_pf_fused: bool = false,
+    /// TF_DSV41_ATTN_PF_CUDA (0 / 1, default 0): native CUDA CSA2/SWA prefill attention (attn_pf.cuh)
+    attn_pf_cuda: bool = false,
+    /// P3 Step 2 (`TF_DSV41_PREFILL_L2_STRIP`, 0 off; 128-2,048, multiple of 16): lower prefill mHC + wo_a/wo_b + shared+combine into L2-resident row strips (no NCCL split, 0-ULP exact).
+    prefill_l2_strip: i64 = 0,
     /// TF_DSV41_PF_TBO: CED encoder segments two at a time, the second a layer behind on the side stream (`branches`)
     pf_tbo: bool = false,
     /// "s.ced.*"'s rows: CED replay's ring (ced.ring); TF_DSV41_PREFILL=cone: the decoder's cone (cone.rows)
@@ -100,6 +117,23 @@ pub const Options = struct {
     stream_rb: i64 = 0,
     /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
     index_bound: bool = false,
+    /// TF_DSV41_RG_TC: prefill router logits and ix_wp of block_prefill.rg_tc_rows+ rows on bf16 mma.sync (fp32 sums)
+    rg_tc: bool = false,
+    /// TF_DSV41_IDX_IOTA: an index layer whose top-k takes every entry it reads skips its query and scores (same bits)
+    idx_iota: bool = false,
+    /// Wave 2 P1 (`TF_DSV41_INDEX_TC`, default 0): 2D TC throwaway-logit CSA2 prefill indexer + 12-bit radix topk=512
+    /// (gated strictly on >= 8,192 blocks & >= 128 rows; 64-row slices past 131K).
+    index_tc: bool = false,
+    /// Wave 2 P1 (`TF_DSV41_BLOCK_UNION`, default 0): 8-query BlockUnion shared-KV sparse MLA prefill
+    /// (<= 1,280 unique compressed-KV records in 67.1 KB SMEM, exact online softmax + automatic per-query overflow fallback).
+    block_union: bool = false,
+    /// TF_DSV41_SHORT_IDX_SKIP (0050, runtime default 1 via serve_knobs): skip decode indexer scoring/top-k when end <= ratio * index_topk
+    short_idx_skip: bool = false,
+    /// P10 (`TF_DSV41_KV_REUSE_GATHER`, runtime default 1 via serve_knobs): gather paged compressed KV once per index group
+    /// (`8` groups sharing `kv_sources = {2, 8, 14, 20}`) and reuse across all `30` `.reuse` layers (`38 -> 8` gathers, 0-ULP exact).
+    kv_reuse_gather: bool = false,
+    /// P3 Step 3 (`TF_DSV41_ROCE_DIRECT_AG`, opt-in default 0): zero-SM dual-rail CX-7 Direct-MR RoCEv2 ring for TP=2 prefill AllGather.
+    roce_direct_ag: bool = false,
     /// decode knob set (same bits): ATTN_SPLIT, ATTN_ROPE, MHC_TAIL, MHC_DEFER, RG_PRUNE, PRUNE_KIT, MOE_BF16, RMS_FOLD
     r1: bool = false,
     /// TF_DSV41_ROUTER_GROUP_ROT: wide grouping and expert input rotation in one launch (default off).
@@ -184,14 +218,21 @@ pub const Emitter = struct {
     df_side: bool = false,
     df_join: bool = false,
     df_pending: bool = false,
-    /// TF_DSV41_COEF_LATE: the index of a deferred coefficient launch not joined yet (moved to the next exchange)
+    /// TF_DSV41_COEF_LATE / 0059: index of a deferred coef/proj_coef launch not joined yet, placement flags
     df_at: ?usize = null,
+    df_which_attn: bool = false,
+    df_wob_at: ?usize = null,
+    df_mark_wob: bool = false,
     /// a multi-segment prefill: the current segment's first row in the run's per-row roles; 0 elsewhere
     row0: i64 = 0,
     /// TF_DSV41_PF_TBO (block_prefill.emitTbo): the call indexes where each layer's attention part and MoE part start
     marks: ?*std.ArrayList(usize) = null,
     /// its first row in the run's narrow per-row roles, a multiple of 4 (16-byte aligned slices); 0 elsewhere
     cnt0: i64 = 0,
+    /// P10: active locally-gathered compressed KV group (`indexSource`, `kvSource`, `n`) resident in `w.kx.local` / `w.kx.ltok`.
+    local_kv_index_src: ?u32 = null,
+    local_kv_src: ?u32 = null,
+    local_kv_n: i64 = 0,
 
     pub fn fmt(e: *Emitter, comptime f: []const u8, args: anytype) ![]const u8 {
         return std.fmt.allocPrint(e.a, f, args);
@@ -245,8 +286,60 @@ pub const Emitter = struct {
         x.defer_join = e.df_join;
         e.df_side = false;
         e.df_join = false;
-        if (e.o.coef_late and e.marks == null) try e.lateCoef(&x);
+        if (e.o.mhc_proj_defer > 0 and e.marks == null) {
+            try e.placeProjCoef(&x);
+        } else if (e.o.coef_late and e.marks == null) {
+            try e.lateCoef(&x);
+        }
         try e.out.append(e.a, x);
+    }
+
+    /// 0059: asymmetric placement for deferred proj_coef (precedence over legacy coef_late).
+    /// Modes: 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch (compact fallback: wob), 5=attn/down.
+    fn placeProjCoef(e: *Emitter, x: *const calls.Call) !void {
+        if (x.defer_side and std.mem.eql(u8, x.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) {
+            e.df_at = e.out.items.len;
+            e.df_wob_at = null;
+            return;
+        }
+        const at = e.df_at orelse return;
+        if (e.df_mark_wob and e.df_wob_at == null) e.df_wob_at = e.out.items.len;
+        if (x.defer_join) {
+            if (e.o.mhc_proj_defer == 4 and e.df_which_attn) {
+                if (e.df_wob_at) |wob_idx| {
+                    if (wob_idx > at) {
+                        const c = e.out.orderedRemove(at);
+                        std.debug.assert(c.defer_side and !c.side and !c.fork and !c.join and !c.defer_join and c.begin == .none);
+                        try e.out.insert(e.a, wob_idx - 1, c);
+                    }
+                }
+            }
+            e.df_at = null;
+            e.df_wob_at = null;
+            return;
+        }
+        const mode = e.o.mhc_proj_defer;
+        if (mode <= 1) {
+            e.df_at = null;
+            return;
+        }
+        if (x.side) return;
+        const match: bool = if (e.df_which_attn) switch (mode) {
+            2, 5 => std.mem.eql(u8, x.name, "tf_dsv41_attn_cuda_v1.attn"),
+            3 => e.df_mark_wob,
+            4 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
+            else => false,
+        } else switch (mode) {
+            2, 3, 4 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
+            5 => std.mem.eql(u8, x.name, "tf_dsv41_x3ld_epi_v1.down") or (x.glue and std.mem.eql(u8, x.name, "glue.sioq_moe")),
+            else => false,
+        };
+        if (!match) return;
+        e.df_at = null;
+        e.df_wob_at = null;
+        const c = e.out.orderedRemove(at);
+        std.debug.assert(c.defer_side and !c.side and !c.fork and !c.join and !c.defer_join and c.begin == .none);
+        try e.out.append(e.a, c);
     }
 
     /// TF_DSV41_COEF_LATE: a deferred coef launch moves to just before the next exchange of its fork region; same data.
@@ -345,6 +438,8 @@ pub const Emitter = struct {
     pub fn fusedNorm(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm) !void {
         if (e.o.format == .release_fp8) {
             if (norm != null) return error.ReleaseRefusesR1; // RMS_FOLD is part of r1, which the release path refuses
+            e.df_mark_wob = std.mem.eql(u8, tag, "wo_b");
+            defer e.df_mark_wob = false;
             return @import("release_dense.zig").fused(e, tag, ps);
         }
         const m: usize = @intCast(e.n);
@@ -370,7 +465,10 @@ pub const Emitter = struct {
         } else try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = false } });
         const z: Arg = if (lay.z_total > 0) try e.buf("L.{s}.z", .{tag}, .f32, &.{@intCast(lay.z_total)}) else .none;
         const counters = try e.buf("L.{s}.cnt", .{tag}, .i32, &.{@intCast(lay.c_total)});
+        const mark_wob = std.mem.eql(u8, tag, "wo_b");
         for (lay.launches[0..lay.n_launches]) |l| {
+            e.df_mark_wob = mark_wob;
+            defer e.df_mark_wob = false;
             const T = try e.a.alloc(Arg, l.count);
             const svh = try e.a.alloc(Arg, l.count);
             const ys = try e.a.alloc(Arg, l.count);
@@ -568,7 +666,7 @@ pub fn emit(a: std.mem.Allocator, cfg: *const Config, w: *const Widths, o: Optio
 pub fn initWindow(a: std.mem.Allocator, cfg: *const Config, w: *const Widths, o: Options, layers: []const u32, n: i64, start: i64) !Emitter {
     try cfg.validate();
     if (o.world == 0 or o.world > 8 or (o.world != 3 and (cfg.heads % o.world != 0 or cfg.o_groups % o.world != 0)) or
-        n < 1 or n > 64 or start < 0 or o.limit < n or start > o.limit - n or
+        n < 1 or n > @import("rowtab.zig").rows_max or start < 0 or o.limit < n or start > o.limit - n or
         o.rope_rows < n or start > o.rope_rows - n) return error.InvalidBlock;
     _ = partition.outputGroups(cfg.o_groups, o.rank, o.world) catch return error.InvalidBlock;
     try @import("block_admission.zig").options(cfg, o, layers, n);

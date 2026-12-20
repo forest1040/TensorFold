@@ -6,16 +6,18 @@
 
 // Every barrier and cluster sync is kept (a CTA with no entries still takes part); other lines are topk_kernel's.
 
+// Stream (topk_b_stream_kernel): no shared image cache, each pass rereads its images from global (ept up to 512).
+
 #include "topk_cuda.cu"
 
 namespace dsv41_topk {
 
-__global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
+template <bool Stream>
+__device__ __forceinline__ void select_b(const Args& a, uint32_t* img) {
     cg::cluster_group cl = cg::this_cluster();
     const Job J = blockIdx.z == 0 ? a.job[0] : a.job[1];        // (no dynamic indexing: no local memory)
     const int CL = static_cast<int>(cl.num_blocks()), rank = static_cast<int>(cl.block_rank());
     const int r = blockIdx.y, tid = threadIdx.x, lane = tid & 31;
-    extern __shared__ uint32_t img[];                            // SL = 512 x ept images (0: missing)
     __shared__ int hist[2][256];
     __shared__ int tot[256];
     __shared__ int ws[2 * NW];
@@ -33,28 +35,31 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
     if (rank == 0 && tid == 0 && J.cnt) J.cnt[r] = 0;            // before the first cluster barrier (release)
     const float* srow = J.s + static_cast<long long>(r) * J.ss;
     const int* crow = J.cand ? J.cand + static_cast<long long>(r) * J.cs : nullptr;
-    for (int i = tid; i < nr; i += NT) {                         // images, coalesced
+    auto at = [&](int i) -> uint32_t {                           // entry lo + i's image (0: missing or past the bound)
+        if (i >= n) return 0u;
         const int e = lo + i;
         uint32_t u = 0;
-        if (i < n) {
-            if (J.mode == 2) {                                   // block e: max over its visible members, newest +inf
-                float m = 0.f;                                   // tl.max (maxnumf) over the members, masked -inf
-                for (int j = 0; j < a.bs; ++j) {
-                    const int p = e * a.bs + j;
-                    const float v = p < nvis ? srow[p] : -INFINITY;
-                    m = j ? fmaxf(m, v) : v;
-                }
-                if (e == (nvis - 1) / a.bs) m = INFINITY;
-                if (e * a.bs < nvis) u = image(m);
-            } else if (J.mode == 3) {
-                if (crow[e / a.bs] >= 0) u = image(srow[e]);
-            } else {
-                u = image(srow[e]);
+        if (J.mode == 2) {                                   // block e: max over its visible members, newest +inf
+            float m = 0.f;                                   // tl.max (maxnumf) over the members, masked -inf
+            for (int j = 0; j < a.bs; ++j) {
+                const int p = e * a.bs + j;
+                const float v = p < nvis ? srow[p] : -INFINITY;
+                m = j ? fmaxf(m, v) : v;
             }
+            if (e == (nvis - 1) / a.bs) m = INFINITY;
+            if (e * a.bs < nvis) u = image(m);
+        } else if (J.mode == 3) {
+            if (crow[e / a.bs] >= 0) u = image(srow[e]);
+        } else {
+            u = image(srow[e]);
         }
-        img[i] = u;
+        return u;
+    };
+    if (!Stream) {
+        for (int i = tid; i < nr; i += NT) img[i] = at(i);       // images, coalesced
+        __syncthreads();
     }
-    __syncthreads();
+    auto img_at = [&](int i) -> uint32_t { return Stream ? at(i) : img[i]; };
     uint32_t prefix = 0, pmask = 0;
     int above = 0, quota_mode = 0;                               // 0: every match selected; 1: equal images capped
     for (int p = 0; p < 4; ++p) {
@@ -63,7 +68,7 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
         __syncthreads();
         const int shift = 24 - 8 * p;
         for (int i0 = 0; i0 < nr; i0 += NT) {
-            const uint32_t v = img[i0 + tid];
+            const uint32_t v = img_at(i0 + tid);
             const bool m = v != 0 && (v & pmask) == prefix;
             const unsigned act = __ballot_sync(FULL, m);
             if (m) {
@@ -116,7 +121,7 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
     const int xe = max(0, min(J.ept, n - e0));                   // this thread's entries below the bound
     int gt = 0, eq = 0;
     for (int x = 0; x < xe; ++x) {
-        const uint32_t v = img[e0 + x];
+        const uint32_t v = img_at(e0 + x);
         if (v == 0) continue;
         const uint32_t mv = v & pmask;
         gt += mv > prefix;
@@ -145,7 +150,7 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
     {
         int er = pre_eq;
         for (int x = 0; x < xe; ++x) {
-            const uint32_t v = img[e0 + x];
+            const uint32_t v = img_at(e0 + x);
             if (v == 0) continue;
             const uint32_t mv = v & pmask;
             if (mv > prefix) ++sel;
@@ -159,7 +164,7 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
     {
         int er = pre_eq, o = off;
         for (int x = 0; x < xe; ++x) {
-            const uint32_t v = img[e0 + x];
+            const uint32_t v = img_at(e0 + x);
             if (v == 0) continue;
             const uint32_t mv = v & pmask;
             bool s = mv > prefix;
@@ -178,6 +183,16 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
     }
     if (rank == 0)
         for (int i = total + tid; i < J.k; i += NT) orow[i] = -1;
+}
+
+__global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
+    extern __shared__ uint32_t img[];                            // SL = 512 x ept images (0: missing)
+    select_b<false>(a, img);
+}
+
+// topk_b_kernel's selection with no dynamic shared memory: every pass rereads the row's scores from L2
+__global__ void __launch_bounds__(NT, 1) topk_b_stream_kernel(Args a) {
+    select_b<true>(a, nullptr);
 }
 
 }  // namespace dsv41_topk

@@ -127,3 +127,42 @@ test "the release's families: 1,790 B a token replicated, 1,060 split, the FP4 a
     var m = moved;
     try std.testing.expectEqualStrings("comp.14", m.families()[4].name);
 }
+
+test "dsv41 kv layout: source-layer metadata wiring and window/page boundary invariants" {
+    const t = std.testing;
+    const rel = Release{};
+    var l = try Layout.fromConfig(rel, .{ .page = 256 });
+    const fams = l.families();
+
+    // Exact 4 KV sources {2, 8, 14, 20} -> 8 families (comp + index_k pairs)
+    try t.expectEqual(@as(u32, 4), l.nsources);
+    try t.expectEqualSlices(u32, &.{ 2, 8, 14, 20 }, l.sources[0..l.nsources]);
+
+    // Every layer 0..40 maps cleanly: only KV sources have compOf/indexOf, and ratios match Release
+    for (0..40) |li| {
+        const layer: u32 = @intCast(li);
+        if (rel.isKvSource(layer)) {
+            const ci = l.compOf(layer) orelse return error.TestUnexpectedResult;
+            const ii = l.indexOf(layer) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(ci + 1, ii);
+            try t.expectEqual(rel.compressRatio(layer), fams[ci].ratio);
+            try t.expectEqual(rel.compressRatio(layer), fams[ii].ratio);
+        } else {
+            try t.expectEqual(@as(?u32, null), l.compOf(layer));
+            try t.expectEqual(@as(?u32, null), l.indexOf(layer));
+        }
+    }
+
+    // SWA window (128) and page (256) boundary divisibility for compressed ratios (1 and 2)
+    const window: u32 = 128;
+    for ([_]u32{ 1, 2 }) |ratio| {
+        try t.expectEqual(@as(u32, 0), window % ratio);
+        try t.expectEqual(@as(u32, 0), l.opts.page % ratio);
+        // Compressed row counts at window-1, window, window+1 are monotonic and non-decreasing
+        const r_m1 = (window - 1) / ratio;
+        const r_eq = window / ratio;
+        const r_p1 = (window + 1) / ratio;
+        try t.expect(r_m1 <= r_eq and r_eq <= r_p1);
+        try t.expectEqual(@as(u32, window / ratio), r_eq);
+    }
+}

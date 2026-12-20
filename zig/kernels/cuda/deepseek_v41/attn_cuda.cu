@@ -9,6 +9,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include "common/qmm_frag.cuh"
+#include "common/fp8_mma.cuh"
+#include "common/l2_policy.cuh"
 
 namespace dsv41_attn {
 
@@ -420,6 +422,9 @@ cudaError_t launch_one(const Args& a, cudaStream_t stream) {
 }
 
 #include "attn_split.cuh"
+#include "attn_pf.cuh"
+#include "attn_pf_stream.cuh"
+#include "attn_rms2.cuh"
 
 template <int KW, bool ROWS, bool HAS_HI, int P>
 cudaError_t launch_split(const Args& a, cudaStream_t stream) {
@@ -571,6 +576,10 @@ template __global__ void dsv41_attn::split_kernel<4, false, false, 17>(dsv41_att
 template __global__ void dsv41_attn::split_kernel<4, false, true, 17>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<4, true, false, 17>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<4, true, true, 17>(dsv41_attn::Args);
+extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_swa(dsv41_attn::PfArgs a) { dsv41_attn::pf_body<false>(a); }
+extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_comp(dsv41_attn::PfArgs a) { dsv41_attn::pf_body<true>(a); }
+extern "C" __global__ void __launch_bounds__(dsv41_attn::ST_NT, 1) tf_dsv41_stream_topk_rb4(dsv41_attn::StreamArgs a) { dsv41_attn::stream_topk_body(a); }
+extern "C" __global__ void __launch_bounds__(dsv41_attn::RMS2_NT, dsv41_attn::RMS2_MIN_BLOCKS) tf_dsv41_attn_rms2(dsv41_attn::Rms2Args a) { dsv41_attn::rms2_body(a); }
 template __global__ void dsv41_attn::split_kernel<2, false, false, 20>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<2, false, true, 20>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<2, true, false, 20>(dsv41_attn::Args);

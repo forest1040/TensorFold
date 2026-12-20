@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include "common/cp_async.cuh"
+#include "common/reduce.cuh"
 
 namespace dsv41_mhc_pf {
 
@@ -290,6 +291,8 @@ inline cudaError_t dispatch(const Args& a, int mode, bool fn32, bool tap, cudaSt
     }
 }
 
+#include "mhc_pf_fused.cuh"
+
 }  // namespace dsv41_mhc_pf
 
 #ifndef DSV41_MHC_PF_NO_TORCH    // the compile test builds the kernels alone (nvcc, no torch headers)
@@ -330,3 +333,7 @@ template __global__ void dsv41_mhc_pf::site_kernel<false, 1, false, false>(const
 template __global__ void dsv41_mhc_pf::site_kernel<false, 1, true, false>(const dsv41_mhc_pf::Args);
 template __global__ void dsv41_mhc_pf::site_kernel<false, 2, false, false>(const dsv41_mhc_pf::Args);
 template __global__ void dsv41_mhc_pf::site_kernel<false, 2, true, false>(const dsv41_mhc_pf::Args);
+template __global__ void dsv41_mhc_pf::site_finish_kernel<true, 2, false>(const dsv41_mhc_pf::FusedArgs);
+template __global__ void dsv41_mhc_pf::site_finish_kernel<true, 2, true>(const dsv41_mhc_pf::FusedArgs);
+template __global__ void dsv41_mhc_pf::site_finish_kernel<false, 1, false>(const dsv41_mhc_pf::FusedArgs);
+template __global__ void dsv41_mhc_pf::site_finish_kernel<false, 2, false>(const dsv41_mhc_pf::FusedArgs);

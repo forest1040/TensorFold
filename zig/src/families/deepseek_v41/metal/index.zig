@@ -49,8 +49,8 @@ pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 
 pub const Pipelines = struct {
     score: mtl.Pipeline,
-    /// Metal 4 NAX 64x64x32 prefill indexer (0-ULP bit-exact; null off tensor-unit GPUs or TF_CTL != 0)
     score_nax: ?mtl.Pipeline = null,
+    use_nax: bool = false,
     /// decode's few rows: eight simdgroups a group over one decoded query (the same bits)
     dec: mtl.Pipeline,
     /// one decode row over long keys: keys M and heads N on MMA, the same bits as `dec`
@@ -69,12 +69,14 @@ pub const Pipelines = struct {
     pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
         const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
         defer lib.deinit();
-        var p: Pipelines = undefined;
         const use_nax = device.tensorUnits() and (@import("sys").environment.read(bool, "TF_DSV41_IX_NAX", true) catch true);
+        const score_nax: ?mtl.Pipeline = if (use_nax) mtl.Pipeline.initOptional(device, lib, "tf_dsv41_ix_scores_nax", false) catch null else null;
+        errdefer if (score_nax) |sn| sn.deinit();
+        var p: Pipelines = undefined;
         p.score = try mtl.Pipeline.init(device, lib, "tf_dsv41_ix_scores", false);
         errdefer p.score.deinit();
-        p.score_nax = if (use_nax) mtl.Pipeline.initOptional(device, lib, "tf_dsv41_ix_scores_nax", false) catch null else null;
-        errdefer if (p.score_nax) |sn| sn.deinit();
+        p.score_nax = score_nax;
+        p.use_nax = use_nax and score_nax != null;
         p.dec = try mtl.Pipeline.init(device, lib, "tf_dsv41_ix_scores_dec", false);
         errdefer p.dec.deinit();
         p.dec_r1 = try mtl.Pipeline.init(device, lib, "tf_dsv41_ix_scores_dec_r1", false);
@@ -88,6 +90,7 @@ pub const Pipelines = struct {
     }
 
     pub fn deinit(p: *Pipelines) void {
+        if (p.score_nax) |sn| sn.deinit();
         p.score.deinit();
         if (p.score_nax) |sn| sn.deinit();
         p.dec.deinit();
@@ -148,8 +151,19 @@ pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, qs: Ref, w: Re
         .mask_stride = c.mask_stride,
         .w_scale = c.w_scale,
     };
-    const use_nax = p.score_nax != null and c.rows >= 16 and c.keys >= 16;
-    e.setPipeline(if (use_nax) p.score_nax.? else p.score);
+    if (p.use_nax and c.rows >= 16 and c.keys >= 16) {
+        e.setPipeline(p.score_nax.?);
+        e.setBuffer(q.buf, q.off, 0);
+        e.setBuffer(qs.buf, qs.off, 1);
+        e.setBuffer(w.buf, w.off, 2);
+        e.setBuffer(ik.buf, ik.off, 3);
+        e.setBuffer(s.buf, s.off, 4);
+        e.setBuffer(cm.buf, cm.off, 5);
+        e.setValue(args, 6);
+        e.dispatchGroups(mtl.Size.of((c.keys + 63) / 64, (c.rows + 31) / 32, 1), mtl.Size.of(128, 1, 1));
+        return;
+    }
+    e.setPipeline(p.score);
     e.setBuffer(q.buf, q.off, 0);
     e.setBuffer(qs.buf, qs.off, 1);
     e.setBuffer(w.buf, w.off, 2);
@@ -157,12 +171,8 @@ pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, qs: Ref, w: Re
     e.setBuffer(s.buf, s.off, 4);
     e.setBuffer(cm.buf, cm.off, 5);
     e.setValue(args, 6);
-    if (use_nax) {
-        e.dispatchGroups(mtl.Size.of((c.keys + 63) / 64, (c.rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
-    } else {
-        const chunks = (c.keys + args.chunk - 1) / args.chunk;
-        e.dispatchGroups(mtl.Size.of(chunks, (c.rows + rows_group - 1) / rows_group, 1), mtl.Size.of(32 * simdgroups, 1, 1));
-    }
+    const chunks = (c.keys + args.chunk - 1) / args.chunk;
+    e.dispatchGroups(mtl.Size.of(chunks, (c.rows + rows_group - 1) / rows_group, 1), mtl.Size.of(32 * simdgroups, 1, 1));
 }
 
 /// Decode's keys a threadgroup scores: enough threadgroups to fill the GPU, between 32 and 1024 keys.
@@ -311,4 +321,143 @@ test "dsv41 ix MMA scale guard matches scalar decode across all 256 e8m0 bytes" 
     try t.expectEqual(@as(u32, 1024), decChunkOf(1, max_keys));
     try t.expectError(error.BadIxRows, check(.{ .rows = 0, .keys = 16 }));
     try t.expectError(error.BadIxKeys, check(.{ .rows = 1, .keys = 0 }));
+}
+
+test "dsv41 metal index: masked NAX matches SIMD reference to 0-ULP across sparse and zero-mask tiles" {
+    const dev = mtl.Device.init() catch return;
+    defer dev.deinit();
+    var p = try Pipelines.load(dev);
+    defer p.deinit();
+    if (!p.use_nax or p.score_nax == null) return;
+
+    const q = try dev.queue();
+    defer q.deinit();
+
+    // Non-multiple-of-32 rows (45) and non-multiple-of-64 keys (200 = 25 blocks of 8), spanning 2x4 tiles
+    // including an all-zero-mask 64-key tile, partial-subtile masks, and causal boundaries.
+    const rows: u32 = 45;
+    const keys: u32 = 200;
+    const blocks: u32 = (keys + block - 1) / block; // 25
+    const opts = mtl.ResourceOptions.shared;
+
+    const q_buf = try dev.buffer(@as(usize, rows) * 2048, opts);
+    defer q_buf.deinit();
+    const qs_buf = try dev.buffer(@as(usize, rows) * 128, opts);
+    defer qs_buf.deinit();
+    const w_buf = try dev.buffer(@as(usize, rows) * heads * 2, opts);
+    defer w_buf.deinit();
+    const ik_buf = try dev.buffer(@as(usize, keys) * 68, opts);
+    defer ik_buf.deinit();
+    const cm_buf = try dev.buffer(@as(usize, rows) * blocks, opts);
+    defer cm_buf.deinit();
+    const s_ref = try dev.buffer(@as(usize, rows) * keys * 4, opts);
+    defer s_ref.deinit();
+    const s_nax = try dev.buffer(@as(usize, rows) * keys * 4, opts);
+    defer s_nax.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0xD541_1D3F);
+    const rand = prng.random();
+    rand.bytes(q_buf.slice(u8, @as(usize, rows) * 2048));
+    for (qs_buf.slice(u8, @as(usize, rows) * 128)) |*b| b.* = @intCast(120 + rand.intRangeAtMost(u8, 0, 14));
+    for (w_buf.slice(u16, @as(usize, rows) * heads)) |*w| {
+        const fv: f32 = (rand.float(f32) - 0.5) * 2.0;
+        const bits: u32 = @bitCast(fv);
+        w.* = @truncate(bits >> 16);
+    }
+    const ik_bytes = ik_buf.slice(u8, @as(usize, keys) * 68);
+    for (0..keys) |k| {
+        rand.bytes(ik_bytes[k * 68 ..][0..64]);
+        for (0..4) |g| ik_bytes[k * 68 + 64 + g] = @intCast(120 + rand.intRangeAtMost(u8, 0, 14));
+    }
+
+    // Build candidate mask:
+    // - tile 0 (blocks 0..7): mixed live/dead across both 16-row halves
+    // - tile 1 (blocks 8..15): ALL ZERO (exercises O(1) whole-tile skip!)
+    // - tile 2 (blocks 16..23): only rows 16..31 & blocks 20..23 live (exercises per-simdgroup sub-tile skip!)
+    // - tile 3 (block 24): tail partial block live on even rows
+    const cm = cm_buf.slice(u8, @as(usize, rows) * blocks);
+    @memset(cm, 0);
+    for (0..rows) |r| {
+        for (0..8) |b| {
+            if (((r * 7 + b * 3) % 5) == 0) cm[r * blocks + b] = 1;
+        }
+        if (r >= 16 and r < 32) {
+            cm[r * blocks + 20] = 1;
+            cm[r * blocks + 23] = 1;
+        }
+        if ((r % 2) == 0) cm[r * blocks + 24] = 1;
+    }
+
+    const call: Call = .{
+        .rows = rows,
+        .keys = keys,
+        .start = 160, // causal window crosses right through tiles 2..3
+        .ratio = 1,
+        .mask_stride = blocks,
+    };
+
+    var p_ref = p;
+    p_ref.use_nax = false;
+
+    const cb = q.commandBuffer();
+    const enc = cb.compute(.serial);
+    try encode(&p_ref, enc, .{ .buf = q_buf }, .{ .buf = qs_buf }, .{ .buf = w_buf }, .{ .buf = ik_buf }, .{ .buf = s_ref }, .{ .buf = cm_buf }, call);
+    try encode(&p, enc, .{ .buf = q_buf }, .{ .buf = qs_buf }, .{ .buf = w_buf }, .{ .buf = ik_buf }, .{ .buf = s_nax }, .{ .buf = cm_buf }, call);
+    enc.end();
+    cb.commit();
+    cb.wait();
+
+    const ref_vals = s_ref.slice(u32, @as(usize, rows) * keys);
+    const nax_vals = s_nax.slice(u32, @as(usize, rows) * keys);
+    var diffs: usize = 0;
+    for (ref_vals, nax_vals) |rb, nb| {
+        if (rb != nb) diffs += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), diffs);
+
+    // Quick isolated GPU timing at realistic >16K masked reindex shape (rows=128, keys=32768, 25% active blocks).
+    const t_rows: u32 = 128;
+    const t_keys: u32 = 32768;
+    const t_blocks: u32 = t_keys / block;
+    const t_q = try dev.buffer(@as(usize, t_rows) * 2048, opts);
+    defer t_q.deinit();
+    const t_qs = try dev.buffer(@as(usize, t_rows) * 128, opts);
+    defer t_qs.deinit();
+    const t_w = try dev.buffer(@as(usize, t_rows) * heads * 2, opts);
+    defer t_w.deinit();
+    const t_ik = try dev.buffer(@as(usize, t_keys) * 68, opts);
+    defer t_ik.deinit();
+    const t_cm = try dev.buffer(@as(usize, t_rows) * t_blocks, opts);
+    defer t_cm.deinit();
+    const t_s = try dev.buffer(@as(usize, t_rows) * t_keys * 4, opts);
+    defer t_s.deinit();
+    const t_cm_s = t_cm.slice(u8, @as(usize, t_rows) * t_blocks);
+    @memset(t_cm_s, 0);
+    // 25% of 64-key tiles active (every 4th 8-block group active -> 75% O(1) whole-tile skip).
+    for (0..t_rows) |r| {
+        var b: usize = 0;
+        while (b < t_blocks) : (b += 32) {
+            for (0..8) |j| t_cm_s[r * t_blocks + b + j] = 1;
+        }
+    }
+    const t_call: Call = .{ .rows = t_rows, .keys = t_keys, .start = t_keys - t_rows, .ratio = 1, .mask_stride = t_blocks };
+    var us_simd: f64 = 0;
+    var us_nax: f64 = 0;
+    for (0..12) |it| {
+        inline for (.{ &p_ref, &p }, 0..) |pp, mi| {
+            const tcb = q.commandBuffer();
+            const tenc = tcb.compute(.serial);
+            try encode(pp, tenc, .{ .buf = t_q }, .{ .buf = t_qs }, .{ .buf = t_w }, .{ .buf = t_ik }, .{ .buf = t_s }, .{ .buf = t_cm }, t_call);
+            tenc.end();
+            tcb.commit();
+            tcb.wait();
+            if (it >= 2) {
+                if (mi == 0) us_simd += tcb.gpuSeconds() * 1e6 else us_nax += tcb.gpuSeconds() * 1e6;
+            }
+        }
+    }
+    std.debug.print(
+        "[dsv41_index_p1] masked 128x32768 (25% tiles active) 0-ULP EXACT | SIMD={d:.1}us vs NAX={d:.1}us ({d:.2}x)\n",
+        .{ us_simd / 10.0, us_nax / 10.0, us_simd / us_nax },
+    );
 }

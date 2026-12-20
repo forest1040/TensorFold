@@ -4,6 +4,8 @@ const cuda = @import("cuda");
 pub const split = @import("release_split.zig").split;
 /// The experts' launches (release_experts.cu).
 pub const ex = @import("kernels_release_ex.zig");
+/// The SiOQ CPT-I8 + DynaMoE hot MXFP4 launches (dsv41_sioq_cpt.cu).
+pub const sioq = @import("kernels_release_sioq.zig");
 
 /// Mirrors RelActq: x bf16 rows at byte offset x_off and row stride x_ld (elements); rt optional (0: none).
 pub const Actq = extern struct {
@@ -87,13 +89,47 @@ pub const Sum = extern struct {
     f32: c_int = 0,
 };
 
+/// Mirrors RelActqI8Blk128: BF16 [m, k] -> optional ROT_H128 -> Class A I8_BLK128.
+pub const ActqI8Blk128 = extern struct {
+    x: u64,
+    x_off: u64 = 0,
+    x_ld: i64,
+    signs: u64 = 0,
+    codes: u64,
+    scales: u64,
+    m: c_int,
+    k: c_int,
+    rot_h128: c_int = 0,
+    pad: c_int = 0,
+};
+
+/// Mirrors RelScatterF32: contiguous FP32 [m, n] -> strided BF16/FP32 [m, y_ld] at column offset y_col.
+pub const ScatterF32 = extern struct {
+    src: u64,
+    dst: u64,
+    y_ld: i64,
+    y_col: i64 = 0,
+    m: c_int,
+    n: c_int,
+    f32: c_int = 0,
+    pad: c_int = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(Actq) == 56 and @sizeOf(Rms) == 80 and @sizeOf(Proj) == 120 and @sizeOf(ProjGrp) == 448 and @sizeOf(Sum) == 48);
+    std.debug.assert(@sizeOf(ActqI8Blk128) == 64 and @sizeOf(ScatterF32) == 48);
+    // P14: GB10 sm_121a hard opt-in shared memory ceiling (101,376 B).
+    const gb10_max_smem: u32 = 101_376;
+    for ([_]Form{ .fp8, .bf16, .mxfp4, .int8_g32 }) |form| {
+        for ([_]Size{ .decode, .mid, .prompt }) |sz| {
+            std.debug.assert(tile(form, sz).smem <= gb10_max_smem);
+        }
+    }
 }
 
 /// A staged tile's geometry (release_proj.cu's Cfg): rows and columns a CTA, threads, stages, dynamic shared bytes.
 pub const Tile = struct { rows: u32, cols: u32, threads: u32, smem: u32 };
-pub const Form = enum { fp8, bf16, mxfp4 };
+pub const Form = enum { fp8, bf16, mxfp4, int8_g32 };
 
 /// The tile a launch of m rows takes: decode (to 16 rows), mid (to 64) or prompt; the per-element steps are the same.
 pub const Size = enum { decode, mid, prompt };
@@ -108,6 +144,13 @@ pub fn tile(form: Form, size: Size) Tile {
             .decode => .{ .rows = 16, .cols = 64, .threads = 128, .smem = 38784 },
             .mid => .{ .rows = 64, .cols = 64, .threads = 256, .smem = 38400 },
             .prompt => .{ .rows = 128, .cols = 128, .threads = 512, .smem = 76800 },
+        };
+    }
+    if (form == .int8_g32) {
+        return switch (size) {
+            .decode => .{ .rows = 16, .cols = 64, .threads = 128, .smem = 25600 },
+            .mid => .{ .rows = 64, .cols = 64, .threads = 128, .smem = 50176 },
+            .prompt => .{ .rows = 128, .cols = 128, .threads = 512, .smem = 75264 },
         };
     }
     const g: [5]u32 = switch (size) {
@@ -127,11 +170,19 @@ pub const warp_threads = 128;
 /// The most CTAs a grid-stride glue launch takes.
 const most_ctas = 4096;
 
+fn optionalFunction(m: cuda.Module, name: [:0]const u8) ?cuda.Function {
+    var f: cuda.abi.Function = null;
+    if (m.d.api.cuModuleGetFunction(&f, m.handle, name.ptr) != cuda.abi.success) return null;
+    return .{ .d = m.d, .handle = f };
+}
+
 pub const Functions = struct {
     actq: cuda.Function,
     rms_actq: cuda.Function,
+    actq_i8_blk128: ?cuda.Function = null,
+    scatter_f32: ?cuda.Function = null,
     /// [form][decode, mid, prompt]
-    staged: [3][3]cuda.Function,
+    staged: [4][3]cuda.Function,
     /// [form]: the stage-free warp tiles (a persistent kernel's form, checked bit-equal)
     warp: [2]cuda.Function,
     fp8_grp: cuda.Function,
@@ -143,17 +194,20 @@ pub const Functions = struct {
         var f: Functions = .{
             .actq = try glue.function("tf_dsv41_rel_actq"),
             .rms_actq = try glue.function("tf_dsv41_rel_rms_actq"),
+            .actq_i8_blk128 = optionalFunction(glue, "tf_dsv41_rel_actq_i8_blk128"),
+            .scatter_f32 = optionalFunction(glue, "tf_dsv41_rel_scatter_f32"),
             .staged = .{
                 .{ try proj.function("tf_dsv41_rel_fp8"), try proj.function("tf_dsv41_rel_fp8_mid"), try proj.function("tf_dsv41_rel_fp8_prompt") },
                 .{ try proj.function("tf_dsv41_rel_bf16"), try proj.function("tf_dsv41_rel_bf16_mid"), try proj.function("tf_dsv41_rel_bf16_prompt") },
                 .{ try proj.function("tf_dsv41_rel_mxfp4"), try proj.function("tf_dsv41_rel_mxfp4_mid"), try proj.function("tf_dsv41_rel_mxfp4_prompt") },
+                .{ try proj.function("tf_dsv41_rel_int8_g32"), try proj.function("tf_dsv41_rel_int8_g32_mid"), try proj.function("tf_dsv41_rel_int8_g32_prompt") },
             },
             .warp = .{ try proj.function("tf_dsv41_rel_fp8_warp"), try proj.function("tf_dsv41_rel_bf16_warp") },
             .fp8_grp = try proj.function("tf_dsv41_rel_fp8_grp"),
             .mxfp4_grp = try proj.function("tf_dsv41_rel_mxfp4_grp"),
             .sum = try proj.function("tf_dsv41_rel_sum"),
         };
-        for ([_]Form{ .fp8, .bf16, .mxfp4 }, &f.staged) |form, *row| for (row, [_]Size{ .decode, .mid, .prompt }) |fun, size| {
+        for ([_]Form{ .fp8, .bf16, .mxfp4, .int8_g32 }, &f.staged) |form, *row| for (row, [_]Size{ .decode, .mid, .prompt }) |fun, size| {
             const t = tile(form, size);
             if (t.smem > 48 * 1024) try fun.allowDynamicShared(t.smem);
         };
@@ -180,6 +234,7 @@ pub fn checkProj(p: Proj, form: Form) !void {
     if (p.w == 0 or p.w % 16 != 0 or p.y == 0 or p.y_col < 0 or p.y_ld < p.y_col + p.n) return error.Shape;
     if (p.y % @as(u64, if (p.f32 != 0) 4 else 2) != 0) return error.Shape;
     if (uses_fp8_a and (p.sa == 0 or p.ws == 0 or p.sa_ld < @divExact(k, 32))) return error.Shape;
+    if (form == .int8_g32 and p.ws == 0) return error.Shape;
     const s = p.s;
     if (!(s == 1 or s == 2 or s == 4 or s == 8) or @rem(@divExact(p.k, 32), s) != 0) return error.Shape;
     if (s > 1 and (p.part == 0 or p.part % 8 != 0)) return error.Shape;
@@ -196,9 +251,10 @@ pub const Ops = struct {
     pub fn actq(o: Ops, a: Actq) !void {
         if (a.m <= 0 or a.k <= 0 or @rem(a.k, 32) != 0 or a.x_ld < a.k or a.codes == 0 or a.scales == 0) return error.Shape;
         const blocks = @as(u64, @intCast(a.m)) * @as(u64, @intCast(@divExact(a.k, 32)));
+        const vec8 = ((a.x +% a.x_off) & 15) == 0 and @rem(a.x_ld, 8) == 0 and (a.codes & 7) == 0 and (a.rt == 0 or (a.rt & 15) == 0);
         var args: cuda.Args = .{};
         args.add(a);
-        try cuda.launch.launch(o.f.actq, .{ .grid = .{ .x = ctas(blocks, 8) }, .block = .{ .x = glue_threads } }, o.s, &args);
+        try cuda.launch.launch(o.f.actq, .{ .grid = .{ .x = ctas(blocks, if (vec8) 64 else 8) }, .block = .{ .x = glue_threads } }, o.s, &args);
     }
 
     pub fn rmsActq(o: Ops, a: Rms) !void {
@@ -206,6 +262,24 @@ pub const Ops = struct {
         var args: cuda.Args = .{};
         args.add(a);
         try cuda.launch.launch(o.f.rms_actq, .{ .grid = .{ .x = ctas(@intCast(a.m), 1) }, .block = .{ .x = glue_threads } }, o.s, &args);
+    }
+
+    pub fn actqI8Blk128(o: Ops, a: ActqI8Blk128) !void {
+        if (a.m <= 0 or a.k <= 0 or @rem(a.k, 128) != 0 or a.x_ld < a.k or a.x == 0 or a.codes == 0 or a.scales == 0) return error.Shape;
+        const fun = o.f.actq_i8_blk128 orelse return error.Hi6Lut64GlueNotBuilt;
+        const blocks = @as(u64, @intCast(a.m)) * @as(u64, @intCast(@divExact(a.k, 128)));
+        var args: cuda.Args = .{};
+        args.add(a);
+        try cuda.launch.launch(fun, .{ .grid = .{ .x = ctas(blocks, 8) }, .block = .{ .x = glue_threads } }, o.s, &args);
+    }
+
+    pub fn scatterF32(o: Ops, a: ScatterF32) !void {
+        if (a.m <= 0 or a.n <= 0 or a.src == 0 or a.dst == 0 or a.y_col < 0 or a.y_ld < a.y_col + a.n) return error.Shape;
+        const fun = o.f.scatter_f32 orelse return error.Hi6Lut64GlueNotBuilt;
+        const total = @as(u64, @intCast(a.m)) * @as(u64, @intCast(a.n));
+        var args: cuda.Args = .{};
+        args.add(a);
+        try cuda.launch.launch(fun, .{ .grid = .{ .x = ctas(total, glue_threads) }, .block = .{ .x = glue_threads } }, o.s, &args);
     }
 
     /// The FP8 projection at its served split (`partBytes` of scratch at p.part when it splits).
@@ -237,6 +311,10 @@ pub const Ops = struct {
 
     pub fn bf16(o: Ops, p: Proj) !void {
         return o.project(served(p), .bf16, null);
+    }
+
+    pub fn int8G32(o: Ops, p: Proj) !void {
+        return o.project(served(p), .int8_g32, null);
     }
 
     fn served(p: Proj) Proj {
@@ -319,6 +397,9 @@ test "release launches refuse ragged groups, narrow views, odd splits and missin
     p.y = 68;
     try checkProj(p, .fp8);
     try checkProj(.{ .a = 64, .a_ld = 520, .w = 64, .y = 64, .y_ld = 128, .m = 1, .n = 128, .k = 512 }, .bf16);
+    try checkProj(.{ .a = 64, .a_ld = 520, .w = 64, .ws = 16, .y = 64, .y_ld = 128, .m = 1, .n = 128, .k = 512 }, .int8_g32);
+    try std.testing.expectError(error.Shape, checkProj(.{ .a = 64, .a_ld = 520, .w = 64, .ws = 0, .y = 64, .y_ld = 128, .m = 1, .n = 128, .k = 512 }, .int8_g32));
+    for ([_]Size{ .decode, .mid, .prompt }) |size| try std.testing.expect(tile(.int8_g32, size).smem <= 101376);
     try std.testing.expectEqual(@as(u32, 41472), tile(.fp8, .decode).smem);
     try std.testing.expectEqual(@as(u32, 99840), tile(.fp8, .prompt).smem);
     try std.testing.expectEqual(@as(u32, 98304), tile(.bf16, .prompt).smem);

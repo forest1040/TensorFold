@@ -51,10 +51,13 @@ fn namesArg(x: calls.Arg, role: []const u8) bool {
 
 /// The runtime's buffers (forward_prefill.State.long).
 pub const State = struct {
+    /// Initial capacity of `even`: covers budget / (2 * 512 * 8) = 32,768 (128 KiB) without mid-stream cuMemFree.
+    pub const even_init: usize = 32768;
     /// TF_DSV41_STREAM_LAZY: the stream scratch on demand (null: the plan holds it)
     lazy: ?Lazy = null,
     /// uint32 0, 2, 4, ...: the merge's gather rows (a split's first K slots are every other K-slot row)
     even: ?cuda.DeviceBuffer = null,
+    even_cap: usize = 0,
     even_host: std.ArrayList(u32) = .empty,
     /// int32 [1]: a row block's first position (the attention's POS)
     pos: ?cuda.DeviceBuffer = null,
@@ -67,20 +70,27 @@ pub const State = struct {
     }
 
     /// The gather rows for `n` (row, split) pairs, grown on the compute stream (the host copy stays alive).
-    fn evenRows(s: *State, gpa: std.mem.Allocator, r: *run.Runner, n: usize) !u64 {
-        if (s.even_host.items.len < n) {
-            const want = std.math.ceilPowerOfTwo(usize, n) catch n;
+    pub fn evenRows(s: *State, gpa: std.mem.Allocator, r: *run.Runner, n: usize) !u64 {
+        if (s.even) |b| if (s.even_cap >= n) return b.ptr;
+        if (s.even != null) try r.stream.synchronize();
+        const target = @max(even_init, n);
+        const want = std.math.ceilPowerOfTwo(usize, target) catch target;
+        if (s.even_host.items.len < want) {
             const old = s.even_host.items.len;
             try s.even_host.resize(gpa, want);
             for (s.even_host.items[old..], old..) |*v, i| v.* = @intCast(2 * i);
-            if (s.even) |*b| b.free();
+        }
+        var next = try cuda.DeviceBuffer.alloc(r.d, 4 * want);
+        errdefer next.free();
+        if (s.even) |*prev| {
+            prev.free();
             s.even = null;
+            s.even_cap = 0;
         }
-        if (s.even == null) {
-            s.even = try cuda.DeviceBuffer.alloc(r.d, 4 * s.even_host.items.len);
-            try cuda.copy_source.enqueue(r.d, s.even.?.ptr, std.mem.sliceAsBytes(s.even_host.items), r.stream);
-        }
-        return s.even.?.ptr;
+        try cuda.copy_source.enqueue(r.d, next.ptr, std.mem.sliceAsBytes(s.even_host.items[0..want]), r.stream);
+        s.even = next;
+        s.even_cap = want;
+        return next.ptr;
     }
 };
 

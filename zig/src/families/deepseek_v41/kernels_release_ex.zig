@@ -106,6 +106,13 @@ pub const Swiglu = extern struct {
 comptime {
     std.debug.assert(@sizeOf(Group) == 72 and @sizeOf(GateUp) == 176 and @sizeOf(Down) == 72);
     std.debug.assert(@sizeOf(Combine) == 72 and @sizeOf(Tfq6Combine) == 80 and @sizeOf(Swiglu) == 64);
+    // P14: GB10 sm_121a hard opt-in shared memory ceiling (101,376 B).
+    const gb10_max_smem: u32 = 101_376;
+    std.debug.assert(group_smem <= gb10_max_smem);
+    for ([_]Size{ .decode, .prompt }) |sz| {
+        std.debug.assert(tile(2, sz).smem <= gb10_max_smem);
+        std.debug.assert(tile(1, sz).smem <= gb10_max_smem);
+    }
 }
 
 pub const group_threads = 1024;
@@ -196,7 +203,7 @@ pub const Ops = struct {
         if (p.m <= 0 or p.topk <= 0 or p.nslots <= 0 or p.nids <= 0 or p.nslots > max_slots) return error.Shape;
         var args: cuda.Args = .{};
         args.add(p);
-        try cuda.launch.launch(o.f.group, .{ .grid = .{ .x = 1 }, .block = .{ .x = group_threads }, .shared = group_smem }, o.s, &args);
+        try cuda.launch.launch(o.f.group, .{ .grid = .{ .x = 1 }, .block = .{ .x = group_threads }, .shared = group_smem, .pdl = @import("kernels_ops.zig").pdlEnabled() }, o.s, &args);
     }
 
     fn checkTiles(n: c_int, k: c_int) !void {
@@ -238,7 +245,8 @@ pub const Ops = struct {
         var args: cuda.Args = .{};
         args.add(p);
         const total = @as(u64, @intCast(p.m)) * @as(u64, @intCast(p.n));
-        try cuda.launch.launch(o.f.combine, .{ .grid = .{ .x = ctas(total, glue_threads) }, .block = .{ .x = glue_threads } }, o.s, &args);
+        const vec8 = @rem(p.n, 8) == 0 and @rem(p.y_ld, 8) == 0 and @rem(p.y_col, 8) == 0 and (p.part & 15) == 0 and (p.y & 15) == 0 and (p.shared == 0 or ((p.shared & 15) == 0 and @rem(p.shared_ld, 8) == 0));
+        try cuda.launch.launch(o.f.combine, .{ .grid = .{ .x = ctas(if (vec8) total >> 3 else total, glue_threads) }, .block = .{ .x = glue_threads }, .pdl = @import("kernels_ops.zig").pdlEnabled() }, o.s, &args);
     }
 
     pub fn tfq6Combine(o: Ops, p: Tfq6Combine) !void {
@@ -255,7 +263,8 @@ pub const Ops = struct {
         var args: cuda.Args = .{};
         args.add(p);
         const blocks = @as(u64, @intCast(p.m)) * @as(u64, @intCast(@divExact(p.n, 32)));
-        try cuda.launch.launch(o.f.swiglu, .{ .grid = .{ .x = ctas(blocks, 8) }, .block = .{ .x = glue_threads } }, o.s, &args);
+        const vec8 = (p.gate & 15) == 0 and (p.up & 15) == 0 and @rem(p.gate_ld, 8) == 0 and @rem(p.up_ld, 8) == 0 and (p.codes & 7) == 0 and (p.v == 0 or (p.v & 15) == 0);
+        try cuda.launch.launch(o.f.swiglu, .{ .grid = .{ .x = ctas(blocks, if (vec8) 64 else 8) }, .block = .{ .x = glue_threads } }, o.s, &args);
     }
 };
 

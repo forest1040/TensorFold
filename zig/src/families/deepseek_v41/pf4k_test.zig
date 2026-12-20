@@ -378,7 +378,63 @@ test "TF_DSV41_GM_GU2: 0 / 1, and a 4,096-row segment's gate / up at GU2 over it
     }
 }
 
+test "TF_DSV41_PF_8K: requires memory ack, rejects PF_4K combo, emits 8,064-row encoder segment on RING=8192" {
+    defer Fake.pairs = &.{};
+    const on8 = [2][]const u8{ "TF_DSV41_PF_8K", "1" };
+    const ok8 = [2][]const u8{ "TF_DSV41_PF_8K_MEMORY_OK", "1" };
+    Fake.pairs = &.{on8};
+    try testing.expectError(error.InvalidEnvironment, pk.pf8k(&Fake.get));
+    Fake.pairs = &.{ on, ok, on8, ok8 };
+    try testing.expectError(error.InvalidEnvironment, pk.pfBigRows(&Fake.get));
+    Fake.pairs = &.{ on8, ok8 };
+    try testing.expectEqual(@as(u32, 8064), try pk.pfBigRows(&Fake.get));
+    try testing.expectEqual(@as(?u32, 8064), try pk.prefillRows(&Fake.get));
+    Fake.pairs = &.{ on8, ok8, .{ "TF_DSV41_PREFILL_CHUNK", "8064" }, .{ "TF_DSV41_PREFILL_ROWS", "8064" } };
+    try testing.expectEqual(@as(?u32, 8064), try pk.prefillRows(&Fake.get));
+    Fake.pairs = &.{ on8, ok8, .{ "TF_DSV41_PREFILL_CHUNK", "4096" } };
+    try testing.expectError(error.InvalidEnvironment, pk.prefillRows(&Fake.get));
+    Fake.pairs = &.{ on8, ok8, .{ "TF_DSV41_PREFILL_CHUNK", "8192" } };
+    try testing.expectError(error.InvalidEnvironment, pk.prefillRows(&Fake.get));
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    const w = try widths(a);
+    const layers = [_]u32{ 0, 1, 2, 8, 14, 20 };
+    const o8 = @import("forward_prefill_k4.zig").k4OptionsRows(.{ .gm_v2 = .one, .limit = 1 << 16, .rope_rows = (1 << 16) + 2048 }, 8064);
+    try testing.expect(o8.pf4k and o8.pf8k and o8.prefill_rows == 8064);
+    const cs = try bp.emitReplay(a, &cfg, &w, o8, &layers, 8064, 0, .encoder);
+    var saw_ring = false;
+    for (cs) |c| {
+        if (std.mem.eql(u8, c.name, "_fused") or std.mem.eql(u8, c.name, "_kv_store")) {
+            for (c.args) |arg| if (std.mem.eql(u8, arg.name, "RING")) {
+                try testing.expect(arg.arg.i <= 8192);
+                if (arg.arg.i == 8192) saw_ring = true;
+            };
+        }
+    }
+    try testing.expect(saw_ring);
+    const owned = try bp.ownCalls(a, cs, "k4~");
+    try @import("prefill_scratch.zig").validate(owned);
+    var o8_tc = o8;
+    o8_tc.rg_tc = true;
+    const cs_tc = try bp.emitReplay(a, &cfg, &w, o8_tc, &layers, 8064, 0, .encoder);
+    var tc_routes: usize = 0;
+    for (cs_tc) |c| if (isRoute(c)) {
+        try testing.expectEqual(@as(i64, 8064), c.args[0].arg.t.shape[0]);
+        try testing.expectEqual(@as(i64, bp.rg_tc_rows), c.args[10].arg.i);
+        tc_routes += 1;
+    };
+    try testing.expectEqual(layers.len - 1, tc_routes);
+    try testing.expectError(error.Unsupported, bp.emitReplay(a, &cfg, &w, o8, &layers, 8192, 0, .encoder));
+}
+
 test {
     _ = @import("index_scratch_test.zig");
     _ = @import("request_admission_test.zig");
+}
+
+test {
+    _ = @import("prefill_scratch_test.zig");
 }

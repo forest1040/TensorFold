@@ -69,10 +69,16 @@ pub const Model = struct {
     steps: bool = false,
     /// --decode-share: the replies' share of wall time beside a prompt's steps (null: `steps_decode_share` in steps)
     decode_share: ?f64 = null,
+    /// whether the backend retains prompt states (--prompt-cache-gib > 0)
+    prompt_cache: bool = false,
+    /// whether the backend isolates single-LoRA alias slots from base prompt cache
+    lora_cache_isolated: bool = false,
     /// the lanes' speculative pass while TF_DSV41_SPEC_DRAFT is unset (a backend that drafts behind its windows)
     spec_default: bool = false,
     /// speculative nucleus passes while TF_DSV41_SPEC_NUCLEUS is unset (backends with GPU filtered early picks)
     spec_nucleus_default: bool = false,
+    /// P18: Opt-in cross-backend `.sioq-kv` export/import hooks (`TF_SIOQ_KV_XFER=1`, null when off).
+    kv_xfer: ?api.KvXferHooks = null,
 };
 
 /// The replies' share of wall time beside a prompt in steps when neither --decode-share nor the env names one.
@@ -164,7 +170,10 @@ pub const Served = struct {
         }
         // draft trees (TF_DSV41_TREE / _DUP_MS / _ROWS; off by default): first-position siblings
         const trees = if (dspark_on) backend.trees orelse try tree.Settings.fromEnv() else tree.Settings{};
-        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettingsFor(&calib_env.env, backend.shape.block), .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step });
+        const ls = try lookup.Settings.fromEnv();
+        const copy_first_env = try @import("sys").environment.read(bool, "TF_DSV41_COPY_FIRST", false);
+        const copy_first = copy_first_env and ls.plan and ls.lookup;
+        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettingsFor(&calib_env.env, backend.shape.block), .copy_first = copy_first, .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step });
         s.arena = std.heap.ArenaAllocator.init(gpa);
         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), backend.forward_rows, @min(15, backend.forward_rows - 1));
         s.x.policy.depth.forward_rows = backend.forward_rows;
@@ -181,8 +190,11 @@ pub const Served = struct {
         applyShare(&s.host, backend);
         if (backend.steps) std.log.info("dsv41 prompts: {d} rows a step between the other streams' rounds, prompts {d:.2} of wall time beside replies", .{ backend.prefill_step, s.host.share.p });
         s.host.info_.logprobs = tgt.vtable.scored_prompt != null;
+        s.host.info_.structures = tgt.masks();
         // whole prompts only: steps, planned rounds and the phase wrapper run pieces that never score the prompt rows
         s.host.info_.prompt_logprobs = s.core.backend.vtable.prompt_rows and backend.rounds == null;
+        s.host.info_.prompt_cache = backend.prompt_cache;
+        s.host.info_.lora_cache_isolated = backend.lora_cache_isolated;
         s.host.info_.draft_sources = draftSources(dspark_on, s.cfg.max_copy > 0);
         // the lanes run on LaneHost's thread: a backend whose state is per thread binds it there
         s.host.on_thread = backend.on_thread;
@@ -190,16 +202,28 @@ pub const Served = struct {
         s.host.memory = backend.memory;
         s.host.keepalive_target = backend.keepalive;
         s.host.health = backend.health;
+        s.host.kv_xfer = backend.kv_xfer;
         // TF_DSV41_PREFILL_PIECES=1: the batcher plans the rounds; served shape only, same setting on every rank
         if (backend.rounds) |rounds| try rounds(backend.ptr, gpa, io, &s.host);
         s.lookup = null;
-        const ls = try lookup.Settings.fromEnv();
+        const pred_on = try @import("sys").environment.read(bool, "TF_DSV41_PREDICTION", false);
+        const pred_max = try @import("sys").environment.read(u32, "TF_DSV41_PREDICTION_MAX", 65536);
         if (ls.plan) {
             const pl = try gpa.create(lookup.Planner);
             pl.* = lookup.Planner.init(ls, &s.x.policy.depth.costs, dspark_on);
             s.lookup = pl;
-            s.host.proposers = .{ .ctx = pl, .make = makeLookup, .free = freeLookup };
-            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (ls.lookup) "" else ", lookup off" });
+            s.host.proposers = .{
+                .ctx = pl,
+                .make = makeLookup,
+                .make_with_prediction = if (pred_on and ls.lookup) makeLookupWithPrediction else null,
+                .free = freeLookup,
+            };
+            s.host.info_.prediction = pred_on and ls.lookup;
+            s.host.info_.prediction_max = pred_max;
+            if (pred_on and !ls.lookup) std.log.warn("dsv41 prediction: TF_DSV41_PREDICTION=1 requires TF_DSV41_LOOKUP=1; disabled", .{});
+            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s}{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (copy_first) ", copy-first" else "", if (pred_on and ls.lookup) ", prediction" else "", if (ls.lookup) "" else ", lookup off" });
+        } else if (pred_on) {
+            std.log.warn("dsv41 prediction: TF_DSV41_PREDICTION=1 requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; disabled", .{});
         }
         try s.host.start();
         s.rec = Recorder.init(gpa, io, s.host.engine());
@@ -215,6 +239,14 @@ pub const Served = struct {
         const x = try gpa.create(lookup.Proposer);
         errdefer gpa.destroy(x);
         x.* = try lookup.Proposer.init(pl, gpa, prompt, eos);
+        return x.proposer();
+    }
+
+    fn makeLookupWithPrediction(ctx: *anyopaque, gpa: Allocator, prompt: []const u32, prediction: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer {
+        const pl: *const lookup.Planner = @ptrCast(@alignCast(ctx));
+        const x = try gpa.create(lookup.Proposer);
+        errdefer gpa.destroy(x);
+        x.* = try lookup.Proposer.initWithPrediction(pl, gpa, prompt, prediction, eos);
         return x.proposer();
     }
 

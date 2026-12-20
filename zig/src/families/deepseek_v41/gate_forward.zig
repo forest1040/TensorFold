@@ -34,7 +34,24 @@ pub fn widths(a: std.mem.Allocator, w: *const load.Weights, p: *const plan.Plan)
                     var sb: [192]u8 = undefined;
                     const sname = std.fmt.bufPrint(&sb, "{s}.s", .{prefix}) catch break :blk_f .fp8;
                     if (w.map.get(sname)) |sv| {
-                        if (sv.rank == 2 and sv.shape[0] > 0 and sv.shape[0] == e.value_ptr.shape[0]) break :blk_f .mxfp4;
+                        if (sv.rank == 1 and sv.kind == .u8) {
+                            const rows_n = e.value_ptr.shape[0];
+                            const cols_p = e.value_ptr.shape[1];
+                            if (rows_n > 0 and cols_p > 0 and (cols_p % 3) == 0) {
+                                const k_log = (cols_p / 3) * 4;
+                                if ((k_log & 127) == 0 and sv.shape[0] == 64 + rows_n * (k_log / 128) * 2) {
+                                    var rb: [192]u8 = undefined;
+                                    const rname = std.fmt.bufPrint(&rb, "{s}.rot", .{prefix}) catch break :blk_f .hi6_lut64;
+                                    if (w.map.contains(rname)) break :blk_f .hi6_lut64_h128;
+                                    break :blk_f .hi6_lut64;
+                                }
+                            }
+                            return error.UnexpectedTensor;
+                        }
+                        if (sv.rank == 2 and sv.shape[0] > 0 and sv.shape[0] == e.value_ptr.shape[0]) {
+                            if (sv.kind == .f16) break :blk_f .int8_g32;
+                            break :blk_f .mxfp4;
+                        }
                     }
                     break :blk_f .fp8;
                 },

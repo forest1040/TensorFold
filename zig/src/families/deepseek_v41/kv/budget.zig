@@ -234,9 +234,67 @@ pub fn meminfo() !MemInfo {
     return parseMeminfo(buf[0..@intCast(n)]);
 }
 
+/// Free pages parked on Linux per-CPU lists (`/proc/zoneinfo` `pagesets` `count - high_min`), unseen by MemAvailable.
+pub const parked_resting: u64 = 1 << 29;
+
+pub fn parkedPagesBytes(text: []const u8, page: u64) u64 {
+    var count: u64 = 0;
+    var rest: u64 = 0;
+    var listed = false;
+    var rows = std.mem.splitScalar(u8, text, '\n');
+    while (rows.next()) |row| {
+        var words = std.mem.tokenizeAny(u8, row, " \t\r");
+        const first = words.next() orelse "";
+        if (std.mem.eql(u8, std.mem.trim(u8, row, " \t\r"), "pagesets")) {
+            listed = true;
+        } else if (listed and !std.mem.startsWith(u8, row, "    ") and !std.mem.startsWith(u8, row, "  vm stats")) {
+            listed = false;
+        } else if (listed and (std.mem.eql(u8, first, "count:") or std.mem.eql(u8, first, "high_min:"))) {
+            const n = std.fmt.parseInt(u64, words.next() orelse return 0, 10) catch return 0;
+            const sum = if (first[0] == 'c') &count else &rest;
+            sum.* = std.math.add(u64, sum.*, n) catch return 0;
+        }
+    }
+    if (count == 0) return 0;
+    const held = std.math.mul(u64, count, page) catch return 0;
+    const rests = if (rest > 0) std.math.mul(u64, rest, page) catch return 0 else parked_resting;
+    return held -| rests;
+}
+
+/// Reads `/proc/zoneinfo` on Linux to count free per-CPU parked pages beyond resting levels; 0 elsewhere or on error.
+pub fn parkedBytes() u64 {
+    if (@import("builtin").os.tag != .linux) return 0;
+    const fd = std.c.open("/proc/zoneinfo", .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return 0;
+    defer _ = std.c.close(fd);
+    var buf: [256 * 1024]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.read(fd, buf[len..].ptr, buf.len - len);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    return parkedPagesBytes(buf[0..len], std.heap.pageSize());
+}
+
+/// `/proc/meminfo` MemAvailable plus Linux per-CPU parked free pages, capped at MemTotal.
+pub fn meminfoCounting() !MemInfo {
+    var m = try meminfo();
+    const parked = parkedBytes();
+    m.available = @min(m.total, m.available +| parked);
+    return m;
+}
+
+/// P11 (ds4-entrpi #6): On integrated GPUs (`cudaDevAttrIntegrated`), trust non-double-counted unified free bytes:
+/// take `max(host_available_with_parked, cuda_mem_free)` clamped at `MemTotal`, never subtracting resident allocations twice.
+pub fn integratedAvailable(host: MemInfo, card_free: u64, integrated: bool) u64 {
+    if (!integrated) return host.available;
+    return @min(host.total, @max(host.available, card_free));
+}
+
 /// MemAvailable now in bytes: what the engine measures at the check (after the weights, before the pool).
 pub fn memAvailable() !u64 {
-    return (try meminfo()).available;
+    return (try meminfoCounting()).available;
 }
 
 /// A rank's pool bytes for `tokens` (whole rows a family, the split families' rows / W).
@@ -499,6 +557,32 @@ test "the measured check's knobs: growth / dip overrides, TF_DSV41_BOOT_MEASURED
     try std.testing.expectEqual(MemInfo{ .total = 126877032 * 1024, .available = 13526528 * 1024 }, mi);
     try std.testing.expectError(error.BadMeminfo, parseMeminfo("MemTotal: 1 kB\n"));
     if (@import("builtin").os.tag == .linux) try std.testing.expect(try memAvailable() > 0);
+}
+
+test "P11: integratedAvailable and parkedPagesBytes avoid double-counting GB10 unified RAM" {
+    const g: u64 = 1 << 30;
+    const host: MemInfo = .{ .total = 121 * g, .available = 7 * g };
+    // Integrated GB10: cuMemGetInfo free > raw MemAvailable recovers unified headroom, capped at MemTotal
+    try std.testing.expectEqual(13 * g, integratedAvailable(host, 13 * g, true));
+    try std.testing.expectEqual(7 * g, integratedAvailable(host, 5 * g, true));
+    try std.testing.expectEqual(121 * g, integratedAvailable(host, 200 * g, true));
+    // Discrete GPU: ignores card_free and preserves host MemAvailable
+    try std.testing.expectEqual(7 * g, integratedAvailable(host, 80 * g, false));
+    // Per-CPU parked pages parser counts free pages above high_min
+    const zi =
+        \\Node 0, zone   Normal
+        \\  pagesets
+        \\    cpu: 0
+        \\              count:    102146
+        \\              high_min: 2146
+        \\  vm stats threshold: 110
+        \\    cpu: 1
+        \\              count:    202146
+        \\              high_min: 2146
+        \\  all_unreclaimable: 0
+        \\
+    ;
+    try std.testing.expectEqual(@as(u64, 300_000 * 4096), parkedPagesBytes(zi, 4096));
 }
 
 test "the Zig check: measured at the end of boot, a measured rank 1 passes, a pool 1 GiB past the largest refuses" {

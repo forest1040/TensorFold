@@ -109,6 +109,23 @@ pub fn handoff(at: u64, rows: u32, window: u32) ?Handoff {
     return .{ .start = at + skip, .row0 = skip, .n = rows - skip };
 }
 
+/// P12 (`ReVolta #350`, `ds4 #1213`): Whether a prefill segment ending at `seg_end` overlaps the trailing
+/// `[prompt_len -| window, prompt_len)` suffix read by the DSpark drafter (`L40..42`).
+/// Algebraically exact: `L40..42` use sliding-window attention (`window = 128`) and never feed `L0..39`,
+/// so skipping tap materialization and DSpark ingest for segments strictly before `prompt_len - window` is 0-ULP exact.
+pub fn needsDsparkPrefill(seg_end: usize, prompt_len: usize, window: u32) bool {
+    if (prompt_len == 0 or window == 0) return false;
+    const cutoff = prompt_len -| @as(usize, window);
+    return seg_end > cutoff;
+}
+
+/// P12 (`ReVolta #350`, `ds4 #1213`): The trailing `[skip, total)` slice of a prompt needed by `L40..42` DSpark ingest.
+pub fn dsparkPrefillSpan(total: usize, window: u32) struct { skip: usize, count: usize } {
+    if (total == 0 or window == 0) return .{ .skip = total, .count = 0 };
+    const skip = total -| @as(usize, window);
+    return .{ .skip = skip, .count = total - skip };
+}
+
 /// One contiguous run of positions in the ring: rows [row, row + n) hold positions [at, at + n) of a range.
 pub const Span = struct { row: u32, n: u32, at: u32 };
 
@@ -258,4 +275,39 @@ test "CED restore or rewind cannot reuse stale rows before the replacement segme
         stash.tail(restart, restart + replacement.len, &got);
         try t.expectEqualSlices(u32, &replacement, &got);
     }
+}
+
+test "P12 DSpark L40..42 prefill skip is exact before prompt_len - 128 across short and 128K prompts" {
+    const t = std.testing;
+    const W: u32 = 128;
+    // Empty or zero window -> never needs DSpark prefill.
+    try t.expect(!needsDsparkPrefill(0, 0, W));
+    try t.expect(!needsDsparkPrefill(128, 128, 0));
+
+    // Short prompt (<= 128): every segment overlaps [0, prompt_len).
+    try t.expect(needsDsparkPrefill(64, 128, W));
+    try t.expect(needsDsparkPrefill(128, 128, W));
+
+    // 16K prompt in 2048-row segments: segments 0..6 (ending at 2048..14336 <= 16256) skip taps completely;
+    // only segment 7 (ending at 16384 > 16256) materializes taps!
+    const prompt_16k: usize = 16384;
+    var at: usize = 0;
+    var active_segs: usize = 0;
+    while (at < prompt_16k) : (at += 2048) {
+        if (needsDsparkPrefill(at + 2048, prompt_16k, W)) active_segs += 1;
+    }
+    try t.expectEqual(@as(usize, 1), active_segs);
+
+    // Boundary case: segment ends at prompt_len - 128 (cutoff) -> strictly before last 128 rows -> skipped!
+    // Next segment ends at prompt_len - 127 -> overlaps -> active!
+    try t.expect(!needsDsparkPrefill(2048, 2048 + 128, W));
+    try t.expect(needsDsparkPrefill(2048, 2048 + 127, W));
+
+    // Span helper bounds ingest strictly to the trailing 128 rows for 128K prompts.
+    const sp = dsparkPrefillSpan(131072, W);
+    try t.expectEqual(@as(usize, 131072 - 128), sp.skip);
+    try t.expectEqual(@as(usize, 128), sp.count);
+    const sp_short = dsparkPrefillSpan(42, W);
+    try t.expectEqual(@as(usize, 0), sp_short.skip);
+    try t.expectEqual(@as(usize, 42), sp_short.count);
 }

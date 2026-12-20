@@ -1,6 +1,7 @@
 //! Multi-segment prefill runs, the CED decoder replay and a segment's commit.
 
 const std = @import("std");
+const max_slots = @import("draft/iface.zig").max_slots;
 const block_prefill = @import("block_prefill.zig");
 const longpf = @import("longpf.zig");
 const image_opts = @import("image_opts.zig");
@@ -25,7 +26,7 @@ const ready = pf_glue.ready;
 pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
     const st = pf.state(f);
     const sw = f.pf_switch orelse return error.Unsupported;
-    if (segs.len == 0 or segs.len > 16) return error.BadWindow;
+    if (segs.len == 0 or segs.len > max_slots) return error.BadWindow;
     var sa = std.heap.ArenaAllocator.init(f.gpa);
     defer sa.deinit();
     const a = sa.allocator();
@@ -50,7 +51,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
     try ready(f);
     // the pages of every segment's positions, before any launch (each on its slot's table)
     if (f.kv) |kx| {
-        var needs: [16]@import("pool_growth.zig").Need = undefined;
+        var needs: [max_slots]@import("pool_growth.zig").Need = undefined;
         for (segs, needs[0..segs.len]) |sg, *need| {
             need.* = .{ .slot = kx.slots[sg.slot], .end = sg.start + sg.ids.len };
         }
@@ -80,7 +81,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
 
 /// Whether a multi-segment run takes `segs` (promptMulti's refusals), checked before the leader sends it.
 pub fn runnable(f: *Forward, segs: []const MultiSeg) !bool {
-    if (f.pf_switch == null or segs.len < 2 or segs.len > 16) return false;
+    if (f.pf_switch == null or segs.len < 2 or segs.len > max_slots) return false;
     var sa = std.heap.ArenaAllocator.init(f.gpa);
     defer sa.deinit();
     const a = sa.allocator();
@@ -104,7 +105,7 @@ pub const Replayed = @import("forward_types.zig").Replayed;
 
 /// Whether a batched decoder replay takes `segs`, checked before the leader sends it (emitMulti's refusals).
 pub fn replayRunnable(f: *Forward, segs: []const MultiSeg) !bool {
-    if (f.pf_switch == null or pf.state(f).mode != .replay or segs.len < 2 or segs.len > 16) return false;
+    if (f.pf_switch == null or pf.state(f).mode != .replay or segs.len < 2 or segs.len > max_slots) return false;
     var sa = std.heap.ArenaAllocator.init(f.gpa);
     defer sa.deinit();
     const a = sa.allocator();
@@ -126,7 +127,7 @@ pub fn replayRunnable(f: *Forward, segs: []const MultiSeg) !bool {
 pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
     const st = pf.state(f);
     const sw = f.pf_switch orelse return error.Unsupported;
-    if (st.mode != .replay or slots.len < 2 or slots.len > 16 or out.len < slots.len) return error.BadWindow;
+    if (st.mode != .replay or slots.len < 2 or slots.len > max_slots or out.len < slots.len) return error.BadWindow;
     var sa = std.heap.ArenaAllocator.init(f.gpa);
     defer sa.deinit();
     const a = sa.allocator();

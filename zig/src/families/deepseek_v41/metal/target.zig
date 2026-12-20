@@ -26,6 +26,7 @@ const pool_ = @import("pool.zig");
 const pool_bufs = @import("pool_bufs.zig");
 const pooled = @import("target_pool.zig");
 const tail_target = @import("tail_target.zig");
+const lora_ = @import("lora.zig");
 const iface = host.iface;
 const lanes = host.lanes;
 const Config = host.config.Config;
@@ -45,6 +46,8 @@ pub const Env = struct {
     lookup: ?forward.Lookup,
     /// the vision tower's kernels and weights (null: text only; a prompt with images is refused)
     vision: ?VisionRefs = null,
+    /// optional runtime PEFT LoRA overlay (null: base weights only)
+    lora: ?*const lora_.Adapter = null,
 };
 pub const VisionRefs = struct { kit: *const vision.Kit, w: *const vw.Weights };
 pub const Options = struct {
@@ -54,6 +57,8 @@ pub const Options = struct {
     prompt: prompt.Opts = .{},
     /// bytes of kept prompt states (0: no prompt cache)
     cache_bytes: u64 = 0,
+    /// model/checkpoint identity for `.sioq-kv` ABI binding
+    identity: u64 = 0,
     /// the weights' residency owner, which the target's own buffers join inside its load limit (null: none join)
     resident: ?*mtl.resident.Resident = null,
     pool: ?pool_.Setting = null, // TF_DSV41_POOL_TOKENS: null keeps `limit` positions per slot
@@ -108,6 +113,7 @@ pub const Target = struct {
         const t = try a.create(Target);
         errdefer a.destroy(t);
         t.* = .{ .a = a, .env = env, .opt = opt, .b = undefined, .pr = null, .front = null, .slots = &.{}, .cache = .{ .a = a, .cap = opt.cache_bytes } };
+        t.cache.openDisk(c, opt.identity);
         t.b = try forward.Bufs.init(env.device, c);
         errdefer t.b.deinit();
         if (opt.front) |client| {
@@ -162,7 +168,10 @@ pub const Target = struct {
         for (bufs.items) |b| bytes += b.length();
         // the owner refuses (and logs) buffers that would take it past its load limit
         t.joined = r.tryAddNow(bufs.items);
-        if (t.joined) std.log.info("dsv41 target: {d:.1} GiB of buffers joined the weights' residency set", .{mtl.ResidencySet.gibs(bytes)});
+        if (t.joined) {
+            for (t.slots) |*s| s.kv.resident = true;
+            std.log.info("dsv41 target: {d:.1} GiB of buffers joined the weights' residency set", .{mtl.ResidencySet.gibs(bytes)});
+        }
     }
     fn ownBuffers(t: *const Target, out: *std.ArrayList(mtl.Buffer)) !void {
         try out.appendSlice(t.a, &.{ t.b.buf, t.env.s.buf, t.env.tables.window, t.env.tables.compressed });
@@ -190,16 +199,23 @@ pub const Target = struct {
         t.a.free(t.pick_ids);
         t.a.destroy(t);
     }
-    /// The taps ring's rows: the drafter's context window.
+
+    /// The taps ring's rows: matches `kv.windowSlots` (window + max_rows = 160) so Tier-1 LCP rewind (<= 32 tok) is bit-exact.
     fn ringRows(c: *const Config) u32 {
-        return c.window;
+        return kv.windowSlots(c);
     }
     /// Values in a taps row: every target layer's hidden.
     fn tapWidth(c: *const Config) usize {
         return c.dspark_targets.len * c.hidden;
     }
-    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit, .scored_prompt = scoredPrompt, .prompt_rows = promptRows };
-    const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn };
+
+    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .lora = loraFn, .admit = pooled.admit, .warm = warmFn, .first_mask = firstMask, .scored_prompt = scoredPrompt, .prompt_rows = promptRows };
+    const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn, .lora = loraFn };
+
+    fn warmFn(ptr: *anyopaque, items: []const iface.Warm) void {
+        const t = self(ptr);
+        if (t.env.lookup) |l| launch_.prefetchWarm(t, l, items);
+    }
     pub fn target(t: *Target) iface.Target {
         return .{ .ptr = t, .vtable = if (t.front != null) &tail_vtable else &full_vtable };
     }
@@ -238,6 +254,28 @@ pub const Target = struct {
     fn imagesFn(ptr: *anyopaque, slot: u32, images: []const vrows.Image) anyerror!void {
         return self(ptr).setImages(slot, images);
     }
+
+    pub fn slotAdapterTag(t: *const Target, s: *const Slot) u64 {
+        if (!s.lora_on) return 0;
+        return if (t.env.lora) |la| la.cache_tag else 0;
+    }
+
+    fn loraFn(ptr: *anyopaque, slot: u32, active: bool) void {
+        const t = self(ptr);
+        if (slot >= t.slots.len) return;
+        const la = t.env.lora orelse {
+            t.slots[slot].lora_on = false;
+            return;
+        };
+        // If no alias is configured, LoRA applies to every request; with an alias, only matching requests activate it.
+        t.slots[slot].lora_on = if (la.alias != null) active else true;
+    }
+
+    fn firstMask(ptr: *anyopaque, slot: u32, bits: []const u32) void {
+        const t = self(ptr);
+        if (slot < t.slots.len) t.slots[slot].first_mask = bits;
+    }
+
     fn resumedFn(ptr: *anyopaque, slot: u32) u64 {
         const t = self(ptr);
         return if (slot < t.slots.len) t.slots[slot].resumed else 0;
@@ -270,15 +308,15 @@ pub const Target = struct {
         errdefer pooled.giveBackAll(t, slot);
         const s = st.s;
         const prompt_ids = s.hist.items; // image positions carry their virtual ids
-        if (st.hit) |e| if (e.ids.len == prompt_ids.len) return t.endPrompt(s, e.logits.?, smp, draw);
+        if (st.hit) |h| if (h.exact and h.len == ids.len and !h.aliased) return t.endPrompt(s, h.entry.logits.?, smp, draw);
         // states later prompts can resume from that share less than all of this one (kept as the prompt passes them)
         for (t.keepPoints(prompt_ids, s.resumed)) |end| if (end > 0) try t.keepAt(s, end);
-        t.pr.?.run(t.promptEnv(), &s.kv, &s.tail, prompt_ids) catch |e| return t.fail(e);
+        t.pr.?.run(t.promptEnvFor(s), &s.kv, &s.tail, prompt_ids) catch |e| return t.fail(e);
         return t.endPrompt(s, null, smp, draw);
     }
 
     /// A prompt's start on a free slot: a kept state that starts it (restored), else the slot cleared; ids recorded.
-    pub fn startPrompt(t: *Target, slot: u32, ids_in: []const u32) !struct { s: *Slot, hit: ?*snapshots.Entry } {
+    pub fn startPrompt(t: *Target, slot: u32, ids_in: []const u32) !struct { s: *Slot, hit: ?snapshots.Store.Hit } {
         if (slot >= t.slots.len) return error.NoSlot;
         try t.drainBehind();
         const s = &t.slots[slot];
@@ -299,7 +337,23 @@ pub const Target = struct {
         const ids: []const u32 = vids orelse ids_in;
         for (ids) |id| if (id >= c.vocab and !prep.isVid(id)) return error.BadToken;
         t.tree.forget(slot);
-        try pooled.place(t, slot, ids.len);
+        // Check cache before pool placement so visible-transcript alias splices reserve capacity for the full spliced KV length.
+        // Entries are partitioned by `slotAdapterTag(s)` (0 = base, non-zero = LoRA adapter+scale namespace).
+        const use_cache = t.cache.on() and !s.prompt_rows_mode;
+        var hit = if (use_cache) t.cache.best(ids, t.slotAdapterTag(s)) else null;
+        if (hit) |h| {
+            // Visible-transcript alias hits splice the full cached thinking turn ahead of the new suffix;
+            // guard against exceeding the slot's context limit or crossing image spans.
+            if (h.aliased) {
+                if (images.len > 0 or h.kv_len + (ids.len - h.len) >= t.opt.limit) hit = null;
+            } else {
+                for (images) |im| if (h.len > im.at and h.len < im.at + im.tokens) {
+                    hit = null;
+                };
+            }
+        }
+        const effective_len: usize = if (hit) |h| if (h.aliased) h.kv_len + (ids.len - h.len) else ids.len else ids.len;
+        try pooled.place(t, slot, effective_len);
         errdefer pooled.giveBackAll(t, slot);
         s.whole = false;
         s.open = false;
@@ -307,15 +361,11 @@ pub const Target = struct {
         s.hit_on = false;
         t.pr.?.forget(&s.tail);
         t.stats.prompts += 1;
-        var hit = if (t.cache.on() and !s.prompt_rows_mode) t.cache.best(ids, t.opt.prompt.isReplay()) else null;
-        if (hit) |e| for (images) |im| if (e.ids.len > im.at and e.ids.len < im.at + im.tokens) {
-            hit = null;
-        };
-        const at: u32 = if (hit) |e| @intCast(e.ids.len) else 0;
-        if (hit) |e| {
-            t.cache.restore(c, e, &s.kv, s.high, s.ring);
+        const at: u32 = if (hit) |h| @intCast(if (h.aliased) h.kv_len else h.len) else 0;
+        if (hit) |h| {
+            t.cache.restoreHit(c, h, &s.kv, s.high, s.ring);
             t.stats.hits += 1;
-            t.stats.cached_rows += at;
+            t.stats.cached_rows += h.len;
         } else snapshots.clear(c, &s.kv, s.high);
         // rows a failed whole prompt left are freed; the shared prompt runner reads this slot's rows, or none
         if (s.image_rows) |*r| r.deinit();
@@ -323,19 +373,29 @@ pub const Target = struct {
         if (images.len > 0) s.image_rows = try vrows.Rows.build(t.a, t.env.device, &t.tower.?, images, @intCast(ids.len), t.opt.prompt.chunk, at);
         t.pr.?.images = if (s.image_rows) |*r| r else null;
         s.resumed = at;
+        s.alias_delta = @intCast(effective_len - ids.len);
         s.tail.end = at;
         s.tail.done = at;
         s.hist.clearRetainingCapacity();
-        try s.hist.appendSlice(t.a, ids);
-        s.high = @max(at, ids.len);
+        if (hit) |h| {
+            if (h.aliased) {
+                try s.hist.appendSlice(t.a, h.entry.ids);
+                try s.hist.appendSlice(t.a, ids[h.len..]);
+            } else {
+                try s.hist.appendSlice(t.a, ids);
+            }
+        } else {
+            try s.hist.appendSlice(t.a, ids);
+        }
+        s.high = @max(at, s.hist.items.len);
         return .{ .s = s, .hit = hit };
     }
 
     /// The prompt's rows to `end`, short of its end, with the decoder's cone there: its taps and that state kept.
     pub fn keepAt(t: *Target, s: *Slot, end: u32) !void {
-        t.pr.?.run(t.promptEnv(), &s.kv, &s.tail, s.hist.items[0..end]) catch |e| return t.fail(e);
+        t.pr.?.run(t.promptEnvFor(s), &s.kv, &s.tail, s.hist.items[0..end]) catch |e| return t.fail(e);
         t.ringTaps(s, end);
-        t.cache.save(t.env.c, &s.kv, s.hist.items[0..end], s.ring, null, t.opt.prompt.isReplay()) catch {};
+        if (t.cache.on() and !s.prompt_rows_mode) t.cache.save(t.env.c, &s.kv, s.hist.items[0..end], s.ring, null, t.slotAdapterTag(s)) catch {};
     }
 
     /// The taps rows the last prompt run wrote, its rows before `end`, into the ring.
@@ -363,33 +423,87 @@ pub const Target = struct {
             t.ringTaps(s, n);
         }
         t.fillPromptTaps(s, n);
-        const choice = try pick.choose(t, logits, draw, smp);
+        const mask = s.first_mask;
+        s.first_mask = &.{};
+        const choice = try pick.chooseMasked(t, logits, mask, draw, smp);
         try logprob.promptRow(t.prompt_row, t.prompt_k, logits, choice);
         s.base = n;
         s.live = true;
         s.whole = true;
         // a thinking prompt is kept short of its <think> instead (keepPoints)
-        if (t.cache.on() and !s.prompt_rows_mode and s.resumed < n and t.keepPoints(s.hist.items, s.resumed)[1] == 0) t.cache.save(c, &s.kv, s.hist.items, s.ring, logits, t.opt.prompt.isReplay()) catch {};
+        const save_ok = t.cache.on() and !s.prompt_rows_mode;
+        if (save_ok and s.resumed < n and !endsWithThink(c, s.hist.items)) t.cache.save(c, &s.kv, s.hist.items, s.ring, logits, t.slotAdapterTag(s)) catch {};
         return choice;
     }
 
-    /// Extra kept states (0: none): before the first user turn, and before a thinking prompt's closing <think>.
-    pub fn keepPoints(t: *const Target, ids: []const u32, at: u32) [2]u32 {
+    fn endsWithThink(c: *const Config, ids: []const u32) bool {
+        return ids.len >= 2 and ids[ids.len - 1] == c.think_open and ids[ids.len - 2] == c.assistant;
+    }
+
+    /// Extra kept states (0: none): system+tools boundary, subsequent user turn boundaries, 4096-tok landmarks, and before closing <think>.
+    pub fn keepPoints(t: *const Target, ids: []const u32, at: u32) [16]u32 {
         const c = t.env.c;
         const n = ids.len;
-        var out: [2]u32 = .{ 0, 0 };
-        if (!t.cache.on()) return out;
-        // a fresh conversation shares the system text and tools, which end where the first user turn starts
-        if (std.mem.indexOfScalar(u32, ids, c.user)) |u| {
-            const floor = if (t.opt.prompt.isReplay()) @max(min_shared, prompt.keptOf(c, t.opt.prompt)) else min_shared;
-            if (u >= floor and u > at) out[0] = @intCast(u);
+        var out: [16]u32 = @splat(0);
+        if (!t.cache.on() or n == 0) return out;
+        var count: usize = 0;
+        var last: usize = at;
+        const think_cut: usize = if (endsWithThink(c, ids)) n - 1 else 0;
+        const cap_limit: usize = if (think_cut > 0) think_cut else n;
+
+        // 1. Turn landmarks: first user turn (>= min_shared) + subsequent user turns spaced >= 512 tokens (for subagents, compaction, mid-chat edits!)
+        var pos: usize = 0;
+        var first_done = false;
+        while (pos < cap_limit and count < 12) {
+            const rel = std.mem.indexOfScalar(u32, ids[pos..cap_limit], c.user) orelse break;
+            const u = pos + rel;
+            pos = u + 1;
+            if (!first_done) {
+                first_done = true;
+                if (u >= min_shared and u > last) {
+                    out[count] = @intCast(u);
+                    count += 1;
+                    last = u;
+                }
+            } else if (u >= last + 512) {
+                out[count] = @intCast(u);
+                count += 1;
+                last = u;
+            }
         }
-        if (!t.opt.prompt.isReplay() and n >= 2 and ids[n - 1] == c.think_open and ids[n - 2] == c.assistant and n - 1 > @max(at, out[0])) out[1] = @intCast(n - 1);
+        // 2. Periodic landmarks for long single-turn prompts (opt-in via TF_DSV41_LANDMARK_STEP; default 0 avoids running full decoder cones on intermediate chunks of single-turn prompts)
+        const landmark_step: usize = blk: {
+            if (std.c.getenv("TF_DSV41_LANDMARK_STEP")) |raw| {
+                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                if (std.fmt.parseInt(usize, s, 10)) |v| break :blk v else |_| {}
+            }
+            break :blk 0;
+        };
+        if (landmark_step > 0 and cap_limit >= landmark_step * 2 and count < 15) {
+            var mark: usize = ((last + landmark_step) / landmark_step) * landmark_step;
+            while (mark + 1024 < cap_limit and count < 15) : (mark += landmark_step) {
+                if (mark > last) {
+                    out[count] = @intCast(mark);
+                    count += 1;
+                    last = mark;
+                }
+            }
+        }
+        // 3. Before closing <think>
+        if (think_cut > last and count < 16) {
+            out[count] = @intCast(think_cut);
+        }
         return out;
     }
     pub fn promptEnv(t: *const Target) prompt.Env {
         const e = t.env;
-        return .{ .c = e.c, .p = e.p, .tables = e.tables, .model = e.model, .lookup = e.lookup, .queue = e.queue };
+        const always_lora = if (e.lora) |la| la.alias == null else false;
+        return .{ .c = e.c, .p = e.p, .tables = e.tables, .model = e.model, .lookup = e.lookup, .queue = e.queue, .lora = e.lora, .lora_on = always_lora };
+    }
+
+    pub fn promptEnvFor(t: *const Target, s: *const Slot) prompt.Env {
+        const e = t.env;
+        return .{ .c = e.c, .p = e.p, .tables = e.tables, .model = e.model, .lookup = e.lookup, .queue = e.queue, .lora = e.lora, .lora_on = s.lora_on };
     }
     fn ringPut(t: *const Target, s: *Slot, pos: u64, row: []const u16) void {
         const w = tapWidth(t.env.c);
@@ -403,7 +517,7 @@ pub const Target = struct {
         const c = t.env.c;
         const w = tapWidth(c);
         s.after_prompt = true;
-        s.ptaps_rows = if (w == 0) 0 else @min(n, ringRows(c));
+        s.ptaps_rows = if (w == 0) 0 else @min(n, c.window);
         const out = s.ptaps.slice(u16, @as(usize, s.ptaps_rows) * w);
         for (0..s.ptaps_rows) |i| {
             const pos = n - s.ptaps_rows + i;
@@ -455,12 +569,14 @@ pub const Target = struct {
         for (group, choices) |g, out| {
             const s = &t.slots[g.slot];
             const n = g.tokens.len;
+            const phys_start = g.start + s.alias_delta;
             if (!s.live) return error.SlotNotLive;
-            if (g.start != s.hist.items.len) return error.PositionMismatch;
+            if (phys_start != s.hist.items.len) return error.PositionMismatch;
             if (n == 0 or total + n > R or g.draws.len != n or out.len < n) return error.BadRows;
-            if (g.start + n > s.kv.limit) return error.PastLimit;
+            if (phys_start + n > s.kv.limit) return error.PastLimit;
             // the decode forward runs consecutive positions: a tree's rows must be one chain
             if (g.parents) |ps| for (ps, 0..) |q, r| if (q != @as(i32, @intCast(r)) - 1) return error.TreeWindow;
+            if (g.masks.len > 0 and g.masks.len % n != 0) return error.InvalidGrammarMasks;
             for (g.tokens) |id| if (id >= c.vocab) return error.BadToken;
             total += @intCast(n);
         }
@@ -475,15 +591,27 @@ pub const Target = struct {
         }
         t.launch(group, if (rec) |*r| r else null) catch |e| return t.fail(e);
         const lg = t.b.logitsOf(c, total);
+        var tasks: [R]picks.RowTask = undefined;
+        var n_tasks: usize = 0;
         var r0: usize = 0;
         for (group, choices) |g, out| {
             const s = &t.slots[g.slot];
             const n = g.tokens.len;
-            const keyed = if (g.sampling) |smp| smp.temperature > 0 and n > 1 else false;
-            if (keyed) try picks.keyed(lg[r0 * V ..][0 .. n * V], g.draws, g.sampling.?, t.pick_vals, t.pick_ids, out[0..n]) else {
-                for (0..n) |r| out[r] = try pick.choose(t, lg[(r0 + r) * V ..][0..V], g.draws[r], g.sampling);
+            const sampled = if (g.sampling) |smp| smp.temperature > 0 else false;
+            const words: usize = if (g.masks.len > 0) g.masks.len / n else 0;
+            if (sampled) {
+                for (0..n) |r| {
+                    const row_mask: []const u32 = if (words > 0) g.masks[r * words ..][0..words] else &.{};
+                    tasks[n_tasks] = .{ .row = lg[(r0 + r) * V ..][0..V], .mask = row_mask, .draw = g.draws[r], .s = g.sampling.?, .out = &out[r] };
+                    n_tasks += 1;
+                }
+            } else {
+                for (0..n) |r| {
+                    const row_mask: []const u32 = if (words > 0) g.masks[r * words ..][0..words] else &.{};
+                    out[r] = pick.argmaxMasked(lg[(r0 + r) * V ..][0..V], row_mask);
+                }
             }
-            s.base = g.start;
+            s.base = g.start + s.alias_delta;
             s.rows = @intCast(n);
             s.open = true;
             s.after_prompt = false;
@@ -495,13 +623,18 @@ pub const Target = struct {
             try logprob.windowRows(lg, r0, V, g, out[0..n]);
             r0 += n;
         }
+        if (n_tasks == 1) {
+            tasks[0].out.* = try pick.chooseMasked(t, tasks[0].row, tasks[0].mask, tasks[0].draw, tasks[0].s);
+        } else if (n_tasks > 1) {
+            try picks.keyedBatch(tasks[0..n_tasks], t.pick_vals, t.pick_ids);
+        }
         t.stats.launches += 1;
         if (rec) |*r| {
             r.lap(.choose);
             r.end();
         }
-        // each slot's next window starts with the pick after the drafts its picks accept: its Engram reads start now
-        if (t.env.lookup) |l| for (group, choices) |g, out| launch_.prefetchNext(t, l, g, out);
+        // each slot's next window starts with the pick after the drafts its picks accept: batch all slots' Engram reads now
+        if (t.env.lookup) |l| launch_.prefetchNextBatch(t, l, group, choices);
     }
 
     /// One launch of the decode forward over the segments' rows, each slot's ids at its positions from `start`.
@@ -510,7 +643,8 @@ pub const Target = struct {
         var runs: [R]Run = undefined;
         for (group, runs[0..group.len]) |g, *r| {
             const s = &t.slots[g.slot];
-            r.* = .{ .kv = &s.kv, .ids = g.tokens, .start = @intCast(g.start), .lookback = s.hist.items[@as(usize, @intCast(g.start)) -| look..@intCast(g.start)] };
+            const phys_start: usize = @intCast(g.start + s.alias_delta);
+            r.* = .{ .kv = &s.kv, .ids = g.tokens, .start = @intCast(phys_start), .lookback = s.hist.items[phys_start -| look..phys_start], .lora_on = s.lora_on };
         }
         return launch_.run(t, runs[0..group.len], group, rec);
     }
@@ -560,9 +694,10 @@ pub const Target = struct {
         const c = t.env.c;
         const w = tapWidth(c);
         const end: u64 = if (s.open) s.base else s.hist.items.len;
-        if (w == 0 or s.after_prompt or rows == 0 or start + rows > end or start + ringRows(c) < end) return null;
+        const phys_start = start + s.alias_delta;
+        if (w == 0 or s.after_prompt or rows == 0 or phys_start + rows > end or phys_start + ringRows(c) < end) return null;
         const out = s.ptaps.slice(u16, @as(usize, rows) * w);
-        for (0..rows) |i| @memcpy(out[i * w ..][0..w], s.ring[((start + i) % ringRows(c)) * w ..][0..w]);
+        for (0..rows) |i| @memcpy(out[i * w ..][0..w], s.ring[((phys_start + i) % ringRows(c)) * w ..][0..w]);
         t.stats.history_rows += rows;
         return .{ .address = @intFromPtr(s.ptaps.contents()), .rows = rows, .stride = @intCast(w) };
     }
@@ -582,6 +717,7 @@ pub const Target = struct {
         if (t.front) |fs| return tail_target.release(t, fs, slot);
         if (slot >= t.slots.len) return;
         const s = &t.slots[slot];
+        s.first_mask = &.{};
         defer s.prompt_rows_mode = false;
         if (s.filling) steps.abandon(t, s, slot);
         defer pooled.giveBack(t, slot);
@@ -590,11 +726,87 @@ pub const Target = struct {
         s.live = false;
         if (s.open) t.commitTaps(s, s.rows);
         s.open = false;
-        if (s.whole and t.cache.on() and !s.prompt_rows_mode) t.cache.save(t.env.c, &s.kv, s.hist.items, s.ring, null, t.opt.prompt.isReplay()) catch {};
+        const save_ok = t.cache.on() and !s.prompt_rows_mode;
+        if (s.whole and save_ok) t.cache.save(t.env.c, &s.kv, s.hist.items, s.ring, null, t.slotAdapterTag(s)) catch {};
     }
 
     /// The serial reference without lanes: the prompt, then one row a step, each drawn at its own position.
     pub fn serial(t: *Target, slot: u32, ids: []const u32, n: usize, smp: ?lanes.Sampling) ![]u32 {
         return launch_.serial(t, slot, ids, n, smp);
+    }
+
+    /// P18: Prefill (or reuse cached) `ids` on an idle slot and pack a cross-backend `SIQKV002` blob.
+    pub fn exportSioqKv(t: *Target, gpa: Allocator, ids: []const u32, lora_active: bool, compact_fp8: bool) !host.api.KvXferExport {
+        if (t.front != null or t.pr == null) return error.Unsupported;
+        if (ids.len == 0 or ids.len >= t.opt.limit) return error.BadShape;
+        const c = t.env.c;
+        const slot_idx: u32 = blk: {
+            for (t.slots, 0..) |*sl, i| {
+                if (!sl.live and !sl.filling) break :blk @intCast(i);
+            }
+            return error.Busy;
+        };
+        const s = &t.slots[slot_idx];
+        const prev_lora = s.lora_on;
+        s.lora_on = if (t.env.lora) |la| (if (la.alias != null) lora_active else true) else false;
+        const adapter_tag = t.slotAdapterTag(s);
+        defer s.lora_on = prev_lora;
+
+        const t0 = @import("prompt_prof.zig").now();
+        const st = try t.startPrompt(slot_idx, ids);
+        defer {
+            s.live = false;
+            s.open = false;
+            s.whole = false;
+            s.hist.clearRetainingCapacity();
+            pooled.giveBackAll(t, slot_idx);
+        }
+        const cache_hit = if (st.hit) |h| (h.exact and h.len == ids.len and !h.aliased) else false;
+        if (!cache_hit) {
+            t.pr.?.run(t.promptEnvFor(s), &s.kv, &s.tail, s.hist.items) catch |e| return t.fail(e);
+            if (t.cache.on() and !s.prompt_rows_mode) {
+                const p = &t.pr.?;
+                const all = p.logits(c);
+                const logits = all[(p.head - 1) * @as(usize, c.vocab) ..][0..c.vocab];
+                t.ringTaps(s, @intCast(ids.len));
+                t.cache.save(c, &s.kv, s.hist.items, s.ring, logits, adapter_tag) catch {};
+            }
+        }
+        const t_prefill = @import("prompt_prof.zig").now();
+
+        var win_slices: [64][]const u8 = undefined;
+        for (0..c.layers) |l| {
+            const wb = s.kv.regions[l].window;
+            win_slices[l] = wb.contents()[0..wb.length()];
+        }
+        var src_views: [8]host.sioq_kv_xfer.MetalSourceView = undefined;
+        for (c.kv_sources.items(), 0..) |src_layer, si| {
+            const r = &s.kv.regions[src_layer];
+            const ratio = c.compressRatio(src_layer);
+            const rows: usize = ids.len / ratio;
+            src_views[si] = .{
+                .layer = src_layer,
+                .pool_bf16 = kv.poolBytes(r, rows * @as(usize, c.head_dim) * 2),
+                .keys_fp4 = kv.keysBytes(r, rows * kv.index_key_bytes),
+                .carry_metal = if (r.carry) |cb| cb.contents()[0..cb.length()] else &.{},
+            };
+        }
+        const blob = try host.sioq_kv_xfer.packFromMetal(gpa, c, .{
+            .windows = win_slices[0..c.layers],
+            .window_slots = kv.windowSlots(c),
+            .sources = src_views[0..c.kv_sources.len],
+            .tokens = ids,
+            .adapter_tag = adapter_tag,
+            .compact_fp8 = compact_fp8,
+        });
+        const t_pack = @import("prompt_prof.zig").now();
+        return .{
+            .data = blob,
+            .token_count = @intCast(ids.len),
+            .prefill_ns = t_prefill - t0,
+            .pack_ns = t_pack - t_prefill,
+            .adapter_tag = adapter_tag,
+            .cache_hit = cache_hit,
+        };
     }
 };

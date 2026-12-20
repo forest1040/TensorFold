@@ -45,6 +45,7 @@ pub const Open = struct {
     done: [R]bool = undefined,
     draws: []const u64 = &.{},
     sampling: ?host.lanes.Sampling = null,
+    masks: []const u32 = &.{},
     out: []u32 = &.{},
 
     /// Chains of the tree: one from row 0, one from each row that is not its parent's first child.
@@ -202,8 +203,10 @@ pub const Tree = struct {
             for (whose[0..m]) |w| {
                 const o = &tr.open[trees[w[0]]];
                 const ch = &o.chains[w[1]];
+                const words: usize = if (o.masks.len > 0 and o.rows > 0) o.masks.len / o.rows else 0;
                 for (ch.rows[0..ch.n], 0..) |row, i| {
-                    const got = try picks.choose(t, lg[(r0 + i) * V ..][0..V], o.draws[row], o.sampling);
+                    const row_mask: []const u32 = if (words > 0) o.masks[@as(usize, row) * words ..][0..words] else &.{};
+                    const got = try picks.chooseMasked(t, lg[(r0 + i) * V ..][0..V], row_mask, o.draws[row], o.sampling);
                     // a row run again in front of a branch must choose as it did on its own chain
                     if (o.done[row] and o.out[row] != got) return error.BranchUnstable;
                     if (o.home[row] == w[1]) {
@@ -233,9 +236,11 @@ pub const Tree = struct {
         if (g.slot >= t.slots.len) return error.NoSlot;
         for (segs, 0..) |x, j| if (j != i and x.slot == g.slot) return error.BadRows;
         const s = &t.slots[g.slot];
+        const phys_start = g.start + s.alias_delta;
         if (!s.live) return error.SlotNotLive;
-        if (g.start != s.hist.items.len) return error.PositionMismatch;
-        if (out.len < g.tokens.len or g.start + g.tokens.len > s.kv.limit) return error.BadRows;
+        if (phys_start != s.hist.items.len) return error.PositionMismatch;
+        if (out.len < g.tokens.len or phys_start + g.tokens.len > s.kv.limit) return error.BadRows;
+        if (g.masks.len > 0 and (g.tokens.len == 0 or g.masks.len % g.tokens.len != 0)) return error.InvalidGrammarMasks;
         for (g.tokens) |id| if (id >= c.vocab) return error.BadToken;
         const o = &tr.open[g.slot];
         o.* = .{};
@@ -243,14 +248,15 @@ pub const Tree = struct {
         try o.split(g);
         o.pending = true; // the shadows it picks are taken for this round
         for (o.chains[1..o.n_chains]) |*ch| ch.shadow = try tr.pick(t, g.slot);
-        o.start = g.start;
+        o.start = phys_start;
         o.draws = g.draws;
         o.sampling = g.sampling;
+        o.masks = g.masks;
         o.out = out;
         @memset(o.done[0..o.rows], false);
         if (s.open) t.commitTaps(s, s.rows); // a window never kept keeps all its rows
         s.whole = false;
-        for (o.chains[1..o.n_chains]) |ch| tr.sync(c, &tr.shadows.items[ch.shadow.?], &s.kv, g.slot, g.start);
+        for (o.chains[1..o.n_chains]) |ch| tr.sync(c, &tr.shadows.items[ch.shadow.?], &s.kv, g.slot, phys_start);
         try s.hist.appendSlice(t.a, o.chains[0].ids[0..o.chains[0].n]);
         s.high = @max(s.high, s.hist.items.len);
     }
@@ -273,7 +279,10 @@ pub const Tree = struct {
         const sh = &tr.shadows.items[tr.shadows.items.len - 1];
         // beside the target's own buffers in the weights' residency owner, which refuses past its load limit
         var buf: [5 * 64 + 1]mtl.Buffer = undefined;
-        if (t.joined) sh.joined = t.opt.resident.?.tryAddNow(buffers(&sh.kv, &buf));
+        if (t.joined) {
+            sh.joined = t.opt.resident.?.tryAddNow(buffers(&sh.kv, &buf));
+            sh.kv.resident = sh.joined;
+        }
         return @intCast(tr.shadows.items.len - 1);
     }
 
@@ -362,7 +371,7 @@ fn buffers(st: *const kv.Slot, out: *[5 * 64 + 1]mtl.Buffer) []const mtl.Buffer 
     for (st.regions) |r| {
         out[n] = r.window;
         n += 1;
-        inline for (.{ "pool", "keys", "carry", "inputs" }) |f| if (@field(r, f)) |b| {
+        inline for (.{ "pool", "keys", "carry", "inputs", "sink" }) |f| if (@field(r, f)) |b| {
             out[n] = b;
             n += 1;
         };
@@ -390,10 +399,12 @@ pub fn copyRows(c: *const Config, dst: *const kv.Slot, src: *const kv.Slot, from
             const all = @min(snapshots.poolRowsOf(c, dst, @intCast(l), to), snapshots.poolRowsOf(c, src, @intCast(l), to));
             const lo: usize = @min(all, from / ratio);
             const hi: usize = @min(all, to / ratio + 1);
-            @memcpy(kv.poolBytes(&d, hi * row)[lo * row ..], kv.poolBytes(&s, hi * row)[lo * row ..]);
+            const prow = kv.poolRowBytes(c);
+            @memcpy(kv.poolBytes(&d, hi * prow)[lo * prow ..], kv.poolBytes(&s, hi * prow)[lo * prow ..]);
             const kb = kv.index_key_bytes;
             @memcpy(kv.keysBytes(&d, hi * kb)[lo * kb ..], kv.keysBytes(&s, hi * kb)[lo * kb ..]);
         }
+        if (d.sink) |ds| @memcpy(ds.contents()[0..ds.length()], s.sink.?.contents()[0..ds.length()]);
         if (d.carry) |dc| @memcpy(dc.contents()[0..dc.length()], s.carry.?.contents()[0..dc.length()]);
     }
 }

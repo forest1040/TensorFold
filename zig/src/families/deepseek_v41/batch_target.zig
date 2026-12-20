@@ -17,7 +17,7 @@ pub fn runOneChain(b: *Batch, sg: iface.Segment, ch: []u32, sampler: ?*samp.GpuS
     if (grammar) |g| try g.stage(try gg.segmentRows(&masked, &.{sg}));
     try b.window(&seg_mix, sg.tokens, more);
     if (sg.logprobs != null) try lp.capture(b.f, 0, rows);
-    var picks: [64]u32 = undefined;
+    var picks: [rowtab.rows_max]u32 = undefined;
     if (samp.sampled(sg.sampling))
         try sampler.?.choose(0, @intCast(rows), sg.sampling.?, sg.draws, ch[0..rows])
     else {
@@ -34,14 +34,14 @@ pub fn packCap(cap: u32, batch_invariant: bool) u32 {
 
 /// Target.window: multi-stream rounds with branched trees reserve primary slots and run with `more = i > 0`.
 pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32, sampler: ?*samp.GpuSampler, grammar: ?*gg.Masks) !void {
-    if (segments.len == 0 or segments.len > 16) return error.Slots;
-    var mix: [16]rowtab.Seg = undefined;
+    if (segments.len == 0 or segments.len > iface.max_slots) return error.Slots;
+    var mix: [iface.max_slots]rowtab.Seg = undefined;
     var masked: [gg.max_rows]gg.Row = undefined;
-    var reserved: u16 = 0;
+    var reserved: u32 = 0;
     var any_branched = false;
     for (segments, mix[0..segments.len], 0..) |sg, *m, i| {
         if (sg.slot >= b.ss.n) return error.Slots;
-        const bit = @as(u16, 1) << @intCast(sg.slot);
+        const bit = @as(u32, 1) << @intCast(sg.slot);
         if ((reserved & bit) != 0) return error.Slots;
         reserved |= bit;
         // structured output: each segment's bits checked before any forward goes out
@@ -74,10 +74,10 @@ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32
         return;
     }
 
-    var ranges: [16][2]usize = undefined;
+    var ranges: [iface.max_slots][2]usize = undefined;
     const nf = try rowtab.pack(mix[0..segments.len], packCap(b.cap, batch.rowOptions(b.f).batch_invariant), &ranges);
-    var ids: [64]u32 = undefined;
-    var picks: [64]u32 = undefined;
+    var ids: [rowtab.rows_max]u32 = undefined;
+    var picks: [rowtab.rows_max]u32 = undefined;
     for (ranges[0..nf], 0..) |rg, j| {
         var n: usize = 0;
         for (segments[rg[0]..rg[1]]) |sg| {
@@ -92,27 +92,35 @@ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32
         var greedy_rows = false;
         for (segments[rg[0]..rg[1]]) |sg| greedy_rows = greedy_rows or !samp.sampled(sg.sampling);
         if (greedy_rows) try b.f.greedy(picks[0..n]);
-        // TF_DSV41_SAMP_BATCH: the forward's keyed segments in one sampler call (two or more), others one each
-        var many: [16]samp.Seg = undefined;
+        // TF_DSV41_SAMP_BATCH: batch keyed segments (either candidates/nucleus or GPU full-vocab Gumbel-Max)
+        var many: [iface.max_slots]samp.Seg = undefined;
         var nm: usize = 0;
-        var batched: [16]bool = @splat(false);
+        var gmany: [iface.max_slots]samp.Seg = undefined;
+        var ngm: usize = 0;
+        var batched: [iface.max_slots]bool = @splat(false);
+        var gbatched: [iface.max_slots]bool = @splat(false);
         if (sampler) |x| if (x.batch) {
             var a: usize = 0;
             for (segments[rg[0]..rg[1]], choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
                 if (samp.sampled(sg.sampling) and x.batchable(sg.sampling.?)) {
-                    many[nm] = .{ .row0 = @intCast(a), .n = @intCast(sg.tokens.len), .s = sg.sampling.?, .positions = sg.draws, .out = ch[0..sg.tokens.len] };
+                    many[nm] = .{ .row0 = @intCast(a), .n = @intCast(sg.tokens.len), .s = sg.sampling.?, .positions = sg.draws, .out = ch[0..sg.tokens.len], .emc = sg.emc };
                     batched[i] = true;
                     nm += 1;
+                } else if (samp.sampled(sg.sampling) and x.batchableGumbel(sg.sampling.?)) {
+                    gmany[ngm] = .{ .row0 = @intCast(a), .n = @intCast(sg.tokens.len), .s = sg.sampling.?, .positions = sg.draws, .out = ch[0..sg.tokens.len], .emc = sg.emc };
+                    gbatched[i] = true;
+                    ngm += 1;
                 }
                 a += sg.tokens.len;
             }
             if (nm >= 2) try x.chooseSegments(many[0..nm]) else batched = @splat(false);
+            if (ngm >= 2) try x.chooseSegments(gmany[0..ngm]) else gbatched = @splat(false);
         };
         var a: usize = 0;
         for (segments[rg[0]..rg[1]], choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
             const rows = ch[0..sg.tokens.len];
-            if (batched[i]) {} else if (samp.sampled(sg.sampling))
-                try sampler.?.choose(@intCast(a), @intCast(rows.len), sg.sampling.?, sg.draws, rows)
+            if (batched[i] or gbatched[i]) {} else if (samp.sampled(sg.sampling))
+                try sampler.?.chooseEmc(@intCast(a), @intCast(rows.len), sg.sampling.?, sg.draws, rows, sg.emc)
             else
                 @memcpy(rows, picks[a..][0..rows.len]);
             if (sg.logprobs) |k| try lp.rows(b.f, a, rows, k, sg.logrows);

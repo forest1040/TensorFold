@@ -109,10 +109,8 @@ inline void tf_attn_update(thread TfAcc& s, uint hh, float sc, thread const floa
   for (uint i = 0; i < 16; ++i) s.acc[hh][i] = fma(p, x[i], s.acc[hh][i]);
 }
 
-// One lane's partial dot of a key with q: its 16 FMAs in dim order.
-inline float tf_attn_dot(thread const float* q, TfKey k) {
-  float x[16];
-  tf_attn_x16(k, x);
+// One lane's partial dot of an already-unpacked key with q: its 16 FMAs in dim order.
+inline float tf_attn_dot_x(thread const float* q, thread const float* x) {
   float v = 0.0f;
   for (uint i = 0; i < 16; ++i) v = tf_attn_step(v, q[i], x[i]);
   return v;
@@ -126,29 +124,28 @@ inline float tf_attn_reduce2(float v0, float v1, uint lane) {
   return w;
 }
 
-// Two keys: the scores in the fixed lane order, then softmax key by key; a block that never raises the max shares exps.
+// Two keys: unpack each key ONCE (halves BF16->FP32 ALU, 0-ULP identical!), scores in fixed lane order, then softmax.
 inline void tf_attn_batch(thread TfAcc& s, thread const TfQ& q, thread const TfKey* k, uint valid, float scale,
                           uint lane) {
-  const float w = tf_attn_reduce2(tf_attn_dot(q.v[0], k[0]), tf_attn_dot(q.v[0], k[1]), lane) * scale;
+  float x[TF_ATTN_KU][16];
+  tf_attn_x16(k[0], x[0]);
+  tf_attn_x16(k[1], x[1]);
+  const float w = tf_attn_reduce2(tf_attn_dot_x(q.v[0], x[0]), tf_attn_dot_x(q.v[0], x[1]), lane) * scale;
   const bool mine = ((valid >> (lane & 1u)) & 1u) != 0;
   if (!simd_any(mine && w > s.m[0])) {
     const float p = precise::exp(w - s.m[0]);
     for (uint u = 0; u < TF_ATTN_KU; ++u)
       if ((valid >> u) & 1u) {
-        float x[16];
-        tf_attn_x16(k[u], x);
         const float pu = simd_broadcast(p, u);
         s.l[0] = s.l[0] + pu;
-        for (uint i = 0; i < 16; ++i) s.acc[0][i] = fma(pu, x[i], s.acc[0][i]);
+        for (uint i = 0; i < 16; ++i) s.acc[0][i] = fma(pu, x[u][i], s.acc[0][i]);
         s.n += 1;
       }
     return;
   }
   for (uint u = 0; u < TF_ATTN_KU; ++u)
     if ((valid >> u) & 1u) {
-      float x[16];
-      tf_attn_x16(k[u], x);
-      tf_attn_update(s, 0, simd_broadcast(w, u), x);
+      tf_attn_update(s, 0, simd_broadcast(w, u), x[u]);
       s.n += 1;
     }
 }
@@ -287,9 +284,9 @@ inline void tf_attn_store(thread TfAccN<HS>& s, uint hh, float sink, const devic
 
 // Decode: a threadgroup is one row, HS heads and a simdgroup for each of the five chunks; simdgroup 0 joins them.
 
-// A decode threadgroup's shared memory: the chunks' states, their counts and the staged indices.
+// A decode threadgroup's shared memory: drops unused tacc[0] -> 10.25 KiB (fits 3 TGs/core = +50% occupancy!) with ZERO extra barrier!
 struct TfAttnDecShared {
-  float tacc[TF_ATTN_NCH][TF_ATTN_HS][TF_ATTN_D];
+  float tacc[TF_ATTN_NCH - 1][TF_ATTN_HS][TF_ATTN_D];
   float tml[TF_ATTN_NCH][TF_ATTN_HS][2];
   uint tn[TF_ATTN_NCH];
   int tidx[TF_ATTN_SEL];
@@ -319,17 +316,19 @@ inline void tf_attn_dec_row(const device uint4* Q, const device uint4* W, const 
   tf_attn_zero(s);
   if (sg == 0) tf_attn_window<PF>(s, q, W, m, a.scale, lane);
   else tf_attn_selected<PF>(s, q, C, (const threadgroup int*)tidx, m, sg - 1, a.scale, lane);
-  for (uint hh = 0; hh < TF_ATTN_HS; ++hh)
-    for (uint i = 0; i < 16; ++i) tacc[sg][hh][16 * lane + i] = s.acc[hh][i];
-  if (lane < 2 * TF_ATTN_HS) tml[sg][lane / 2][lane % 2] = (lane % 2) ? s.l[lane / 2] : s.m[lane / 2];
-  if (lane == 0) tn[sg] = s.n;
+  if (sg != 0) {
+    for (uint hh = 0; hh < TF_ATTN_HS; ++hh)
+      for (uint i = 0; i < 16; ++i) tacc[sg - 1][hh][16 * lane + i] = s.acc[hh][i];
+    if (lane < 2 * TF_ATTN_HS) tml[sg][lane / 2][lane % 2] = (lane % 2) ? s.l[lane / 2] : s.m[lane / 2];
+    if (lane == 0) tn[sg] = s.n;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg != 0) return;
   for (uint c = 1; c < TF_ATTN_NCH; ++c) {
     if (tn[c] == 0) continue;
     for (uint hh = 0; hh < TF_ATTN_HS; ++hh) {
       float ac[16];
-      for (uint i = 0; i < 16; ++i) ac[i] = tacc[c][hh][16 * lane + i];
+      for (uint i = 0; i < 16; ++i) ac[i] = tacc[c - 1][hh][16 * lane + i];
       tf_attn_join(s, hh, tml[c][hh][0], tml[c][hh][1], ac);
     }
   }
@@ -419,7 +418,15 @@ template <typename T>
   tf_attn_zero(s);
   const int lo = max(max(m.pos - int(TF_ATTN_WIN) + 1, 0), m.wlo);
   const device uint4* wk = W + ulong(m.wofs + lo - m.wbase) * (TF_ATTN_D / 8) + 2 * lane;
-  for (int t = lo; t <= m.pos; ++t, wk += TF_ATTN_D / 8) tf_attn_pkey(s, q, TfKey{wk[0], wk[1]}, scale, lane);
+  if (lo <= m.pos) {
+    TfKey kcur = TfKey{wk[0], wk[1]};
+    for (int t = lo; t <= m.pos; ++t) {
+      wk += TF_ATTN_D / 8;
+      TfKey knxt = (t < m.pos) ? TfKey{wk[0], wk[1]} : kcur;
+      tf_attn_pkey(s, q, kcur, scale, lane);
+      kcur = knxt;
+    }
+  }
   const device int4* ix = (const device int4*)(I + ulong(r) * TF_ATTN_SEL);
   const device uint4* ck = C + ulong(m.cofs) * (TF_ATTN_D / 8) + 2 * lane;
   for (uint run = 0; run < TF_ATTN_NCH - 1; ++run) {

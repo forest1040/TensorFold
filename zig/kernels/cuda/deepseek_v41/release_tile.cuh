@@ -95,6 +95,7 @@ struct Cfg {
     static constexpr int SMEM = ST * STAGE;
     static constexpr int SPT = FP8 ? (NS + NT - 1) / NT : 1;
     static_assert(NW % 4 == 0 && RM >= 1 && ST >= 2 && STAGE % 128 == 0, "warp tiles span whole scale blocks");
+    static_assert(SMEM <= 101376, "GB10 sm_121a max opt-in SMEM is 101,376 B");
 };
 
 // A stage's scale bytes (rows [BM][SPS], then weight blocks [BN/32][SPS]) for groups g.. (ng of them), in registers.
@@ -109,7 +110,7 @@ __device__ __forceinline__ void scales_fetch(uint32_t (&v)[C::SPT], const uint8_
             v[j] = (s < ng && r < valid) ? sa[r * sa_ld + g + s] : 127u;
         } else {
             const int b = (i - C::BM * C::SPS) / C::SPS;
-            v[j] = (s < ng && b * 32 < cvalid) ? ws[(long long)b * groups + g + s] : 127u;
+            v[j] = (s < ng && b * 32 < cvalid) ? __ldcs(ws + (long long)b * groups + g + s) : 127u;
         }
     }
 }

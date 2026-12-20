@@ -71,6 +71,7 @@ pub const moe_tfq6 = impl.moe_tfq6;
 pub const exl3_fixture = impl.exl3_fixture;
 pub const tail_input = impl.tail_input;
 pub const tail_target = impl.tail_target;
+pub const sioq_dynamoe = impl.sioq_dynamoe;
 
 test {
     _ = impl;
@@ -82,4 +83,7 @@ test {
     _ = moe_tfq6;
     _ = @import("metal/tfq6_arithmetic_test.zig");
     _ = @import("metal/prompt_chunk.zig");
+    _ = host.p2_head_markov;
+    _ = host.sioq_kv_xfer;
+    _ = @import("core").sioq_lm_head_shortlist;
 }

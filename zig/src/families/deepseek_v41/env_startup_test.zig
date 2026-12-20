@@ -153,6 +153,8 @@ test "DeepSeek strict env: actual flag readers keep defaults, zero, one and name
         .{ .name = "TF_DSV41_ENGRAM_POLL", .default = false, .read = @import("engram_io.zig").pollEnv },
         .{ .name = "TF_DSV41_ENGRAM_AIO", .default = false, .read = @import("engram_io.zig").aioEnv },
         .{ .name = "TF_DSV41_ENGRAM_REAP_BATCH", .default = false, .read = @import("engram_io.zig").reapBatchEnv },
+        .{ .name = "TF_DSV41_ENGRAM_DEDUP", .default = false, .read = @import("engram_rows_linux.zig").dedupEnv },
+        .{ .name = "TF_DSV41_PF_KEEP_WS", .default = false, .read = @import("forward_prefill_k4.zig").keepWsEnv },
         .{ .name = "TF_DSV41_KV_SKIP_CLEAN_SYNC", .default = false, .read = @import("kv").device.skipCleanSyncOn },
         .{ .name = "TF_DSV41_KV_SPLIT_DEDUP", .default = false, .read = @import("kv").split.dedupOn },
         .{ .name = "TF_DSV41_KV_SPLIT_EARLY", .default = false, .read = @import("kv").split.earlyOn },
@@ -271,7 +273,9 @@ test "DeepSeek strict env: context, slots, pool and layers read blank as unset a
     try t.expectEqual(@as(u32, 1), try @import("slots.zig").countFromEnv());
     try t.expect(try @import("cuda_kv.zig").optionsFromEnv(4096, 2) == null);
     try t.expect(try model.layersEnv(t.allocator) == null);
-    for (names, [_][:0]const u8{ "0", "17", "1x", "3" }) |name, raw| _ = env.setenv(name, raw, 1);
+    _ = env.setenv("TF_DSV41_SLOTS", "32", 1);
+    try t.expectEqual(@as(u32, 32), try @import("slots.zig").countFromEnv());
+    for (names, [_][:0]const u8{ "0", "33", "1x", "3" }) |name, raw| _ = env.setenv(name, raw, 1);
     try t.expectError(error.InvalidEnvironment, model.contextEnv());
     try t.expectError(error.InvalidEnvironment, @import("slots.zig").countFromEnv());
     try t.expectError(error.InvalidEnvironment, @import("cuda_kv.zig").optionsFromEnv(4096, 2));
@@ -284,14 +288,14 @@ test "DeepSeek strict env: actual rows-cap reader accepts all existing buckets" 
     defer _ = env.unsetenv(name);
     _ = env.unsetenv(name);
     try t.expectEqual(@as(u32, 16), try batch.capFromEnv());
-    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }) |rows| {
+    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96, 128 }) |rows| {
         var buf: [16]u8 = undefined;
         const raw = try std.fmt.bufPrint(&buf, "{d}", .{rows});
         buf[raw.len] = 0;
         _ = env.setenv(name, buf[0..raw.len :0], 1);
         try t.expectEqual(rows, try batch.capFromEnv());
     }
-    for ([_][:0]const u8{ "0", "9", "63", "65", "bad" }) |raw| {
+    for ([_][:0]const u8{ "0", "10", "11", "63", "65", "127", "129", "bad" }) |raw| {
         _ = env.setenv(name, raw, 1);
         try t.expectError(error.InvalidEnvironment, batch.capFromEnv());
     }

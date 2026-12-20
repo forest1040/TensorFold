@@ -27,7 +27,9 @@ fn get(name: [:0]const u8) ?[]const u8 {
 /// The knobs as l2pf.settings reads them; the emitter's fixed values checked against their own knobs.
 pub fn settings(o: block.Options) !Settings {
     var s: Settings = .{};
-    s.mode = @fromBackingInt(@intCast(try @import("sys").environment.read(u8, "TF_DSV41_L2PF", 0)));
+    // P17: enable paced collective-window L2 prefetch by default on multi-rank SiOQ release_fp8 (strictly world >= 2).
+    const default_mode: u8 = if (o.format == .release_fp8 and o.sioq_moe and o.world >= 2) 1 else 0;
+    s.mode = @fromBackingInt(@intCast(try @import("sys").environment.read(u8, "TF_DSV41_L2PF", default_mode)));
     if (s.mode == .off) return s;
     s.rows = try @import("sys").environment.read(u32, "TF_DSV41_L2PF_ROWS", s.rows);
     // the emitter's launches carry these values (block.Options defaults): another value is refused
@@ -103,6 +105,10 @@ pub const L2pf = struct {
 pub fn install(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights) !?*L2pf {
     const s = try settings(f.opts);
     if (s.mode == .off) return null;
+    if (f.opts.format == .release_fp8 and (!f.opts.sioq_moe or f.opts.world < 2)) {
+        log.info("l2pf: skipped on release_fp8 world={d} sioq_moe={} (P17 guardrail: world >= 2 collective windows only)", .{ f.opts.world, f.opts.sioq_moe });
+        return null;
+    }
     return fill(gpa, f, weights, s) catch |e| switch (e) {
         error.L2pfTable, error.L2pfSpan => {
             log.err("l2pf: OFF ({t}): the decode windows run without the L2 prefetch (TF_DSV41_L2PF=1 asked for it)", .{e});

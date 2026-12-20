@@ -128,11 +128,14 @@ pub fn ingest(p: *anyopaque, slot: u32, start: u64, taps: iface.Taps, rws: []con
     for (rws, 0..) |r, i| if (r != rws[0] + i) return error.NotAPrefix;
     // a device-launched round already ingested this slot's window rows (afterPick): the same rows, positions
     if (x.dl) |dl| if (rws[0] == 0 and std.mem.indexOfScalar(u32, dl.slots[0..dl.k], slot) != null) if (x.bat.?.pend[slot]) |pd| if (pd.start == start and rws.len <= pd.n) return;
-    const n: u32 = @intCast(rws.len);
-    const r = x.f.runner;
-    const at = try rows.locate(taps.address, taps.rows, 2 * @as(u64, taps.stride), rws[0], n, x.one.ingest_rows, r.addressOf("w.taps") orelse return error.Unbound, x.stash);
-    try x.sendOp(&.{ rows.op_ingest, slot, @intCast(start), at.src, at.skip, n });
-    try x.doIngest(slot, start, at, n);
+    const taps_base = x.f.runner.addressOf("w.taps") orelse return error.Unbound;
+    // a window past the ingest's planned rows (a 17..64-row segment) goes in order, in slices of at most that many
+    var it: rows.Slices = .{ .n = @intCast(rws.len), .most = x.one.ingest_rows };
+    while (it.next()) |sl| {
+        const at = try rows.locate(taps.address, taps.rows, 2 * @as(u64, taps.stride), rws[0] + sl[0], sl[1], x.one.ingest_rows, taps_base, x.stash);
+        try x.sendOp(&.{ rows.op_ingest, slot, @intCast(start + sl[0]), at.src, at.skip, sl[1] });
+        try x.doIngest(slot, start + sl[0], at, sl[1]);
+    }
 }
 
 pub fn doIngest(x: *SlotPass, slot: u32, start: u64, at: rows.TapsAt, n: u32) !void {

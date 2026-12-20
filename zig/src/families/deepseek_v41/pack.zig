@@ -6,10 +6,57 @@ const log = std.log.scoped(.dsv41);
 const core = @import("core");
 const exl3 = @import("core").exl3_layout;
 const st = core.safetensors;
+const sioq = core.sioq_loader;
 const Io = std.Io;
 const reads = @import("pack_read.zig");
 
 pub const DType = st.DType;
+
+/// Metadata for a SiOQ v0.9.8 `HI6 + 64B int8 LUT` (`TIER_HI6 = 23`, `SCALE_HI6_LUT64_G128 = 22`) dense tensor.
+pub const Hi6Meta = struct {
+    file: u32,
+    rows: u32,
+    cols: u32,
+    rotation: u32,
+    act_mode: u32,
+    rot_seed_right: u64,
+    data_offset: u64,
+    data_bytes: u64,
+    scale_offset: u64,
+    scale_bytes: u64,
+    aux_bytes: u64,
+    version_major: u16,
+    version_minor: u16,
+};
+
+/// Fail-closed validation of `HI6 + 64B int8 LUT` descriptor fields and shard bounds.
+pub fn validateHi6Meta(m: Hi6Meta, file_size: u64) !void {
+    if (!sioq.scaleModeSupportedByVersionMinor(@backingInt(sioq.ScaleMode.hi6_lut64_g128), m.version_major, m.version_minor)) {
+        return error.UnsupportedSioqVersion;
+    }
+    if (m.rows == 0 or m.cols == 0 or (m.cols & 127) != 0) return error.UnexpectedShape;
+    if (m.cols > sioq.INT8_K_MAX) return error.UnexpectedShape;
+    if (m.act_mode != @backingInt(sioq.ActMode.i8_blk128)) return error.UnsupportedActMode;
+    if (m.rotation != 0 and m.rotation != 1) return error.UnsupportedRotation;
+    if (m.aux_bytes != 0) return error.BadScales;
+    const need_codes: u64 = @as(u64, m.rows) * @as(u64, m.cols >> 2) * 3;
+    const need_scales: u64 = 64 + @as(u64, m.rows) * @as(u64, m.cols >> 7) * 2;
+    if (m.data_bytes != need_codes) return error.UnexpectedShape;
+    if (m.scale_bytes != need_scales) return error.BadScales;
+    if (m.data_offset > file_size or m.data_bytes > file_size - m.data_offset) return error.BadSafetensors;
+    if (m.scale_offset > file_size or m.scale_bytes > file_size - m.scale_offset) return error.BadSafetensors;
+}
+
+/// Fail-closed validation of staged `HI6 + 64B int8 LUT` scale payload: exact length, no `-128` (`0x80`) LUT byte, finite FP16 scales.
+pub fn validateHi6LutAndScales(scale_bytes: []const u8, rows: u32, cols: u32) !void {
+    if (rows == 0 or cols == 0 or (cols & 127) != 0) return error.UnexpectedShape;
+    const need_scales: u64 = 64 + @as(u64, rows) * @as(u64, cols >> 7) * 2;
+    if (scale_bytes.len != need_scales) return error.BadScales;
+    for (scale_bytes[0..64]) |b| {
+        if (b == 0x80) return error.InvalidHi6Lut;
+    }
+    if (!sioq.scaleBufferIsFinite(.fp16, scale_bytes[64..])) return error.NonFiniteScale;
+}
 
 /// One stored tensor: its shard, dtype, shape and where its bytes start in that file.
 pub const Info = struct {
@@ -46,6 +93,8 @@ pub const Pack = struct {
     files: std.ArrayList([]const u8) = .empty,
     handles: std.ArrayList(Io.File) = .empty,
     names: std.StringArrayHashMapUnmanaged(Info) = .empty,
+    /// SiOQ v0.9.8 `HI6 + 64B int8 LUT` descriptor metadata keyed by tensor name (`<prefix>.weight`).
+    hi6_meta: std.StringHashMapUnmanaged(Hi6Meta) = .empty,
     /// the index's weight map (name -> shard); when set, names another shard owns are skipped
     owner: std.StringHashMapUnmanaged([]const u8) = .empty,
     bound: ?*const core.checkpoint_identity.Bound = null,
@@ -96,10 +145,11 @@ pub const Pack = struct {
             const buf = try readAllFile(gpa, io, file);
             errdefer gpa.free(buf);
             try bound.verifyShardBytes(i, buf);
-            const hdr_len = try st.headerSize(std.mem.readInt(u64, buf[0..8], .little), buf.len);
+            const span = try st.locateHeaderInMemory(buf);
             try p.handles.ensureUnusedCapacity(a, 1);
             try p.bound_indices.ensureUnusedCapacity(a, 1);
-            try p.addHeader(name, buf[8..][0..hdr_len], buf.len - 8 - hdr_len);
+            try p.addHeaderSpan(name, span);
+            if (st.isSioqMagic(buf[0..8])) try p.indexSioqBuffer(@intCast(p.files.items.len - 1), name, buf);
             p.bound_indices.appendAssumeCapacity(i);
             p.handles.appendAssumeCapacity(file);
             if (cache.bytes) |old| gpa.free(old);
@@ -128,23 +178,29 @@ pub const Pack = struct {
         p.dir = try a.dupe(u8, dir);
         const cwd = Io.Dir.cwd();
         var shards: std.ArrayList([]const u8) = .empty;
-        const index = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-        if (cwd.readFileAlloc(io, index, a, .limited(1 << 28))) |text| {
-            try p.useIndex(text);
+        if (try st.index.readIndex(a, io, dir)) |found| {
+            try p.useIndex(found.text);
             var it = p.owner.valueIterator();
             while (it.next()) |f| {
                 for (shards.items) |s| {
                     if (std.mem.eql(u8, s, f.*)) break;
                 } else try shards.append(a, f.*);
             }
-        } else |err| switch (err) {
-            error.FileNotFound => {
-                var d = try cwd.openDir(io, dir, .{ .iterate = true });
-                defer d.close(io);
-                var it = d.iterate();
-                while (try it.next(io)) |e| if (std.mem.endsWith(u8, e.name, ".safetensors")) try shards.append(a, try a.dupe(u8, e.name));
-            },
-            else => return err,
+        } else {
+            var d = try cwd.openDir(io, dir, .{ .iterate = true });
+            defer d.close(io);
+            var sioq_shards: std.ArrayList([]const u8) = .empty;
+            var it = d.iterate();
+            while (try it.next(io)) |e| {
+                if (std.mem.endsWith(u8, e.name, ".safetensors")) {
+                    try shards.append(a, try a.dupe(u8, e.name));
+                } else if (std.mem.endsWith(u8, e.name, ".sioq") and !std.mem.startsWith(u8, e.name, "moe_pop25") and !std.mem.startsWith(u8, e.name, "moe_mtp")) {
+                    try sioq_shards.append(a, try a.dupe(u8, e.name));
+                }
+            }
+            if (shards.items.len == 0 and sioq_shards.items.len > 0) {
+                try shards.appendSlice(a, sioq_shards.items);
+            }
         }
         if (shards.items.len == 0) return error.NoSafetensors;
         std.mem.sort([]const u8, shards.items, {}, lessStr);
@@ -167,13 +223,77 @@ pub const Pack = struct {
     }
 
     fn readFileHeader(p: *Pack, a: std.mem.Allocator, io: Io, name: []const u8, file: Io.File) !void {
-        var head: [8]u8 = undefined;
-        if (try file.readPositionalAll(io, &head, 0) != 8) return error.BadSafetensors;
         const len = try file.length(io);
-        const n = try st.headerSize(std.mem.readInt(u64, &head, .little), len);
-        const json = try a.alloc(u8, n);
-        if (try file.readPositionalAll(io, json, 8) != json.len) return error.BadSafetensors;
-        try p.addHeader(name, json, len - 8 - n);
+        const sz = std.math.cast(usize, len) orelse return error.BadSafetensors;
+        const span = try st.readHeaderFromFile(a, a, io, file, sz);
+        try p.addHeaderSpan(name, span);
+        try p.indexSioqFile(a, io, @intCast(p.files.items.len - 1), name, file, sz);
+    }
+
+    fn indexSioqBuffer(p: *Pack, file_id: u32, file_name: []const u8, buf: []const u8) !void {
+        if (buf.len < @sizeOf(sioq.FileHeader)) return error.BadSafetensors;
+        var hdr: sioq.FileHeader = undefined;
+        @memcpy(std.mem.asBytes(&hdr), buf[0..@sizeOf(sioq.FileHeader)]);
+        const table_bytes = std.math.mul(u64, hdr.tensor_count, @sizeOf(sioq.TensorDesc)) catch return error.BadSafetensors;
+        if (hdr.tensor_table_offset > buf.len or table_bytes > buf.len - hdr.tensor_table_offset) return error.BadSafetensors;
+        const off: usize = @intCast(hdr.tensor_table_offset);
+        const tb: usize = @intCast(table_bytes);
+        try p.indexSioqDescriptors(file_id, file_name, hdr, buf[off..][0..tb], buf.len);
+    }
+
+    fn indexSioqFile(p: *Pack, a: std.mem.Allocator, io: Io, file_id: u32, file_name: []const u8, file: Io.File, file_size: usize) !void {
+        if (file_size < 8) return;
+        var prefix: [8]u8 = undefined;
+        if (try file.readPositionalAll(io, &prefix, 0) != prefix.len) return error.BadSafetensors;
+        if (!st.isSioqMagic(&prefix)) return;
+        if (file_size < @sizeOf(sioq.FileHeader)) return error.BadSafetensors;
+        var raw_hdr: [@sizeOf(sioq.FileHeader)]u8 = undefined;
+        if (try file.readPositionalAll(io, &raw_hdr, 0) != raw_hdr.len) return error.BadSafetensors;
+        var hdr: sioq.FileHeader = undefined;
+        @memcpy(std.mem.asBytes(&hdr), &raw_hdr);
+        const table_bytes = std.math.mul(u64, hdr.tensor_count, @sizeOf(sioq.TensorDesc)) catch return error.BadSafetensors;
+        if (hdr.tensor_table_offset > file_size or table_bytes > file_size - hdr.tensor_table_offset) return error.BadSafetensors;
+        const tb: usize = @intCast(table_bytes);
+        if (tb == 0) return;
+        const table = try a.alloc(u8, tb);
+        if (try file.readPositionalAll(io, table, @intCast(hdr.tensor_table_offset)) != tb) return error.BadSafetensors;
+        try p.indexSioqDescriptors(file_id, file_name, hdr, table, file_size);
+    }
+
+    fn indexSioqDescriptors(p: *Pack, file_id: u32, file_name: []const u8, hdr: sioq.FileHeader, table: []const u8, file_size: u64) !void {
+        const a = p.arena.allocator();
+        const desc_sz = @sizeOf(sioq.TensorDesc);
+        if (table.len % desc_sz != 0) return error.BadSafetensors;
+        const count = table.len / desc_sz;
+        for (0..count) |i| {
+            var d: sioq.TensorDesc = undefined;
+            @memcpy(std.mem.asBytes(&d), table[i * desc_sz ..][0..desc_sz]);
+            if (d.tier != @backingInt(sioq.Tier.hi6) or d.scale_mode != @backingInt(sioq.ScaleMode.hi6_lut64_g128)) continue;
+            const tname = d.nameSlice();
+            if (tname.len == 0) return error.BadSafetensors;
+            if (p.owner.count() > 0) {
+                const owner = p.owner.get(tname) orelse continue;
+                if (!std.mem.eql(u8, owner, file_name)) continue;
+            }
+            const meta: Hi6Meta = .{
+                .file = file_id,
+                .rows = d.rows,
+                .cols = d.cols,
+                .rotation = d.rotation,
+                .act_mode = d.act_mode,
+                .rot_seed_right = d.rot_seed_right,
+                .data_offset = d.data_offset,
+                .data_bytes = d.data_bytes,
+                .scale_offset = d.scale_offset,
+                .scale_bytes = d.scale_bytes,
+                .aux_bytes = d.aux_bytes,
+                .version_major = hdr.version_major,
+                .version_minor = hdr.version_minor,
+            };
+            try validateHi6Meta(meta, file_size);
+            if (p.hi6_meta.contains(tname)) return error.DuplicateTensor;
+            try p.hi6_meta.put(a, try a.dupe(u8, tname), meta);
+        }
     }
 
     /// model.safetensors.index.json's weight map, before any header is added.
@@ -201,10 +321,20 @@ pub const Pack = struct {
 
     /// A shard's header JSON (`data_len` bytes follow; maxInt(u64) for dumps); a name already indexed is refused.
     pub fn addHeader(p: *Pack, file_name: []const u8, json: []const u8, data_len: u64) !void {
+        try p.addHeaderSpan(file_name, .{
+            .json = json,
+            .data_offset = 8 + json.len,
+            .data_len = std.math.cast(usize, data_len) orelse std.math.maxInt(usize),
+        });
+    }
+
+    /// A `.safetensors` or `SIOQ0001` shard header span; validates SIOQ0001 bounds and indexes tensors by absolute file offset.
+    pub fn addHeaderSpan(p: *Pack, file_name: []const u8, span: st.HeaderSpan) !void {
         const a = p.arena.allocator();
         const id: u32 = @intCast(p.files.items.len);
         const file_copy = try a.dupe(u8, file_name);
-        const header = try st.parseHeader(a, json, @intCast(data_len));
+        const header = try st.parseHeader(a, span.json, span.data_len);
+        try st.validateSpanEntries(span, header);
         var check = header.iterator();
         while (check.next()) |e| {
             if (p.owner.count() > 0) {
@@ -212,7 +342,7 @@ pub const Pack = struct {
                 if (!std.mem.eql(u8, owner, file_name)) continue;
             }
             if (p.names.contains(e.key_ptr.*)) return error.DuplicateTensor;
-            _ = std.math.add(u64, 8 + json.len, e.value_ptr.begin) catch return error.BadSafetensors;
+            _ = std.math.add(u64, span.data_offset, e.value_ptr.begin) catch return error.BadSafetensors;
         }
         try p.names.ensureUnusedCapacity(a, header.count());
         try p.files.ensureUnusedCapacity(a, 1);
@@ -226,7 +356,7 @@ pub const Pack = struct {
             }
             const gop = p.names.getOrPutAssumeCapacity(e.key_ptr.*);
             if (gop.found_existing) return error.DuplicateTensor;
-            gop.value_ptr.* = .{ .file = id, .dtype = v.dtype, .rank = v.rank, .shape = v.shape, .start = 8 + json.len + v.begin, .nbytes = v.end - v.begin };
+            gop.value_ptr.* = .{ .file = id, .dtype = v.dtype, .rank = v.rank, .shape = v.shape, .start = span.data_offset + v.begin, .nbytes = v.end - v.begin };
         }
     }
 
@@ -240,6 +370,10 @@ pub const Pack = struct {
 
     pub fn get(p: *const Pack, name: []const u8) ?Info {
         return p.names.get(name);
+    }
+
+    pub fn getHi6(p: *const Pack, name: []const u8) ?Hi6Meta {
+        return p.hi6_meta.get(name);
     }
 
     pub fn has(p: *const Pack, name: []const u8) bool {

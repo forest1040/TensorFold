@@ -10,6 +10,8 @@ const Norm = block.Emitter.Norm;
 
 /// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 31 entries a selection runs the Triton dtopk instead.
 const topk_max_ept: i64 = 31;
+/// topk_b.cu's stream twin (TF_DSV41_INDEX_BOUND, dense layers): 8 x 512 x 512 entries before the Triton dtopk
+const topk_stream_ept: i64 = 512;
 
 /// topk.plan: (cluster CTAs, entries a thread) for `nk` entries.
 fn topkPlan(nk: i64, cl_in: ?i64) [2]i64 {
@@ -29,14 +31,34 @@ pub fn selection(e: *Emitter, src: u32) ![2]Arg {
     };
 }
 
-/// attn_cuda's ticket words: a (row, head tile)'s ranks, 4 with the split kernel (`r1`, `r1_sig`, or release_fp8)
-pub fn ticketLen(e: *const Emitter) i64 {
-    return if (e.o.r1 or e.o.r1_sig or e.o.format == .release_fp8) 1024 else 256;
+var cached_attn_split_rows: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1);
+
+/// `TF_DSV41_ATTN_SPLIT_ROWS`: max rows keeping ATTN_SPLIT=4 cluster split active (default 2:
+/// higher values interact with Hopper/Blackwell PDL inside captured SLOTS=8 row graphs, causing Xid 13 CGA exceptions).
+pub fn attnSplitRows() i64 {
+    const cur = cached_attn_split_rows.load(.acquire);
+    if (cur >= 0) return cur;
+    const raw: ?[]const u8 = if (std.c.getenv("TF_DSV41_ATTN_SPLIT_ROWS")) |s| std.mem.span(s) else null;
+    const parsed: i64 = if (raw) |txt| blk: {
+        const v = std.fmt.parseInt(i64, std.mem.trim(u8, txt, " \t\r\n"), 10) catch break :blk 2;
+        break :blk if (v >= 0 and v <= 64) v else 2;
+    } else 2;
+    cached_attn_split_rows.store(parsed, .release);
+    return parsed;
 }
 
-/// attn_cuda.split: CTAs a chunk with `r1` (ATTN_SPLIT 4 up to ATTN_SPLIT_ROWS = 2 rows, 1 above)
+/// attn_cuda's ticket words: a (row, head tile)'s ranks, 4 with the split kernel (`r1`, `r1_sig`, or release_fp8)
+pub fn ticketLen(e: *const Emitter) i64 {
+    if (e.o.r1 or e.o.r1_sig or e.o.format == .release_fp8) {
+        const H: i64 = e.rankHeads() catch @as(i64, e.cfg.heads);
+        return @max(@as(i64, 1024), e.n * @import("dsv41_kernels").ops.attn.tiles(H) * @import("dsv41_kernels").ops.attn.MAXP);
+    }
+    return 256;
+}
+
+/// attn_cuda.split: CTAs a chunk with `r1`/release_fp8 (ATTN_SPLIT 4 up to ATTN_SPLIT_ROWS = 24 rows, 1 above)
 pub fn attnSplit(n: i64) i64 {
-    return if (n <= 2) 4 else 1;
+    return if (n <= attnSplitRows()) 4 else 1;
 }
 
 /// The indexer: query projection and rope, scores over the keys, top-k (and a candidate source's blocks).
@@ -45,17 +67,21 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
     const IH: i64 = e.cfg.index_heads;
     const ID: i64 = e.cfg.index_dim;
     const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, IH * ID });
-    const wq = try e.fmt("L{d}.attn.ix_wq_b", .{L});
-    if (e.w.plain(wq)) {
-        // RMS_FOLD hands this path unnormed rows and no fused norm to fold into: the norm takes its own launch
-        var x = qn;
-        if (qnorm) |nm| {
-            x = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
-            try e.rms(qn, nm.w, x, e.cfg.q_lora);
-        }
-        try e.plain(.{ .w = wq, .x = x, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) });
-    } else try e.fusedNorm("qi", &.{.{ .w = wq, .x = qn, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) }}, qnorm);
-    try e.rope(qi, IH, ID, ID - 64);
+    // TF_DSV41_IDX_IOTA: no query, rope or scores where the top-k's bytes cannot depend on them (iotaSelects)
+    const iota = iotaSelects(e, L);
+    if (!iota) {
+        const wq = try e.fmt("L{d}.attn.ix_wq_b", .{L});
+        if (e.w.plain(wq)) {
+            // RMS_FOLD hands this path unnormed rows and no fused norm to fold into: the norm takes its own launch
+            var x = qn;
+            if (qnorm) |nm| {
+                x = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
+                try e.rms(qn, nm.w, x, e.cfg.q_lora);
+            }
+            try e.plain(.{ .w = wq, .x = x, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) });
+        } else try e.fusedNorm("qi", &.{.{ .w = wq, .x = qn, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) }}, qnorm);
+        try e.rope(qi, IH, ID, ID - 64);
+    }
     const reindex = e.cfg.mode(L) == .reindex;
     const src = if (reindex) e.cfg.kvSource(L).? else L;
     const ratio: i64 = e.cfg.compressRatio(src);
@@ -71,8 +97,37 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
         if (n * nvis * 12 > e.o.index_budget) return e.blocked(L, qi, iw, src, ratio, nvis);
     }
     const sc = try e.buf("L.scores", .{}, .f32, &.{ n, nk });
-    try e.scoreRows(qi, iw, src, ratio, 0, n, try e.pos(), nk, sc, if (reindex) cand else null);
+    if (!iota) try e.scoreRows(qi, iw, src, ratio, 0, n, try e.pos(), nk, sc, if (reindex) cand else null);
     try e.topkOf(L, sc, cand, nk, ratio, e.o.index_bound);
+}
+
+/// Layer L's dense top-k (`topkOf`, not row blocks) reads at most K entries, and its candidate blocks fit their K.
+fn denseAll(e: *const Emitter, L: u32) bool {
+    if (e.cfg.mode(L) != .full) return false;
+    const k: i64 = e.cfg.index_topk;
+    const nk = @divFloor(e.end(), @as(i64, e.cfg.compressRatio(L)));
+    if (nk > k or e.n * @max(nk, 1) * 12 > e.o.index_budget or topkPlan(nk, null)[1] > topk_max_ept) return false;
+    if (!e.cfg.isCandidateSource(L)) return true;
+    const nb = std.math.divCeil(i64, nk, e.cfg.candidate_block_size) catch return false;
+    return nb <= @as(i64, e.cfg.candidate_blocks) and topkPlan(nb, null)[1] <= topk_max_ept;
+}
+
+/// TF_DSV41_IDX_IOTA: L's top-k selects every valid entry, so its output is the same for any score values.
+pub fn iotaSelects(e: *const Emitter, L: u32) bool {
+    if (!e.o.idx_iota) return false;
+    return switch (e.cfg.mode(L)) {
+        .full => denseAll(e, L),
+        .reindex => blk: {
+            // mode 3's valid entries: the candidate source's blocks, all its visible ones under denseAll, x block size
+            if (!e.cfg.usesCandidates(L)) break :blk false;
+            const c: u32 = @intCast(e.cfg.candidate_source);
+            if (!denseAll(e, c)) break :blk false;
+            const cbs: i64 = e.cfg.candidate_block_size;
+            const nkc = @divFloor(e.end(), @as(i64, e.cfg.compressRatio(c)));
+            break :blk cbs * (std.math.divCeil(i64, nkc, cbs) catch break :blk false) <= @as(i64, e.cfg.index_topk);
+        },
+        else => false,
+    };
 }
 
 /// index.scores over rows [a, a + rows) into `out` [rows, nk]: dense, or over candidate blocks `cand` (Reindex).
@@ -170,14 +225,15 @@ pub fn topk(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64) !v
 pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, bound: bool) !void {
     const n = e.n;
     const dtopk = if (bound) "_dtopk_b" else "_dtopk";
-    const topk_ext = if (bound and e.cfg.mode(L) != .reindex) "tf_dsv41_topk_b_v1.topk" else "tf_dsv41_attn_cuda_v1.topk";
     const reindex = e.cfg.mode(L) == .reindex;
+    const twin = bound and !reindex;
+    const topk_ext = if (twin) "tf_dsv41_topk_b_v1.topk" else "tf_dsv41_attn_cuda_v1.topk";
     const cbs: i64 = e.cfg.candidate_block_size;
     const sel = try e.selection(L);
     const k: i64 = e.cfg.index_topk;
     const pl = topkPlan(nk, null);
-    if (pl[1] > topk_max_ept) {
-        // past attn_cuda's plan limit (8 x 512 x 31 entries): Triton _dtopk with counts, then candidate blocks
+    if (pl[1] > (if (twin) topk_stream_ept else topk_max_ept)) {
+        // past the CUDA plan (8 x 512 x 31 entries; the twin streams to 512): Triton _dtopk with counts, then blocks
         if (reindex) return error.Unsupported;
         try e.triton(dtopk, .{ n, 1, 1 }, &.{
             .{ .name = "S", .arg = scores },             .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },

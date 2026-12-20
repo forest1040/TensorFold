@@ -99,11 +99,13 @@ pub const Scratch = struct {
     ones: Ref = undefined,
     image: Ref = undefined,
     plan: [4]Ref = undefined,
-    /// the grouped experts' tile table, act_quant codes and scales, down's input halves (tensor units), gate scratch
+    /// the grouped experts' tile table, act_quant codes and scales, down's input halves (tensor units), contiguous gathered X, dense FP16/INT8 weight staging
     xtiles: Ref = undefined,
     xcodes: Ref = undefined,
     xscales: Ref = undefined,
     xdq: Ref = undefined,
+    xgath: Ref = undefined,
+    w_tmp: Ref = undefined,
     /// the grouped experts run on tensor units (xm.units)
     units: bool = false,
     moe_scratch: pipelines.exl3.MoeScratch = undefined,
@@ -117,6 +119,10 @@ pub const Scratch = struct {
     sout: Ref = undefined,
     mout: Ref = undefined,
     meta: Ref = undefined,
+    /// P10: Cross-layer gathered compressed KV for small/tail prefill (`rows <= 64`: `[64][512][head_dim]` bf16 & `[64][512]` i32)
+    kv_gather: Ref = undefined,
+    kv_gsel: Ref = undefined,
+    kv_gather_cap: u32 = 0,
     /// an EXL3 pack's launch scratch, 16 rows at a time, last so a launch past it fails its bounds check
     x3: Ref = undefined,
     /// optional native TFQ routed scratch buffer, allocated only when .tffp6 shards are loaded
@@ -179,12 +185,20 @@ pub const Scratch = struct {
         s.rec = Rec.of(R);
         inline for (.{ "h", "hn", "hq", "aout", "h2", "hn2", "hq2", "sout", "mout" }) |f| @field(s, f) = L.take(s, &off, R * H * 2);
         inline for (.{ "qa", "qr", "qrq" }) |f| @field(s, f) = L.take(s, &off, R * QL * 2);
-        inline for (.{ "q", "qrope", "o", "oq" }) |f| @field(s, f) = L.take(s, &off, R * QH * 2);
-        inline for (.{ "kv", "kvn", "kvr", "lat", "latn", "latr" }) |f| @field(s, f) = L.take(s, &off, R * D * 2);
+        // Alias roped scratch buffers in-place (qrope=q, kvr=kvn, latr=latn, ikr=ikn, ixqr=ixq):
+        // g.rope dispatches tf_dsv41_g_rope_tail_inplace (last 64 dims only), saving ~586 MiB wired RAM
+        // and ~45 GB/8K-chunk DRAM traffic across 40 layers with 0-ULP bit-exact parity.
+        inline for (.{ "q", "o", "oq" }) |f| @field(s, f) = L.take(s, &off, R * QH * 2);
+        s.qrope = s.q;
+        inline for (.{ "kv", "kvn", "lat", "latn" }) |f| @field(s, f) = L.take(s, &off, R * D * 2);
+        s.kvr = s.kvn;
+        s.latr = s.latn;
         s.lin = L.take(s, &off, (back + R) * D * 2);
         inline for (.{ "cf", "cg" }) |f| @field(s, f) = L.take(s, &off, R * D * 4);
-        inline for (.{ "ik", "ikn", "ikr" }) |f| @field(s, f) = L.take(s, &off, R * c.index_dim * 2);
-        inline for (.{ "ixq", "ixqr" }) |f| @field(s, f) = L.take(s, &off, R * IX * 2);
+        inline for (.{ "ik", "ikn" }) |f| @field(s, f) = L.take(s, &off, R * c.index_dim * 2);
+        s.ikr = s.ikn;
+        s.ixq = L.take(s, &off, R * IX * 2);
+        s.ixqr = s.ixq;
         s.ixqc = L.take(s, &off, R * IX / 2);
         s.ixqs = L.take(s, &off, R * IX / 32);
         s.ixw = L.take(s, &off, R * c.index_heads * 2);
@@ -203,15 +217,20 @@ pub const Scratch = struct {
         s.image = L.take(s, &off, R);
         for (&s.plan, [4]usize{ 12 * P, 4, 4 * P, 4 * P }) |*m, n| m.* = L.take(s, &off, n);
         s.xtiles = L.take(s, &off, xb[0]);
-        s.xcodes = L.take(s, &off, xb[1]);
+        s.xcodes = L.take(s, &off, if (s.units) @max(xb[1], R * 8192 * 2) else xb[1]);
         s.xscales = L.take(s, &off, xb[2]);
         s.xdq = L.take(s, &off, xb[5]);
+        s.xgath = L.take(s, &off, xm.xgathBytes(.{ .rows = rows, .k = c.hidden, .n = c.expert_width, .experts = c.experts }, s.units));
+        s.w_tmp = L.take(s, &off, if (s.units) pipelines.fp8_mma.w_tmp_bytes else 0);
         s.moe_scratch = .{ .act_bytes = P * W * 2, .eout_bytes = P * H * 2 };
         s.act = L.take(s, &off, s.moe_scratch.act_bytes);
         s.eout = L.take(s, &off, s.moe_scratch.eout_bytes);
         s.yr = L.take(s, &off, R * H * 4);
         inline for (.{ "sg", "su", "sact", "sactq" }) |f| @field(s, f) = L.take(s, &off, R * W * 2);
         s.meta = L.take(s, &off, s.rec.ints * 4);
+        s.kv_gather_cap = @min(rows, 64);
+        s.kv_gather = L.take(s, &off, @as(usize, s.kv_gather_cap) * attn.max_selected * D * 2);
+        s.kv_gsel = L.take(s, &off, @as(usize, s.kv_gather_cap) * attn.max_selected * 4);
         s.x3 = L.take(s, &off, try pipelines.exl3.scratchBytes(c));
         return off;
     }
@@ -278,10 +297,10 @@ test "prompt scratch: cmask covers every chunk row across index sources" {
     var s: Scratch = .{ .units = true };
     const small = try s.layout(&c, 4096, 64, 262_144);
     try std.testing.expectEqual(@as(usize, 134_217_728), cmaskBytes(4096, 262_144));
-    try std.testing.expectEqual(@as(usize, 2_860_206_080), small);
+    try std.testing.expectEqual(@as(usize, 2_952_218_624), small);
     const big = try s.layout(&c, 4096, 64, 1_048_576);
     try std.testing.expectEqual(@as(usize, 536_870_912), cmaskBytes(4096, 1_048_576));
-    try std.testing.expectEqual(@as(usize, 3_489_351_680), big);
+    try std.testing.expectEqual(@as(usize, 3_581_364_224), big);
     // A 64-row ring would be 2/8 MiB, but layer 20's masks must survive for layers 24, 28, 32 and 36.
     try std.testing.expectEqual(@as(usize, 2_097_152), cmaskBytes(64, 262_144));
     try std.testing.expectEqual(@as(usize, 8_388_608), cmaskBytes(64, 1_048_576));

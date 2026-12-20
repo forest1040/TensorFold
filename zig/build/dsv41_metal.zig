@@ -243,6 +243,9 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
     vis_run.has_side_effects = true;
     const vis_step = b.step("test-dsv41-metal-vision", "DeepSeek-V4.1 Metal vision: the tower against float64, image rows in prompts");
     vis_step.dependOn(&vis_run.step);
+    const fp_run = b.addRunArtifact(b.addTest(.{ .root_module = tests, .filters = &.{"fast prefill"} }));
+    fp_run.has_side_effects = true;
+    b.step("test-dsv41-fast-prefill", "DeepSeek-V4.1 Metal: fast BF16 & INT8 NAX prefill parity & speed").dependOn(&fp_run.step);
     const prepare_run = b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{"prepare"} }));
     const prepare_test_mod = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_metal/vision_prepare_test.zig"),

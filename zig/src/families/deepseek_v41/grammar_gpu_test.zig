@@ -54,7 +54,7 @@ test "malformed masks and messages are refused before anything changes" {
     try std.testing.expectError(error.InvalidGrammarMasks, st.set(gpa, &.{ .{ .row = 0, .bits = &.{1} }, .{ .row = 1, .bits = &.{ 1, 2 } } }));
     try std.testing.expectEqual(@as(usize, 1), st.count()); // the earlier rows stay staged
     const op = @import("forward.zig").Forward.op_grammar;
-    for ([_][]const i64{ &.{op}, &.{ op, 1, 0 }, &.{ op, 1, 2, 0 }, &.{ op, 1, 2, -1, 5 }, &.{ op, 65, 1 } }) |m| try std.testing.expectError(error.BadPlan, st.decode(gpa, m));
+    for ([_][]const i64{ &.{op}, &.{ op, 1, 0 }, &.{ op, 1, 2, 0 }, &.{ op, 1, 2, -1, 5 }, &.{ op, 129, 1 } }) |m| try std.testing.expectError(error.BadPlan, st.decode(gpa, m));
     try std.testing.expectEqual(@as(usize, 1), st.count());
 }
 
@@ -86,4 +86,27 @@ test "a pick copies the masked rows, not their span: adjacent rows go as one run
     // rows an earlier pick of the forward masked are skipped, and split a run
     st.done.items[1] = true;
     try std.testing.expectEqualDeep(@as([]const gg.Run, &.{ .{ .at = 0, .row = 0, .len = 1 }, .{ .at = 2, .row = 2, .len = 1 }, .{ .at = 3, .row = 5, .len = 1 }, .{ .at = 4, .row = 63, .len = 1 } }), gg.runs(&st, 0, 64, &buf));
+}
+
+test "setWithin and decodeWithin reject rows past the caller limit without mutating prior staged rows" {
+    const b = [_]u32{1};
+    var st: gg.Staged = .{};
+    defer st.deinit(gpa);
+    try st.setWithin(gpa, &.{.{ .row = 7, .bits = &b }}, 64);
+    var big: [65]gg.Row = undefined;
+    for (&big, 0..) |*r, i| r.* = .{ .row = @intCast(i), .bits = &b };
+    try std.testing.expectError(error.InvalidGrammarMasks, st.setWithin(gpa, &big, 64));
+    try std.testing.expectEqual(@as(usize, 1), st.count());
+    try std.testing.expectEqual(@as(u32, 7), st.rows.items[0]);
+    var wide: gg.Staged = .{};
+    defer wide.deinit(gpa);
+    try wide.setWithin(gpa, &big, 128);
+    var msg: std.ArrayList(i64) = .empty;
+    defer msg.deinit(gpa);
+    try wide.encode(gpa, &msg);
+    try std.testing.expectError(error.BadPlan, st.decodeWithin(gpa, msg.items, 64));
+    try std.testing.expectEqual(@as(usize, 1), st.count());
+    try std.testing.expectEqual(@as(u32, 7), st.rows.items[0]);
+    try st.decodeWithin(gpa, msg.items, 128);
+    try std.testing.expectEqual(@as(usize, 65), st.count());
 }

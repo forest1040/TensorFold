@@ -2,6 +2,12 @@
 #include <metal_stdlib>
 using namespace metal;
 #pragma METAL fp contract(off)
+#if __METAL_VERSION__ >= 400
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define TF_IX_HAS_NAX 1
+#else
+#define TF_IX_HAS_NAX 0
+#endif
 
 #ifndef TF_CTL
 #define TF_CTL 0
@@ -227,6 +233,181 @@ static inline void tf_ix_scores_run(
   else tf_ix_scores_run<true>(Q, QS, W, IK, S, CM, a, tg, sg, lane);
 }
 
+#if TF_IX_HAS_NAX
+// Metal 4.1 NAX indexer scoring (both unmasked and candidate-block masked): BM=32, BN=64, BK=32 on 4 simdgroups
+// (2x2 execution_simdgroup), 0-ULP exact! Zero-mask 32x64 tiles skip in O(1) before staging keys or queries.
+[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_ix_scores_nax(
+    const device uchar* Q [[buffer(0)]], const device uchar* QS [[buffer(1)]], const device bfloat* W [[buffer(2)]],
+    const device uchar* IK [[buffer(3)]], device float* S [[buffer(4)]], const device uchar* CM [[buffer(5)]],
+    constant TfDsv41IxArgs& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  using namespace mpp::tensor_ops;
+  const uint tid = sg * 32u + lane;
+  const uint r0 = tg.y * 32u;
+  const uint key0 = tg.x * 64u;
+  if (r0 >= a.rows || key0 >= a.keys) return;
+  const uint rows_left = min(32u, a.rows - r0);
+  const uint keys_left = min(64u, a.keys - key0);
+  const uint vmax = (a.start + r0 + rows_left - 1u) / a.ratio;
+  if (key0 >= vmax) {
+    for (uint r = 0u; r < rows_left; ++r)
+      for (uint k = tid; k < keys_left; k += 128u)
+        S[size_t(r0 + r) * a.out_stride + key0 + k] = -INFINITY;
+    return;
+  }
+
+  const bool masked = a.mask_stride != 0u;
+  threadgroup uint sg_live_or[4];
+  uint tile_sub_mask = 0xFu;
+  if (masked) {
+    const uint b0 = key0 / CBS;
+    const uint blocks_left = (keys_left + CBS - 1u) / CBS;
+    uint local_mask = 0u;
+    UNR for (uint pass = 0u; pass < 2u; ++pass) {
+      const uint idx = pass * 128u + tid;
+      const uint r = idx >> 3u;
+      const uint lb = idx & 7u;
+      if (r < rows_left && lb < blocks_left) {
+        const uint k_lo = key0 + lb * CBS;
+        const uint vis = (a.start + r0 + r) / a.ratio;
+        if (k_lo < vis && CM[size_t(r0 + r) * a.mask_stride + b0 + lb] != 0u) {
+          local_mask |= (1u << (((r >> 4u) << 1u) | (lb >> 2u)));
+        }
+      }
+    }
+    const uint sg_m_or = simd_or(local_mask);
+    if (lane == 0u) sg_live_or[sg] = sg_m_or;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tile_sub_mask = sg_live_or[0] | sg_live_or[1] | sg_live_or[2] | sg_live_or[3];
+    if (tile_sub_mask == 0u) {
+      for (uint r = 0u; r < rows_left; ++r)
+        for (uint k = tid; k < keys_left; k += 128u)
+          S[size_t(r0 + r) * a.out_stride + key0 + k] = -INFINITY;
+      return;
+    }
+  }
+  const bool sg_active = (tile_sub_mask & (1u << sg)) != 0u;
+
+  threadgroup half  kt[64][128];  // 16,384 B
+  threadgroup float ks[64][4];    //  1,024 B
+  threadgroup half  qt[32][128];  //  8,192 B
+  threadgroup float qs_tg[32][4]; //    512 B
+  threadgroup float w_tg[32];     //    128 B
+
+  // Stage 64 keys (2 threads per key, 32 packed bytes = 64 E2M1 nibbles per thread).
+  {
+    const uint k_loc = tid >> 1u;
+    const uint k_half = tid & 1u;
+    const uint ka = min(key0 + k_loc, a.keys - 1u);
+    const device uchar* rk = IK + size_t(ka) * a.ik_stride;
+    const uint b0 = k_half * 32u;
+    UNR for (uint j = 0u; j < 32u; ++j) {
+      const uchar b = rk[b0 + j];
+      kt[k_loc][b0 * 2u + j * 2u + 0u] = tf_ix_lut[b & 0xFu];
+      kt[k_loc][b0 * 2u + j * 2u + 1u] = tf_ix_lut[b >> 4u];
+    }
+    if (k_half == 0u) {
+      UNR for (uint g = 0u; g < 4u; ++g) ks[k_loc][g] = tf_ix_e8m0(rk[ID / 2u + g]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint sg_m = sg >> 1u;
+  const uint sg_n = sg & 1u;
+  constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroup> op;
+  using TgHalf2D = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+  TgHalf2D a_full(&qt[sg_m * 16u][0], dextents<int32_t, 2>(128, 16));
+  TgHalf2D b_full(&kt[sg_n * 32u][0], dextents<int32_t, 2>(128, 32));
+  auto a_sl0 = a_full.slice<32, 16>(0, 0);
+  auto b_sl0 = b_full.slice<32, 32>(0, 0);
+  auto ct = op.template get_destination_cooperative_tensor<decltype(a_sl0), decltype(b_sl0), float>();
+
+  ushort lr_idx[16], lk_idx[16];
+  float sacc[16];
+  UNR for (int e = 0; e < 16; ++e) {
+    auto idx = ct.get_multidimensional_index(e);
+    lr_idx[e] = ushort(sg_m * 16u + uint(idx[1]));
+    lk_idx[e] = ushort(sg_n * 32u + uint(idx[0]));
+    sacc[e] = 0.0f;
+  }
+
+  const uint q_r = tid >> 2u;
+  const uint q_part = tid & 3u;
+  const uint q_row = min(r0 + q_r, a.rows - 1u);
+
+  for (uint h = 0u; h < IH; ++h) {
+    const device uchar* rq = Q + size_t(q_row) * QROW + h * (ID / 2u) + q_part * 16u;
+    UNR for (uint j = 0u; j < 16u; ++j) {
+      const uchar b = rq[j];
+      qt[q_r][q_part * 32u + j * 2u + 0u] = tf_ix_lut[b & 0xFu];
+      qt[q_r][q_part * 32u + j * 2u + 1u] = tf_ix_lut[b >> 4u];
+    }
+    if (q_part == 0u) {
+      UNR for (uint g = 0u; g < 4u; ++g) qs_tg[q_r][g] = tf_ix_e8m0(QS[size_t(q_row) * QSROW + h * 4u + g]);
+      w_tg[q_r] = float(W[size_t(q_row) * a.w_stride + h]) * a.w_scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_active) {
+      float p01[16], p23[16];
+      // g = 0
+      {
+        auto ag = a_full.slice<32, 16>(0, 0);
+        auto bg = b_full.slice<32, 32>(0, 0);
+        op.run(ag, bg, ct);
+      }
+      UNR for (int e = 0; e < 16; ++e) {
+        const float v = TF_CTL == 3 ? float(half(ct[e])) : ct[e];
+        p01[e] = (v * qs_tg[lr_idx[e]][0]) * ks[lk_idx[e]][0];
+      }
+      // g = 1
+      {
+        auto ag = a_full.slice<32, 16>(32, 0);
+        auto bg = b_full.slice<32, 32>(32, 0);
+        op.run(ag, bg, ct);
+      }
+      UNR for (int e = 0; e < 16; ++e) {
+        const float v = TF_CTL == 3 ? float(half(ct[e])) : ct[e];
+        p01[e] += (v * qs_tg[lr_idx[e]][1]) * ks[lk_idx[e]][1];
+      }
+      // g = 2
+      {
+        auto ag = a_full.slice<32, 16>(64, 0);
+        auto bg = b_full.slice<32, 32>(64, 0);
+        op.run(ag, bg, ct);
+      }
+      UNR for (int e = 0; e < 16; ++e) {
+        const float v = TF_CTL == 3 ? float(half(ct[e])) : ct[e];
+        p23[e] = (v * qs_tg[lr_idx[e]][2]) * ks[lk_idx[e]][2];
+      }
+      // g = 3
+      {
+        auto ag = a_full.slice<32, 16>(96, 0);
+        auto bg = b_full.slice<32, 32>(96, 0);
+        op.run(ag, bg, ct);
+      }
+      UNR for (int e = 0; e < 16; ++e) {
+        const float v = TF_CTL == 3 ? float(half(ct[e])) : ct[e];
+        const float prod = p01[e] + (p23[e] + (v * qs_tg[lr_idx[e]][3]) * ks[lk_idx[e]][3]);
+        sacc[e] += tf_ix_relu(prod) * w_tg[lr_idx[e]];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  UNR for (int e = 0; e < 16; ++e) {
+    const uint row = r0 + uint(lr_idx[e]);
+    const uint key = key0 + uint(lk_idx[e]);
+    if (row < a.rows && key < a.keys) {
+      const uint visible = (a.start + row) / a.ratio;
+      const bool live = key < visible && (!masked || CM[size_t(row) * a.mask_stride + key / CBS] != 0u);
+      S[size_t(row) * a.out_stride + key] = live ? sacc[e] : -INFINITY;
+    }
+  }
+}
+#endif
+
 #define TF_IX_QPAD 129u // a head's floats in threadgroup memory: one more than ID, so 32 lanes read 32 banks
 
 // A query row's head h, dim d: the nibble's value times its group's power of two (both exact in fp32).
@@ -235,22 +416,31 @@ static inline float tf_ix_q(const device uchar* Q, const device uchar* QS, const
          tf_ix_e8m0(QS[at / QROW * QSROW + h * 4u + (d >> 5)]);
 }
 
-// A decode row's query, decoded once for the whole chunk (16 KiB), and its head weights.
+// A decode row's query, stored as exact E2M1 half mantissas + 4 E8M0 power-of-2 scales per head (8.96 KiB -> 3 TGs/core on M3 Ultra!).
+// 0-ULP proof: each 32-elem sum of E2M1*E2M1 is an exact multiple of 0.25 in [-1152, +1152] (<=13 bits), so factoring exact power-of-2 qsc is bit-identical!
+#define TF_IX_QHPAD 130u
 struct TfIxDecShared {
-  float qf[IH * TF_IX_QPAD];
-  float wf[IH];
-};
+  half qh[IH * TF_IX_QHPAD]; // 8,320 B (padded by 2 halves = 4 B to avoid bank conflicts)
+  float qsc[IH * 4u];        //   512 B (4 exact power-of-2 E8M0 scales per head)
+  float wf[IH];              //   128 B
+}; // TOTAL = 8,960 B = 8.75 KiB (was 16.25 KiB -> +200% M3 Ultra occupancy: 1 -> 3 TGs/core!)
 
-// Decode's few rows: eight simdgroups share a row's decoded query and score a key each in turn, the same bits as above.
+// Decode's few rows: eight simdgroups share a row's decoded query and score a key each in turn, bit-identical to float qf.
 inline void tf_ix_dec_row(const device uchar* Q, const device uchar* QS, const device bfloat* W, const device uchar* IK,
                           device float* S, const device uchar* CM, TfDsv41IxArgs a, uint2 tg, uint t, uint lane,
                           uint sg, uint sgs, threadgroup TfIxDecShared& sh) {
   const uint row = tg.y;
   if (row >= a.rows) return;
-  threadgroup auto& qf = sh.qf;
+  threadgroup auto& qh_all = sh.qh;
+  threadgroup auto& qsc_all = sh.qsc;
   threadgroup auto& wf = sh.wf;
   const size_t at = size_t(row) * QROW;
-  for (uint i = t; i < IH * ID; i += sgs * 32u) qf[(i / ID) * TF_IX_QPAD + i % ID] = tf_ix_q(Q, QS, at, i / ID, i % ID);
+  const size_t qs_at = (at / QROW) * QSROW;
+  for (uint i = t; i < IH * ID; i += sgs * 32u) {
+    const uint h = i / ID, d = i % ID;
+    qh_all[h * TF_IX_QHPAD + d] = tf_ix_lut[(Q[at + h * (ID / 2u) + (d >> 1)] >> (4u * (d & 1u))) & 0xFu];
+  }
+  if (t < IH * 4u) qsc_all[t] = tf_ix_e8m0(QS[qs_at + t]);
   // the row's weights times the softmax scale once, in fp32 (model.py:556), before any head meets a score
   if (t < IH) wf[t] = float(W[size_t(row) * a.w_stride + t]) * a.w_scale;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -259,7 +449,12 @@ inline void tf_ix_dec_row(const device uchar* Q, const device uchar* QS, const d
   const uint last = min(first + a.chunk, a.keys);
   // keys a query reaches: (start + row) / ratio (model.py:565 prefill with start 1, 568 decode with end_pos)
   const uint visible = (a.start + row) / a.ratio;
-  const threadgroup float* qh = qf + size_t(lane) * TF_IX_QPAD;
+  const threadgroup half* qh = qh_all + size_t(lane) * TF_IX_QHPAD;
+  const float qs0 = qsc_all[lane * 4u + 0u];
+  const float qs1 = qsc_all[lane * 4u + 1u];
+  const float qs2 = qsc_all[lane * 4u + 2u];
+  const float qs3 = qsc_all[lane * 4u + 3u];
+  const float qsv[4] = {qs0, qs1, qs2, qs3};
   const float wh = wf[lane];
   for (uint key = first + sg; key < last; key += sgs) {
 #if TF_CTL == 4 // gate 2's control: one float past the LAST output, into the guard bytes (lane 0, before any mask)
@@ -282,27 +477,34 @@ inline void tf_ix_dec_row(const device uchar* Q, const device uchar* QS, const d
         for (uint j = 0; j < 4u; ++j) {
           const uint w = ikw[j];
           UNR for (uint k = 0; k < 8u; ++k)
-            h += half(qh[32u * q + 8u * j + k]) * half(tf_ix_flut[(w >> (4u * k)) & 0xFu]);
+            h += half(float(qh[32u * q + 8u * j + k]) * qsv[q]) * half(tf_ix_flut[(w >> (4u * k)) & 0xFu]);
         }
       } else {
         for (uint i = 32u * q; i < 32u * q + 32u; ++i)
-          h += half(qh[i]) * half(tf_ix_flut[(ik[i >> 1] >> (4u * (i & 1u))) & 0xFu]);
+          h += half(float(qh[i]) * qsv[q]) * half(tf_ix_flut[(ik[i >> 1] >> (4u * (i & 1u))) & 0xFu]);
       }
       p[q] = float(h);
 #else
       float acc = 0.0f;
       if (aligned) {
         const device uint* ikw = (const device uint*)(ik + 16u * q);
-        for (uint j = 0; j < 4u; ++j) {
-          const uint w = ikw[j];
-          UNR for (uint k = 0; k < 8u; ++k)
-            acc += qh[32u * q + 8u * j + k] * tf_ix_flut[(w >> (4u * k)) & 0xFu];
+        UNR for (uint w = 0u; w < 4u; ++w) {
+          const uint v = ikw[w];
+          const uint b0 = 32u * q + 8u * w;
+          acc += float(qh[b0 + 0u]) * float(tf_ix_lut[(v >>  0u) & 0xFu]);
+          acc += float(qh[b0 + 1u]) * float(tf_ix_lut[(v >>  4u) & 0xFu]);
+          acc += float(qh[b0 + 2u]) * float(tf_ix_lut[(v >>  8u) & 0xFu]);
+          acc += float(qh[b0 + 3u]) * float(tf_ix_lut[(v >> 12u) & 0xFu]);
+          acc += float(qh[b0 + 4u]) * float(tf_ix_lut[(v >> 16u) & 0xFu]);
+          acc += float(qh[b0 + 5u]) * float(tf_ix_lut[(v >> 20u) & 0xFu]);
+          acc += float(qh[b0 + 6u]) * float(tf_ix_lut[(v >> 24u) & 0xFu]);
+          acc += float(qh[b0 + 7u]) * float(tf_ix_lut[(v >> 28u) & 0xFu]);
         }
       } else {
         for (uint i = 32u * q; i < 32u * q + 32u; ++i)
-          acc += qh[i] * tf_ix_flut[(ik[i >> 1] >> (4u * (i & 1u))) & 0xFu];
+          acc += float(qh[i]) * float(tf_ix_lut[(ik[i >> 1] >> (4u * (i & 1u))) & 0xFu]);
       }
-      p[q] = acc;
+      p[q] = acc * qsv[q];
 #endif
     }
     const float prod = ((p[0] * tf_ix_e8m0(ks[0])) + (p[1] * tf_ix_e8m0(ks[1]))) + ((p[2] * tf_ix_e8m0(ks[2])) + (p[3] * tf_ix_e8m0(ks[3])));

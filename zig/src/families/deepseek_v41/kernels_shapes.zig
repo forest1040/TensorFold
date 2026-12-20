@@ -50,6 +50,8 @@ pub const attn = struct {
 
     comptime {
         std.debug.assert(@offsetOf(Args, "psh") == 144 and @offsetOf(Args, "sink") == 152 and @offsetOf(Args, "qrope") == 232 and @sizeOf(Args) == 240);
+        // P14: GB10 sm_121a hard opt-in shared memory ceiling (101,376 B).
+        std.debug.assert(SMEM <= 101_376 and splitSmem(4) <= 101_376);
     }
 
     pub fn symbol(comptime kw: u32, comptime rows: bool, comptime hi: bool) [:0]const u8 {
@@ -109,6 +111,8 @@ pub const topk = struct {
     pub const NT = 512;
     pub const MAXCL = 8;
     pub const MAXEPT = 31;
+    /// topk_b_stream_kernel's entries a thread (no shared images): 8 x 512 x 512 = 2,097,152 entries
+    pub const MAXEPT_STREAM = 512;
 
     pub const Job = extern struct { s: u64 = 0, ss: i64 = 0, cand: u64 = 0, cs: i64 = 0, out: u64 = 0, os: i64 = 0, cnt: u64 = 0, nk: c_int = 0, k: c_int = 0, mode: c_int = 0, ept: c_int = 0 };
     pub const Args = extern struct { job: [2]Job, pos: u64 = 0, pos64: c_int = 0, ratio: c_int = 0, bs: c_int = 0 };
@@ -120,21 +124,45 @@ pub const topk = struct {
     pub const symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE";
     /// topk_b.cu (ours, TF_DSV41_INDEX_BOUND): topk_kernel with each row stopped at its own visible end, the same Args
     pub const symbol_b = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE";
+    /// topk_b.cu's stream twin: topk_b_kernel's selection rereading its images from global (no dynamic shared memory)
+    pub const symbol_stream = "_ZN10dsv41_topk20topk_b_stream_kernelENS_4ArgsE";
+    /// the launch: topk_cuda.cu, topk_b.cu's twin (stream past MAXEPT), or the stream twin at any ept
+    pub const Kind = enum { served, bound, stream };
 
     pub fn smem(ept: usize) u32 {
         return @intCast(NT * ept * 4);
     }
+
+    /// The kernel a `kind` launch runs at `ept` (`.bound` streams past MAXEPT), or null past the kind's limit.
+    pub fn kernel(kind: Kind, ept: usize) ?Kind {
+        if (ept < 1) return null;
+        return switch (kind) {
+            .served => if (ept <= MAXEPT) .served else null,
+            .bound => if (ept <= MAXEPT) .bound else if (ept <= MAXEPT_STREAM) .stream else null,
+            .stream => if (ept <= MAXEPT_STREAM) .stream else null,
+        };
+    }
 };
 
-// -- mhc_cuda.cu: dsv41_mhc (decode boundary, <= 16 rows) -------------------------------------------------------
+test "topk: the bound twin streams past 31 entries a thread, up to 512 (2,097,152 keys); the served kernel stops at 31" {
+    try std.testing.expectEqual(topk.Kind.bound, topk.kernel(.bound, 31).?);
+    try std.testing.expectEqual(topk.Kind.stream, topk.kernel(.bound, 33).?);
+    try std.testing.expectEqual(topk.Kind.stream, topk.kernel(.bound, 511).?);
+    try std.testing.expectEqual(topk.Kind.stream, topk.kernel(.stream, 1).?);
+    try std.testing.expectEqual(topk.Kind.served, topk.kernel(.served, 31).?);
+    inline for (.{ .{ .served, 33 }, .{ .bound, 513 }, .{ .stream, 0 }, .{ .bound, 0 } }) |c| try std.testing.expect(topk.kernel(c[0], c[1]) == null);
+    try std.testing.expect(8 * topk.NT * topk.MAXEPT_STREAM == 2_097_152);
+}
+
+// -- mhc_cuda.cu: dsv41_mhc (decode boundary, <= 32 rows) -------------------------------------------------------
 
 pub const mhc = struct {
     pub const NB = 40;
     pub const NT = 128;
-    pub const MAXR = 16;
+    pub const MAXR = 32;
     pub const ROWB = 128;
-    /// coef_kernel is a CTA a row: TF_DSV41_MHC_PFDEC launches it past MAXR, up to a decode window's 64 rows
-    pub const COEF_ROWS = 64;
+    /// coef_kernel is a CTA a row: TF_DSV41_MHC_PFDEC launches it past MAXR, up to a decode window's 128 rows
+    pub const COEF_ROWS = 128;
 
     pub const Args = extern struct {
         x: u64 = 0,
@@ -175,6 +203,7 @@ pub const mhc = struct {
     }
 
     pub const coef_symbol = "_ZN9dsv41_mhc11coef_kernelENS_4ArgsE";
+    pub const proj_coef_symbol = "_ZN9dsv41_mhc16proj_coef_kernelENS_4ArgsE";
 
     /// (POST, COLL, MIX, ALL4, FN32) of dispatch's cases, by mode * 2 + fn32 (mode 3 ignores fn32).
     pub const instances = [_]struct { post: bool, coll: u32, mix: bool, all4: bool, fn32: bool }{
@@ -275,8 +304,33 @@ pub const rg = struct {
     pub const KMAX = 8;
     pub const GE_MAX = 512;
     pub const rts = [_]u32{ 1, 2, 4, 8, 16 };
+    pub const narrow_extra_rts = [_]u32{ 9, 10, 12 };
     pub const wide = [_][2]u32{ .{ 8, 1 }, .{ 4, 1 }, .{ 8, 2 }, .{ 4, 2 } };
     pub const narrow = [_]u32{ 1, 2, 4, 8 };
+    pub const select_wprs = [_]u32{ 1, 2, 4, 8, 16 };
+    pub const select_threads: u32 = 512;
+    pub const select_row_warps: usize = 8;
+    pub const select_row_threads: u32 = 256;
+    pub const select_row_symbol: [:0]const u8 = "_ZN8dsv41_rg17select_row_kernelENS_4ArgsE";
+
+    pub fn extraIdx(rt: u32) ?usize {
+        return std.mem.indexOfScalar(u32, &narrow_extra_rts, rt);
+    }
+
+    pub fn wideIdx(nw: u32, ew: u32) usize {
+        for (wide, 0..) |c, j| if (c[0] == nw and c[1] == ew) return j;
+        unreachable;
+    }
+    /// router_tc.cuh (TF_DSV41_RG_TC): route_tc_kernel 64 x 128 tile (256t); ix_wp_tc_kernel 64 x 64 tile (128t)
+    pub const tc_rows: u32 = 64;
+    pub const tc_cols: usize = 128;
+    pub const tc_threads: usize = 256;
+    pub const wp_cols: usize = 64;
+    pub const wp_threads: usize = 128;
+    pub const tc_symbol = "_ZN8dsv41_rg15route_tc_kernelENS_4ArgsE";
+    pub const wp_symbol = "_ZN8dsv41_rg15ix_wp_tc_kernelENS_6WpArgsE";
+    /// ix_wp_tc_kernel: out [R, N] fp32 = bf16(x [R, xs] bf16 . w [N, D]^T), w fp32 holding bf16 values
+    pub const WpArgs = extern struct { x: u64 = 0, xs: i64 = 0, w: u64 = 0, out: u64 = 0, R: c_int = 0, N: c_int = 0 };
 
     pub const Args = extern struct {
         x: u64 = 0,
@@ -328,6 +382,10 @@ pub const rg = struct {
         return std.fmt.comptimePrint("_ZN8dsv41_rg13narrow_kernelILi{d}ELi{d}EEEvNS_4ArgsE", .{ rt, nw });
     }
 
+    pub fn selectGroupSymbol(comptime wpr: u32) [:0]const u8 {
+        return std.fmt.comptimePrint("_ZN8dsv41_rg19select_group_kernelILi{d}EEEvNS_4ArgsE", .{wpr});
+    }
+
     /// dsv41_rg_route_cuda's checks (row stride / alignment of x and the buffer sizes are the caller's).
     pub fn check(a: Args, rt: u32, nw: u32, ew: u32, lg_len: usize, cnt_len: usize) Error!void {
         const E: usize = @intCast(a.E);
@@ -335,9 +393,12 @@ pub const rg = struct {
         if (E < 1 or E > 32 * EPL or a.K < 1 or a.K > KMAX or a.K > a.E or a.slots < a.K or a.slots > a.K + 1) return error.Shape;
         if (lg_len < R * E) return error.Shape;
         if (a.select != 0 and cnt_len < (R + rt - 1) / rt) return error.Shape;
+        if (rt == tc_rows) return if (a.group != 0) error.Shape else {};
         const is_wide = (nw == 4 or nw == 8) and (ew == 1 or ew == 2);
         const is_narrow = ew == 0 and (nw == 1 or nw == 2 or nw == 4 or nw == 8);
-        if (std.mem.indexOfScalar(u32, &rts, rt) == null or !(is_wide or is_narrow)) return error.Unsupported;
+        const rt_ok = (std.mem.indexOfScalar(u32, &rts, rt) != null and (is_wide or is_narrow)) or
+            (ew == 0 and nw == 2 and std.mem.indexOfScalar(u32, &narrow_extra_rts, rt) != null);
+        if (!rt_ok) return error.Unsupported;
         if (a.group != 0 and (a.select == 0 or !is_narrow or R > rt or a.GE < 1 or a.GE > GE_MAX)) return error.Shape;
     }
 };
@@ -428,5 +489,171 @@ pub const pfd = struct {
             }
         }
         return .{ best orelse 0, 8 };
+    }
+};
+
+// -- csa2_indexer_tc.cu: Wave 2 P1 2D TC "Throwaway-Logit" Indexer + 8-Query BlockUnion Shared-KV MLA ----------
+
+pub const csa2_tc = struct {
+    pub const gb10_smem_cap: u32 = 101_376;
+    pub const NT: u32 = 256;
+    pub const BM: i64 = 64;
+    pub const BN: i64 = 64;
+    pub const TOPK: i64 = 512;
+    pub const RING_CAP: i64 = 1024;
+    pub const GROUP_Q: i64 = 8;
+    pub const BH: i64 = 4;
+    pub const MAX_UNION: i64 = 1280;
+    pub const MAX_SPLITS: i64 = 32;
+
+    /// DankAttn #51 hard gate: never engage the 2D TC / 12-bit radix selector below 8,192 blocks or 128 rows.
+    pub const min_blocks: i64 = 8192;
+    pub const min_rows: i64 = 128;
+    /// yasakani #94: slice scoring into 64-row passes past 131K tokens so MoE prefill chunks stay wide.
+    pub const long_ctx_tokens: i64 = 131_072;
+    pub const long_ctx_slice_rows: i64 = 64;
+    /// Default slice rows below 131K: 256 rows -> <= 8 MiB L2-resident ring scratch (vs 256 MiB HBM scores).
+    pub const default_slice_rows: i64 = 256;
+
+    pub const index_smem: u32 = 60_800; // 59.4 KiB (BM=64 x BN=64 TC + 12-bit radix overlay)
+    pub const merge_smem: u32 = 18_688; // 18.25 KiB (12-bit radix merge, <= 48 KiB)
+    pub const plan_smem: u32 = 32_832; // 32.1 KiB (2048-slot SMEM hash + bitonic sort, <= 48 KiB)
+    pub const attn_smem: u32 = 67_072; // 65.5 KiB / 67.1 KB (<= 1,280 unique records, exact online softmax)
+
+    pub const index_symbol: [:0]const u8 = "dsv41_csa2_tc_index";
+    pub const merge_symbol: [:0]const u8 = "dsv41_csa2_tc_merge";
+    pub const plan_symbol: [:0]const u8 = "dsv41_csa2_block_union_plan";
+    pub const attn_symbol: [:0]const u8 = "dsv41_csa2_block_union_attn";
+
+    pub const IndexArgs = extern struct {
+        qi: u64 = 0,
+        w: u64 = 0,
+        ik: u64 = 0,
+        pt: u64 = 0,
+        pos: u64 = 0,
+        ring: u64 = 0,
+        sel: u64 = 0,
+        cnt: u64 = 0,
+        rows: c_int = 0,
+        nk: c_int = 0,
+        ratio: c_int = 0,
+        psh: c_int = 0,
+        pos64: c_int = 0,
+        nsplits: c_int = 1,
+        w_scale: f32 = 0x1p-6,
+        _pad: c_int = 0,
+    };
+
+    pub const MergeArgs = extern struct {
+        ring: u64 = 0,
+        pos: u64 = 0,
+        sel: u64 = 0,
+        cnt: u64 = 0,
+        rows: c_int = 0,
+        nsplits: c_int = 1,
+        ratio: c_int = 0,
+        pos64: c_int = 0,
+    };
+
+    pub const UnionPlanArgs = extern struct {
+        tok: u64 = 0,
+        cnt: u64 = 0,
+        pt: u64 = 0,
+        u_phys: u64 = 0,
+        u_mask: u64 = 0,
+        u_cnt: u64 = 0,
+        t_stride: i64 = 0,
+        rows: c_int = 0,
+        psh: c_int = 0,
+    };
+
+    pub const UnionAttnArgs = extern struct {
+        q: u64 = 0,
+        cv: u64 = 0,
+        csc: u64 = 0,
+        cvs: i64 = 0,
+        css: i64 = 0,
+        tok: u64 = 0,
+        t_stride: i64 = 0,
+        cnt: u64 = 0,
+        u_phys: u64 = 0,
+        u_mask: u64 = 0,
+        u_cnt: u64 = 0,
+        sv: u64 = 0,
+        ssc: u64 = 0,
+        svs: i64 = 0,
+        sss: i64 = 0,
+        lo: u64 = 0,
+        pos: u64 = 0,
+        pt: u64 = 0,
+        sink: u64 = 0,
+        cs: u64 = 0,
+        cs_stride: i64 = 0,
+        out: u64 = 0,
+        rows: c_int = 0,
+        H: c_int = 0,
+        hg: c_int = 0,
+        out_rows: c_int = 0,
+        ring: c_int = 0,
+        window: c_int = 0,
+        psh: c_int = 0,
+        scale: f32 = 0,
+    };
+
+    comptime {
+        std.debug.assert(@sizeOf(IndexArgs) == 96 and @offsetOf(IndexArgs, "rows") == 64 and @offsetOf(IndexArgs, "w_scale") == 88);
+        std.debug.assert(@sizeOf(MergeArgs) == 48 and @offsetOf(MergeArgs, "rows") == 32);
+        std.debug.assert(@sizeOf(UnionPlanArgs) == 64 and @offsetOf(UnionPlanArgs, "t_stride") == 48 and @offsetOf(UnionPlanArgs, "rows") == 56);
+        std.debug.assert(@sizeOf(UnionAttnArgs) == 208 and @offsetOf(UnionAttnArgs, "rows") == 176 and @offsetOf(UnionAttnArgs, "scale") == 204);
+        // Hard GB10 sm_121a SMEM ceiling asserts (< 101,376 B static + dynamic).
+        std.debug.assert(index_smem <= gb10_smem_cap);
+        std.debug.assert(merge_smem <= 49_152 and merge_smem <= gb10_smem_cap);
+        std.debug.assert(plan_smem <= 49_152 and plan_smem <= gb10_smem_cap);
+        std.debug.assert(attn_smem <= gb10_smem_cap);
+    }
+
+    /// Strict DankAttn #51 gate: requires opt-in toggle, >= 8,192 blocks, >= 128 rows, non-candidate full index, topk == 512.
+    pub fn indexEligible(enabled: bool, is_rows_mode: bool, is_full: bool, is_candidate_source: bool, is_reindexing: bool, rows: i64, nvis: i64, topk_k: i64) bool {
+        return enabled and !is_rows_mode and is_full and !is_candidate_source and !is_reindexing and
+            rows >= min_rows and nvis >= min_blocks and topk_k == TOPK;
+    }
+
+    /// yasakani #94: slice scoring in 64-row passes past 131K tokens so MoE prefill chunks stay wide.
+    pub fn sliceRows(end_tokens: i64, rows: i64) i64 {
+        if (end_tokens > long_ctx_tokens) return @min(rows, long_ctx_slice_rows);
+        return @min(rows, default_slice_rows);
+    }
+
+    /// Key splits for SM saturation while keeping ring scratch <= 8 MiB (vs 256 MiB HBM scores).
+    pub fn splitsFor(slice_rows: i64, nk: i64) i64 {
+        const key_splits = std.math.clamp(@divFloor(nk + 8191, 8192), 1, MAX_SPLITS);
+        // Cap ring scratch at 8 MiB: slice_rows * nsplits * 1024 * 8 <= 8 MiB.
+        const cap_splits = @max(@as(i64, 1), @divFloor(@as(i64, 8 << 20), @max(@as(i64, 1), slice_rows * RING_CAP * 8)));
+        return @min(key_splits, cap_splits);
+    }
+
+    /// BlockUnion eligibility: opt-in toggle, compressed layer, >= 8 rows, H multiple of 4, non-padded, non-multi, non-split-KV.
+    pub fn blockUnionEligible(enabled: bool, ratio: i64, rows: i64, heads: i64, padded: bool, multi: bool, split_kv: bool) bool {
+        return enabled and ratio > 0 and rows >= GROUP_Q and !padded and !multi and !split_kv and @mod(heads, BH) == 0;
+    }
+
+    /// Exact monotone float -> u32 ordering matching topk_cuda.cu:36-42 and csa2_indexer_tc.cu::score_bits (0 = missing).
+    pub fn scoreBits(s: f32) u32 {
+        var b: i32 = @bitCast(s);
+        if (s == 0.0) b = 0;
+        if (s != s) b = 0x7FC00000;
+        if (b < 0) b ^= 0x7FFFFFFF;
+        return @as(u32, @bitCast(b)) ^ 0x80000000;
+    }
+
+    /// Deterministic 64-bit tie-breaking key: higher score_bits wins; equal score_bits -> lower pos (~pos larger) wins.
+    pub fn packKey(s: f32, pos: i32) u64 {
+        const ord: u64 = scoreBits(s);
+        const inv_pos: u64 = ~@as(u32, @bitCast(pos));
+        return (ord << 32) | inv_pos;
+    }
+
+    pub fn unpackPos(key: u64) i32 {
+        return @bitCast(~@as(u32, @truncate(key)));
     }
 };

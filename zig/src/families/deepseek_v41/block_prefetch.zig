@@ -7,7 +7,33 @@ const L2Src = block.Emitter.L2Src;
 const L2Site = block.Emitter.L2Site;
 
 /// l2pf._lin_tensors: every projection's suh and svh, then their trellis words; a float projection's matrix whole.
+/// Under release_fp8 (P17, world >= 2 only): FP8 scales + weights or BF16 weights.
 pub fn linSrcs(e: *Emitter, out: *std.ArrayList(L2Src), ws: []const []const u8, ks: []const i64, ns: []const i64) !void {
+    if (e.o.format == .release_fp8) {
+        for (ws, ks, ns) |w, k, n| {
+            const form = e.w.release.get(w) orelse continue;
+            switch (form) {
+                .fp8 => try out.appendSlice(e.a, &.{
+                    .{ .kind = .weight, .name = try e.fmt("{s}.s", .{w}), .bytes = @intCast(@divExact(n, 32) * @divExact(k, 32)) },
+                    .{ .kind = .weight, .name = try e.fmt("{s}.w", .{w}), .bytes = @intCast(n * k) },
+                }),
+                .mxfp4 => try out.appendSlice(e.a, &.{
+                    .{ .kind = .weight, .name = try e.fmt("{s}.s", .{w}), .bytes = @intCast(n * @divExact(k, 32)) },
+                    .{ .kind = .weight, .name = try e.fmt("{s}.w", .{w}), .bytes = @intCast(n * @divExact(k, 2)) },
+                }),
+                .int8_g32 => try out.appendSlice(e.a, &.{
+                    .{ .kind = .weight, .name = try e.fmt("{s}.s", .{w}), .bytes = @intCast(2 * n * @divExact(k, 32)) },
+                    .{ .kind = .weight, .name = try e.fmt("{s}.w", .{w}), .bytes = @intCast(n * k) },
+                }),
+                .hi6_lut64, .hi6_lut64_h128 => try out.appendSlice(e.a, &.{
+                    .{ .kind = .weight, .name = try e.fmt("{s}.s", .{w}), .bytes = @intCast(64 + n * @divExact(k, 128) * 2) },
+                    .{ .kind = .weight, .name = try e.fmt("{s}.w", .{w}), .bytes = @intCast(n * @divExact(k, 4) * 3) },
+                }),
+                .bf16 => try out.append(e.a, .{ .kind = .weight, .name = try e.fmt("{s}.w", .{w}), .bytes = @intCast(2 * n * k) }),
+            }
+        }
+        return;
+    }
     for (ws, ks, ns) |w, k, n| if (e.w.plain(w)) {
         try out.append(e.a, .{ .kind = .weight, .name = try e.fmt("{s}.plain", .{w}), .bytes = @intCast(4 * k * n) });
     } else try out.appendSlice(e.a, &.{
@@ -40,14 +66,23 @@ pub fn l2pfSources(e: *Emitter, L: u32, site: L2Site) ![]const L2Src {
             const D: i64 = e.cfg.hidden;
             const I: i64 = (try @import("partition.zig").expertShare(e.cfg, e.o.rank, e.o.world)).len;
             const ex = e.cfg.expertsOf(L);
-            const sh = try e.fmt("L{d}.moe.shared.0.w1", .{L});
-            const k2: u64 = try e.w.k2(sh);
-            const shared: u64 = @as(u64, @intCast(@divExact(D, 16) * @divExact(I, 16))) * 8 * k2 * 2;
-            try out.appendSlice(e.a, &.{
-                .{ .kind = .weight, .name = try e.fmt("L{d}.moe.gate", .{L}), .bytes = @as(u64, ex.count) * @as(u64, @intCast(D)) * 2 },
-                .{ .kind = .expert, .name = try e.fmt("s.L{d}.ex.tp_g", .{L}), .index = ex.count, .bytes = shared },
-                .{ .kind = .expert, .name = try e.fmt("s.L{d}.ex.tp_u", .{L}), .index = ex.count, .bytes = shared },
-            });
+            if (e.o.format == .release_fp8) {
+                try out.append(e.a, .{ .kind = .weight, .name = try e.fmt("L{d}.moe.gate", .{L}), .bytes = @as(u64, ex.count) * @as(u64, @intCast(D)) * 2 });
+                if (e.cfg.shared_experts > 0) {
+                    const w1 = try e.fmt("L{d}.moe.shared.0.w1", .{L});
+                    const w3 = try e.fmt("L{d}.moe.shared.0.w3", .{L});
+                    try e.linSrcs(&out, &.{ w1, w3 }, &.{ D, D }, &.{ I, I });
+                }
+            } else {
+                const sh = try e.fmt("L{d}.moe.shared.0.w1", .{L});
+                const k2: u64 = try e.w.k2(sh);
+                const shared: u64 = @as(u64, @intCast(@divExact(D, 16) * @divExact(I, 16))) * 8 * k2 * 2;
+                try out.appendSlice(e.a, &.{
+                    .{ .kind = .weight, .name = try e.fmt("L{d}.moe.gate", .{L}), .bytes = @as(u64, ex.count) * @as(u64, @intCast(D)) * 2 },
+                    .{ .kind = .expert, .name = try e.fmt("s.L{d}.ex.tp_g", .{L}), .index = ex.count, .bytes = shared },
+                    .{ .kind = .expert, .name = try e.fmt("s.L{d}.ex.tp_u", .{L}), .index = ex.count, .bytes = shared },
+                });
+            }
         },
         .x => {
             const xg = try e.xGroup(L);
@@ -80,9 +115,12 @@ pub fn take(e: *const Emitter, sizes: []const u64) i64 {
 }
 
 /// Site "o" (after wq_b): wo_a's groups, then wo_b; l2pf segments.
+/// P17 guardrail: under release_fp8, strictly sioq_moe + world >= 2 (collective-window prefetch only; never TP=1).
 pub fn prefetchO(e: *Emitter, L: u32) !void {
-    if (e.o.format == .release_fp8) return; // no trellis words to prefetch: the release path runs without L2PF
+    if (e.o.format == .release_fp8 and (!e.o.sioq_moe or e.o.world < 2)) return;
     const sizes = try e.srcSizes(try e.l2pfSources(L, .o));
+    const rows = e.take(sizes);
+    if (rows == 0) return;
     var total: u64 = 0;
     var left = e.o.l2pf_budget;
     for (sizes) |s| {
@@ -93,23 +131,23 @@ pub fn prefetchO(e: *Emitter, L: u32) !void {
     }
     const pieces = std.math.divCeil(u64, total, @intCast(e.o.l2pf_chunk)) catch 1;
     const grid: i64 = @max(1, @min(e.o.sms, @as(i64, @intCast(std.math.divCeil(u64, pieces, 128) catch 1))));
-    const rows = e.take(sizes);
     try e.ext("tf_dsv41_l2pf_v1.segments", &.{ .{ .opaque_table = (try e.buf("s.L{d}.pf.o", .{L}, .i64, &.{ rows, 2 })).t }, .{ .i = grid }, .{ .i = 128 }, .{ .i = e.o.l2pf_chunk }, .{ .b = true } });
 }
 
 pub fn paced(e: *Emitter, role: []const u8, rows: i64) !void {
+    if (rows == 0) return;
     const ns: i64 = @max(1, @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(e.o.l2pf_chunk)) / e.o.l2pf_pace_gbps))));
     try e.ext("tf_dsv41_l2pace_v1.paced", &.{ .{ .opaque_table = (try e.buf("{s}", .{role}, .i64, &.{ rows, 2 })).t }, .{ .i = e.o.l2pf_pace_ctas }, .{ .i = e.o.l2pf_chunk }, .{ .i = ns }, .{ .i = 0 } });
 }
 
-/// Site "f" (after the attention sublayer): the router's gate, then the shared expert's gate and up trellises.
+/// Site "f" (after the attention sublayer): the router's gate, then the shared expert's gate and up weights.
 pub fn prefetchF(e: *Emitter, L: u32) !void {
-    if (e.o.format == .release_fp8) return;
+    if (e.o.format == .release_fp8 and (!e.o.sioq_moe or e.o.world < 2)) return;
     try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), e.take(try e.srcSizes(try e.l2pfSources(L, .f))));
 }
 
 /// Site "x" of the block before `nxt` (after its MoE): `nxt`'s x group, then its q group.
 pub fn prefetchX(e: *Emitter, nxt: u32) !void {
-    if (e.o.format == .release_fp8) return;
+    if (e.o.format == .release_fp8 and (!e.o.sioq_moe or e.o.world < 2)) return;
     try e.paced(try e.fmt("s.L{d}.pf.x", .{nxt}), e.take(try e.srcSizes(try e.l2pfSources(nxt, .x))));
 }

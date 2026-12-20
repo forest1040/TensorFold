@@ -9,6 +9,8 @@ pub const op_ingest: i64 = 40;
 pub const op_propose: i64 = 41;
 /// 42: [op, slot]: the slot's draft context restarts (a new request).
 pub const op_reset: i64 = 42;
+/// 58: [op, k, at, width, (slot, anchor, start, seed, temp_bits) x k]: FULL3/FULL5 graphed full-vocab pass.
+pub const op_propose_full: i64 = 58;
 
 pub const Error = error{ BadPlan, Group, Rows };
 
@@ -19,7 +21,8 @@ pub fn enabled() !bool {
 
 /// The most slots a pass: rows below 16, or within TF_DSV41_ROWS_CAP past 16; TF_DSV41_SLOT_DRAFT_GROUP lowers it.
 pub fn groupFromEnv(block: u32) !u32 {
-    const cap = try @import("sys").environment.read(u32, "TF_DSV41_ROWS_CAP", 16);
+    // a pass's rows stay within a slot window's most (TF_DSV41_ROWS_CAP past 64 widens the target forward alone)
+    const cap = @min(try @import("sys").environment.read(u32, "TF_DSV41_ROWS_CAP", 16), @import("rowtab.zig").seg_max);
     // past 16 rows: every live slot (TF_DSV41_SLOTS) within the cap, in one pass
     const live = try @import("sys").environment.read(u32, "TF_DSV41_SLOTS", 1);
     const most = if (cap > 16) @max(1, @min(live, cap / block)) else maxGroup(block);
@@ -161,7 +164,7 @@ pub fn stageRowsMirror(lay: emit.Layout, n: u32, window: u32, ring: u32, noise: 
     }
 }
 
-/// The leader's op_propose message for `ms` into `buf` (2 + 3 x 16 words).
+/// The leader's op_propose message for `ms` into `buf` (2 + 3 x its members' words).
 pub fn proposeMsg(ms: []const Member, buf: []i64) ![]const i64 {
     if (ms.len == 0 or 2 + 3 * ms.len > buf.len) return error.BadPlan;
     buf[0] = op_propose;
@@ -187,6 +190,39 @@ pub fn proposeOf(msg: []const i64, valid: []const u64, out: []Member) ![]Member 
     return out[0..k];
 }
 
+pub const FullSlotMsg = struct { seed: u64, temp: f64 };
+
+pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize, width: u32, buf: []i64) ![]const i64 {
+    if (ms.len == 0 or ms.len != params.len or 4 + 5 * ms.len > buf.len) return error.BadPlan;
+    buf[0] = op_propose_full;
+    buf[1] = @intCast(ms.len);
+    buf[2] = @intCast(at);
+    buf[3] = @intCast(width);
+    for (ms, params, 0..) |m, p, i| {
+        buf[4 + 5 * i] = m.slot;
+        buf[5 + 5 * i] = m.anchor;
+        buf[6 + 5 * i] = @intCast(m.start);
+        buf[7 + 5 * i] = @bitCast(p.seed);
+        buf[8 + 5 * i] = @bitCast(p.temp);
+    }
+    return buf[0 .. 4 + 5 * ms.len];
+}
+
+pub fn proposeFullOf(msg: []const i64, valid: []const u64, ms_out: []Member, params_out: []FullSlotMsg) !struct { ms: []Member, params: []FullSlotMsg, at: usize, width: u32 } {
+    if (msg.len < 4 or msg[0] != op_propose_full) return error.BadPlan;
+    const k: usize = @intCast(msg[1]);
+    if (k == 0 or k > ms_out.len or k > params_out.len or msg.len != 4 + 5 * k) return error.BadPlan;
+    const at: usize = @intCast(msg[2]);
+    const width: u32 = @intCast(msg[3]);
+    for (ms_out[0..k], params_out[0..k], 0..) |*m, *p, i| {
+        const slot: u32 = @intCast(msg[4 + 5 * i]);
+        if (slot >= valid.len) return error.BadPlan;
+        m.* = .{ .slot = slot, .anchor = @intCast(msg[5 + 5 * i]), .start = @intCast(msg[6 + 5 * i]), .valid = valid[slot] };
+        p.* = .{ .seed = @bitCast(msg[7 + 5 * i]), .temp = @bitCast(msg[8 + 5 * i]) };
+    }
+    return .{ .ms = ms_out[0..k], .params = params_out[0..k], .at = at, .width = width };
+}
+
 /// Where an ingest's taps rows are: `src` (0 "w.taps", 1 the stash, -1 not on the device) and the row within it.
 pub const TapsAt = struct { src: i64, skip: i64 };
 
@@ -199,6 +235,20 @@ pub fn locate(address: u64, rows: u32, stride: u64, row0: u32, n: u32, ingest_ro
     return .{ .src = @intFromBool(in_stash), .skip = @intCast((address - base) / stride + row0) };
 }
 
+/// A window's rows in order as slices of at most `most` (the ingest's planned rows): [offset, rows] each.
+pub const Slices = struct {
+    n: u32,
+    most: u32,
+    off: u32 = 0,
+
+    pub fn next(s: *Slices) ?[2]u32 {
+        if (s.off >= s.n) return null;
+        const k = @min(s.n - s.off, @max(s.most, 1));
+        defer s.off += k;
+        return .{ s.off, k };
+    }
+};
+
 /// The ranks' gathered candidates [W][R][2k] (values, then ids as fp32 bits) into rows of [W k]: `cand` ids, `cval`.
 pub fn ungather(all: []const f32, world: usize, R: usize, k: usize, cand: []i32, cval: []f32) void {
     const c = world * k;
@@ -207,4 +257,31 @@ pub fn ungather(all: []const f32, world: usize, R: usize, k: usize, cand: []i32,
         @memcpy(cval[i * c + w * k ..][0..k], src[0..k]);
         for (src[k..], cand[i * c + w * k ..][0..k]) |v, *o| o.* = @bitCast(v);
     };
+}
+
+pub const IngestSpan = struct { start: u64, row0: u32, n: u32 };
+
+/// P12 (`ReVolta #350`, `ds4 #1213`): Trim a contiguous `L40..42` DSpark ingest span to its trailing `window` rows.
+/// Algebraically exact because `L40..42` use `window = 128` sliding-window attention and never feed `L0..39`.
+pub fn trimIngest(start: u64, row0: u32, len: usize, window: u32) IngestSpan {
+    if (len == 0 or window == 0) return .{ .start = start, .row0 = row0, .n = 0 };
+    const skip = len -| @as(usize, window);
+    return .{
+        .start = start + skip,
+        .row0 = row0 + @as(u32, @intCast(skip)),
+        .n = @intCast(len - skip),
+    };
+}
+
+test "P12 dspark_rows.trimIngest bounds L40..42 prefill ingest strictly to trailing window=128 rows" {
+    const t = std.testing;
+    const s1 = trimIngest(0, 0, 2048, 128);
+    try t.expectEqual(@as(u64, 1920), s1.start);
+    try t.expectEqual(@as(u32, 1920), s1.row0);
+    try t.expectEqual(@as(u32, 128), s1.n);
+
+    const s2 = trimIngest(100, 5, 64, 128);
+    try t.expectEqual(@as(u64, 100), s2.start);
+    try t.expectEqual(@as(u32, 5), s2.row0);
+    try t.expectEqual(@as(u32, 64), s2.n);
 }

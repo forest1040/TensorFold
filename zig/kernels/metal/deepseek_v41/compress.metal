@@ -193,3 +193,60 @@ struct TfCPoolSegArgs {
   device uchar* k = SG[tf_c_slot(RS, g.y)].keys;
   tf_c_fp4pack_block(X, k, k, D, a, g);
 }
+
+struct TfCQ5PackArgs {
+  uint blocks, in_stride, row_bytes, sink_rows, use_mean;
+};
+
+// P16 opt-in Hadamard H32 + symmetric Q5_G32 KV pack with Sink-4 exact BF16 and optional SIQKVMN1 channel mean.
+// Layout per compressed row (row_bytes = blocks * 22 = 352 B for D=512):
+//   - scales[blocks] (half, 32 B)
+//   - codes[blocks][5] (uint, 320 B: 32 x 5-bit unsigned codes q = clamp(rint(v/s), -15, 15) + 16)
+// Grid: threadgroups = (blocks, rows, 1), threadsPerThreadgroup = (32, 1, 1).
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_c_q5_pack(
+    const device bfloat* X [[buffer(0)]], device uchar* Y [[buffer(1)]], device bfloat* SINK [[buffer(2)]],
+    const device int* D [[buffer(3)]], const device float* MU [[buffer(4)]],
+    constant TfCQ5PackArgs& a [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  if (tg.x >= a.blocks) return;
+  const int at = D[tg.y];
+  if (at < 0) return;
+  const uint col = tg.x * 32u + lane;
+  float v = tf_c_in(float(X[ulong(tg.y) * a.in_stride + col]));
+  if (uint(at) < a.sink_rows) {
+    SINK[ulong(at) * a.in_stride + col] = bfloat(v);
+  }
+  if (a.use_mean != 0u) v -= MU[col];
+  // Randomized orthonormal Walsh-Hadamard: Rademacher sign-flip + H_32 (breaks constant & alternating channel spikes)
+  const float rsign = (((0x6A09E667u >> lane) & 1u) != 0u) ? 1.0f : -1.0f;
+  v *= rsign;
+  for (ushort s = 1; s < 32; s <<= 1) {
+    const float o = simd_shuffle_xor(v, s);
+    v = ((lane & s) == 0u) ? (v + o) : (o - v);
+  }
+  v *= 0.17677669529663688f; // 1 / sqrt(32)
+  const float amax = simd_max(fabs(v));
+  const half sh_val = half(amax > 0.0f ? (amax / 15.0f) : 0.0f);
+  const float sc = float(sh_val);
+  const float inv = sc > 0.0f ? precise::divide(1.0f, sc) : 0.0f;
+  const uint q = uint(int(clamp(rint(v * inv), -15.0f, 15.0f)) + 16);
+
+  threadgroup uint tg_q[32];
+  tg_q[lane] = q;
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  device uchar* dst = Y + ulong(at) * a.row_bytes;
+  if (lane == 0u) ((device half*)dst)[tg.x] = sh_val;
+  if (lane < 5u) {
+    uint word = 0u;
+    const uint b0 = lane * 32u;
+    const uint first = b0 / 5u;
+    const uint last = min(31u, (b0 + 31u) / 5u);
+    for (uint j = first; j <= last; ++j) {
+      const uint qj = tg_q[j];
+      const int sh = int(j * 5u) - int(b0);
+      word |= (sh >= 0) ? (qj << uint(sh)) : (qj >> uint(-sh));
+    }
+    ((device uint*)(dst + a.blocks * 2u))[tg.x * 5u + lane] = word;
+  }
+}

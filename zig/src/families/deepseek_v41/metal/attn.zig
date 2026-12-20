@@ -23,6 +23,17 @@ const whole = ctx_.whole;
 
 /// hn and hq [rows][hidden] to aout [rows][hidden]: q, window key, compressor and indexer in barrier-separated waves.
 pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !void {
+    return encodeWith(x, e, w, null);
+}
+
+/// Same as `encode`, optionally finishing an overlapping `hc_attn` mixSums after Wave 1's barrier.
+pub fn encodeWith(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, fin: ?f.Mix) !void {
+    _ = try encodeWithDeferLora(x, e, w, fin, false);
+}
+
+/// Same as `encodeWith`, optionally deferring `wo_b` LoRA Stage B into `layer.zig`'s fused `prenormPost*Lora`
+/// (`ds41-gufo E106`), returning true iff `wo_b` Stage A ran into scratch slot 0 and requires fused Stage B.
+pub fn encodeWithDeferLora(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, fin: ?f.Mix, defer_wo_b_lora: bool) !bool {
     const c = x.c;
     const s = x.s;
     const gp = &x.p.glue;
@@ -36,11 +47,13 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
     const ix_src = ratio > 0 and c.isIndexSource(l);
     var buf: [pipelines.max_rows]Ctx = undefined;
     const segs = x.parts(&buf);
+    const q5_kv = kv.q5Enabled();
     // rows of several slots: each slot-bound stage is one dispatch over the layer's slot table
-    const tab: ?Ref = if (segs_.many(x)) try segs_.table(x, l) else null;
-    // every reader of hq and hn: wq_a, wkv, the compressor's linears, the index weights
+    // (when P16 opt-in Q5 Hadamard KV is active, use the per-segment path so Sink-4 & Q5 unpack run without changing segs ABI)
+    const tab: ?Ref = if (!q5_kv and segs_.many(x)) try segs_.table(x, l) else null;
+    // every reader of hq and hn: wq_a, wkv, the compressor's linears, the index weights (+ fused dual LoRA A!)
     var batched = false;
-    if (batchable(x)) {
+    if (x.lora == null and batchable(x)) {
         if (w.x3) |*xm| {
             if (!kv_src or (xm.m.comp_wkv != null and (ratio == 1 or xm.m.comp_wgate != null))) {
                 var wave: [4]ctx_.Ctx.Wave = undefined;
@@ -67,13 +80,21 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
         }
     }
     if (!batched) {
-        try x.linWave(e, s.hq, w, .wq_a, s.qa);
-        try x.linWave(e, s.hq, w, .wkv, s.kv);
+        try x.linBase(e, s.hq, w, .wq_a, s.qa);
+        try x.linBase(e, s.hq, w, .wkv, s.kv);
         if (kv_src) try compressIn(x, e, w, ratio);
     }
     if (ix_src) try g.mv(gp, e, s.hn, w.ix_wp.?, s.ixw, R, c.hidden, c.index_heads, false);
+    const la_qakv = if (x.lora) |la| la.applyAPair(&x.p.lora, e, l, .wq_a, .wkv, true, s.hq, R, x.lora_mask) else @import("lora.zig").PairActive{};
     e.barrier();
-    // q_norm; the window key (kv_norm, RoPE, act_quant) into both mirror slots of the ring; the ratio-2 pool
+    if (la_qakv.any()) {
+        const la = x.lora.?;
+        if (la_qakv.first) la.applyB(&x.p.lora, e, l, .wq_a, s.qa, R, false, x.lora_mask, 0);
+        if (la_qakv.second) la.applyB(&x.p.lora, e, l, .wkv, s.kv, R, false, x.lora_mask, 1);
+        e.barrier();
+    }
+    // q_norm; the window key (kv_norm, RoPE, act_quant) into both mirror slots of the ring; the ratio-2 pool (+ overlapping hc_attn mixFinish!)
+    if (fin) |m| f.mixFinish(&x.p.fused, e, m, R);
     try f.normq(&x.p.fused, e, cv(f.Ref, s.qa), cv(f.Ref, w.q_norm), cv(f.Ref, s.qr), cv(f.Ref, s.qrq), R, c.q_lora, c.eps);
     if (tab) |t| try each.kv(x, e, w, t) else for (segs) |*px| {
         const region = &px.slot.regions[l];
@@ -95,11 +116,18 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
         if (tab) |t| each.pool(x, e, t) else pool(x, e, w, segs);
     }
     e.barrier();
-    // wq_b and the index queries' wq_b on the q latent; the compressed latent's norm
-    try x.linWave(e, s.qrq, w, .wq_b, s.q);
-    if (ix_src) try x.linWave(e, s.qrq, w, .ix_wq_b, s.ixq);
+    // wq_b and the index queries' wq_b on the q latent; the compressed latent's norm (+ fused dual LoRA A!)
+    try x.linBase(e, s.qrq, w, .wq_b, s.q);
+    if (ix_src) try x.linBase(e, s.qrq, w, .ix_wq_b, s.ixq);
     if (kv_src) g.rmsnorm(gp, e, s.lat, w.comp_norm.?, s.latn, R, D, c.eps);
+    const la_qbix = if (x.lora) |la| la.applyAPair(&x.p.lora, e, l, .wq_b, .ix_wq_b, ix_src, s.qrq, R, x.lora_mask) else @import("lora.zig").PairActive{};
     e.barrier();
+    if (la_qbix.any()) {
+        const la = x.lora.?;
+        if (la_qbix.first) la.applyB(&x.p.lora, e, l, .wq_b, s.q, R, false, x.lora_mask, 0);
+        if (la_qbix.second) la.applyB(&x.p.lora, e, l, .ix_wq_b, s.ixq, R, false, x.lora_mask, 1);
+        e.barrier();
+    }
     // RoPE on each head's last 64 dims, the index queries' RoPE; the latent's index key and its RoPE
     try g.rope(gp, e, s.q, s.qrope, pos, table, R, c.heads, D, @intCast(x.tables.positions));
     if (ix_src) try g.rope(gp, e, s.ixq, s.ixqr, pos, table, R, c.index_heads, c.index_dim, @intCast(x.tables.positions));
@@ -117,7 +145,13 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
     if (kv_src) {
         g.rmsnorm(gp, e, s.ik, w.ix_k_norm.?, s.ikn, R, c.index_dim, c.eps);
         if (tab) |t| each.roundTrip(x, e, ratio, t) else for (segs) |*px| {
-            cp.fp4rt(&x.p.compress, e, px.row(s.latr, D * 2), kv.poolRef(&px.slot.regions[l]), px.byRatio(Meta.dest, ratio), px.rows, D);
+            const reg = &px.slot.regions[l];
+            if (q5_kv) {
+                const mu: ?Ref = if (x.kv_mean) |km| .{ .buf = km, .off = @as(usize, l) * D * 4 } else null;
+                cp.q5Pack(&x.p.compress, e, px.row(s.latr, D * 2), kv.poolRef(reg), whole(reg.sink.?), px.byRatio(Meta.dest, ratio), mu, px.rows, D, kv.q5_sink_rows);
+            } else {
+                cp.fp4rt(&x.p.compress, e, px.row(s.latr, D * 2), kv.poolRef(reg), px.byRatio(Meta.dest, ratio), px.rows, D);
+            }
         }
         e.barrier();
         try g.rope(gp, e, s.ikn, s.ikr, cpos, table, R, 1, c.index_dim, @intCast(x.tables.positions));
@@ -134,21 +168,67 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
     if (tab) |t| try each.attend(x, e, w, ratio, t) else for (segs, 0..) |*px, si| {
         const region = &px.slot.regions[l];
         const src = px.slot.source(c, l);
+        var comp_ref: Ref = if (src) |r| kv.poolRef(r) else whole(region.window);
+        var sel_ref: Ref = px.row(s.sel, attn.max_selected * 4);
+        if (q5_kv and ratio > 0 and src != null and px.keys(ratio) > 0) {
+            const ix_id = c.indexSource(l).?;
+            const kv_id = c.kvSource(l).?;
+            const mu: ?Ref = if (x.kv_mean) |km| .{ .buf = km, .off = @as(usize, kv_id) * D * 4 } else null;
+            var reused = false;
+            if (segs.len == 1) {
+                if (x.kv_gather) |kvg| if (kvg.enabled and kvg.matchesDecode(ix_id, kv_id, px.rows)) {
+                    kvg.reuses += 1;
+                    reused = true;
+                };
+            }
+            if (!reused) {
+                if (si > 0) e.barrier();
+                g.gatherKvQ5(&x.p.glue, e, kv.poolRef(src.?), whole(src.?.sink.?), sel_ref, s.kv_gather, s.kv_gsel, mu, px.rows, attn.max_selected, D, kv.q5_sink_rows);
+                e.barrier();
+                if (segs.len == 1) {
+                    if (x.kv_gather) |kvg| if (kvg.enabled) kvg.setDecode(ix_id, kv_id, px.rows);
+                } else if (x.kv_gather) |kvg| {
+                    kvg.reset();
+                }
+            }
+            comp_ref = s.kv_gather;
+            sel_ref = s.kv_gsel;
+        } else if (segs.len == 1 and ratio > 0 and src != null and px.rows <= pipelines.max_rows and px.keys(ratio) > attn.max_selected) {
+            if (x.kv_gather) |kvg| if (kvg.enabled) {
+                const ix_id = c.indexSource(l).?;
+                const kv_id = c.kvSource(l).?;
+                if (kvg.matchesDecode(ix_id, kv_id, px.rows)) {
+                    kvg.reuses += 1;
+                } else {
+                    g.gatherKv(&x.p.glue, e, kv.poolRef(src.?), sel_ref, s.kv_gather, s.kv_gsel, px.rows, attn.max_selected, D / 2);
+                    e.barrier();
+                    kvg.setDecode(ix_id, kv_id, px.rows);
+                }
+                comp_ref = s.kv_gather;
+                sel_ref = s.kv_gsel;
+            };
+        }
         const b: attn.Bind = .{
             .q = cv(attn.Ref, px.row(s.qrope, c.heads * D * 2)),
             .w = .{ .buf = region.window },
-            .c = cv(attn.Ref, if (src) |r| kv.poolRef(r) else whole(region.window)),
-            .i = cv(attn.Ref, px.row(s.sel, attn.max_selected * 4)),
+            .c = cv(attn.Ref, comp_ref),
+            .i = cv(attn.Ref, sel_ref),
             .m = cv(attn.Ref, px.metaRow(if (ratio > 0) Meta.attn_comp else Meta.attn_swa, 8)),
             .sk = cv(attn.Ref, w.sink),
             .cs = cv(attn.Ref, table),
             .o = cv(attn.Ref, px.row(s.o, c.heads * D * 2)),
         };
         const call: attn.Call = .{ .rows = px.rows, .heads = c.heads, .out = .bf16 };
-        if (x.p.attn.sgmm_pipes) |*sp| {
+        if (x.p.attn.sgmm_decode) {
+            const sp = &x.p.attn.sgmm_pipes.?;
             const max_keys: u32 = if (ratio == 0) 0 else px.keys(ratio);
             if (si > 0 and attn.sgmm.splitsOf(px.rows, max_keys) > 1) e.barrier();
             try attn.sgmm.encodeDecode(sp, e, attn.sgmmBind(b), cv(attn.sgmm.Ref, s.sgmm_parts), attn.sgmmCall(call), max_keys);
+        } else if (x.p.attn.mla4_decode and (ratio > 0 or px.rows >= 4)) {
+            const sp = &x.p.attn.sgmm_pipes.?;
+            const max_keys: u32 = if (ratio == 0) 0 else px.keys(ratio);
+            if (si > 0 and attn.sgmm.mla4SplitsOf(px.rows, max_keys) > 1) e.barrier();
+            try attn.sgmm.encodeMla4Decode(sp, e, attn.sgmmBind(b), cv(attn.sgmm.Ref, s.sgmm_parts), attn.sgmmCall(call), max_keys);
         } else if (ratio == 0) {
             try attn.encodeDecodeSwa(&x.p.attn, e, b, call);
         } else {
@@ -156,7 +236,7 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
         }
     }
     e.barrier();
-    try output(x, e, w);
+    return outputDeferLora(x, e, w, defer_wo_b_lora);
 }
 
 /// Whether the opt-in fast decode is loaded: only then may a wave be batched, else every item keeps its barrier.
@@ -201,6 +281,11 @@ fn pool(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, segs: []c
 
 /// o [rows][heads][512]: act_quant per group, wo_a group by group (block-diagonal), act_quant, then wo_b.
 pub fn output(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !void {
+    _ = try outputDeferLora(x, e, w, false);
+}
+
+/// Same as `output`, optionally deferring `wo_b` LoRA Stage B into the following fused `mHC` post-residual launch.
+pub fn outputDeferLora(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, defer_wo_b_lora: bool) !bool {
     const c = x.c;
     const s = x.s;
     const R = x.rows;
@@ -224,5 +309,13 @@ pub fn output(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !vo
     e.barrier();
     try f.actq(&x.p.fused, e, cv(f.Ref, s.oa), cv(f.Ref, s.ob), g.Strides{ .k = ol, .nb = R, .na = G, .sa = R * ol, .sb = ol, .ta = ol, .tb = G * ol });
     e.barrier();
-    try x.linWave(e, s.ob, w, .wo_b, s.aout);
+    if (defer_wo_b_lora) {
+        try x.linBase(e, s.ob, w, .wo_b, s.aout);
+        if (x.lora) |la| {
+            return la.applyA(&x.p.lora, e, w.layer, .wo_b, s.ob, R, x.lora_mask, 0);
+        }
+        return false;
+    }
+    try x.lin(e, s.ob, w, .wo_b, s.aout);
+    return false;
 }

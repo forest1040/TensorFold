@@ -31,11 +31,24 @@ pub fn clampCap(cap: u32) u32 {
     return @min(cap, max_cap);
 }
 
-pub const Stats = struct { hits: u64 = 0, waited: u64 = 0, misses: u64 = 0, issued: u64 = 0, reads: u64 = 0, bytes: u64 = 0, wait_ns: u64 = 0, decode_ns: u64 = 0, settle_ns: u64 = 0 };
+pub const Stats = struct { hits: u64 = 0, hot_hits: u64 = 0, waited: u64 = 0, misses: u64 = 0, issued: u64 = 0, reads: u64 = 0, bytes: u64 = 0, wait_ns: u64 = 0, decode_ns: u64 = 0, settle_ns: u64 = 0, calls: u64 = 0 };
+
+/// Tier-0 hot-prefix direct-mapped L3-friendly cache slot (4.3 MiB per layer at 16,384 slots).
+const hot_cap: usize = 16384;
+const HotSlot = struct {
+    id: u64 = std.math.maxInt(u64),
+    rec: [row_bytes]u8 = undefined,
+};
+inline fn hotIndex(id: u64) usize {
+    return @intCast((id *% 0x9E37_79B9_7F4A_7C15) >> (64 - 14));
+}
 
 pub const Rows = struct {
     gpa: std.mem.Allocator,
     tables: []Table,
+    hot: [][]HotSlot, // Tier-0 pinned L3-friendly direct-mapped hot-prefix table per layer
+    stall_ring: [1024]u64 = @splat(0),
+    stall_n: u64 = 0,
     /// absent on Darwin: the field stays (engram_io and the probe reference it), always null
     ring: ?linux.IoUring = null,
     /// no io_uring: the reader threads (null: serial reads on the engine thread)
@@ -68,7 +81,16 @@ pub const Rows = struct {
         errdefer gpa.free(tables);
         const lut = owned.lut;
         errdefer gpa.destroy(lut);
-        r.* = .{ .gpa = gpa, .tables = tables, .ring = null, .lut = lut, .cap = safe_cap };
+        const hot = try gpa.alloc([]HotSlot, layer_ids.len);
+        errdefer gpa.free(hot);
+        var hot_made: usize = 0;
+        errdefer for (hot[0..hot_made]) |h| gpa.free(h);
+        for (hot) |*h| {
+            h.* = try gpa.alloc(HotSlot, hot_cap);
+            @memset(h.*, .{});
+            hot_made += 1;
+        }
+        r.* = .{ .gpa = gpa, .tables = tables, .hot = hot, .ring = null, .lut = lut, .cap = safe_cap };
         fillTable(r.lut);
         var made: usize = 0;
         errdefer for (r.tables[0..made]) |*t| r.closeTable(t);
@@ -84,15 +106,30 @@ pub const Rows = struct {
         const n = (try poolThreads());
         if (n > 0) {
             try r.startPool(n);
-            if (!quiet) std.log.scoped(.dsv41).info("engram: rows read by {d} threads (TF_DSV41_ENGRAM_READERS)", .{n});
+            if (!quiet) std.log.scoped(.dsv41).info("engram: 2-tier hot({d}/layer)+lru({d})+F_NOCACHE cold via {d} reader threads", .{ hot_cap, safe_cap, n });
         } else if (!quiet) std.log.scoped(.dsv41).warn("engram: TF_DSV41_ENGRAM_READERS=0; rows are read when a window needs them", .{});
         return r;
+    }
+
+    pub fn logStallSummary(r: *const Rows) void {
+        if (quiet or r.stall_n == 0) return;
+        const n: usize = @intCast(@min(r.stall_n, r.stall_ring.len));
+        var tmp: [1024]u64 = undefined;
+        @memcpy(tmp[0..n], r.stall_ring[0..n]);
+        std.mem.sort(u64, tmp[0..n], {}, std.sort.asc(u64));
+        const p50_ms = @as(f64, @floatFromInt(tmp[n / 2])) / 1e6;
+        const p99_ms = @as(f64, @floatFromInt(tmp[(n * 99) / 100])) / 1e6;
+        std.log.scoped(.dsv41).info(
+            "engram stall: calls={d} hot_hits={d} hits={d} waited={d} misses={d} issued={d} p50={d:.3}ms p99={d:.3}ms",
+            .{ r.stats.calls, r.stats.hot_hits, r.stats.hits, r.stats.waited, r.stats.misses, r.stats.issued, p50_ms, p99_ms },
+        );
     }
 
     pub fn close(r: *Rows) void {
         r.closeChecked() catch {};
     }
     pub fn closeChecked(r: *Rows) !void {
+        r.logStallSummary();
         // every read in flight lands before its buffer goes
         for (r.batches.items, 0..) |*b, i| if (b.in_use) {
             try r.drain(@intCast(i));
@@ -101,6 +138,8 @@ pub const Rows = struct {
         r.settle(null);
         r.stopPool();
         for (r.tables) |*t| r.closeTable(t);
+        for (r.hot) |h| r.gpa.free(h);
+        r.gpa.free(r.hot);
         r.gpa.free(r.tables);
         r.batches.deinit(r.gpa);
         r.uniq.deinit(r.gpa);
@@ -143,16 +182,21 @@ pub const Rows = struct {
     /// Starts reading layer `li`'s rows `idx` that are neither cached nor in flight; returns at once.
     pub fn issue(r: *Rows, li: usize, idx: []const i64) !void {
         const t = &r.tables[li];
+        const hot = r.hot[li];
         try r.unique(t, idx);
         try engram_io.recover(r);
         var m: usize = 0;
-        for (r.uniq.items) |x| if (!t.map.contains(x)) {
-            r.uniq.items[m] = x;
-            m += 1;
-        };
+        for (r.uniq.items) |x| {
+            if (hot[hotIndex(x)].id == x) continue;
+            if (!t.map.contains(x)) {
+                r.uniq.items[m] = x;
+                m += 1;
+            }
+        }
         if (m == 0) return;
         r.stats.issued += m;
-        _ = try r.start(@intCast(li), r.uniq.items[0..m], false);
+        // Prioritize L1 (li == 0, needed after ~0.5ms CB0) ahead of L14 (li == 1, needed 12-20ms later)
+        _ = try r.start(@intCast(li), r.uniq.items[0..m], li == 0);
     }
 
     // The batch / queue / LRU machinery is backend-neutral: the Linux reader's shared core.
@@ -357,7 +401,15 @@ pub const Rows = struct {
         // cached records now; in-flight ones after their batches; the rest read as one batch
         var miss: std.ArrayList(u64) = .empty;
         defer miss.deinit(r.gpa);
+        const hot = r.hot[li];
         for (u, 0..) |x, k| {
+            const hs = &hot[hotIndex(x)];
+            if (hs.id == x) {
+                r.recs.items[k] = &hs.rec;
+                r.stats.hot_hits += 1;
+                r.stats.hits += 1;
+                continue;
+            }
             if (t.map.get(x)) |e| switch (e) {
                 .ready => |s| {
                     r.recs.items[k] = t.recs[s * row_bytes ..].ptr;
@@ -385,17 +437,42 @@ pub const Rows = struct {
             if (2 * @as(usize, b.taken) >= b.rows.len) b.read = true;
             b.taken = 0;
         }
-        r.stats.wait_ns += nowNs() - t0;
-        for (u, 0..) |x, k| switch (t.map.get(x).?) {
-            .ready => {},
-            .pending => |bi| {
-                const b = &r.batches.items[bi];
-                r.recs.items[k] = b.record(std.sort.binarySearch(u64, b.rows, x, orderU64).?, t.h.lo).ptr;
-            },
-        };
+        const w_ns = nowNs() - t0;
+        r.stats.wait_ns += w_ns;
+        r.stats.calls += 1;
+        // Track per-decode-call Engram wait stall (short windows <= 256 lookups) for real p50/p99 reporting
+        if (idx.len <= 256) {
+            r.stall_ring[@intCast(r.stall_n % r.stall_ring.len)] = w_ns;
+            r.stall_n += 1;
+            if (r.stall_n % 512 == 0) r.logStallSummary();
+        }
+        for (u, 0..) |x, k| {
+            if (hot[hotIndex(x)].id == x) continue;
+            switch (t.map.get(x).?) {
+                .ready => {},
+                .pending => |bi| {
+                    const b = &r.batches.items[bi];
+                    r.recs.items[k] = b.record(std.sort.binarySearch(u64, b.rows, x, orderU64).?, t.h.lo).ptr;
+                },
+            }
+        }
         const t1 = nowNs();
         decodeAll(r.lut, idx, u, r.recs.items, dim, out);
         const t2 = nowNs();
+        // Promote decoded records into Tier-0 hot-prefix direct-mapped cache AFTER decodeAll.
+        // Skip entries whose r.recs.items[k] already pointed into `hot` so a same-slot collision
+        // earlier in this loop can never copy another id's overwritten bytes under the old id (0-ULP exact).
+        const hot_lo = @intFromPtr(hot.ptr);
+        const hot_hi = hot_lo + hot.len * @sizeOf(HotSlot);
+        for (u, 0..) |x, k| {
+            const rp = @intFromPtr(r.recs.items[k]);
+            if (rp >= hot_lo and rp < hot_hi) continue;
+            const hs = &hot[hotIndex(x)];
+            if (hs.id != x) {
+                hs.id = x;
+                @memcpy(&hs.rec, r.recs.items[k][0..row_bytes]);
+            }
+        }
         r.settle(li);
         r.stats.decode_ns += t2 - t1;
         r.stats.settle_ns += nowNs() - t2;
@@ -431,7 +508,7 @@ fn orderU64(a: u64, b: u64) std.math.Order {
     return std.math.order(a, b);
 }
 
-/// TF_DSV41_ENGRAM_READERS: the reader threads (default 16; 0: none, reads serial; at most 32).
+/// TF_DSV41_ENGRAM_READERS: the reader threads (default 32 on Apple Silicon NVMe; 0: none, reads serial; at most 32).
 pub fn poolThreads() !u32 {
-    return @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_READERS", 16);
+    return @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_READERS", 32);
 }

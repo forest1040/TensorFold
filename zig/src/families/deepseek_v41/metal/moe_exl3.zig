@@ -30,7 +30,8 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
                 .x_stride = c.hidden,
                 .bf16_w = 1,
             };
-            if (lane.fastDecodeEligible(p, m.m.shared[0], m.m.shared[2], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk)) {
+            const has_lora = x.lora != null and x.lora_mask != 0;
+            if (!has_lora and lane.fastDecodeEligible(p, m.m.shared[0], m.m.shared[2], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk)) {
                 // Wave 1: layer mixSums (already encoded) + gate + shared w1, then one barrier.
                 const sv = try lane.fastDecodeSharedViews(m.m.shared[0], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk);
                 gf.encodeNoBarrier(&x.p.gate_fast, e, cv(gf.Ref, s.hn2), cv(gf.Ref, w.gate_w), cv(gf.Ref, s.logits), gate_args);
@@ -59,6 +60,12 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
                 g.route(sh.route, e, rt, R, sh.topk, c.routed_scale);
                 e.barrier();
                 try x.x3Proj(e, m.m.shared[1], s.sactq, s.sout, false);
+                if (x.lora) |la| {
+                    if (x.lora_mask != 0) {
+                        la.apply(&x.p.lora, e, w.layer, .shared_w2, s.sactq, s.sout, x.rows, false, x.lora_mask, true);
+                        e.barrier();
+                    }
+                }
                 ex.use(e, w.backing());
                 try lane.expertsFast(fp, e, s.hq2, m.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true);
             }
@@ -80,5 +87,11 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
     e.barrier();
     try lane.experts(p, e, s.hq2, m.experts, route, s.act, s.eout, s.x3, call, c.swiglu_limit);
     try x.x3Proj(e, m.m.shared[1], s.sactq, s.sout, false);
+    if (x.lora) |la| {
+        if (x.lora_mask != 0) {
+            la.apply(&x.p.lora, e, w.layer, .shared_w2, s.sactq, s.sout, x.rows, false, x.lora_mask, true);
+            e.barrier();
+        }
+    }
     moe.join(x, e, sh, j, call);
 }

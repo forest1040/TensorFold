@@ -30,12 +30,20 @@ pub fn plan(p: *buffers.Plan, rows: u32, o: block.Options, cfg: *const Config, c
     // Reindex additionally holds candidate positions, so its row budget divides by 16.
     const candidate_elements = @max(@divFloor(o.index_budget, 16), 16 * candidate_keys);
     const stream_bytes = @max(longpf.budget, longpf.splits(keys) * 2 * topk * 8);
+    const csa2_tc = @import("dsv41_kernels").ops.csa2_tc;
+    const bu_groups: i64 = @divFloor(@as(i64, rows) + csa2_tc.GROUP_Q - 1, csa2_tc.GROUP_Q);
+    const tc_slice = csa2_tc.sliceRows(keys, @intCast(rows));
+    const tc_ring_bytes = tc_slice * csa2_tc.splitsFor(tc_slice, keys) * csa2_tc.RING_CAP * 8;
     const sizes = [_]struct { []const u8, i64 }{
         .{ "L." ++ tag ++ "ix.scores", elements * 4 },
         .{ "L." ++ tag ++ "ix.keys", @max(elements * 8, @divFloor(stream_bytes, 2)) },
         .{ "L." ++ tag ++ "ix.ckeys", candidate_elements * 4 },
         .{ "L." ++ tag ++ "ix.bkeys", (@divFloor(elements, cfg.candidate_block_size) + rows) * 8 },
         .{ "L." ++ tag ++ "ix.stream", stream_bytes },
+        .{ "L." ++ tag ++ "ix.tc_ring", tc_ring_bytes },
+        .{ "L." ++ tag ++ "bu.phys", bu_groups * csa2_tc.MAX_UNION * 4 },
+        .{ "L." ++ tag ++ "bu.mask", bu_groups * csa2_tc.MAX_UNION },
+        .{ "L." ++ tag ++ "bu.cnt", bu_groups * 4 },
     };
     for (sizes) |entry| if (p.sizes.getPtr(entry[0])) |size| {
         size.* = @max(size.*, @as(u64, @intCast(entry[1])));

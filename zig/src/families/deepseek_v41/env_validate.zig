@@ -51,10 +51,10 @@ pub fn stallTimeoutNs() !u64 {
     return std.math.mul(u64, seconds, std.time.ns_per_s) catch return error.BadStallTimeout;
 }
 
-/// Engram's present blank cache count was invalid whenever its directory reader opened it; unset keeps 65536.
+/// Engram's present blank cache count was invalid whenever its directory reader opened it; unset uses 4194304 (matching Metal & PR #116 0049).
 pub fn engramCache(raw: ?[]const u8) !u32 {
     if (raw != null and std.mem.trim(u8, raw.?, " \t\r\n").len == 0) return error.InvalidEnvironment;
-    return environment.value(u32, "TF_DSV41_ENGRAM_CACHE", raw, 65536);
+    return environment.value(u32, "TF_DSV41_ENGRAM_CACHE", raw, 4194304);
 }
 
 /// Empty and spaces-only profiling rows stay no-ops; other whitespace-only text keeps the legacy parse refusal.

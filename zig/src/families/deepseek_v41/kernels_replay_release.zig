@@ -35,8 +35,17 @@ fn f32Of(y: Tensor) !c_int {
     };
 }
 
-/// One `tf_dsv41_rel_v1` call: actq, fp8, bf16 (release_dense.zig); group, gateup, down, swiglu, combine (release_moe).
-pub fn call(o: kr.Ops, ex: kr.ex.Ops, tfq6_moe: ?*const dk.Kernels.Tfq6Moe, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
+/// One `tf_dsv41_rel_v1` call: actq, fp8, bf16, int8_g32, hi6_lut64 (release_dense.zig); group, gateup, down, swiglu, combine (release_moe).
+pub fn call(
+    o: kr.Ops,
+    ex: kr.ex.Ops,
+    tfq6_moe: ?*const dk.Kernels.Tfq6Moe,
+    hi6_lut64: ?cuda.sioq_hi6_lut64.Kernels,
+    scratch: *replay.Scratch,
+    func: []const u8,
+    args: []const Arg,
+    kwargs: []const Kw,
+) !bool {
     if (is(func, "actq")) {
         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "codes", "scales" } };
         const x = try c.tensor(0);
@@ -229,6 +238,107 @@ pub fn call(o: kr.Ops, ex: kr.ex.Ops, tfq6_moe: ?*const dk.Kernels.Tfq6Moe, func
         try o.mxfp4Grp(pg);
         return true;
     }
+    if (is(func, "int8_g32")) {
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "w", "ws", "y", "col", "part" } };
+        const x = try c.tensor(0);
+        const w = try c.tensor(1);
+        const y = try c.tensor(3);
+        if (x.dtype != .bf16 or w.dtype != .u8) return error.WrongArgument;
+        try o.int8G32(.{
+            .a = x.ptr,
+            .a_ld = x.stride[0],
+            .w = w.ptr,
+            .ws = try c.ptr(2),
+            .y = y.ptr,
+            .y_ld = y.stride[0],
+            .y_col = try c.int(4),
+            .part = try c.ptrOrNull(5),
+            .m = try rows(x),
+            .n = try rows(w),
+            .k = try cols(w),
+            .f32 = try f32Of(y),
+        });
+        return true;
+    }
+    if (is(func, "hi6_lut64")) {
+        const hk = hi6_lut64 orelse return error.Hi6Lut64KernelsNotLoaded;
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "w", "ws", "rot", "y", "col" } };
+        const x = try c.tensor(0);
+        const w = try c.tensor(1);
+        const ws = try c.tensor(2);
+        const rot = try c.tensor(3);
+        const y = try c.tensor(4);
+        const y_col = try c.int(5);
+        if (x.dtype != .bf16 or w.dtype != .u8 or ws.dtype != .u8) return error.WrongArgument;
+        const m_total: usize = @intCast(try rows(x));
+        const k: usize = @intCast(try cols(x));
+        const n: usize = @intCast(try rows(w));
+        const w_cols: usize = @intCast(try cols(w));
+        if (k == 0 or (k & 127) != 0 or n == 0 or m_total == 0) return error.WrongArgument;
+        if (w_cols != (k / 4) * 3) return error.WrongArgument;
+        if (ws.shape.len != 1 or @as(usize, @intCast(ws.shape[0])) != 64 + n * (k / 128) * 2) return error.WrongArgument;
+        if (y.shape.len != 2 or y.stride[1] != 1 or @as(usize, @intCast(y.shape[0])) != m_total) return error.WrongArgument;
+        if (y_col < 0 or y.stride[0] < y_col + @as(i64, @intCast(n))) return error.WrongArgument;
+        const has_rot = numel(rot) != 0;
+        if (has_rot and (rot.dtype != .f32 or rot.shape.len != 1 or @as(usize, @intCast(rot.shape[0])) != k)) return error.WrongArgument;
+        const y_f32 = try f32Of(y);
+        const direct_out = (y_f32 != 0) and (y_col == 0) and (@as(usize, @intCast(y.stride[0])) == n);
+        const out_elem_bytes: usize = if (y_f32 != 0) 4 else 2;
+        const x_ld_bytes: usize = @as(usize, @intCast(x.stride[0])) * 2;
+        const y_ld_bytes: usize = @as(usize, @intCast(y.stride[0])) * out_elem_bytes;
+        const nb: usize = k / 128;
+        const act_row_bytes = k;
+        const asc_row_bytes = nb * 4;
+        const per_row_bytes = act_row_bytes + asc_row_bytes + (if (direct_out) 0 else n * 4);
+        if (scratch.len < 768 + per_row_bytes) return error.ScratchTooSmall;
+        const usable = scratch.len - 768;
+        var max_rows = usable / per_row_bytes;
+        if (max_rows >= 128) max_rows = (max_rows / 128) * 128;
+        if (max_rows == 0) max_rows = 1;
+
+        var m0: usize = 0;
+        while (m0 < m_total) {
+            const mc = @min(max_rows, m_total - m0);
+            var chunk_scratch = scratch.*;
+            const act_i8 = try chunk_scratch.take(mc * act_row_bytes);
+            const act_sc = try chunk_scratch.take(mc * asc_row_bytes);
+            const out_c = if (direct_out) y.ptr + m0 * y_ld_bytes else try chunk_scratch.take(mc * n * 4);
+            try o.actqI8Blk128(.{
+                .x = x.ptr + m0 * x_ld_bytes,
+                .x_ld = x.stride[0],
+                .signs = if (has_rot) rot.ptr else 0,
+                .codes = act_i8,
+                .scales = act_sc,
+                .m = @intCast(mc),
+                .k = @intCast(k),
+                .rot_h128 = @intFromBool(has_rot),
+            });
+            try hk.hi6Lut64Gemm(
+                o.s,
+                act_i8,
+                act_sc,
+                w.ptr,
+                ws.ptr,
+                out_c,
+                @intCast(mc),
+                @intCast(n),
+                @intCast(k),
+            );
+            if (!direct_out) {
+                try o.scatterF32(.{
+                    .src = out_c,
+                    .dst = y.ptr + m0 * y_ld_bytes,
+                    .y_ld = y.stride[0],
+                    .y_col = y_col,
+                    .m = @intCast(mc),
+                    .n = @intCast(n),
+                    .f32 = y_f32,
+                });
+            }
+            m0 += mc;
+        }
+        return true;
+    }
     if (is(func, "bf16")) {
         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "w", "y", "col", "part" } };
         const x = try c.tensor(0);
@@ -326,6 +436,13 @@ pub fn call(o: kr.Ops, ex: kr.ex.Ops, tfq6_moe: ?*const dk.Kernels.Tfq6Moe, func
         try ex.swigluActq(.{ .gate = g.ptr, .gate_ld = g.stride[0], .up = u.ptr, .up_ld = u.stride[0], .codes = try c.ptr(2), .scales = try c.ptr(3), .m = try rows(g), .n = try cols(g) });
         return true;
     }
+    if (is(func, "swiglu_bf16")) {
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "gate", "up", "codes", "scales", "v" } };
+        const g = try c.tensor(0);
+        const u = try c.tensor(1);
+        try ex.swigluActq(.{ .gate = g.ptr, .gate_ld = g.stride[0], .up = u.ptr, .up_ld = u.stride[0], .codes = try c.ptr(2), .scales = try c.ptr(3), .v = try c.ptr(4), .m = try rows(g), .n = try cols(g) });
+        return true;
+    }
     if (is(func, "combine")) {
         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "part", "pair_of", "shared", "y", "col" } };
         const part = try c.tensor(0);
@@ -399,4 +516,18 @@ pub fn call(o: kr.Ops, ex: kr.ex.Ops, tfq6_moe: ?*const dk.Kernels.Tfq6Moe, func
         return true;
     }
     return error.Unsupported;
+}
+
+test "hi6_lut64 replay refuses missing module before touching arguments" {
+    var scratch: replay.Scratch = .{ .ptr = 0x1000, .len = 1 << 20 };
+    try std.testing.expectError(error.Hi6Lut64KernelsNotLoaded, call(
+        .{ .f = undefined, .s = undefined },
+        .{ .f = undefined, .s = undefined },
+        null,
+        null,
+        &scratch,
+        "hi6_lut64",
+        &.{},
+        &.{},
+    ));
 }

@@ -5,6 +5,9 @@ using namespace metal;
 #ifndef TF_CTL
 #define TF_CTL 0
 #endif
+#ifndef TF_DSV41_M3_OPT
+#define TF_DSV41_M3_OPT 0
+#endif
 
 // Literal K x N shapes of names.blockGroups at hidden 5120, world 1.
 #define TF_DSV41_WQ_A_K 5120
@@ -188,6 +191,36 @@ struct TfDsv41Fp8WArgs {
   long xs, ws, ss, ys; // byte strides between the launches of a batch (grid y)
 };
 
+// Four weights of a word on the fast path: tf_dsv41_w16's values for its bytes 0..3.
+inline float4 tf_dsv41_w4_fast(uint word, float x256) {
+  const half2 a = tf_dsv41_h2(word), b = tf_dsv41_h2(word >> 8);
+  return float4(float(a.x) * x256, float(b.x) * x256, float(a.y) * x256, float(b.y) * x256);
+}
+
+inline float4 tf_dsv41_w4_slow(uint word, float scale) {
+  return float4(
+      tf_dsv41_e4m3(word & 0xFFu) * scale,
+      tf_dsv41_e4m3((word >> 8) & 0xFFu) * scale,
+      tf_dsv41_e4m3((word >> 16) & 0xFFu) * scale,
+      tf_dsv41_e4m3((word >> 24) & 0xFFu) * scale);
+}
+
+inline float4 tf_dsv41_x4(uint2 xq) {
+  return float4(
+      tf_dsv41_bf16(xq.x & 0xFFFFu),
+      tf_dsv41_bf16(xq.x >> 16),
+      tf_dsv41_bf16(xq.y & 0xFFFFu),
+      tf_dsv41_bf16(xq.y >> 16));
+}
+
+inline float tf_dsv41_dot4(float acc, float4 x, float4 w) {
+  acc = tf_dsv41_step(acc, x.x, w.x);
+  acc = tf_dsv41_step(acc, x.y, w.y);
+  acc = tf_dsv41_step(acc, x.z, w.z);
+  acc = tf_dsv41_step(acc, x.w, w.w);
+  return acc;
+}
+
 // Part and finish in one group: simdgroup t is tile t of CL * NB columns; the roots meet in the same zero-padded tree.
 template <uint RT, uint NB, uint CL, typename T>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void tf_dsv41_fp8_whole(
@@ -197,7 +230,12 @@ template <uint RT, uint NB, uint CL, typename T>
     uint lane [[thread_index_in_simdgroup]], uint tile [[simdgroup_index_in_threadgroup]],
     uint nsg [[simdgroups_per_threadgroup]]) {
   constexpr uint BW = CL * NB;
+#if TF_DSV41_M3_OPT
+  constexpr uint MAX_T = (CL == 1u) ? 16u : 32u;
+  threadgroup float roots[MAX_T * BW * RT];
+#else
   threadgroup float roots[32 * BW * RT];
+#endif
   const device uint4* X = (const device uint4*)(X0 + long(tg.y) * a.xs);
   const device uint4* W = (const device uint4*)(W0 + long(tg.y) * a.ws);
   const device uchar* S = S0 + long(tg.y) * a.ss;
@@ -207,33 +245,94 @@ template <uint RT, uint NB, uint CL, typename T>
   const uint g = tile * GL + gl;
   const uint blk = tg.x;
   float acc[NB][RT];
+#pragma clang loop unroll(full)
   for (uint nb = 0; nb < NB; ++nb)
+#pragma clang loop unroll(full)
     for (uint r = 0; r < RT; ++r) acc[nb][r] = 0.0f;
   // every weight and scale load of the lane issued before any chain (a lane past the groups reads a valid group)
   const uint gs = min(g, a.groups - 1);
-  uint4 raw[NB][2];
+  uint4 raw0[NB], raw1[NB];
   uint code[NB];
+#pragma clang loop unroll(full)
   for (uint nb = 0; nb < NB; ++nb) {
     const uint n = blk * BW + c * NB + nb;
-    raw[nb][0] = W[ulong(n) * (a.K / 16) + 2 * gs];
-    raw[nb][1] = W[ulong(n) * (a.K / 16) + 2 * gs + 1];
+    const ulong wbase = ulong(n) * (a.K / 16) + 2 * gs;
+    raw0[nb] = W[wbase];
+    raw1[nb] = W[wbase + 1];
     code[nb] = S[ulong(n / 32) * a.groups + gs];
   }
-  if (g < a.groups) {
+  bool fast = true;
+  float x256[NB];
+#pragma clang loop unroll(full)
+  for (uint nb = 0; nb < NB; ++nb) {
+    const uint4 m0 = (raw0[nb] & 0x7F7F7F7Fu) + 0x01010101u;
+    const uint4 m1 = (raw1[nb] & 0x7F7F7F7Fu) + 0x01010101u;
+    fast = fast && code[nb] <= 247u && !any(((m0 | m1) & 0x80808080u) != 0u);
+    x256[nb] = tf_dsv41_scale(code[nb]).x256;
+  }
+  if (g < a.groups && fast) {
+#pragma clang loop unroll(full)
     for (uint h = 0; h < 2; ++h) {
-      float w[NB][16];
-      for (uint nb = 0; nb < NB; ++nb) tf_dsv41_w16(raw[nb][h], tf_dsv41_scale(code[nb]), w[nb]);
-      for (uint r = 0; r < RT; ++r) {
-        if (r >= a.R) break;
-        const ulong at = ulong(r) * (a.K / 8) + 4 * g + 2 * h;
-        float x[16];
-        tf_dsv41_x16(X[at], X[at + 1], x);
-        for (uint i = 0; i < 16; ++i)
-          for (uint nb = 0; nb < NB; ++nb) acc[nb][r] = tf_dsv41_step(acc[nb][r], x[i], w[nb][i]);
+#pragma clang loop unroll(full)
+      for (uint p = 0; p < 2; ++p) {
+        float4 w0[NB], w1[NB];
+#pragma clang loop unroll(full)
+        for (uint nb = 0; nb < NB; ++nb) {
+          const uint4 rw = (h == 0) ? raw0[nb] : raw1[nb];
+          const uint u0 = (p == 0) ? rw.x : rw.z;
+          const uint u1 = (p == 0) ? rw.y : rw.w;
+          w0[nb] = tf_dsv41_w4_fast(u0, x256[nb]);
+          w1[nb] = tf_dsv41_w4_fast(u1, x256[nb]);
+        }
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < RT; ++r) {
+          if (r >= a.R) break;
+          const uint4 x8 = X[ulong(r) * (a.K / 8) + 4 * g + 2 * h + p];
+          const float4 xlo = tf_dsv41_x4(x8.xy);
+          const float4 xhi = tf_dsv41_x4(x8.zw);
+#pragma clang loop unroll(full)
+          for (uint nb = 0; nb < NB; ++nb) {
+            acc[nb][r] = tf_dsv41_dot4(acc[nb][r], xlo, w0[nb]);
+            acc[nb][r] = tf_dsv41_dot4(acc[nb][r], xhi, w1[nb]);
+          }
+        }
+      }
+    }
+  } else if (g < a.groups) {
+    float scale[NB];
+#pragma clang loop unroll(full)
+    for (uint nb = 0; nb < NB; ++nb) scale[nb] = tf_dsv41_e8m0(code[nb]);
+#pragma clang loop unroll(full)
+    for (uint h = 0; h < 2; ++h) {
+#pragma clang loop unroll(full)
+      for (uint p = 0; p < 2; ++p) {
+        float4 w0[NB], w1[NB];
+#pragma clang loop unroll(full)
+        for (uint nb = 0; nb < NB; ++nb) {
+          const uint4 rw = (h == 0) ? raw0[nb] : raw1[nb];
+          const uint u0 = (p == 0) ? rw.x : rw.z;
+          const uint u1 = (p == 0) ? rw.y : rw.w;
+          w0[nb] = tf_dsv41_w4_slow(u0, scale[nb]);
+          w1[nb] = tf_dsv41_w4_slow(u1, scale[nb]);
+        }
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < RT; ++r) {
+          if (r >= a.R) break;
+          const uint4 x8 = X[ulong(r) * (a.K / 8) + 4 * g + 2 * h + p];
+          const float4 xlo = tf_dsv41_x4(x8.xy);
+          const float4 xhi = tf_dsv41_x4(x8.zw);
+#pragma clang loop unroll(full)
+          for (uint nb = 0; nb < NB; ++nb) {
+            acc[nb][r] = tf_dsv41_dot4(acc[nb][r], xlo, w0[nb]);
+            acc[nb][r] = tf_dsv41_dot4(acc[nb][r], xhi, w1[nb]);
+          }
+        }
       }
     }
   }
+#pragma clang loop unroll(full)
   for (uint nb = 0; nb < NB; ++nb) {
+#pragma clang loop unroll(full)
     for (uint r = 0; r < RT; ++r) {
       float v = acc[nb][r];
       for (uint m = 1; m < GL; m *= 2) v += simd_shuffle_xor(v, m);
@@ -251,13 +350,291 @@ template <uint RT, uint NB, uint CL, typename T>
   }
 }
 
-// Four weights of a word on the fast path: tf_dsv41_w16's values for its bytes 0..3.
-inline void tf_dsv41_w4(uint word, float x256, thread float (&w)[4]) {
-  const half2 a = tf_dsv41_h2(word), b = tf_dsv41_h2(word >> 8);
-  w[0] = float(a.x) * x256, w[1] = float(b.x) * x256, w[2] = float(a.y) * x256, w[3] = float(b.y) * x256;
+template <uint RT, uint NB>
+__attribute__((always_inline)) inline void tf_dsv41_lean_accum8_fast(
+    const device uint4* X, ulong k8, uint g, uint off8, uint R,
+    uint u0_0, uint u1_0, float s0, uint u0_1, uint u1_1, float s1,
+    thread float4& a0, thread float4& a1) {
+  const float4 w0a = tf_dsv41_w4_fast(u0_0, s0);
+  const float4 w0b = tf_dsv41_w4_fast(u1_0, s0);
+  const float4 w1a = (NB == 2u) ? tf_dsv41_w4_fast(u0_1, s1) : float4(0.0f);
+  const float4 w1b = (NB == 2u) ? tf_dsv41_w4_fast(u1_1, s1) : float4(0.0f);
+  const ulong base = 4 * ulong(g) + off8;
+  {
+    const uint4 x8 = X[base];
+    const float4 xlo = tf_dsv41_x4(x8.xy), xhi = tf_dsv41_x4(x8.zw);
+    a0.x = tf_dsv41_dot4(tf_dsv41_dot4(a0.x, xlo, w0a), xhi, w0b);
+    if (NB == 2u) a1.x = tf_dsv41_dot4(tf_dsv41_dot4(a1.x, xlo, w1a), xhi, w1b);
+  }
+  if (RT > 1u) {
+    const uint4 x8 = X[ulong(min(1u, R - 1u)) * k8 + base];
+    const float4 xlo = tf_dsv41_x4(x8.xy), xhi = tf_dsv41_x4(x8.zw);
+    a0.y = tf_dsv41_dot4(tf_dsv41_dot4(a0.y, xlo, w0a), xhi, w0b);
+    if (NB == 2u) a1.y = tf_dsv41_dot4(tf_dsv41_dot4(a1.y, xlo, w1a), xhi, w1b);
+  }
+  if (RT > 2u) {
+    const uint4 x8 = X[ulong(min(2u, R - 1u)) * k8 + base];
+    const float4 xlo = tf_dsv41_x4(x8.xy), xhi = tf_dsv41_x4(x8.zw);
+    a0.z = tf_dsv41_dot4(tf_dsv41_dot4(a0.z, xlo, w0a), xhi, w0b);
+    if (NB == 2u) a1.z = tf_dsv41_dot4(tf_dsv41_dot4(a1.z, xlo, w1a), xhi, w1b);
+  }
+  if (RT > 3u) {
+    const uint4 x8 = X[ulong(min(3u, R - 1u)) * k8 + base];
+    const float4 xlo = tf_dsv41_x4(x8.xy), xhi = tf_dsv41_x4(x8.zw);
+    a0.w = tf_dsv41_dot4(tf_dsv41_dot4(a0.w, xlo, w0a), xhi, w0b);
+    if (NB == 2u) a1.w = tf_dsv41_dot4(tf_dsv41_dot4(a1.w, xlo, w1a), xhi, w1b);
+  }
 }
 
-// tf_dsv41_fp8_whole decoding each word at its use, X 8 bytes a time: same chains and tree; rows past R repeat R - 1.
+template <uint RT, uint NB>
+__attribute__((always_inline)) inline void tf_dsv41_lean_accum8_slow(
+    const device uint4* X, ulong k8, uint g, uint off8, uint R,
+    uint u0_0, uint u1_0, float s0, uint u0_1, uint u1_1, float s1,
+    thread float4& a0, thread float4& a1) {
+  const float4 w0a = tf_dsv41_w4_slow(u0_0, s0);
+  const float4 w0b = tf_dsv41_w4_slow(u1_0, s0);
+  const float4 w1a = (NB == 2u) ? tf_dsv41_w4_slow(u0_1, s1) : float4(0.0f);
+  const float4 w1b = (NB == 2u) ? tf_dsv41_w4_slow(u1_1, s1) : float4(0.0f);
+  const ulong base = 4 * ulong(g) + off8;
+  {
+    const uint4 x8 = X[base];
+    const float4 xlo = tf_dsv41_x4(x8.xy), xhi = tf_dsv41_x4(x8.zw);
+    a0.x = tf_dsv41_dot4(tf_dsv41_dot4(a0.x, xlo, w0a), xhi, w0b);
+    if (NB == 2u) a1.x = tf_dsv41_dot4(tf_dsv41_dot4(a1.x, xlo, w1a), xhi, w1b);
+  }
+  if (RT > 1u && 1u < R) {
+    const uint4 x8 = X[k8 + base];
+    const float4 xlo = tf_dsv41_x4(x8.xy), xhi = tf_dsv41_x4(x8.zw);
+    a0.y = tf_dsv41_dot4(tf_dsv41_dot4(a0.y, xlo, w0a), xhi, w0b);
+    if (NB == 2u) a1.y = tf_dsv41_dot4(tf_dsv41_dot4(a1.y, xlo, w1a), xhi, w1b);
+  }
+  if (RT > 2u && 2u < R) {
+    const uint4 x8 = X[2u * k8 + base];
+    const float4 xlo = tf_dsv41_x4(x8.xy), xhi = tf_dsv41_x4(x8.zw);
+    a0.z = tf_dsv41_dot4(tf_dsv41_dot4(a0.z, xlo, w0a), xhi, w0b);
+    if (NB == 2u) a1.z = tf_dsv41_dot4(tf_dsv41_dot4(a1.z, xlo, w1a), xhi, w1b);
+  }
+  if (RT > 3u && 3u < R) {
+    const uint4 x8 = X[3u * k8 + base];
+    const float4 xlo = tf_dsv41_x4(x8.xy), xhi = tf_dsv41_x4(x8.zw);
+    a0.w = tf_dsv41_dot4(tf_dsv41_dot4(a0.w, xlo, w0a), xhi, w0b);
+    if (NB == 2u) a1.w = tf_dsv41_dot4(tf_dsv41_dot4(a1.w, xlo, w1a), xhi, w1b);
+  }
+}
+
+template <uint GL>
+inline float tf_dsv41_reduce_gl(float v) {
+  if (GL > 1u) v += simd_shuffle_xor(v, 1u);
+  if (GL > 2u) v += simd_shuffle_xor(v, 2u);
+  if (GL > 4u) v += simd_shuffle_xor(v, 4u);
+  if (GL > 8u) v += simd_shuffle_xor(v, 8u);
+  if (GL > 16u) v += simd_shuffle_xor(v, 16u);
+  return v;
+}
+
+template <uint RT, uint NB, uint CL, typename T, bool SMALL>
+struct TfLeanBody {
+  static inline void run(
+      const device uint4* X, const device uint4* W, const device uchar* S, device T* Y,
+      constant TfDsv41Fp8WArgs& a, threadgroup float* roots,
+      uint blk, uint lane, uint tile, uint nsg) {
+    constexpr uint BW = CL * NB;
+    constexpr uint GL = 32 / CL;
+    const uint c = lane / GL, gl = lane % GL;
+    const uint g = tile * GL + gl;
+    float acc[NB][RT];
+    for (uint nb = 0; nb < NB; ++nb)
+      for (uint r = 0; r < RT; ++r) acc[nb][r] = 0.0f;
+    const uint gs = min(g, a.groups - 1);
+    uint4 raw0[NB], raw1[NB];
+    uint code[NB];
+    for (uint nb = 0; nb < NB; ++nb) {
+      const uint n = blk * BW + c * NB + nb;
+      const ulong wbase = ulong(n) * (a.K / 16) + 2 * gs;
+      raw0[nb] = W[wbase];
+      raw1[nb] = W[wbase + 1];
+      code[nb] = S[ulong(n / 32) * a.groups + gs];
+    }
+    bool fast = true;
+    float x256[NB];
+    for (uint nb = 0; nb < NB; ++nb) {
+      const uint4 m0 = (raw0[nb] & 0x7F7F7F7Fu) + 0x01010101u;
+      const uint4 m1 = (raw1[nb] & 0x7F7F7F7Fu) + 0x01010101u;
+      fast = fast && code[nb] <= 247u && !any(((m0 | m1) & 0x80808080u) != 0u);
+      x256[nb] = tf_dsv41_scale(code[nb]).x256;
+    }
+    if (g < a.groups && fast) {
+      for (uint h = 0; h < 2; ++h) {
+        for (uint p = 0; p < 2; ++p) {
+          float4 w0[NB], w1[NB];
+          for (uint nb = 0; nb < NB; ++nb) {
+            const uint4 rw = (h == 0) ? raw0[nb] : raw1[nb];
+            const uint u0 = (p == 0) ? rw.x : rw.z;
+            const uint u1 = (p == 0) ? rw.y : rw.w;
+            w0[nb] = tf_dsv41_w4_fast(u0, x256[nb]);
+            w1[nb] = tf_dsv41_w4_fast(u1, x256[nb]);
+          }
+          for (uint r = 0; r < RT; ++r) {
+            const uint4 x8 = X[ulong(min(r, a.R - 1)) * (a.K / 8) + 4 * g + 2 * h + p];
+            const float4 xlo = tf_dsv41_x4(x8.xy);
+            const float4 xhi = tf_dsv41_x4(x8.zw);
+            for (uint nb = 0; nb < NB; ++nb) {
+              acc[nb][r] = tf_dsv41_dot4(acc[nb][r], xlo, w0[nb]);
+              acc[nb][r] = tf_dsv41_dot4(acc[nb][r], xhi, w1[nb]);
+            }
+          }
+        }
+      }
+    } else if (g < a.groups) {
+      float scale[NB];
+      for (uint nb = 0; nb < NB; ++nb) scale[nb] = tf_dsv41_e8m0(code[nb]);
+      for (uint h = 0; h < 2; ++h) {
+        for (uint p = 0; p < 2; ++p) {
+          float4 w0[NB], w1[NB];
+          for (uint nb = 0; nb < NB; ++nb) {
+            const uint4 rw = (h == 0) ? raw0[nb] : raw1[nb];
+            const uint u0 = (p == 0) ? rw.x : rw.z;
+            const uint u1 = (p == 0) ? rw.y : rw.w;
+            w0[nb] = tf_dsv41_w4_slow(u0, scale[nb]);
+            w1[nb] = tf_dsv41_w4_slow(u1, scale[nb]);
+          }
+          for (uint r = 0; r < RT; ++r) {
+            if (r >= a.R) break;
+            const uint4 x8 = X[ulong(r) * (a.K / 8) + 4 * g + 2 * h + p];
+            const float4 xlo = tf_dsv41_x4(x8.xy);
+            const float4 xhi = tf_dsv41_x4(x8.zw);
+            for (uint nb = 0; nb < NB; ++nb) {
+              acc[nb][r] = tf_dsv41_dot4(acc[nb][r], xlo, w0[nb]);
+              acc[nb][r] = tf_dsv41_dot4(acc[nb][r], xhi, w1[nb]);
+            }
+          }
+        }
+      }
+    }
+    for (uint nb = 0; nb < NB; ++nb) {
+      for (uint r = 0; r < RT; ++r) {
+        const float v = tf_dsv41_reduce_gl<GL>(acc[nb][r]);
+        if (gl == 0) roots[(tile * BW + c * NB + nb) * RT + r] = v;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint o = tile; o < BW * RT; o += nsg) {
+      const uint col = o / RT, r = o % RT;
+      if (r >= a.R) continue;
+      float v = lane < a.tiles ? roots[(lane * BW + col) * RT + r] : 0.0f;
+      for (uint m = 1; m < 32; m *= 2) v += simd_shuffle_xor(v, m);
+      if (lane == 0) Y[ulong(r) * a.N + blk * BW + col] = T(v);
+    }
+  }
+};
+
+// Zero-array specialization for RT <= 4, NB <= 2: all weights, scales and accumulators stay in SSA registers (0 allocas).
+template <uint RT, uint NB, uint CL, typename T>
+struct TfLeanBody<RT, NB, CL, T, true> {
+  __attribute__((always_inline)) static inline void run(
+      const device uint4* X, const device uint4* W, const device uchar* S, device T* Y,
+      constant TfDsv41Fp8WArgs& a, threadgroup float* roots,
+      uint blk, uint lane, uint tile, uint nsg) {
+    constexpr uint BW = CL * NB;
+    constexpr uint GL = 32 / CL;
+    const uint c = lane / GL, gl = lane % GL;
+    const uint g = tile * GL + gl;
+    const uint gs = min(g, a.groups - 1);
+    const ulong k16 = ulong(a.K / 16);
+    const ulong k8 = ulong(a.K / 8);
+
+    const uint n0 = blk * BW + c * NB;
+    const ulong wbase0 = ulong(n0) * k16 + 2 * gs;
+    const uint4 r00 = W[wbase0];
+    const uint4 r01 = W[wbase0 + 1];
+    const uint c0 = S[ulong(n0 / 32) * a.groups + gs];
+
+    uint4 r10 = uint4(0u), r11 = uint4(0u);
+    uint c1 = 0u;
+    if (NB == 2u) {
+      const uint n1 = n0 + 1u;
+      const ulong wbase1 = ulong(n1) * k16 + 2 * gs;
+      r10 = W[wbase1];
+      r11 = W[wbase1 + 1];
+      c1 = S[ulong(n1 / 32) * a.groups + gs];
+    }
+
+    const uint4 m00 = (r00 & 0x7F7F7F7Fu) + 0x01010101u;
+    const uint4 m01 = (r01 & 0x7F7F7F7Fu) + 0x01010101u;
+    bool fast = (c0 <= 247u) && !any(((m00 | m01) & 0x80808080u) != 0u);
+    const float s0 = tf_dsv41_scale(c0).x256;
+    float s1 = 0.0f;
+    if (NB == 2u) {
+      const uint4 m10 = (r10 & 0x7F7F7F7Fu) + 0x01010101u;
+      const uint4 m11 = (r11 & 0x7F7F7F7Fu) + 0x01010101u;
+      fast = fast && (c1 <= 247u) && !any(((m10 | m11) & 0x80808080u) != 0u);
+      s1 = tf_dsv41_scale(c1).x256;
+    }
+
+    float4 a0 = float4(0.0f);
+    float4 a1 = float4(0.0f);
+    if (g < a.groups && fast) {
+      tf_dsv41_lean_accum8_fast<RT, NB>(X, k8, g, 0u, a.R, r00.x, r00.y, s0, r10.x, r10.y, s1, a0, a1);
+      tf_dsv41_lean_accum8_fast<RT, NB>(X, k8, g, 1u, a.R, r00.z, r00.w, s0, r10.z, r10.w, s1, a0, a1);
+      tf_dsv41_lean_accum8_fast<RT, NB>(X, k8, g, 2u, a.R, r01.x, r01.y, s0, r11.x, r11.y, s1, a0, a1);
+      tf_dsv41_lean_accum8_fast<RT, NB>(X, k8, g, 3u, a.R, r01.z, r01.w, s0, r11.z, r11.w, s1, a0, a1);
+    } else if (g < a.groups) {
+      const float sc0 = tf_dsv41_e8m0(c0);
+      const float sc1 = (NB == 2u) ? tf_dsv41_e8m0(c1) : 0.0f;
+      tf_dsv41_lean_accum8_slow<RT, NB>(X, k8, g, 0u, a.R, r00.x, r00.y, sc0, r10.x, r10.y, sc1, a0, a1);
+      tf_dsv41_lean_accum8_slow<RT, NB>(X, k8, g, 1u, a.R, r00.z, r00.w, sc0, r10.z, r10.w, sc1, a0, a1);
+      tf_dsv41_lean_accum8_slow<RT, NB>(X, k8, g, 2u, a.R, r01.x, r01.y, sc0, r11.x, r11.y, sc1, a0, a1);
+      tf_dsv41_lean_accum8_slow<RT, NB>(X, k8, g, 3u, a.R, r01.z, r01.w, sc0, r11.z, r11.w, sc1, a0, a1);
+    }
+
+    const uint rb0 = (tile * BW + c * NB) * RT;
+    {
+      const float v = tf_dsv41_reduce_gl<GL>(a0.x);
+      if (gl == 0) roots[rb0] = v;
+    }
+    if (RT > 1u) {
+      const float v = tf_dsv41_reduce_gl<GL>(a0.y);
+      if (gl == 0) roots[rb0 + 1u] = v;
+    }
+    if (RT > 2u) {
+      const float v = tf_dsv41_reduce_gl<GL>(a0.z);
+      if (gl == 0) roots[rb0 + 2u] = v;
+    }
+    if (RT > 3u) {
+      const float v = tf_dsv41_reduce_gl<GL>(a0.w);
+      if (gl == 0) roots[rb0 + 3u] = v;
+    }
+    if (NB == 2u) {
+      const uint rb1 = (tile * BW + c * NB + 1u) * RT;
+      {
+        const float v = tf_dsv41_reduce_gl<GL>(a1.x);
+        if (gl == 0) roots[rb1] = v;
+      }
+      if (RT > 1u) {
+        const float v = tf_dsv41_reduce_gl<GL>(a1.y);
+        if (gl == 0) roots[rb1 + 1u] = v;
+      }
+      if (RT > 2u) {
+        const float v = tf_dsv41_reduce_gl<GL>(a1.z);
+        if (gl == 0) roots[rb1 + 2u] = v;
+      }
+      if (RT > 3u) {
+        const float v = tf_dsv41_reduce_gl<GL>(a1.w);
+        if (gl == 0) roots[rb1 + 3u] = v;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint o = tile; o < BW * RT; o += nsg) {
+      const uint col = o / RT, r = o % RT;
+      if (r >= a.R) continue;
+      float v = lane < a.tiles ? roots[(lane * BW + col) * RT + r] : 0.0f;
+      for (uint m = 1; m < 32; m *= 2) v += simd_shuffle_xor(v, m);
+      if (lane == 0) Y[ulong(r) * a.N + blk * BW + col] = T(v);
+    }
+  }
+};
+
+// tf_dsv41_fp8_whole decoding each word at its use, X 16 bytes a time: same chains and tree; rows past R repeat R - 1.
 template <uint RT, uint NB, uint CL, typename T>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void tf_dsv41_fp8_lean(
     const device uchar* X0 [[buffer(0)]], const device uchar* W0 [[buffer(1)]],
@@ -266,79 +643,17 @@ template <uint RT, uint NB, uint CL, typename T>
     uint lane [[thread_index_in_simdgroup]], uint tile [[simdgroup_index_in_threadgroup]],
     uint nsg [[simdgroups_per_threadgroup]]) {
   constexpr uint BW = CL * NB;
+#if TF_DSV41_M3_OPT
+  constexpr uint MAX_T = (CL == 1u) ? 16u : 32u;
+  threadgroup float roots[MAX_T * BW * RT];
+#else
   threadgroup float roots[32 * BW * RT];
+#endif
   const device uint4* X = (const device uint4*)(X0 + long(tg.y) * a.xs);
   const device uint4* W = (const device uint4*)(W0 + long(tg.y) * a.ws);
   const device uchar* S = S0 + long(tg.y) * a.ss;
   device T* Y = (device T*)(Y0 + long(tg.y) * a.ys);
-  const uint GL = 32 / CL;
-  const uint c = lane / GL, gl = lane % GL;
-  const uint g = tile * GL + gl;
-  const uint blk = tg.x;
-  float acc[NB][RT];
-  for (uint nb = 0; nb < NB; ++nb)
-    for (uint r = 0; r < RT; ++r) acc[nb][r] = 0.0f;
-  const uint gs = min(g, a.groups - 1);
-  uint4 raw[NB][2];
-  uint code[NB];
-  for (uint nb = 0; nb < NB; ++nb) {
-    const uint n = blk * BW + c * NB + nb;
-    raw[nb][0] = W[ulong(n) * (a.K / 16) + 2 * gs];
-    raw[nb][1] = W[ulong(n) * (a.K / 16) + 2 * gs + 1];
-    code[nb] = S[ulong(n / 32) * a.groups + gs];
-  }
-  // the fast path when no code of the lane is NaN and no scale is past 2^120, else tf_dsv41_w16 (the same values)
-  bool fast = true;
-  float x256[NB];
-  for (uint nb = 0; nb < NB; ++nb) {
-    const uint4 m0 = (raw[nb][0] & 0x7F7F7F7Fu) + 0x01010101u, m1 = (raw[nb][1] & 0x7F7F7F7Fu) + 0x01010101u;
-    fast = fast && code[nb] <= 247u && !any(((m0 | m1) & 0x80808080u) != 0u);
-    x256[nb] = tf_dsv41_scale(code[nb]).x256;
-  }
-  if (g < a.groups && fast) {
-    const device uint2* X2 = (const device uint2*)X;
-    for (uint h = 0; h < 2; ++h)
-      for (uint q = 0; q < 4; ++q) {
-        float w[NB][4];
-        for (uint nb = 0; nb < NB; ++nb) tf_dsv41_w4(raw[nb][h][q], x256[nb], w[nb]);
-        for (uint r = 0; r < RT; ++r) {
-          const uint2 xq = X2[ulong(min(r, a.R - 1)) * (a.K / 4) + 8 * g + 4 * h + q];
-          const float x[4] = {tf_dsv41_bf16(xq.x & 0xFFFFu), tf_dsv41_bf16(xq.x >> 16), tf_dsv41_bf16(xq.y & 0xFFFFu),
-                              tf_dsv41_bf16(xq.y >> 16)};
-          for (uint i = 0; i < 4; ++i)
-            for (uint nb = 0; nb < NB; ++nb) acc[nb][r] = tf_dsv41_step(acc[nb][r], x[i], w[nb][i]);
-        }
-      }
-  } else if (g < a.groups) {
-    for (uint h = 0; h < 2; ++h) {
-      float w[NB][16];
-      for (uint nb = 0; nb < NB; ++nb) tf_dsv41_w16(raw[nb][h], tf_dsv41_scale(code[nb]), w[nb]);
-      for (uint r = 0; r < RT; ++r) {
-        if (r >= a.R) break;
-        const ulong at = ulong(r) * (a.K / 8) + 4 * g + 2 * h;
-        float x[16];
-        tf_dsv41_x16(X[at], X[at + 1], x);
-        for (uint i = 0; i < 16; ++i)
-          for (uint nb = 0; nb < NB; ++nb) acc[nb][r] = tf_dsv41_step(acc[nb][r], x[i], w[nb][i]);
-      }
-    }
-  }
-  for (uint nb = 0; nb < NB; ++nb) {
-    for (uint r = 0; r < RT; ++r) {
-      float v = acc[nb][r];
-      for (uint m = 1; m < GL; m *= 2) v += simd_shuffle_xor(v, m);
-      if (gl == 0) roots[(tile * BW + c * NB + nb) * RT + r] = v;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // an output a simdgroup: lane k holds tile k's root (zero past the tiles); lane 0's butterfly is the pair tree
-  for (uint o = tile; o < BW * RT; o += nsg) {
-    const uint col = o / RT, r = o % RT;
-    if (r >= a.R) continue;
-    float v = lane < a.tiles ? roots[(lane * BW + col) * RT + r] : 0.0f;
-    for (uint m = 1; m < 32; m *= 2) v += simd_shuffle_xor(v, m);
-    if (lane == 0) Y[ulong(r) * a.N + blk * BW + col] = T(v);
-  }
+  TfLeanBody<RT, NB, CL, T, (RT <= 4u && NB <= 2u)>::run(X, W, S, Y, a, roots, tg.x, lane, tile, nsg);
 }
 
 #define TF_WHOLE(RT, NB, CL, T, NAME) \

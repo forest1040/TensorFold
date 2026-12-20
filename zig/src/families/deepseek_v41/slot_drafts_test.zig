@@ -15,6 +15,8 @@ const run = @import("run.zig");
 const dsd = @import("dspark_dev.zig");
 const dsk = @import("draft/dspark.zig");
 const fixture = @import("slot_drafts_fixture.zig");
+const rowtab = @import("rowtab.zig");
+const batch = @import("batch.zig");
 
 test {
     _ = rows;
@@ -118,6 +120,51 @@ test "an ingest writes its slot's ring (a view at slot x ring rows) from the cho
     }
     try testing.expectEqual(@as(usize, f.cfg.mtp_layers), stores);
     try testing.expect(taps > 0);
+}
+
+test "a 17..64-row window's ingest: slices of at most the planned rows, in order, found in w.taps or the stash" {
+    const taps: u64 = 0x10000;
+    const stride: u64 = 2 * 3 * 4096;
+    const seg = batch.segRows(64);
+    try testing.expectEqual(@as(u32, 64), seg);
+    try testing.expectEqual(@as(u32, 16), batch.segRows(16));
+    const stash = [2]u64{ 0x900000, 4 * seg * stride };
+    for (17..rowtab.seg_max + 1) |nw| for ([_]u32{ 16, 17, 64 }) |most| {
+        const n: u32 = @intCast(nw);
+        // the whole window past the planned rows is not ingested (the context would restart after it)
+        if (n > most) try testing.expectEqual(@as(i64, -1), (try rows.locate(taps + 5 * stride, n, stride, 0, n, most, taps, stash)).src);
+        var it: rows.Slices = .{ .n = n, .most = most };
+        var covered: u32 = 0;
+        var count: u32 = 0;
+        while (it.next()) |sl| {
+            try testing.expectEqual(covered, sl[0]);
+            try testing.expect(sl[1] >= 1 and sl[1] <= most);
+            const at = try rows.locate(taps + 5 * stride, n, stride, sl[0], sl[1], most, taps, stash);
+            try testing.expectEqual(rows.TapsAt{ .src = 0, .skip = 5 + sl[0] }, at);
+            // slot 3's window stashed by an earlier forward of the round
+            const st = try rows.locate(stash[0] + 3 * seg * stride, n, stride, sl[0], sl[1], most, taps, stash);
+            try testing.expectEqual(rows.TapsAt{ .src = 1, .skip = 3 * seg + sl[0] }, st);
+            covered += sl[1];
+            count += 1;
+        }
+        try testing.expectEqual(n, covered);
+        try testing.expectEqual(std.math.divCeil(u32, n, most) catch unreachable, count);
+    };
+    var none: rows.Slices = .{ .n = 0, .most = 16 };
+    try testing.expectEqual(@as(?[2]u32, null), none.next());
+}
+
+test "the overlapped ingest's and the check projection's roles hold a 64-row window" {
+    var f: Fixture = .{ .arena = undefined };
+    try f.init();
+    defer f.arena.deinit();
+    const a = f.arena.allocator();
+    var p: buffers.Plan = .{ .a = a };
+    try p.add(try emit.sideRoles(a, try emit.emitIngestAt(a, &f.cfg, &f.w, f.o, rowtab.seg_max, 0, .{ .ring_slots = 4 })));
+    try p.add(try emit.renameRoles(a, try emit.emitIngestProj(a, &f.cfg, &f.w, f.o, rowtab.seg_max, 0, "w.taps"), "w.chk."));
+    const D: u64 = f.cfg.hidden;
+    try testing.expect(p.sizes.get("w.ovl.w.ds.mx").? >= 2 * rowtab.seg_max * D);
+    try testing.expect(p.sizes.get("w.chk.w.ds.mx").? >= 2 * rowtab.seg_max * D);
 }
 
 test "stage: Python's row-mode DraftInputs (ids, positions, ring slots, the context in the stacked ring)" {
@@ -291,4 +338,61 @@ test "the slot passes' device start: ds_accept_rows / ds_stage_rows over the pla
         try testing.expectEqualSlices(i64, want64[0..l64], got64[0..l64]);
         try testing.expectEqualSlices(i32, want32[0..l32], got32[0..l32]);
     }
+}
+
+test "32 live slots: a row window over every slot, its accept, the groups' messages and the device scratch" {
+    const iface = @import("draft/iface.zig");
+    const sp = @import("dspark_slots.zig").SlotPass;
+    const S = iface.max_slots;
+    try testing.expectEqual(@as(usize, 32), S);
+    // one 2-row window a slot: 64 rows, one forward under a 64-row cap, four under 16
+    var mix: [S]rowtab.Seg = undefined;
+    for (&mix, 0..) |*m, i| m.* = .{ .slot = @intCast(S - 1 - i), .start = 100 * i, .rows = 2 };
+    try rowtab.check(&mix, S, 1 << 20);
+    try testing.expectError(error.SlotRange, rowtab.check(&mix, S - 1, 1 << 20));
+    try testing.expectEqual(@as(?u32, 64), rowtab.bucketRows(rowtab.totalRows(&mix), 64));
+    var ranges: [S][2]usize = undefined;
+    try testing.expectEqual(@as(usize, 1), try rowtab.pack(&mix, 64, &ranges));
+    try testing.expectEqual(@as(usize, 4), try rowtab.pack(&mix, 16, &ranges));
+    // ds_accept_rows' mirror over every slot: even slots accept their draft, odd ones none
+    var ids: [2 * S]i64 = undefined;
+    var picks: [2 * S]i64 = undefined;
+    var segs: [S][3]i64 = undefined;
+    for (0..S) |j| {
+        ids[2 * j] = @intCast(10 * j);
+        ids[2 * j + 1] = @intCast(10 * j + 1);
+        picks[2 * j] = if (j % 2 == 0) ids[2 * j + 1] else -1;
+        picks[2 * j + 1] = @intCast(7000 + j);
+        segs[j] = .{ @intCast(2 * j), 2, @intCast(100 * j) };
+    }
+    var acc: [S][3]i64 = undefined;
+    rows.acceptMirror(&picks, &ids, &segs, &acc);
+    for (acc, 0..) |a, j| {
+        const c: i64 = if (j % 2 == 0) 1 else 0;
+        try testing.expectEqual([3]i64{ c, picks[2 * j + @as(usize, @intCast(c))], @as(i64, @intCast(100 * j)) + c + 1 }, a);
+    }
+    // the scratch: segs and acc hold every slot; each group's members at its first slot, disjoint, within scr_len
+    try testing.expectEqual(@as(usize, 3 * S), sp.scr_acc - sp.scr_segs);
+    try testing.expectEqual(@as(usize, 3 * S), sp.scr_mem - sp.scr_acc);
+    for ([_]usize{ 1, 2, 3, 4, 7, S }) |most| {
+        var gs: [S][2]usize = undefined;
+        const ng = rows.groups(S, most, &gs);
+        var next: usize = sp.scr_mem;
+        for (gs[0..ng]) |g| {
+            try testing.expect(g[1] - g[0] <= most);
+            try testing.expectEqual(next, sp.scr_mem + 3 * g[0]);
+            next += 3 * (g[1] - g[0]);
+        }
+        try testing.expectEqual(@as(usize, sp.scr_len), next);
+    }
+    // the leader's op_propose for every slot, read back by a follower
+    var ms: [S]rows.Member = undefined;
+    for (&ms, 0..) |*m, i| m.* = .{ .slot = @intCast(i), .anchor = @intCast(500 + i), .start = 9 * i, .valid = 0 };
+    var buf: [2 + 3 * S]i64 = undefined;
+    const msg = try rows.proposeMsg(&ms, &buf);
+    var valid: [S]u64 = @splat(3);
+    var out: [S]rows.Member = undefined;
+    const got = try rows.proposeOf(msg, &valid, &out);
+    try testing.expectEqual(@as(usize, S), got.len);
+    try testing.expectEqual(@as(u32, 531), got[31].anchor);
 }

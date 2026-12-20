@@ -59,7 +59,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []cons
     defer arena.deinit();
     const a = arena.allocator();
     const cwd = std.Io.Dir.cwd();
-    if (refs.len == 0 or refs.len > 16) return error.BadRefs;
+    if (refs.len == 0 or refs.len > @import("draft/iface.zig").max_slots) return error.BadRefs;
     const chats = try a.alloc(Ref, refs.len);
     for (chats, refs) |*c, dir| {
         const text = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ dir, "ref.json" }), a, .limited(1 << 28));

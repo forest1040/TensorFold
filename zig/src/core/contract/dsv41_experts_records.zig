@@ -11,6 +11,12 @@ pub const records = [_]M{
     .{ .name = "dsv41 experts up coded rows tf_dsv41_xp_upc_rows", .threads = 256, .tg_memory = 1024, .reserved = 256 },
     .{ .name = "dsv41 experts down one tf_dsv41_xp_down_one", .threads = 256, .tg_memory = 7680, .reserved = 256 },
     .{ .name = "dsv41 experts down rows tf_dsv41_xp_down_rows", .threads = 256, .tg_memory = 0, .reserved = 256 },
+    .{ .name = "dsv41 experts up unsorted p16 tf_dsv41_xp_up_unsorted_p16", .threads = 256, .tg_memory = 13568, .reserved = 256 },
+    .{ .name = "dsv41 experts down unsorted p16 tf_dsv41_xp_down_unsorted_p16", .threads = 256, .tg_memory = 7680, .reserved = 256 },
+    .{ .name = "dsv41 experts up unsorted splitk tf_dsv41_xp_up_unsorted_splitk", .threads = 256, .tg_memory = 6720, .reserved = 256 },
+    .{ .name = "dsv41 experts up unsorted reduce tf_dsv41_xp_up_unsorted_reduce", .threads = 128, .tg_memory = 0, .reserved = 128 },
+    .{ .name = "dsv41 experts down unsorted splitk tf_dsv41_xp_down_unsorted_splitk", .threads = 256, .tg_memory = 3840, .reserved = 256 },
+    .{ .name = "dsv41 experts down unsorted reduce tf_dsv41_xp_down_unsorted_reduce", .threads = 256, .tg_memory = 0, .reserved = 256 },
     .{ .name = "dsv41 experts combine tf_dsv41_xp_combine", .threads = 256, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "dsv41 experts combine f32 tf_dsv41_xp_combine_f32", .threads = 256, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
 };

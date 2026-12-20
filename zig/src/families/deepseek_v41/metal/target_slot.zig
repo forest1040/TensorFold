@@ -32,6 +32,8 @@ pub const Slot = struct {
     image_rows: ?vrows.Rows = null,
     /// the rows the last prompt took from kept state
     resumed: u32 = 0,
+    /// P9 visible-transcript alias splice delta: `s.hist.items.len - caller_ids.len` (`0` for non-aliased prompts).
+    alias_delta: u32 = 0,
     /// a prompt begun in pieces (prompt_steps.zig) and not yet finished: its rows from `tail.end` are still to run
     filling: bool = false,
     /// a begun prompt's choice logits when a kept state held the whole prompt (its entry may go before `finish`)
@@ -41,6 +43,10 @@ pub const Slot = struct {
     began: u64 = 0,
     /// the target's launches when the begun prompt's last piece ran (Stats.most_between: other slots' rounds between)
     mark: u64 = 0,
+    /// whether the runtime PEFT LoRA overlay is active for this slot's request
+    lora_on: bool = false,
+    /// first-token grammar allowed bitmask (`Target.first_mask`), consumed by `endPrompt`; empty = unconstrained
+    first_mask: []const u32 = &.{},
 
     pub fn deinit(s: *Slot, a: std.mem.Allocator) void {
         s.kv.deinit();
@@ -57,7 +63,7 @@ pub const Slot = struct {
         for (s.kv.regions) |r| {
             try out.append(a, r.window);
             if (r.owned) inline for (.{ "pool", "keys" }) |f| if (@field(r, f)) |b| try out.append(a, b);
-            inline for (.{ "carry", "inputs" }) |f| if (@field(r, f)) |b| try out.append(a, b);
+            inline for (.{ "carry", "inputs", "sink" }) |f| if (@field(r, f)) |b| try out.append(a, b);
         }
         if (s.kv.taps) |b| try out.append(a, b);
         try out.appendSlice(a, &.{ s.tail.x, s.tail.pre, s.ptaps });

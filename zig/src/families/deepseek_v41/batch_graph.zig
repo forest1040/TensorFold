@@ -113,6 +113,11 @@ pub fn fingerprint(b: *const Batch) u64 {
         h.update(std.mem.asBytes(&x.len));
     }
     for ([_]?cuda.DeviceBuffer{ r.scratch, f.send, f.gathered, b.tab.dev }) |x| if (x) |y| h.update(std.mem.asBytes(&y.ptr));
+    if (f.lora) |la| {
+        for ([_]u64{ la.meta_dev.ptr, la.entry_table_dev.ptr, la.expert_bank_table_dev.ptr, la.scratch.ptr }) |ptr| {
+            h.update(std.mem.asBytes(&ptr));
+        }
+    }
     for (b.stages.items) |st| h.update(std.mem.asBytes(&st.dev.ptr));
     for (b.ss.roles.values()) |st| h.update(std.mem.asBytes(&st.base));
     if (f.kv) |k| for (k.dev.tensors) |t| h.update(std.mem.asBytes(&t.ptr));

@@ -12,6 +12,7 @@ pub const Chunk = struct {
     at: [cap]f64 = undefined,
     n: usize = 0,
     e: mtl.ComputeEncoder = undefined,
+    dispatch: mtl.DispatchType = .serial,
     live: bool = false,
     /// GPU seconds of the buffers already waited out and dropped from `cbs`
     gpu_s: f64 = 0,
@@ -22,16 +23,26 @@ pub const Chunk = struct {
 
     pub fn open(ch: *Chunk, q: mtl.Queue) void {
         ch.cbs[ch.n] = q.commandBuffer();
-        ch.e = ch.cbs[ch.n].compute(.concurrent);
+        ch.e = ch.cbs[ch.n].compute(.serial);
+        ch.dispatch = .serial;
         ch.n += 1;
         ch.live = true;
         ch.last = 0;
+    }
+
+    /// Switches the open compute encoder's dispatch type on the current command buffer.
+    pub fn setDispatch(ch: *Chunk, dispatch: mtl.DispatchType) void {
+        if (!ch.live or ch.n == 0 or ch.dispatch == dispatch) return;
+        ch.e.end();
+        ch.e = ch.cbs[ch.n - 1].compute(dispatch);
+        ch.dispatch = dispatch;
     }
 
     pub fn close(ch: *Chunk) void {
         ch.e.end();
         ch.at[ch.n - 1] = mtl.clock.seconds();
         ch.cbs[ch.n - 1].commit();
+        ch.dispatch = .serial;
         ch.live = false;
     }
 
@@ -57,11 +68,21 @@ pub const Chunk = struct {
         ch.open(q);
     }
 
-    /// Splits the open buffer when its constants reach the watermark.
-    pub fn room(ch: *Chunk, q: mtl.Queue) !void {
-        if (!ch.live or ch.n == 0) return;
-        if (!crowded(ch.used(), ch.last, ch.cbs[ch.n - 1].constantsBudget())) return;
+    /// Splits the open buffer when its constants reach the watermark; returns true if reopened.
+    pub fn room(ch: *Chunk, q: mtl.Queue) !bool {
+        if (!ch.live or ch.n == 0) return false;
+        if (!crowded(ch.used(), ch.last, ch.cbs[ch.n - 1].constantsBudget())) return false;
         try ch.reopen(q);
+        return true;
+    }
+
+    /// Watchdog-safe split for >100K prefill contexts (ollama #20546): closes the current CB,
+    /// optionally flushes the queue every 4 splits to keep GPU flight bounded, and opens a fresh CB.
+    pub fn watchdogReopen(ch: *Chunk, q: mtl.Queue, split_idx: u32) !void {
+        if (!ch.live or ch.n == 0) return;
+        ch.close();
+        if (ch.n == cap or (split_idx % 4) == 3) try ch.flush();
+        ch.open(q);
     }
 
     /// Records what the group that began at `mark` added, for the next split's estimate.
@@ -76,6 +97,7 @@ pub const Chunk = struct {
         if (ch.live) {
             ch.e.end();
             ch.n -= 1;
+            ch.dispatch = .serial;
             ch.live = false;
         }
         for (ch.cbs[0..ch.n]) |cb| cb.wait();
@@ -120,6 +142,36 @@ comptime {
 pub fn crowded(used: usize, next: usize, budget: usize) bool {
     if (budget == 0 or used == 0) return false;
     return used >= budget / 2 or used +| next >= budget * 7 / 8;
+}
+
+/// macOS IOGPU command-buffer watchdog thresholds for >100K context prefill launches (ollama #20546).
+/// Completely inert (returns 0) below 65,536 context positions so short/medium prefills incur zero overhead.
+pub const watchdog_min_pos: u32 = 100_000;
+pub const watchdog_work_pos: u32 = 65_536;
+pub const watchdog_work_pairs: u64 = 64_000_000;
+
+pub fn watchdogLayersPerCb(end_pos: u32, chunk_rows: u32) u32 {
+    if (end_pos >= 200_000) return 1;
+    if (end_pos >= watchdog_min_pos) return 2;
+    if (end_pos >= watchdog_work_pos and @as(u64, end_pos) * @as(u64, chunk_rows) >= watchdog_work_pairs) return 2;
+    return 0;
+}
+
+pub fn watchdogSplit(end_pos: u32, chunk_rows: u32, layers_in_cb: u32) bool {
+    const lim = watchdogLayersPerCb(end_pos, chunk_rows);
+    return lim != 0 and layers_in_cb >= lim;
+}
+
+test "dsv41 metal prompt chunk: watchdog split stays inert <=32K and activates >=100K" {
+    try std.testing.expectEqual(@as(u32, 0), watchdogLayersPerCb(32768, 4096));
+    try std.testing.expect(!watchdogSplit(32768, 4096, 40));
+    try std.testing.expectEqual(@as(u32, 0), watchdogLayersPerCb(65536, 512));
+    try std.testing.expectEqual(@as(u32, 2), watchdogLayersPerCb(65536, 4096));
+    try std.testing.expectEqual(@as(u32, 2), watchdogLayersPerCb(100_000, 128));
+    try std.testing.expect(!watchdogSplit(100_000, 128, 1));
+    try std.testing.expect(watchdogSplit(100_000, 128, 2));
+    try std.testing.expectEqual(@as(u32, 1), watchdogLayersPerCb(200_000, 128));
+    try std.testing.expect(watchdogSplit(200_000, 128, 1));
 }
 
 test "dsv41 metal prompt chunk: a layer's constants never reach the page cap" {
@@ -170,6 +222,10 @@ test "dsv41 metal prompt chunk: empty-chunk totals and spent underflow guard" {
     // a group that began on an empty buffer records nothing rather than underflowing
     ch.spent(4096);
     try std.testing.expectEqual(@as(usize, 0), ch.last);
+    // default dispatch is serial and setDispatch on a non-live chunk is a safe no-op
+    try std.testing.expectEqual(mtl.DispatchType.serial, ch.dispatch);
+    ch.setDispatch(.concurrent);
+    try std.testing.expectEqual(mtl.DispatchType.serial, ch.dispatch);
 }
 
 test "dsv41 metal prompt chunk: the decoder's saturated cone splits its buffer" {

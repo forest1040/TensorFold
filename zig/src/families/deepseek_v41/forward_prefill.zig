@@ -156,12 +156,13 @@ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
     if (state(f).k4 or (state(f).mode == .replay and f.opts.pf_tbo)) {
         const ws = &state(f).k4ws;
         if (ws.plan == null) {
+            ws.alias = try @import("prefill_scratch.zig").enabled(f.opts.pf_tbo);
             ws.plan = .{ .a = f.gpa };
             try planWorkspace(f, &ws.plan.?, rows, layers);
             if (try keepsShared(f)) {
                 const before = planBytes(&ws.plan.?);
                 try k4Trim(f.gpa, &ws.plan.?, p, &ws.keep);
-                log.info("prefill 4K: rank {d}: {d} roles shared with the forward (TF_DSV41_PF_WS_SHARE): workspace {d} -> {d} MiB", .{ f.comm.rank(), ws.keep.count(), before >> 20, planBytes(&ws.plan.?) >> 20 });
+                log.info("prefill {s}: rank {d}: {d} roles shared with the forward (TF_DSV41_PF_WS_SHARE): workspace {d} -> {d} MiB", .{ if (ws.seg_rows > K4.rows) "8K" else "4K", f.comm.rank(), ws.keep.count(), before >> 20, planBytes(&ws.plan.?) >> 20 });
             }
         }
     }
@@ -170,9 +171,10 @@ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
 /// The forward's prefill programs at `rows` (`plan` without the workspace).
 pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !void {
     // The second streams buffer runs at up to split_rows rows, so plan a program there too.
-    const sizes = [_]u32{ rows, 64, @intCast(block_prefill.split_rows), 17, 16 };
+    const pf_below: u32 = if (f.opts.mhc_pf_fused) @intCast(block_prefill.pf_rows - 1) else 0;
+    const sizes = [_]u32{ rows, pf_below, 64, @intCast(block_prefill.split_rows), 17, 16 };
     for (sizes, 0..) |n, i| {
-        if (n > rows) continue; // no segment is that long
+        if (n == 0 or n > rows) continue; // no segment is that long
         if (i > 0 and n == sizes[i - 1]) continue;
         if (i > 0 and n == rows) continue;
         const top = try lastStart(f, layers, n, .whole);
@@ -216,6 +218,9 @@ fn planReplay(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !vo
     var ea = std.heap.ArenaAllocator.init(f.gpa);
     defer ea.deinit();
     try p.add(try block_prefill.emitReplay(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, rows, 0, .encoder));
+    if (f.opts.mhc_pf_fused and block_prefill.pf_rows - 1 < rows) {
+        try p.add(try block_prefill.emitReplay(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, @intCast(block_prefill.pf_rows - 1), 0, .encoder));
+    }
     for ([_]u32{ 16, 17, 32, 33, 64, 65, ced.keep }) |m| {
         if (m > rows) continue;
         const top = try lastStart(f, dec, m, .decoder);
@@ -283,6 +288,7 @@ pub const K4 = pf_k4.K4;
 pub const segmentRows = pf_k4.segmentRows;
 const wsAgreed = pf_k4.wsAgreed;
 pub const k4Options = pf_k4.k4Options;
+const k4OptionsRows = pf_k4.k4OptionsRows;
 pub const wsPair = pf_k4.wsPair;
 const wsArg = pf_k4.wsArg;
 const k4Acquire = pf_k4.k4Acquire;
@@ -330,13 +336,19 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
             const n = pr[0] + pr[1];
             if (st.ahead) ahead(f, ids, at, n, seg);
             if (try segmentPair(f, ids[at .. at + pr[0]], ids[at + pr[0] .. at + n])) {
+                // DynaMoE v2.2 Phase 1.2: fire mid-prefill async promotion immediately after each chunk
+                // (exact TP2 lockstep since all ranks agree on ws_ok, seg, and pairOf).
+                if (f.sioq_moe) |dm| dm.stepAndCommit(f.runner.stream, true);
                 at += n;
                 continue;
             }
         }
         const n = @min(seg, ids.len - at);
         if (st.ahead) ahead(f, ids, at, n, seg);
-        try segment(f, ids[at .. at + n], at + n == ids.len and !enc and !f.front_stage, enc);
+        const need_taps = ced.needsDsparkPrefill(at + n, ids.len, f.cfg.window);
+        try segment(f, ids[at .. at + n], at + n == ids.len and !enc and !f.front_stage, enc, need_taps);
+        // DynaMoE v2.2 Phase 1.2: mid-prefill Chunk-0+ preload & commit (mirrors metal/prompt.zig:203).
+        if (f.sioq_moe) |dm| dm.stepAndCommit(f.runner.stream, true);
         at += n;
     }
     if (cone) try @import("forward_prefill_cone.zig").decoder(f, ids);
@@ -371,7 +383,7 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
     // under TF_DSV41_PF_4K a micro-batch past the forward's rows is a 4K one (both in the workspace: wsPair)
     const big = st.k4 and @max(na, nb) > f.opts.prefill_rows;
     const o0 = image_opts.segmentOptions(f, ia.ptr[0 .. na + nb]);
-    const o = if (big) k4Options(o0) else o0;
+    const o = if (big) k4OptionsRows(o0, st.k4ws.seg_rows) else o0;
     const plain = block_prefill.emitTbo(a, f.cfg, f.widths, o, layers, na, nb, @intCast(start)) catch |e| switch (e) {
         error.Unsupported => return false,
         else => return e,
@@ -442,7 +454,7 @@ fn readAhead(f: *Forward, ids: []const u32, at: usize, n: usize, next: []const u
 }
 
 /// One segment at the slot's position, run eagerly, then committed; `enc`: CED's encoder pass (replay, a cone call).
-fn segment(f: *Forward, ids: []const u32, head: bool, enc: bool) !void {
+fn segment(f: *Forward, ids: []const u32, head: bool, enc: bool, need_taps: bool) !void {
     const st = state(f);
     const n: u32 = @intCast(ids.len);
     var sa = std.heap.ArenaAllocator.init(f.gpa);
@@ -454,14 +466,16 @@ fn segment(f: *Forward, ids: []const u32, head: bool, enc: bool) !void {
     try reserve(f, start + n);
     // TF_DSV41_PF_4K: a segment past the forward's rows runs in the workspace (its own roles: block_prefill.ownCalls)
     const big = st.k4 and st.ws_ok and n > f.opts.prefill_rows;
-    const o = if (big) k4Options(image_opts.segmentOptions(f, ids)) else image_opts.segmentOptions(f, ids);
+    var o = if (big) k4OptionsRows(image_opts.segmentOptions(f, ids), st.k4ws.seg_rows) else image_opts.segmentOptions(f, ids);
+    // P12 (`ReVolta #350`, `ds4 #1213`): skip `L37..39` DSpark tap writes on segments strictly before `prompt_len - window`.
+    if (!need_taps) o.taps = false;
     const emitted = if (enc) block_prefill.emitReplay(a, f.cfg, f.widths, o, layers, n, @intCast(start), .encoder) else block_prefill.emitPrefill(a, f.cfg, f.widths, o, layers, n, @intCast(start), head);
     const plain = emitted catch |e| {
         if (e == error.Unsupported) if (!quiet) log.warn("prefill: the {d}-row segment at {d} is not on the prefill path (block_prefill: Unsupported)", .{ n, start });
         return e;
     };
     const cs = if (big) try block_prefill.ownCallsKeep(a, plain, K4.tag, &st.k4ws.keep) else plain;
-    if (big) try k4Acquire(f);
+    try pf_k4.acquireSegment(f, big, cs);
     // the glue reads the ids (embedding, Engram) and the pending window (positions)
     f.ids = ids;
     f.slot.pending = .{ .start = start, .n = n };
@@ -485,7 +499,7 @@ fn segment(f: *Forward, ids: []const u32, head: bool, enc: bool) !void {
     if (st.mode == .replay) f.slot.ced.extend(start, ids);
     f.last_rows = if (enc) 0 else n;
     st.taps_at = start;
-    st.taps_rows = if (enc) 0 else n;
+    st.taps_rows = if (enc or !need_taps) 0 else n;
 }
 
 /// Pool pages agreed before any device table upload or model launch, on the same stream as the program.

@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const host = @import("dsv41");
 const glue = @import("glue.zig");
 const experts = @import("experts.zig");
+const e8m0_lut = @import("e8m0_lut.zig");
 const mapped = @import("mapped.zig");
 const x3w = @import("weights_exl3.zig");
 const tfq6w = @import("weights_tfq6.zig");
@@ -101,6 +102,8 @@ pub const Layer = struct {
     x3: ?x3w.Layer = null,
     /// optional zero-copy TFQ (`moe_L{ll}.tffp6`) routed expert shard replacing MXFP4 on backbone layers
     tfq6: ?tfq6w.Layer = null,
+    /// true when routed experts live in a SiOQ v0.9.2 POP25 + SIOQHI01 DynaMoE container (`table` starts zeroed)
+    has_pop25_moe: bool = false,
 
     /// the arena, then each mapped shard buffer a tensor of this layer lives in
     back: [max_backing]mtl.Buffer = undefined,
@@ -311,28 +314,99 @@ fn loadFp8(w: *Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, device: mtl.
     var eng_wkv: ?Fp8Place = null;
     if (c.isEngram(layer)) eng_wkv = try l.fp8(block, "engram.wkv", c.hashCols() * c.engram_head_dim, (c.hc_mult + 1) * c.hidden);
     if (use_tfq6 and l.pack.bound != null) return error.BoundTfq6Unsupported;
+    const has_mxfp4 = if (use_tfq6) false else blk: {
+        var check_buf: [128]u8 = undefined;
+        const probe = std.fmt.bufPrint(&check_buf, "{s}.ffn.experts.0.w1.weight", .{block}) catch break :blk true;
+        break :blk l.pack.has(probe);
+    };
+    const use_pop25 = !use_tfq6 and !has_mxfp4 and layer < c.layers;
+    const compress_arena_scales = !use_tfq6 and !use_pop25 and l.map == null and e8m0_lut.enabled();
     const ptrs: [][6]Place = if (use_tfq6) &.{} else try a.alloc([6]Place, ex.count);
     defer if (!use_tfq6) a.free(ptrs);
-    if (!use_tfq6) {
-        for (ptrs, 0..) |*p, e| {
-            const w1 = try l.mxfp4(block, @intCast(e), .w1, c);
-            const w3 = try l.mxfp4(block, @intCast(e), .w3, c);
-            const w2 = try l.mxfp4(block, @intCast(e), .w2, c);
-            p.* = .{ w1[0], w1[1], w3[0], w3[1], w2[0], w2[1] };
+    var lut_blob: std.ArrayList(u8) = .empty;
+    defer lut_blob.deinit(a);
+    const scale_lut_off = try a.alloc([3]usize, if (compress_arena_scales) ex.count else 0);
+    defer a.free(scale_lut_off);
+    const scale_is_lut = try a.alloc([3]bool, if (compress_arena_scales) ex.count else 0);
+    defer a.free(scale_is_lut);
+    if (!use_tfq6 and !use_pop25) {
+        if (compress_arena_scales) {
+            var raw_tmp: std.ArrayList(u8) = .empty;
+            defer raw_tmp.deinit(a);
+            var enc_tmp: std.ArrayList(u8) = .empty;
+            defer enc_tmp.deinit(a);
+            const projs = [3]names.ExpertProj{ .w1, .w3, .w2 };
+            for (ptrs, 0..) |*p, e| {
+                for (projs, 0..) |pr_kind, pi| {
+                    const prefix = try std.fmt.bufPrint(&l.buf, "{s}.ffn.experts.{d}.{t}", .{ block, e, pr_kind });
+                    const pr = try projection.read(l.pack, prefix);
+                    if (pr != .mxfp4) return error.UnsupportedProjection;
+                    const kn = pr_kind.kn(c);
+                    if (pr.mxfp4.k != kn[0] or pr.mxfp4.n != kn[1]) return error.BadProjectionShape;
+                    const wp = try l.add(pr.mxfp4.weight, .raw, align_raw);
+                    p.*[pi * 2] = wp;
+                    const s_len: usize = @intCast(pr.mxfp4.scale.nbytes);
+                    try raw_tmp.resize(a, s_len);
+                    try l.pack.read(io, pr.mxfp4.scale, .{ .offset = 0, .len = pr.mxfp4.scale.nbytes }, raw_tmp.items);
+                    const info = e8m0_lut.analyze(raw_tmp.items);
+                    const enc_len = e8m0_lut.encodedBytesFor(s_len, info.n_esc);
+                    if (enc_len < s_len) {
+                        try enc_tmp.resize(a, enc_len);
+                        _ = try e8m0_lut.encode(raw_tmp.items, enc_tmp.items, info.n_esc);
+                        const aligned_off = std.mem.alignForward(usize, lut_blob.items.len, 16);
+                        try lut_blob.appendNTimes(a, 0, aligned_off - lut_blob.items.len);
+                        scale_lut_off[e][pi] = aligned_off;
+                        scale_is_lut[e][pi] = true;
+                        try lut_blob.appendSlice(a, enc_tmp.items);
+                        p.*[pi * 2 + 1] = .{ .off = 0 };
+                    } else {
+                        scale_lut_off[e][pi] = 0;
+                        scale_is_lut[e][pi] = false;
+                        p.*[pi * 2 + 1] = try l.add(pr.mxfp4.scale, .raw, align_raw);
+                    }
+                }
+            }
+        } else {
+            for (ptrs, 0..) |*p, e| {
+                const w1 = try l.mxfp4(block, @intCast(e), .w1, c);
+                const w3 = try l.mxfp4(block, @intCast(e), .w3, c);
+                const w2 = try l.mxfp4(block, @intCast(e), .w2, c);
+                p.* = .{ w1[0], w1[1], w3[0], w3[1], w2[0], w2[1] };
+            }
         }
     }
-    const arena = try device.buffer(@max(l.size, 256), mtl.ResourceOptions.shared_untracked);
+    const lut_base = std.mem.alignForward(usize, l.size, 256);
+    const total_arena = if (lut_blob.items.len > 0) lut_base + lut_blob.items.len else @max(l.size, 256);
+    const arena = try device.buffer(total_arena, mtl.ResourceOptions.shared_untracked);
     errdefer arena.deinit();
     try l.fill(io, arena.contents()[0..l.size]);
+    if (lut_blob.items.len > 0) {
+        @memcpy(arena.contents()[lut_base..][0..lut_blob.items.len], lut_blob.items);
+    }
     const table = try device.buffer(if (use_tfq6) 256 else ex.count * @sizeOf(experts.ExpertPtrs), mtl.ResourceOptions.shared_untracked);
     errdefer table.deinit();
     if (use_tfq6) {
         w.tfq6 = try tfq6w.load(a, device, l.pack.dir, c, layer);
+    } else if (use_pop25) {
+        @memset(table.contents()[0 .. ex.count * @sizeOf(experts.ExpertPtrs)], 0);
+    } else if (compress_arena_scales) {
+        const abase = arena.gpuAddress();
+        for (table.slice(experts.ExpertPtrs, ex.count), ptrs, 0..) |*t, p, e| {
+            t.* = .{
+                .w1p = p[0].addr(arena),
+                .w1s = if (scale_is_lut[e][0]) (abase + lut_base + scale_lut_off[e][0]) | 1 else p[1].addr(arena),
+                .w3p = p[2].addr(arena),
+                .w3s = if (scale_is_lut[e][1]) (abase + lut_base + scale_lut_off[e][1]) | 1 else p[3].addr(arena),
+                .w2p = p[4].addr(arena),
+                .w2s = if (scale_is_lut[e][2]) (abase + lut_base + scale_lut_off[e][2]) | 1 else p[5].addr(arena),
+            };
+        }
     } else {
         for (table.slice(experts.ExpertPtrs, ex.count), ptrs) |*t, p| {
             t.* = .{ .w1p = p[0].addr(arena), .w1s = p[1].addr(arena), .w3p = p[2].addr(arena), .w3s = p[3].addr(arena), .w2p = p[4].addr(arena), .w2s = p[5].addr(arena) };
         }
     }
+    w.has_pop25_moe = use_pop25;
     w.arena = arena;
     w.table = table;
     w.setBacking(arena, l);
@@ -373,6 +447,7 @@ pub fn loadFromWith(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: 
     w.gate_bvl = null;
     w.x3 = null;
     w.tfq6 = null;
+    w.has_pop25_moe = false;
     // the checkpoint's format picks the projections: the release's FP8 and MXFP4, or an EXL3 pack's trellises
     switch (c.format) {
         .release_fp8 => try loadFp8(&w, &l, a, io, device, block, c, layer, use_tfq6),
@@ -403,6 +478,19 @@ pub fn loadFromWith(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: 
     return w;
 }
 
+/// Wave 1 P2: Certified zero-KLD INT8 shadow + per-row Cauchy-Schwarz `c_r` bounds for target `lm_head`.
+/// Built once at load ONLY when `TF_DSV41_LM_HEAD_SCREEN=1`; null by default (0-byte A/B/B/A invariance).
+pub const HeadI8Screen = struct {
+    buf: mtl.Buffer,
+    q_codes: Ref,
+    scales: Ref,
+    c_bounds: Ref,
+
+    pub fn deinit(s: *HeadI8Screen) void {
+        s.buf.deinit();
+    }
+};
+
 /// The model's tensors outside the blocks: embed and head [vocab][hidden] bf16, the final norm in fp32.
 pub const Top = struct {
     arena: mtl.Buffer,
@@ -413,9 +501,12 @@ pub const Top = struct {
     head_x3: ?x3w.Matrix = null,
     /// Lossless LBF11 packed copy of BF16 head.weight (memcmp == 0, -30% DRAM); null off tensor-unit GPUs or EXL3.
     head_lbf11: ?mtl.lbf11.PackedWeight = null,
+    /// Optional certified zero-KLD INT8 Cauchy-Schwarz shadow for target `lm_head` (`TF_DSV41_LM_HEAD_SCREEN=1`).
+    head_screen: ?HeadI8Screen = null,
 
     pub fn deinit(t: *Top) void {
         if (t.head_lbf11) |*h| h.deinit();
+        if (t.head_screen) |*hs| hs.deinit();
         t.arena.deinit();
     }
 };
@@ -456,6 +547,32 @@ pub fn loadTopFrom(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *
             head_lbf11 = packer.packBuffer(device, head_ref.buf, head_ref.off, c.vocab, c.hidden) catch null;
         } else |_| {}
     }
+    var head_screen: ?HeadI8Screen = null;
+    errdefer if (head_screen) |*hs| hs.deinit();
+    if (head == null and host.p2_head_markov.lmHeadScreenEnabled() and c.hidden % 32 == 0) {
+        const w_bytes = (head_ref.buf.contents() + head_ref.off)[0 .. @as(usize, c.vocab) * c.hidden * 2];
+        const w_bf16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, w_bytes));
+        var shadow = try host.p2_head_markov.shortlist.I8ShadowHead.buildFromBf16(a, w_bf16, c.vocab, c.hidden);
+        defer shadow.deinit(a);
+        const q_bytes = shadow.q_codes.len;
+        const s_off = std.mem.alignForward(usize, q_bytes, 256);
+        const s_bytes = shadow.scales.len * @sizeOf(f32);
+        const c_off = std.mem.alignForward(usize, s_off + s_bytes, 256);
+        const c_bytes = shadow.c_bounds.len * @sizeOf(f32);
+        const sbuf = try device.buffer(c_off + c_bytes, mtl.ResourceOptions.shared);
+        errdefer sbuf.deinit();
+        const dst = sbuf.contents();
+        @memcpy(dst[0..q_bytes], std.mem.sliceAsBytes(shadow.q_codes));
+        @memcpy(dst[s_off..][0..s_bytes], std.mem.sliceAsBytes(shadow.scales));
+        @memcpy(dst[c_off..][0..c_bytes], std.mem.sliceAsBytes(shadow.c_bounds));
+        head_screen = .{
+            .buf = sbuf,
+            .q_codes = .{ .buf = sbuf, .off = 0 },
+            .scales = .{ .buf = sbuf, .off = s_off },
+            .c_bounds = .{ .buf = sbuf, .off = c_off },
+        };
+        std.log.info("dsv41 metal: certified zero-KLD lm_head INT8 shadow enabled ({d:.1} MiB)", .{@as(f64, @floatFromInt(c_off + c_bytes)) / (1024.0 * 1024.0)});
+    }
     return .{
         .arena = arena,
         .embed = off[0].ref(arena),
@@ -463,6 +580,7 @@ pub fn loadTopFrom(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *
         .norm = off[2].ref(arena),
         .head_x3 = if (head) |h| x3w.matrix(h, arena) else null,
         .head_lbf11 = head_lbf11,
+        .head_screen = head_screen,
     };
 }
 

@@ -85,3 +85,6 @@ pub const tfq6 = @embedFile("tfq6_common.metal") ++ "\n" ++
     @embedFile("tfq6_dec_merged.metal") ++ "\n" ++
     @embedFile("tfq6_dec_split.metal") ++ "\n" ++
     @embedFile("tfq6_pf_nax.metal");
+
+/// DeepSeek-V4.1 runtime PEFT LoRA overlay kernels (fp32 accumulation into bf16/f32).
+pub const lora = @embedFile("lora.metal");

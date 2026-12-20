@@ -8,7 +8,7 @@ const calls = @import("block_calls.zig");
 pub const gc = cuda.graph_cache;
 
 /// the graphed row counts (a window's rows are exact; this caps them)
-pub const row_buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 };
+pub const row_buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 48, 64 };
 /// context buckets 0-15 are `size` tokens each; past them each ends `grow` x further
 pub const linear = 16;
 
@@ -70,8 +70,8 @@ pub const Settings = struct {
     }
 };
 
-/// The end (exclusive) of bucket `b`: `size` steps, then x `grow` (truncated) rounded up to `size`, at least one step.
-pub fn endOf(b: u32, size: u64, grow: f64) u64 {
+/// Legacy context bucket end (exclusive): `size` steps, then x `grow` (truncated) rounded up to `size`.
+fn legacyEndOf(b: u32, size: u64, grow: f64) u64 {
     var e: u64 = size * @min(b + 1, linear);
     var i: u32 = linear;
     while (i <= b) : (i += 1) {
@@ -82,6 +82,17 @@ pub fn endOf(b: u32, size: u64, grow: f64) u64 {
         e = @max(nxt, e + size);
     }
     return e;
+}
+
+/// The end (exclusive) of bucket `b`: for default size 2048, sub-buckets 512 and 1024 precede 2048+ so
+/// short-context graphs skip all 8 (<=512) or ratio-2 (<=1024) indexers; custom bucket sizes are unchanged.
+pub fn endOf(b: u32, size: u64, grow: f64) u64 {
+    if (size == 2048) {
+        if (b == 0) return 512;
+        if (b == 1) return 1024;
+        return legacyEndOf(b - 2, size, grow);
+    }
+    return legacyEndOf(b, size, grow);
 }
 
 /// The context bucket of a window whose last position is `last` (the first bucket ending past it).
@@ -96,7 +107,8 @@ pub fn bucketEnd(b: u32, size: u64, limit: u64, grow: f64) u64 {
     return @min(endOf(b, size, grow) - 1, limit - 1);
 }
 
-/// `part`: 0 a whole window; 1 / 2 its head / tail graph (TF_DSV41_ROUND_GRAPH=split, round_graph.zig)
+/// `part`: 0 a whole window; 1 / 2 its head / tail graph (TF_DSV41_ROUND_GRAPH=split, round_graph.zig).
+/// P13: `lora_mask` is NOT part of `Key` — runtime LoRA metadata is staged to fixed device memory before replay (0 graph breaks!).
 pub const Key = struct { rows: u32, ctx: u32, part: u8 = 0 };
 
 pub const Cache = gc.Cache(Key);
@@ -156,8 +168,13 @@ pub fn meter() ?f64 {
     return memAvailableGiB();
 }
 
-/// MemAvailable in GiB (null where /proc/meminfo cannot be read): the prefill's handoff log.
+/// MemAvailable in GiB (counting Linux per-CPU parked free pages; null where /proc/meminfo cannot be read).
 pub fn memAvailableGiB() ?f64 {
+    if (@import("builtin").os.tag == .linux) {
+        if (@import("kv").budget.meminfoCounting()) |mi| {
+            return @as(f64, @floatFromInt(mi.available)) / @as(f64, 1 << 30);
+        } else |_| {}
+    }
     var buf: [4096]u8 = undefined;
     const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY });
     if (fd < 0) return null;

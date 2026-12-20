@@ -23,12 +23,25 @@ fn markAs(b: *Builder, prefix: []const u8, comptime suffix: []const u8) !void {
     try b.mark(try std.fmt.bufPrint(&nb, "{s}" ++ suffix, .{prefix}));
 }
 
+/// #418 fail-closed protection: routers (`*.gate`) and `dspark.eh_proj` must stay exact BF16 (never INT8-g32).
+fn isProtectedBf16Prefix(prefix: []const u8) bool {
+    return std.mem.indexOf(u8, prefix, "eh_proj") != null or
+        std.mem.endsWith(u8, prefix, ".gate") or
+        std.mem.eql(u8, prefix, "gate");
+}
+
 /// A release projection `prefix` of stored N x K `want` (0: unchecked), the rank's `rows` and `cols` (null: all).
 pub fn group(b: *Builder, proj: names.Proj, prefix: []const u8, split: Split, rows: ?Share, cols: ?Share, want: [2]u32) !plan.GroupPlan {
     const r = try projection.releaseOf(b.pack, prefix);
     const nk: [2]u32 = switch (r) {
         .fp8_block => |f| .{ @intCast(f.n), @intCast(f.k) },
+        .int8_g32 => |f| .{ @intCast(f.n), @intCast(f.k) },
+        .hi6_lut64 => |f| .{ @intCast(f.n), @intCast(f.k) },
         .bf16 => |f| .{ @intCast(f.n), @intCast(f.k) },
+        .bf16_c12 => blk: {
+            if (want[0] == 0 or want[1] == 0 or (want[1] % 32) != 0) return error.UnexpectedShape;
+            break :blk want;
+        },
         .mxfp4 => return error.UnexpectedTensor,
     };
     if ((want[0] != 0 and nk[0] != want[0]) or (want[1] != 0 and nk[1] != want[1])) {
@@ -38,24 +51,48 @@ pub fn group(b: *Builder, proj: names.Proj, prefix: []const u8, split: Split, ro
     const rs = rows orelse whole(nk[0]);
     const cs = cols orelse whole(nk[1]);
     if (rs.lo + rs.len > nk[0] or cs.lo + cs.len > nk[1] or rs.len == 0 or cs.len == 0) return error.UnexpectedShape;
-    try markAs(b, prefix, ".weight");
     const form: plan.Form = switch (r) {
         .fp8_block => |f| blk: {
             for ([_]u32{ rs.lo, rs.len, cs.lo, cs.len }) |x| if (x % 32 != 0) return error.SplitNotOnBlocks;
+            try markAs(b, prefix, ".weight");
             try markAs(b, prefix, ".scale");
             break :blk .{ .fp8_block = .{ .weight = f.weight, .scale = f.scale, .n = nk[0], .k = nk[1], .rows = rs, .cols = cs } };
         },
-        .bf16 => |f| .{ .bf16 = .{ .weight = f.weight, .n = nk[0], .k = nk[1], .rows = rs, .cols = cs } },
+        .int8_g32 => |f| blk: {
+            if (isProtectedBf16Prefix(prefix)) return error.UnexpectedTensor;
+            for ([_]u32{ cs.lo, cs.len }) |x| if (x % 32 != 0) return error.SplitNotOnBlocks;
+            try markAs(b, prefix, ".weight");
+            try markAs(b, prefix, ".scale");
+            break :blk .{ .int8_g32 = .{ .weight = f.weight, .scale = f.scale, .n = nk[0], .k = nk[1], .rows = rs, .cols = cs } };
+        },
+        .hi6_lut64 => |f| blk: {
+            if (isProtectedBf16Prefix(prefix)) return error.UnexpectedTensor;
+            for ([_]u32{ cs.lo, cs.len }) |x| if (x % 128 != 0) return error.SplitNotOnBlocks;
+            if (f.meta.rotation != 0 and (cs.lo != 0 or cs.len != nk[1])) return error.SplitNotOnBlocks;
+            var wb: [192]u8 = undefined;
+            if (b.pack.names.contains(try std.fmt.bufPrint(&wb, "{s}.weight", .{prefix}))) {
+                try markAs(b, prefix, ".weight");
+            }
+            break :blk .{ .hi6_lut64 = .{ .meta = f.meta, .n = nk[0], .k = nk[1], .rows = rs, .cols = cs } };
+        },
+        .bf16 => |f| blk: {
+            try markAs(b, prefix, ".weight");
+            break :blk .{ .bf16 = .{ .weight = f.weight, .n = nk[0], .k = nk[1], .rows = rs, .cols = cs } };
+        },
+        .bf16_c12 => |f| blk: {
+            try markAs(b, prefix, ".weight.c12");
+            break :blk .{ .bf16_c12 = .{ .blob = f.blob, .n = nk[0], .k = nk[1], .rows = rs, .cols = cs } };
+        },
         .mxfp4 => unreachable,
     };
     return .{ .proj = proj, .prefix = try b.dupe(prefix), .split = split, .form = form };
 }
 
-/// The head: BF16 [vocab][hidden], the rank's vocabulary rows (whole 128-row blocks, as the logits gather expects).
+/// The head: BF16, lossless SC12, or SiOQ v0.9.8 HI6+LUT64 [vocab][hidden], the rank's vocabulary rows (whole 128-row blocks).
 pub fn head(b: *Builder) !plan.GroupPlan {
     const v = (try Cuts.of(b.c, b.o.rank, b.o.world)).vocab;
     const g = try group(b, .wq_a, names.head.suffix, .col, v, null, .{ b.c.vocab, b.c.hidden });
-    if (g.form != .bf16) return error.UnexpectedTensor;
+    if (g.form != .bf16 and g.form != .bf16_c12 and g.form != .hi6_lut64) return error.UnexpectedTensor;
     return g;
 }
 
@@ -63,6 +100,17 @@ pub fn head(b: *Builder) !plan.GroupPlan {
 fn experts(b: *Builder, block: []const u8, index: u32, proj: names.ExpertProj, share: Share) !plan.ExpertsPlan {
     const count = b.c.expertsOf(index).count;
     const kn = proj.kn(b.c);
+    const use_sioq_moe = if (b.c.isBackbone(index)) b.o.sioq_moe else b.o.mtp_sioq_moe;
+    if (use_sioq_moe) {
+        const ep_group: mesh.Group = .{ .axis = .expert, .rank = b.o.rank, .world = b.o.world, .first = 0, .stride = 1 };
+        const ids = (try Cuts.at(b.c, mesh.tensorGroup(b.o.rank, b.o.world), ep_group, count)).ids;
+        return .{ .proj = proj, .form = .{ .sioq_cpt = .{
+            .count = count,
+            .ids = ids,
+            .n = kn[1],
+            .k = kn[0],
+        } } };
+    }
     if (b.c.tfq6_moe and b.c.isBackbone(index)) {
         return .{ .proj = proj, .form = .{ .tfq6 = .{ .count = count, .n = kn[1], .k = kn[0] } } };
     }
@@ -91,9 +139,12 @@ fn experts(b: *Builder, block: []const u8, index: u32, proj: names.ExpertProj, s
 /// The Engram table of block `index`: its E4M3 rows and E8M0 scales checked, read from SSD by row, never uploaded.
 fn engramTable(b: *Builder, index: u32) !void {
     const li = std.mem.indexOfScalar(u32, b.c.engram_layers.items(), index) orelse return error.NotEngram;
-    _ = try et.Plan.fromPack(b.pack, index, b.c.engram_rows.items()[li]);
     var pb: [64]u8 = undefined;
     const prefix = try std.fmt.bufPrint(&pb, "layers.{d}.engram.embed", .{index});
+    var wb: [80]u8 = undefined;
+    const wname = try std.fmt.bufPrint(&wb, "{s}.weight", .{prefix});
+    if (b.o.sioq_moe and !b.pack.has(wname)) return; // SiOQ trunk excludes huge engram.embed (served from TF_DSV41_ENGRAM_DIR)
+    _ = try et.Plan.fromPack(b.pack, index, b.c.engram_rows.items()[li]);
     try markAs(b, prefix, ".weight");
     try markAs(b, prefix, ".scale");
 }
@@ -122,7 +173,8 @@ pub fn layer(b: *Builder, index: u32) !plan.LayerPlan {
     var pb: [32]u8 = undefined;
     const block = try b.dupe(try names.blockPrefix(b.c, index, &pb));
     var hb: [96]u8 = undefined;
-    const has_shared = b.pack.has(try std.fmt.bufPrint(&hb, "{s}.ffn.shared_experts.w1.weight", .{block}));
+    const sh_name = try std.fmt.bufPrint(&hb, "{s}.ffn.shared_experts.w1.weight", .{block});
+    const has_shared = b.pack.has(sh_name) or b.pack.getHi6(sh_name) != null;
     const specs = try names.releaseBlocks(b.c, index, has_shared);
     const cut = try Cuts.of(b.c, b.o.rank, b.o.world);
     const own = cut.groups;

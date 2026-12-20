@@ -118,6 +118,61 @@ __device__ __forceinline__ void stage_piece(uint32_t base, int region, int key, 
     }
 }
 
+// Single-chunk direct SMEM merge for SWA-only (need == 1, MiaAI 0038):
+// bypasses a.po/pm/pl global traffic, threadfence & ticket atomics (0-ULP exact).
+template <bool ROWS, int NC, bool PART>
+__device__ void merge_direct_swa(const Args& a, uint8_t* sm, const float* so, const float* ml, int r, int hb, int c0) {
+    const int tid = threadIdx.x, H = a.H;
+    float* fb = reinterpret_cast<float*>(sm + 32768);            // [16] bb, [16] af, [16] fd (safe: <= SM_MISC)
+    float* fa = fb + BMQ;
+    float* fd = fa + BMQ;
+    if (tid < BMQ) {
+        const int h = hb * BMQ + tid;
+        const float cm = ml[tid], cl = ml[BMQ + tid];
+        const bool act = cl > 0.f;
+        const float nm = act ? fmaxf(-INFINITY, cm) : -INFINITY;
+        const float bb = act ? texp(__fsub_rn(cm, nm)) : 0.f;
+        const float l = __fmul_rn(bb, cl);
+        const float m = nm;
+        const float sink = PART && h >= H ? -INFINITY : a.sink[h];
+        const float top = fmaxf(m, sink);
+        const float af = m == -INFINITY ? 0.f : texp(__fsub_rn(m, top));
+        const float e = sink == -INFINITY ? 0.f : texp(__fsub_rn(sink, top));
+        fb[tid] = bb;
+        fa[tid] = af;
+        fd[tid] = __fmaf_rn(l, af, e);
+    }
+    __syncthreads();
+    const float* csr = a.cs + static_cast<long long>(row_pos<ROWS>(a, r)) * a.csst;
+    constexpr int UB = BMQ * (NC / 4) / NT;
+#pragma unroll
+    for (int ub = 0; ub < UB; ++ub) {
+        const int u = tid + ub * NT, hl = u / (NC / 4), dloc = (u % (NC / 4)) * 4, d = c0 + dloc, h = hb * BMQ + hl;
+        const float4 v = *reinterpret_cast<const float4*>(so + hl * NC + dloc);
+        const float bb = fb[hl], af = fa[hl], den = fd[hl];
+        float x[4];
+        x[0] = div_full(__fmul_rn(__fmul_rn(v.x, bb), af), den);
+        x[1] = div_full(__fmul_rn(__fmul_rn(v.y, bb), af), den);
+        x[2] = div_full(__fmul_rn(__fmul_rn(v.z, bb), af), den);
+        x[3] = div_full(__fmul_rn(__fmul_rn(v.w, bb), af), den);
+        uint16_t ob[4];
+#pragma unroll
+        for (int i = 0; i < 4; i += 2) {
+            const int p = (d + i) >> 1;
+            const float c = p >= 224 ? csr[p - 224] : 1.f, s = p >= 224 ? csr[32 + p - 224] : 0.f;
+            const float ne = __fmaf_rn(x[i], c, __fmul_rn(x[i + 1], s));
+            const float no = __fmaf_rn(x[i + 1], c, -__fmul_rn(x[i], s));
+            const __nv_bfloat16 b0 = __float2bfloat16_rn(ne), b1 = __float2bfloat16_rn(no);
+            ob[i] = *reinterpret_cast<const uint16_t*>(&b0);
+            ob[i + 1] = *reinterpret_cast<const uint16_t*>(&b1);
+        }
+        uint2 w;
+        w.x = ob[0] | (static_cast<uint32_t>(ob[1]) << 16);
+        w.y = ob[2] | (static_cast<uint32_t>(ob[3]) << 16);
+        if (!PART || h < H) *reinterpret_cast<uint2*>(a.out + (static_cast<long long>(r) * H + h) * D + d) = w;
+    }
+}
+
 // the merge of columns [c0, c0 + NC) of (row r, head tile hb): attn_kernel's merge per element, loads first
 template <bool ROWS, int NC, bool PART>
 __device__ void merge_cols(const Args& a, uint8_t* sm, int smt, int r, int hb, int c0) {
@@ -180,6 +235,19 @@ __device__ void merge_cols(const Args& a, uint8_t* sm, int smt, int r, int hb, i
         fd[tid] = __fmaf_rn(l, af, e);
     }
     __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if ((reinterpret_cast<uintptr_t>(a.po) & 127u) == 0u) {
+        constexpr int LINES = BMQ * (NC / 32);
+        for (int c = 0; c < NCH; ++c) {
+            if (!cw[c]) continue;
+            for (int li = tid; li < LINES; li += NT) {
+                const int hl = li / (NC / 32), cl = li % (NC / 32);
+                const float* p = a.po + ((static_cast<long long>(c) * R + r) * HS + hb * BMQ + hl) * D + c0 + cl * 32;
+                asm volatile("discard.global.L2 [%0], 128;" :: "l"(p) : "memory");
+            }
+        }
+    }
+#endif
     const float* csr = a.cs + static_cast<long long>(row_pos<ROWS>(a, r)) * a.csst;
 #pragma unroll
     for (int ub = 0; ub < UB; ++ub) {
@@ -512,6 +580,19 @@ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
                 }
             }
         }
+    }
+    if (!(a.has_comp && a.cnt[r] > 0)) {
+        __syncthreads();
+        float* so = reinterpret_cast<float*>(sm);
+#pragma unroll
+        for (int j = 0; j < G::J; ++j) {
+            const int nl = 64 * j + 8 * warp + 2 * t;
+            *reinterpret_cast<float2*>(so + g * G::W + nl) = make_float2(acc[j][0], acc[j][1]);
+            *reinterpret_cast<float2*>(so + (g + 8) * G::W + nl) = make_float2(acc[j][2], acc[j][3]);
+        }
+        __syncthreads();
+        merge_direct_swa<ROWS, G::W, PART>(a, sm, so, reinterpret_cast<const float*>(sm + G::SM_MISC), r, hb, G::W * k);
+        return;
     }
     const long long pbase = (static_cast<long long>(c) * R + r) * HS + hb * BMQ;
 #pragma unroll

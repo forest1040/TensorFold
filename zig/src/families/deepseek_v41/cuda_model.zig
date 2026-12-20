@@ -123,6 +123,11 @@ pub const Model = struct {
     grammar: ?*gg.Masks = null,
     /// TF_DSV41_L2PF (l2pf.zig): the filled prefetch tables and the runner's side stream
     l2pf: ?*l2pf_mod.L2pf = null,
+    /// SiOQ v0.9.3 EP cold CPT-I8 + optional DynaMoE hot MXFP4 runtime (`moe_pop25-*.sioq`)
+    sioq_moe: ?*@import("sioq_dynamoe_cuda.zig").DynaMoE = null,
+    /// Optional runtime PEFT LoRA overlay (`TF_DSV41_LORA_DIR`, Phase C)
+    lora: ?*@import("cuda_lora.zig").Adapter = null,
+
     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
     pub fn draftPass(m: *Model) ?iface.Pass {
         if (m.slot_pass) |x| return x.pass();
@@ -153,6 +158,8 @@ pub const Model = struct {
         // gpa.create applies no field defaults: optional parts start null so close() never frees garbage
         m.pass = null;
         m.l2pf = null;
+        m.sioq_moe = null;
+        m.lora = null;
         m.sessions = null;
         m.slots = 1;
         m.slot_set = null;
@@ -174,6 +181,10 @@ pub const Model = struct {
             .full => "",
             inline else => |md| "TF_DSV41_PREFILL=" ++ @tagName(md),
         };
+        const serve_knobs = @import("serve_knobs.zig");
+        if (serve_knobs.roceDirectAgActive(m.tcfg.world, m.tcfg.backend == .roce, try serve_knobs.roceDirectAg(&serve_knobs.env))) {
+            m.tcfg.roce_direct_mr = true;
+        }
         try cuda_stage.validateTp(o, m.tcfg.rank, m.tcfg.world);
         m.driver = try cuda.Driver.open();
         errdefer if (!keep_owner) m.driver.close();
@@ -238,8 +249,11 @@ pub const Model = struct {
         var cache: ?prepared.Cache = if (prepared_boot) |*b| b.takeCache() else null;
         defer if (cache) |*c| c.deinit();
         m.cfg = if (prepared_boot) |b| b.cfg else try Config.readBound(gpa, io, pack_dir, o.bound, false);
+        const sioq_mod = @import("sioq_dynamoe_cuda.zig");
+        const has_sioq_moe = (m.cfg.format == .release_fp8) and sioq_mod.hasPop25Pack(a, io, pack_dir);
+        const has_mtp_sioq = has_sioq_moe and sioq_mod.hasMtpPack(a, io, pack_dir);
         // the release's FP8 blocks parse (Metal runs them); refused here, before any pack or launch on CUDA
-        try @import("cuda_format.zig").admit(&m.kernels, &m.ctx, io, &m.cfg, m.tcfg.rank, world);
+        try @import("cuda_format.zig").admitWithPack(&m.kernels, &m.ctx, io, &m.cfg, m.tcfg.rank, world, has_sioq_moe);
         try @import("block_admission.zig").serving(&m.cfg, world);
         if (o.own_prefill) try @import("block_admission.zig").nativePrefill(&m.cfg, world);
         m.pack = if (prepared_boot) |*b| b.takePack() else if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
@@ -248,7 +262,7 @@ pub const Model = struct {
         const blocks = if (o.drafts) try std.mem.concat(a, u32, &.{ backbone, dspark_emit.blocks(&m.cfg, &ds) }) else backbone;
         const float_linear = try @import("serve_knobs.zig").floatLinear(&@import("serve_knobs.zig").env);
         if (prepared_boot) |*b| try b.check(try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
-        m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
+        m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear, has_sioq_moe, has_mtp_sioq);
         try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
         m.weights = .{ .gpa = gpa, .digest = false }; // no weights check reads the digests here (load.zig)
         // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
@@ -315,6 +329,16 @@ pub const Model = struct {
             try m.kernels.loadTfq6Moe(gpa, io, &m.driver, pack_dir, m.cfg.layers, m.cfg.experts, m.cfg.hidden, m.cfg.expert_width, m.cfg.topk);
         }
         tr.step("weights", cuda.usage(false));
+        if (has_sioq_moe) {
+            m.sioq_moe = try sioq_mod.DynaMoE.open(gpa, io, &m.driver, &m.ctx, pack_dir, &m.cfg, m.tcfg.rank, world, if (world > 1) &m.session.plan else null);
+            tr.step("sioq moe", cuda.usage(false));
+        }
+        const env_sys = @import("sys").environment;
+        if (try env_sys.path("TF_DSV41_LORA_DIR", env_sys.Process.get(.{}, "TF_DSV41_LORA_DIR"))) |lora_dir| {
+            const scale_mult: f32 = @floatCast(try env_sys.read(f64, "TF_DSV41_LORA_SCALE", 1.0));
+            const lora_alias = env_sys.Process.get(.{}, "TF_DSV41_LORA_ALIAS");
+            m.lora = try @import("cuda_lora.zig").Adapter.load(gpa, io, &m.driver, &m.cfg, m.tcfg.rank, world, lora_dir, scale_mult, lora_alias, 4096);
+        }
         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
         m.widths = try gate_forward.widths(a, &m.weights, &m.pl);
@@ -324,7 +348,9 @@ pub const Model = struct {
         const topp = try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null);
         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
+        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .sioq_moe = has_sioq_moe, .mtp_sioq_moe = has_mtp_sioq, .has_lora = m.lora != null, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
+        m.f.sioq_moe = m.sioq_moe;
+        m.f.lora = m.lora;
         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
         cuda_stage.configureForward(&m.f, backbone, o);
         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
@@ -442,7 +468,7 @@ pub const Model = struct {
         // TF_DSV41_SAMPLING=1: keyed sampling (T > 0) on every rank; off: such requests are refused (error.Sampling)
         m.sampler = if (!cuda_stage.isStaged(o) and (try samp.enabled())) try samp.GpuSampler.init(gpa, &m.f) else null;
         m.gt.sampler = m.sampler;
-        m.grammar = if (!cuda_stage.isStaged(o)) try gg.Masks.init(gpa, &m.f) else null;
+        m.grammar = if (!cuda_stage.isStaged(o)) try gg.Masks.init(gpa, &m.f, rows_cap) else null;
         m.gt.grammar = m.grammar;
         try m.driver.synchronize();
         tr.step("end", cuda.usage(false));
@@ -531,6 +557,17 @@ pub const Model = struct {
             m.runner.l2pf = null;
             p.deinit();
             gpa.destroy(p);
+        }
+        if (m.lora) |la| {
+            m.f.lora = null;
+            la.deinit();
+            m.lora = null;
+        }
+        if (m.sioq_moe) |dm| {
+            m.f.sioq_moe = null;
+            dm.deinit();
+            m.sioq_moe = null;
+            m.lora = null;
         }
         m.runner.deinit();
         m.aot.deinit();

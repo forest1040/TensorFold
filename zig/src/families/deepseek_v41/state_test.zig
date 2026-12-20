@@ -20,6 +20,7 @@ test {
     _ = @import("ced_test.zig");
     _ = @import("longpf_test.zig");
     _ = @import("mhc_pfdec_test.zig");
+    _ = @import("mhc_pf_opt_test.zig");
     _ = @import("kv_glue_emit_test.zig");
     _ = @import("pf4k_test.zig");
     _ = @import("pftbo_test.zig");

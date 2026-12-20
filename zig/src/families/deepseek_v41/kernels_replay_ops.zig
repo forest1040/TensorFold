@@ -1,6 +1,7 @@
 //! Replays the other kernels' extension calls: attention, top-k, mHC, router, prefill dense GEMM and L2 prefetch.
 
 const ops = @import("kernels_ops.zig");
+const attn_pf = @import("kernels_attn_pf.zig");
 const replay = @import("kernels_replay.zig");
 
 const Call = replay.Call;
@@ -83,6 +84,76 @@ pub fn attnExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const 
     return false;
 }
 
+/// tf_dsv41_attn_cuda_v1.pf (attn_pf.cuh, TF_DSV41_ATTN_PF_CUDA): fused native CUDA CSA2/SWA prefill attention.
+pub fn attnPfExt(o: ops.Ops, set: ?attn_pf.Set, args: []const Arg, kwargs: []const Kw) !bool {
+    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "q", "cv", "csc", "tok", "cnt", "sv", "ssc", "lo", "pos", "pt", "sink", "cs", "out", "ring", "psh", "hg", "or_rows" } };
+    const q = try c.tensor(0);
+    if (q.dtype != .bf16 or try dim(q, 2) != attn_pf.D) return error.WrongArgument;
+    const out = try c.tensor(12);
+    if (out.dtype != .bf16) return error.WrongArgument;
+    const cv_opt = try c.opt(1);
+    const has_comp = if (cv_opt) |v| switch (v) {
+        .tensor => |t| numel(t) != 0,
+        else => return error.WrongArgument,
+    } else false;
+    const sv = try c.tensor(5);
+    const ssc = try c.tensor(6);
+    const cs = try c.tensor(11);
+    var a: attn_pf.Args = .{
+        .q = tp(q),
+        .sv = tp(sv),
+        .ssc = tp(ssc),
+        .svs = stride0(sv),
+        .sss = stride0(ssc),
+        .lo = try c.ptr(7),
+        .pos = try c.ptr(8),
+        .pt = try c.ptrOrNull(9),
+        .sink = try c.ptr(10),
+        .cs = tp(cs),
+        .csst = stride0(cs),
+        .out = tp(out),
+        .R = @intCast(try dim(q, 0)),
+        .H = @intCast(try dim(q, 1)),
+        .ring = @intCast(try c.int(13)),
+        .psh = @intCast(try c.int(14)),
+        .hg = @intCast(try c.int(15)),
+        .or_rows = @intCast(try c.int(16)),
+    };
+    if (has_comp) {
+        const cv = cv_opt.?.tensor;
+        const csc = try c.tensor(2);
+        const tok = try c.tensor(3);
+        const cnt = try c.tensor(4);
+        a.cv = tp(cv);
+        a.csc = tp(csc);
+        a.cvs = stride0(cv);
+        a.css = stride0(csc);
+        a.tok = tp(tok);
+        a.ts = stride0(tok);
+        a.cnt = tp(cnt);
+    }
+    try attn_pf.launch(o, set, a, has_comp);
+    return true;
+}
+
+/// tf_dsv41_attn_cuda_v1.stream_topk (attn_pf_stream.cuh): native CUDA RB=4 streaming top-k indexer.
+pub fn streamTopkExt(o: ops.Ops, set: ?attn_pf.Set, args: []const Arg, kwargs: []const Kw) !bool {
+    const s = set orelse return error.AttnPfNotLoaded;
+    const st = attn_pf.stream;
+    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "qi", "w", "ik", "pos", "pt", "buf", "psh", "split_keys", "ratio" } };
+    const qi = try c.tensor(0);
+    const w = try c.tensor(1);
+    const ik = try c.tensor(2);
+    const pos = try c.tensor(3);
+    const buf = try c.tensor(5);
+    const R = try dim(qi, 0);
+    if (qi.dtype != .bf16 or try dim(qi, 1) != st.H or try dim(qi, 2) != st.D or qi.stride.len != 3 or qi.stride[0] != st.H * st.D or qi.stride[1] != st.D or qi.stride[2] != 1) return error.WrongArgument;
+    if (w.dtype != .f32 or try dim(w, 0) != R or try dim(w, 1) != st.H or w.stride.len != 2 or w.stride[1] != 1) return error.WrongArgument;
+    if (ik.dtype != .u8 or ik.stride.len < 2 or ik.stride[0] != st.IKB or ik.stride[1] != 1 or pos.dtype != .i32 or buf.dtype != .i64 or try dim(buf, 0) != R or try dim(buf, 2) != st.CAP) return error.WrongArgument;
+    try st.launch(o, s.stream, .{ .qi = tp(qi), .w = tp(w), .ik = tp(ik), .pos = tp(pos), .pt = try c.ptrOrNull(4), .buf = tp(buf), .w_stride = w.stride[0], .R = @intCast(R), .nsplit = @intCast(try dim(buf, 1)), .psh = @intCast(try c.int(6)), .split_keys = @intCast(try c.int(7)), .ratio = @intCast(try c.int(8)) });
+    return true;
+}
+
 /// tf_dsv41_attn_cuda_v1.topk, or with `bounded` tf_dsv41_topk_b_v1.topk (TF_DSV41_INDEX_BOUND, same arguments)
 pub fn topkCall(o: ops.Ops, args: []const Arg, kwargs: []const Kw, bounded: bool) !bool {
     const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "s0", "c0", "o0", "n0", "nk0", "k0", "m0", "e0", "s1", "c1", "o1", "n1", "nk1", "k1", "m1", "e1", "jobs", "pos", "ratio", "bs", "R", "CL" } };
@@ -93,7 +164,7 @@ pub fn topkCall(o: ops.Ops, args: []const Arg, kwargs: []const Kw, bounded: bool
     a.job[1] = if (jobs > 1) try topkJob(c, 8) else a.job[0];
     const e0 = try c.usz(7);
     const ept = if (jobs > 1) @max(e0, try c.usz(15)) else e0;
-    if (bounded) try o.topKB(a, jobs, try c.usz(20), try c.usz(21), ept) else try o.topK(a, jobs, try c.usz(20), try c.usz(21), ept);
+    try o.topK(a, jobs, try c.usz(20), try c.usz(21), ept, if (bounded) .bound else .served);
     return true;
 }
 
@@ -178,6 +249,32 @@ pub fn mhcCoef(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
     return true;
 }
 
+// tf_dsv41_mhc_cuda_v1.proj_coef (0059): fused deferred mHC projection (kinds 0..24) + coef_item
+pub fn mhcProjCoef(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xout", "fn", "base", "scale", "part", "opre", "opost", "ocomb", "cnt", "R", "eps", "hc_eps", "post_alpha", "iters", "spin" } };
+    const x = try c.tensor(0);
+    const a: ops.mhc.Args = .{
+        .x = tp(x),
+        .xs = x.stride[0],
+        .@"fn" = try c.ptr(1),
+        .base = try c.ptr(2),
+        .scale = try c.ptr(3),
+        .part = try c.ptr(4),
+        .opre = try c.ptr(5),
+        .opost = try c.ptr(6),
+        .ocomb = try c.ptr(7),
+        .cnt = try c.ptr(8),
+        .R = @intCast(try c.int(9)),
+        .eps = @floatCast(try c.float(10)),
+        .hc_eps = @floatCast(try c.float(11)),
+        .post_alpha = @floatCast(try c.float(12)),
+        .iters = @intCast(try c.int(13)),
+        .spin = try c.int(14),
+    };
+    try o.mhcProjCoef(a);
+    return true;
+}
+
 // tf_dsv41_mhc_pf_v1.run (mhc_pf.cpp / dsv41_mhc_pf_run_cuda)
 pub fn mhcPfRun(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
     const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "xout", "g", "post", "comb", "pre", "fn", "part", "c", "tap", "R", "mode" } };
@@ -204,6 +301,80 @@ pub fn mhcPfRun(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
         .R = @intCast(try c.int(10)),
     };
     try o.mhcSite(a, try c.u(11), f.dtype == .f32, numel(tap) > 0);
+    return true;
+}
+
+pub fn mhcPfFused(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+    const mf = @import("kernels_mhc_pf.zig");
+    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "xout", "g", "g1", "post", "comb", "pre", "fn", "base", "scale", "nw", "out", "opre", "opost", "ocomb", "tap", "R", "mode", "eps", "hc_eps", "post_alpha", "iters" } };
+    const x = try c.tensor(0);
+    const g = try c.tensor(2);
+    const g1 = try c.tensor(3);
+    const f = try c.tensor(7);
+    const nw = try c.tensor(10);
+    const out = try c.tensor(11);
+    const tap = try c.tensor(15);
+    const mode = try c.u(17);
+    if (f.dtype != .bf16 or (nw.dtype != .f32 and nw.dtype != .bf16)) return error.Unsupported;
+    const has_g1 = numel(g1) != 0;
+    if (mode == 0 and numel(g) == 0) return error.WrongArgument;
+    if (has_g1 and g1.dtype != g.dtype) return error.WrongArgument;
+    const a: mf.FusedArgs = .{
+        .x = tp(x),
+        .xs = x.stride[0],
+        .xout = tp(try c.tensor(1)),
+        .g = tp(g),
+        .gr = stride0(g),
+        .g1 = if (has_g1) tp(g1) else 0,
+        .post = tp(try c.tensor(4)),
+        .comb = tp(try c.tensor(5)),
+        .pre = tp(try c.tensor(6)),
+        .@"fn" = f.ptr,
+        .base = tp(try c.tensor(8)),
+        .scale = tp(try c.tensor(9)),
+        .nw = tp(nw),
+        .out = tp(out),
+        .os = out.stride[0],
+        .opre = tp(try c.tensor(12)),
+        .opost = tp(try c.tensor(13)),
+        .ocomb = tp(try c.tensor(14)),
+        .tap = tp(tap),
+        .ts = stride0(tap),
+        .R = @intCast(try c.int(16)),
+        .world = if (has_g1) 2 else if (numel(g) != 0) @intCast(try dim(g, 0)) else 1,
+        .gbf16 = @intFromBool(g.dtype == .bf16),
+        .nwbf16 = @intFromBool(nw.dtype == .bf16),
+        .eps = @floatCast(try c.float(18)),
+        .hc_eps = @floatCast(try c.float(19)),
+        .post_alpha = @floatCast(try c.float(20)),
+        .iters = @intCast(try c.int(21)),
+    };
+    try mf.siteFinish(o, a, mode, numel(tap) > 0);
+    return true;
+}
+
+pub fn mhcPfPost(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+    const mf = @import("kernels_mhc_pf.zig");
+    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "xout", "g", "g1", "post", "comb", "R" } };
+    const x = try c.tensor(0);
+    const g = try c.tensor(2);
+    const g1 = try c.tensor(3);
+    const has_g1 = numel(g1) != 0;
+    if (numel(g) == 0 or (has_g1 and g1.dtype != g.dtype)) return error.WrongArgument;
+    const a: mf.PostArgs = .{
+        .x = tp(x),
+        .xs = x.stride[0],
+        .xout = tp(try c.tensor(1)),
+        .g = tp(g),
+        .gr = stride0(g),
+        .g1 = if (has_g1) tp(g1) else 0,
+        .post = tp(try c.tensor(4)),
+        .comb = tp(try c.tensor(5)),
+        .R = @intCast(try c.int(6)),
+        .world = if (has_g1) 2 else if (numel(g) != 0) @intCast(try dim(g, 0)) else 1,
+        .gbf16 = @intFromBool(g.dtype == .bf16),
+    };
+    try mf.postOnly(o, a);
     return true;
 }
 
@@ -260,6 +431,20 @@ pub fn route(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
         .eps = if (try c.opt(21)) |_| @floatCast(try c.float(21)) else 0,
     };
     try o.route(a, try c.u(10), try c.u(11), try c.u(12), @intCast(numel(lg)), @intCast(numel(cnt)));
+    return true;
+}
+
+// tf_dsv41_router_gemv_v2.ix_wp (TF_DSV41_RG_TC): L.ix_w [R, IH] = bf16(x . ix_wp^T) on router_tc.cuh
+pub fn ixWp(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "X", "W", "OUT" } };
+    const x = try c.tensor(0);
+    const w = try c.tensor(1);
+    const out = try c.tensor(2);
+    const R = try dim(x, 0);
+    const N = try dim(w, 0);
+    if (try dim(x, 1) != ops.rg.D or try dim(w, 1) != ops.rg.D or try dim(out, 0) != R or try dim(out, 1) != N) return error.WrongArgument;
+    if (out.stride[0] != N or w.stride[0] != ops.rg.D) return error.WrongArgument;
+    try o.ixWp(.{ .x = x.ptr, .xs = x.stride[0], .w = w.ptr, .out = out.ptr, .R = @intCast(R), .N = @intCast(N) });
     return true;
 }
 
@@ -337,4 +522,92 @@ pub fn engramFuseDec(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
         has_gate,
     );
     return true;
+}
+
+// tf_dsv41_csa2_tc_v1: Wave 2 P1 2D TC throwaway-logit indexer + 8-query BlockUnion shared-KV sparse prefill.
+pub fn csa2TcExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
+    if (is(func, "index_tc")) {
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "qi", "w", "ik", "pt", "pos", "ring", "sel", "cnt", "rows", "nk", "ratio", "psh", "nsplits", "w_scale" } };
+        const pos = try c.tensor(4);
+        const a: ops.csa2_tc.IndexArgs = .{
+            .qi = try c.ptr(0),
+            .w = try c.ptr(1),
+            .ik = try c.ptr(2),
+            .pt = try c.ptrOrNull(3),
+            .pos = pos.ptr,
+            .ring = try c.ptr(5),
+            .sel = try c.ptr(6),
+            .cnt = try c.ptrOrNull(7),
+            .rows = @intCast(try c.int(8)),
+            .nk = @intCast(try c.int(9)),
+            .ratio = @intCast(try c.int(10)),
+            .psh = @intCast(try c.int(11)),
+            .pos64 = @intFromBool(pos.dtype == .i64),
+            .nsplits = @intCast(try c.int(12)),
+            .w_scale = @floatCast(try c.float(13)),
+        };
+        try o.csa2TcIndex(a);
+        return true;
+    }
+    if (is(func, "block_union_plan")) {
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "tok", "cnt", "pt", "u_phys", "u_mask", "u_cnt", "rows", "psh" } };
+        const tok = try c.tensor(0);
+        const a: ops.csa2_tc.UnionPlanArgs = .{
+            .tok = tok.ptr,
+            .cnt = try c.ptr(1),
+            .pt = try c.ptrOrNull(2),
+            .u_phys = try c.ptr(3),
+            .u_mask = try c.ptr(4),
+            .u_cnt = try c.ptr(5),
+            .t_stride = stride0(tok),
+            .rows = @intCast(try c.int(6)),
+            .psh = @intCast(try c.int(7)),
+        };
+        try o.csa2BlockUnionPlan(a);
+        return true;
+    }
+    if (is(func, "block_union_attn")) {
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "q", "cv", "csc", "tok", "cnt", "u_phys", "u_mask", "u_cnt", "sv", "ssc", "lo", "pos", "pt", "sink", "cs", "out", "rows", "H", "hg", "out_rows", "ring", "window", "psh", "scale" } };
+        const cv = try c.tensor(1);
+        const csc = try c.tensor(2);
+        const tok = try c.tensor(3);
+        const sv = try c.tensor(8);
+        const ssc = try c.tensor(9);
+        const cs = try c.tensor(14);
+        const a: ops.csa2_tc.UnionAttnArgs = .{
+            .q = try c.ptr(0),
+            .cv = cv.ptr,
+            .csc = csc.ptr,
+            .cvs = stride0(cv),
+            .css = stride0(csc),
+            .tok = tok.ptr,
+            .t_stride = stride0(tok),
+            .cnt = try c.ptr(4),
+            .u_phys = try c.ptr(5),
+            .u_mask = try c.ptr(6),
+            .u_cnt = try c.ptr(7),
+            .sv = sv.ptr,
+            .ssc = ssc.ptr,
+            .svs = stride0(sv),
+            .sss = stride0(ssc),
+            .lo = try c.ptr(10),
+            .pos = try c.ptr(11),
+            .pt = try c.ptrOrNull(12),
+            .sink = try c.ptr(13),
+            .cs = cs.ptr,
+            .cs_stride = stride0(cs),
+            .out = try c.ptr(15),
+            .rows = @intCast(try c.int(16)),
+            .H = @intCast(try c.int(17)),
+            .hg = @intCast(try c.int(18)),
+            .out_rows = @intCast(try c.int(19)),
+            .ring = @intCast(try c.int(20)),
+            .window = @intCast(try c.int(21)),
+            .psh = @intCast(try c.int(22)),
+            .scale = @floatCast(try c.float(23)),
+        };
+        try o.csa2BlockUnionAttn(a);
+        return true;
+    }
+    return false;
 }

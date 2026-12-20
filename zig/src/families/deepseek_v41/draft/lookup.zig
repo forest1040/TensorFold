@@ -23,7 +23,13 @@ pub const copy_span_base: f64 = 0.75;
 pub const copy_span_slope: f64 = 0.25;
 /// An image row's virtual id base: never a token to draft
 pub const vbase: u32 = 1 << 24;
+/// OpenAI `prediction` boundary sentinel (outside real vocab and `vision_prep.vid`'s `[vbase, maxInt-1]`; 0072).
+pub const pred_sep: u32 = std.math.maxInt(u32);
 pub const max_rows = depth.slot_rows; // 16
+/// TF_DSV41_COPY_SKIP_DRAFT's verbatim bar (bare-engine lookup.rs): a match of this much context carries the window
+pub const skip_match: i64 = 10;
+/// ... with at least min(asked, skip_span) copied tokens
+pub const skip_span: usize = 6;
 
 pub fn bandOf(length: i64) usize {
     var b: usize = 0;
@@ -33,10 +39,12 @@ pub fn bandOf(length: i64) usize {
     return b;
 }
 
-/// TF_DSV41_LOOKUP_PLAN, TF_DSV41_COPY_DRAFTER, TF_DSV41_LOOKUP, TF_DSV41_LOOKUP_MIN, TF_DSV41_MAX_ROWS.
+/// TF_DSV41_LOOKUP_PLAN, _COPY_DRAFTER, _LOOKUP, _LOOKUP_MIN, _MAX_ROWS, _COPY_SKIP_DRAFT.
 pub const Settings = struct {
     plan: bool = false,
     copy_drafter: bool = false,
+    /// a served copy past the verbatim bar (`skipsDrafter`) carries its window: no DSpark pass is asked for it
+    skip_draft: bool = false,
     lookup: bool = true,
     min_match: i64 = 4,
     max_rows: i64 = max_rows,
@@ -61,6 +69,10 @@ pub const Settings = struct {
     }
 
     pub fn fromEnv() !Settings {
+        return fromEnvWithDefault(max_rows);
+    }
+
+    pub fn fromEnvWithDefault(default_max_rows: i64) !Settings {
         var s: Settings = .{};
         const plan = try @import("sys").environment.read(bool, "TF_DSV41_LOOKUP_PLAN", false);
         const checked = try checkCopyDrafter(@import("sys").environment.Process{});
@@ -68,25 +80,29 @@ pub const Settings = struct {
         s.lookup = checked.lookup;
         s.plan = plan or s.copy_drafter;
         s.min_match = try @import("sys").environment.read(i64, "TF_DSV41_LOOKUP_MIN", s.min_match);
-        s.max_rows = try @import("sys").environment.read(i64, "TF_DSV41_MAX_ROWS", s.max_rows);
+        s.max_rows = try @import("sys").environment.read(i64, "TF_DSV41_MAX_ROWS", default_max_rows);
+        s.skip_draft = try @import("sys").environment.read(bool, "TF_DSV41_COPY_SKIP_DRAFT", false);
         return s;
     }
 };
 
-/// Where every n-gram of a growing history ends.
+/// Where every n-gram of a growing history ends, accelerated by O(1) online SamLookup (Suffix Automaton).
 pub const SuffixIndex = struct {
     gpa: Allocator,
     n: usize,
     tokens: std.ArrayList(u32) = .empty,
     ends: std.AutoHashMapUnmanaged([3]u32, std.ArrayList(u32)) = .empty,
     indexed: usize = 0,
+    sam: ?@import("sam_lookup.zig").SamLookup = null,
 
     pub fn init(gpa: Allocator, n: usize) SuffixIndex {
         std.debug.assert(n >= 1 and n <= 3);
-        return .{ .gpa = gpa, .n = n };
+        const sam = @import("sam_lookup.zig").SamLookup.init(gpa) catch null;
+        return .{ .gpa = gpa, .n = n, .sam = sam };
     }
 
     pub fn deinit(x: *SuffixIndex) void {
+        if (x.sam) |*s| s.deinit();
         var it = x.ends.valueIterator();
         while (it.next()) |l| l.deinit(x.gpa);
         x.ends.deinit(x.gpa);
@@ -95,6 +111,7 @@ pub const SuffixIndex = struct {
 
     pub fn extend(x: *SuffixIndex, tokens: []const u32) !void {
         try x.tokens.appendSlice(x.gpa, tokens);
+        if (x.sam) |*s| s.extend(tokens) catch {};
     }
 
     fn key(x: *const SuffixIndex, end: usize) [3]u32 {
@@ -123,6 +140,13 @@ pub const SuffixIndex = struct {
         const t = x.tokens.items;
         const L = t.len;
         if (L <= x.n) return .{ .len = 0, .end = -1 };
+        if (x.sam) |*sam| {
+            const m = sam.longestMatch();
+            if (m.len >= x.n and m.end > 0 and m.end < L) {
+                return .{ .len = @intCast(@min(m.len, @max(extend_to, x.n))), .end = @intCast(m.end) };
+            }
+            return .{ .len = 0, .end = -1 };
+        }
         try x.index();
         const ends = x.ends.get(x.key(L)) orelse return .{ .len = 0, .end = -1 };
         const reach = @max(extend_to, x.n);
@@ -274,6 +298,22 @@ pub const SuffixIndex = struct {
 
 pub const Kind = enum { serial, dspark, lookup };
 
+fn allAnchor(tokens: []const u32, anchor: u32) bool {
+    for (tokens) |t| if (t != anchor) return false;
+    return true;
+}
+
+/// PR #8046's bar: skip_match context, min(asked, skip_span) copied, no single-token loop of the anchor.
+pub fn skipsDrafter(history: []const u32, last_match: i64, asked: usize, copy: []const u32) bool {
+    if (last_match < skip_match or asked == 0) return false;
+    const bar: usize = @intCast(skip_match);
+    if (history.len < bar) return false;
+    const anchor = history[history.len - 1];
+    if (allAnchor(history[history.len - bar ..], anchor)) return false;
+    if (copy.len < @min(asked, skip_span)) return false;
+    return !allAnchor(copy, anchor);
+}
+
 /// One request's drafting state (the lookup part).
 pub const Request = struct {
     index: SuffixIndex,
@@ -285,6 +325,8 @@ pub const Request = struct {
     alt_head: usize = 0,
     doubled: bool = false,
     kind: Kind = .serial,
+    /// the last window's copy carries it alone (Settings.skip_draft and `skipsDrafter`)
+    skip: bool = false,
     band: usize = 0,
     out: std.ArrayList(u32) = .empty,
 
@@ -313,6 +355,22 @@ pub const Planner = struct {
     pub fn start(p: *const Planner, gpa: Allocator, prompt: []const u32) !Request {
         var r: Request = .{ .index = SuffixIndex.init(gpa, p.n) };
         if (p.set.lookup) try r.index.extend(prompt);
+        return r;
+    }
+
+    /// Seed the suffix index with `[pred_sep, prediction..., pred_sep, prompt...]` so suffix matching
+    /// operates on the end of `prompt` (+ reply) while matching against both `prediction` and `prompt` (0072).
+    pub fn startWithPrediction(p: *const Planner, gpa: Allocator, prompt: []const u32, prediction: []const u32) !Request {
+        var r: Request = .{ .index = SuffixIndex.init(gpa, p.n) };
+        errdefer r.deinit();
+        if (p.set.lookup) {
+            if (prediction.len > 0) {
+                try r.index.extend(&.{pred_sep});
+                try r.index.extend(prediction);
+                try r.index.extend(&.{pred_sep});
+            }
+            try r.index.extend(prompt);
+        }
         return r;
     }
 
@@ -350,10 +408,12 @@ pub const Planner = struct {
     pub fn window(p: *const Planner, r: *Request, left: i64, drafts: bool, eos: []const u32) ![]const u32 {
         const room: i64 = @max(0, left - 1);
         r.kind = .serial;
+        r.skip = false;
         r.out.clearRetainingCapacity();
         if (!drafts or room <= 0) return &.{};
         if (p.set.lookup) {
-            const cap: usize = @intCast(@min(p.set.max_rows - 1, room));
+            const max_drafts: i64 = @min(p.set.max_rows - 1, @as(i64, @intCast(depth.max_slot_rows - 1)));
+            const cap: usize = @intCast(@max(0, @min(max_drafts, room)));
             const count: usize = if (p.set.copy_drafter and !r.doubled) @min(cap, initial_offer) else cap;
             const length = if (p.set.copy_drafter)
                 try r.index.proposeRanked(count, p.set.min_match, &r.out)
@@ -366,7 +426,7 @@ pub const Planner = struct {
             };
             if (ds.len > 0) {
                 const b = bandOf(length);
-                var qs: [max_rows]f64 = undefined;
+                var qs: [depth.max_slot_rows]f64 = undefined;
                 const q = @min(pOf(r, b), 0.995);
                 const probe = if (p.set.copy_drafter)
                     b >= 1 and r.skipped[b] + 1 >= copy_probe_every
@@ -390,6 +450,7 @@ pub const Planner = struct {
                     r.skipped[b] = 0;
                     r.kind = .lookup;
                     r.band = b;
+                    r.skip = p.set.skip_draft and skipsDrafter(r.index.tokens.items, length, count, ds[0..best.k]);
                     return ds[0..best.k];
                 }
                 r.doubled = false;
@@ -432,12 +493,28 @@ pub const Proposer = struct {
         return .{ .planner = planner, .req = try planner.start(gpa, prompt), .eos = eos, .synced = prompt.len };
     }
 
+    pub fn initWithPrediction(planner: *const Planner, gpa: Allocator, prompt: []const u32, prediction: []const u32, eos: []const u32) !Proposer {
+        return .{ .planner = planner, .req = try planner.startWithPrediction(gpa, prompt, prediction), .eos = eos, .synced = prompt.len };
+    }
+
     pub fn deinit(x: *Proposer) void {
         x.req.deinit();
     }
 
     pub fn proposer(x: *Proposer) lanes.proposer.Proposer {
         return .{ .ptr = x, .vtable = &vtable };
+    }
+
+    /// The stream's proposer when it is this planner's (null: another proposer, or none).
+    pub fn of(p: ?lanes.proposer.Proposer) ?*Proposer {
+        const q = p orelse return null;
+        return if (q.vtable == &vtable) self(q.ptr) else null;
+    }
+
+    /// Whether the copy asked over this `context` length carries the next window alone (no DSpark pass for it).
+    pub fn skipsDraft(x: *const Proposer, context_len: usize) bool {
+        const a = x.asked orelse return false;
+        return a.len == context_len and x.kept_k > 0 and x.req.kind == .lookup and x.req.skip;
     }
 
     const vtable: lanes.proposer.Proposer.VTable = .{ .propose = propose, .last_match = lastMatch, .priced = true, .round = round };
@@ -491,4 +568,33 @@ test "lookup plan: a repeated span is drafted when its band pays, priced against
     defer r2.deinit();
     try std.testing.expectEqual(@as(usize, 0), (try pl.window(&r2, 100, true, &.{})).len);
     try std.testing.expect(r2.kind == .dspark);
+}
+
+test "lookup copy drafter scales past 16 rows up to 64 when verify table is extended" {
+    const gpa = std.testing.allocator;
+    const hs = @import("hybrid_spark.zig");
+    var base: [16]f64 = undefined;
+    for (&base, 0..) |*v, i| v.* = 20.0 + 3.0 * @as(f64, @floatFromInt(i));
+    const ext = try hs.concaveVerifyTable(gpa, &base, 64);
+    defer gpa.free(ext);
+    const c: costs_mod.Costs = .{ .verify = ext, .draft = 5.6 };
+    const pl = Planner.init(.{ .plan = true, .copy_drafter = true, .max_rows = 64 }, &c, true);
+    var prompt: std.ArrayList(u32) = .empty;
+    defer prompt.deinit(gpa);
+    for (0..96) |i| try prompt.append(gpa, @intCast(100 + i));
+    try prompt.appendSlice(gpa, &.{ 1, 2 });
+    for (0..16) |i| try prompt.append(gpa, @intCast(100 + i)); // 16-token match with 80 tokens following
+    var r = try pl.start(gpa, prompt.items);
+    defer r.deinit();
+    // First hit: initial_offer = 8 tokens
+    const ds1 = try pl.window(&r, 100, true, &.{});
+    try std.testing.expect(r.kind == .lookup and ds1.len == initial_offer and ds1[0] == 116);
+    var emitted: [initial_offer + 1]u32 = undefined;
+    for (&emitted, 0..) |*e, i| e.* = @intCast(116 + i);
+    try pl.observe(&r, ds1.len + 1, ds1.len, &emitted);
+    try std.testing.expect(r.doubled);
+    // Second hit: expanded past 15 up to concave verify cap (<= 63)
+    const ds2 = try pl.window(&r, 100, true, &.{});
+    try std.testing.expect(r.kind == .lookup and ds2.len > 15 and ds2.len <= 63);
+    try std.testing.expectEqual(@as(u32, 116 + initial_offer + 1), ds2[0]);
 }

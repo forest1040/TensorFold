@@ -1,6 +1,7 @@
 //! TF_DSV41_POOL_TOKENS on Metal: the seats share one pool of positions, each request a contiguous run of blocks.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+pub const radix_cache = @import("core").radix_prefix_cache;
 
 pub const name = "TF_DSV41_POOL_TOKENS";
 
@@ -46,6 +47,8 @@ pub const Pool = struct {
     moves: []Move,
     zero: []Run,
     order: []u32,
+    /// optional segmented radix prefix cache attached to this pool (null: pure in-RAM legacy behavior)
+    prefix: ?*PrefixPool = null,
 
     /// `seats` seats over `blocks` blocks, every block zeroed (a new device buffer's state).
     pub fn init(a: Allocator, seats: u32, blocks: u32) !Pool {
@@ -114,9 +117,15 @@ pub const Pool = struct {
         return .{ .run = r, .moves = moves, .zero = p.claim(r) };
     }
 
+    /// Attach (or detach with `null`) a segmented radix prefix pool; does not transfer ownership.
+    pub fn attachPrefixPool(p: *Pool, pp: ?*PrefixPool) void {
+        p.prefix = pp;
+    }
+
     /// Seat `seat`'s run goes back; the blocks its first `written` positions reach are marked dirty.
     pub fn give(p: *Pool, seat: u32, written: u64) void {
         if (seat >= p.runs.len) return;
+        if (p.prefix) |pp| pp.unpinSeat(seat);
         const r = p.runs[seat] orelse return;
         p.runs[seat] = null;
         if (written == 0) return;
@@ -231,6 +240,123 @@ pub fn tooLarge(buf: []u8, tokens: u64, need: u64, used: u64, limit: u64) ?[]con
     return std.fmt.bufPrint(buf, "{s}={d} needs {d:.2} GiB for the pool and the slots beside {d:.2} GiB already allocated, past this GPU's {d:.2} GiB working set; lower {s}", .{ name, tokens, gib(need), gib(used), gib(limit), name }) catch name;
 }
 
+/// Per-seat pinned segmented Radix Prefix Tree aligned to `pool.block` (256-token) boundaries.
+/// Spills evicted clean RAM leaves to `<disk_dir>/seg_<hex16>.siokv` via `siokv_cache` when configured.
+pub const PrefixPool = struct {
+    a: Allocator,
+    cache: radix_cache.RadixPrefixCache,
+    seat_pins: [][]u64,
+
+    pub fn init(a: Allocator, seats: u32, cfg_in: radix_cache.Config) !*PrefixPool {
+        if (seats == 0) return error.EmptyPool;
+        var cfg = cfg_in;
+        if (cfg.segment_tokens == 0) cfg.segment_tokens = block;
+        const pp = try a.create(PrefixPool);
+        errdefer a.destroy(pp);
+        const pins = try a.alloc([]u64, seats);
+        errdefer a.free(pins);
+        @memset(pins, &.{});
+        pp.* = .{
+            .a = a,
+            .cache = try radix_cache.RadixPrefixCache.init(a, cfg),
+            .seat_pins = pins,
+        };
+        errdefer pp.cache.deinit();
+        if (cfg.disk_dir != null) {
+            _ = pp.cache.scanDiskDir() catch 0;
+        }
+        return pp;
+    }
+
+    pub fn deinit(pp: *PrefixPool) void {
+        for (0..pp.seat_pins.len) |s| pp.unpinSeat(@intCast(s));
+        _ = pp.cache.flushAllToDisk() catch 0;
+        pp.a.free(pp.seat_pins);
+        pp.cache.deinit();
+        pp.a.destroy(pp);
+    }
+
+    pub fn matchPrefix(pp: *PrefixPool, tokens: []const u32) !radix_cache.PrefixMatch {
+        return pp.cache.longestPrefixMatch(pp.a, tokens);
+    }
+
+    pub fn pinSeat(pp: *PrefixPool, seat: u32, segment_ids: []const u64) !void {
+        if (seat >= pp.seat_pins.len) return;
+        pp.unpinSeat(seat);
+        if (segment_ids.len == 0) return;
+        const owned = try pp.a.dupe(u64, segment_ids);
+        pp.cache.pinPrefix(owned);
+        pp.seat_pins[seat] = owned;
+    }
+
+    pub fn unpinSeat(pp: *PrefixPool, seat: u32) void {
+        if (seat >= pp.seat_pins.len) return;
+        const old = pp.seat_pins[seat];
+        if (old.len == 0) return;
+        pp.cache.unpinPrefix(old);
+        pp.a.free(old);
+        pp.seat_pins[seat] = &.{};
+    }
+
+    pub fn insertSegment(pp: *PrefixPool, prefix_tokens: []const u32, payload: []const u8) !u64 {
+        return pp.cache.insertSegment(prefix_tokens, payload);
+    }
+
+    pub fn loadSegment(pp: *PrefixPool, seg_id: u64) !?[]const u8 {
+        return pp.cache.loadSegment(seg_id);
+    }
+
+    pub fn flushToDisk(pp: *PrefixPool) !usize {
+        return pp.cache.flushAllToDisk();
+    }
+
+    pub fn ramBytes(pp: *const PrefixPool) u64 {
+        return pp.cache.stats.ram_bytes;
+    }
+
+    pub fn stats(pp: *const PrefixPool) radix_cache.Stats {
+        return pp.cache.stats;
+    }
+};
+
 test {
     _ = @import("pool_test.zig");
+}
+
+test "pool: attached PrefixPool pins active seat prefixes and releases them on give()" {
+    const t = std.testing;
+    var p = try Pool.init(t.allocator, 2, 8);
+    defer p.deinit();
+
+    var pp = try PrefixPool.init(t.allocator, 2, .{
+        .segment_tokens = 4,
+        .ram_cap_bytes = 256,
+    });
+    defer pp.deinit();
+    p.attachPrefixPool(pp);
+
+    const segA = [_]u32{ 1, 2, 3, 4 };
+    const segB = [_]u32{ 5, 6, 7, 8 };
+    const segC = [_]u32{ 9, 10, 11, 12 };
+    const pA: [128]u8 = @splat(0xAA);
+    const pB: [128]u8 = @splat(0xBB);
+    const pC: [128]u8 = @splat(0xCC);
+
+    const idA = try pp.insertSegment(&segA, &pA);
+    const idB = try pp.insertSegment(&segB, &pB);
+
+    _ = try p.take(0, tokensOf(2));
+    var m = try pp.matchPrefix(&segA);
+    defer m.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 4), m.matched_tokens);
+    try pp.pinSeat(0, m.segment_ids);
+
+    // Seat 0 pins segA; inserting segC must evict unpinned segB while keeping segA resident.
+    _ = try pp.insertSegment(&segC, &pC);
+    try t.expectEqual(radix_cache.Tier.ram, pp.cache.segmentTier(idA).?);
+    try t.expectEqual(@as(?radix_cache.Tier, null), pp.cache.segmentTier(idB));
+
+    // Releasing seat 0 through Pool.give() automatically unpins segA.
+    p.give(0, tokensOf(2));
+    try t.expectEqual(@as(u32, 0), pp.cache.pinCount(idA));
 }

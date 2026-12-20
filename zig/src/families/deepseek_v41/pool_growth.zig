@@ -2,16 +2,17 @@
 
 const sessions = @import("kv").sessions;
 const lockstep = @import("lockstep.zig");
+const max_slots = @import("draft/iface.zig").max_slots;
 
 pub const Need = struct { slot: *sessions.Slot, end: u64 };
 
 /// No device table or model state is changed here; failed agreement retains ownership for fatal teardown.
 pub fn reserve(agree: ?lockstep.Agree, needs: []const Need) !void {
-    if (needs.len > 16) return error.Slots;
-    var before: [16]u64 = undefined;
-    var over: [16]u32 = undefined;
-    var quota: [16]?u32 = undefined;
-    var origin: [16]@TypeOf(@as(sessions.Slot, undefined).origin) = undefined;
+    if (needs.len > max_slots) return error.Slots;
+    var before: [max_slots]u64 = undefined;
+    var over: [max_slots]u32 = undefined;
+    var quota: [max_slots]?u32 = undefined;
+    var origin: [max_slots]@TypeOf(@as(sessions.Slot, undefined).origin) = undefined;
     for (needs, 0..) |n, i| {
         if (n.end > @as(u64, n.slot.max_pages) * n.slot.pool.page) return error.PastCapacity;
         before[i] = n.slot.tokens();

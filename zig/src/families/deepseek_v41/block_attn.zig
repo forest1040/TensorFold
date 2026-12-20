@@ -81,6 +81,67 @@ pub fn indexKeys(e: *Emitter, L: u32) !Arg {
     return e.buf("s.L{d}.ik", .{L}, .u8, &.{ @divFloor(e.o.limit, r) + 1, @as(i64, e.cfg.index_dim) + 4 });
 }
 
+/// P10: Maximum batch rows for cross-layer local compressed-KV gather reuse in decode (`<= 4.56 MiB`, L2-resident) and prefill (`<= 18.25 MiB`).
+pub const local_gather_max_rows: i64 = 16;
+pub const prefill_gather_max_rows: i64 = 64;
+
+/// P10: Whether layer `L` in paged non-split pool mode should gather compressed KV once per index group
+/// (`8` groups sharing `kv_sources = {2, 8, 14, 20}`) and reuse the contiguous records across all `30` `.reuse` layers.
+pub fn localGatherEligible(e: *const Emitter, L: u32, max_rows: i64) bool {
+    if (!e.o.kv_reuse_gather or e.o.rows) return false;
+    const p = e.o.pool orelse return false;
+    if (p.split) return false;
+    const ratio = e.cfg.compressRatio(L);
+    if (ratio == 0 or e.n <= 0 or e.n > max_rows) return false;
+    const kv_src = e.cfg.kvSource(L) orelse return false;
+    const src_ratio: i64 = e.cfg.compressRatio(kv_src);
+    return src_ratio > 0 and e.end() > src_ratio * @as(i64, e.cfg.index_topk);
+}
+
+pub fn hasLocalGather(e: *const Emitter, ix_src: u32, kv_src: u32) bool {
+    return e.local_kv_index_src == ix_src and e.local_kv_src == kv_src and e.local_kv_n == e.n;
+}
+
+/// P10: Reuse the already-gathered contiguous split compressed-KV records (`w.kx.local.v` [cvs=576] / `w.kx.local.s` [css=8] / `w.kx.ltok`) on a `.reuse` layer.
+pub fn gatheredLocal(e: *Emitter) !Received {
+    const n = e.n;
+    const K: i64 = e.cfg.index_topk;
+    return .{
+        .cv = try e.buf("w.kx.local.v", .{}, .u8, &.{ n * K, 576 }),
+        .cs = try e.buf("w.kx.local.s", .{}, .u8, &.{ n * K, 8 }),
+        .tok = try e.buf("w.kx.ltok", .{}, .i32, &.{ n, K }),
+    };
+}
+
+/// P10: Gather selected paged compressed-KV records once per index group into separate contiguous 16-byte-aligned
+/// `w.kx.local.v` (`[n*K, 576]`, `cvs=576` div16!) and `w.kx.local.s` (`[n*K, 8]`, `css=8`), matching existing AOT `_fused` cubins (`COMP=1, PSH=0`).
+pub fn gatherLocal(e: *Emitter, ix_src: u32, kv_src: u32, src_ratio: i64, sel: Arg) !Received {
+    const p = e.o.pool.?;
+    const n = e.n;
+    const K: i64 = e.cfg.index_topk;
+    const local_v = try e.buf("w.kx.local.v", .{}, .u8, &.{ n * K, 576 });
+    const local_s = try e.buf("w.kx.local.s", .{}, .u8, &.{ n * K, 8 });
+    const ltok = try e.buf("w.kx.ltok", .{}, .i32, &.{ n, K });
+    const comp = try e.buf("s.kv.comp.L{d}", .{kv_src}, .u8, &.{ p.comp_pages * @divExact(Pool.page, src_ratio), Pool.row_bytes });
+    try e.glue("kx_local", &.{
+        sel,
+        comp,
+        try e.buf("s.kv.pt", .{}, .i32, &.{p.pts}),
+        local_v,
+        local_s,
+        ltok,
+        .{ .i = Pool.shift(src_ratio) },
+    });
+    e.local_kv_index_src = ix_src;
+    e.local_kv_src = kv_src;
+    e.local_kv_n = n;
+    return .{
+        .cv = local_v,
+        .cs = local_s,
+        .tok = ltok,
+    };
+}
+
 /// The rows and tokens of the last exchange (a reuse layer: the same selection and kv source).
 pub fn received(e: *Emitter, src: u32, ratio: i64) !Received {
     _ = src;
@@ -193,11 +254,14 @@ pub fn attention(e: *Emitter, L: u32) !void {
     const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
     const indexer = md == .full or md == .reindex;
     const own_kv = md == .full;
+    const idx_ratio: i64 = if (md == .reindex) e.cfg.compressRatio(kv_src.?) else ratio;
+    const skip_index = indexer and e.o.short_idx_skip and !e.o.front_stage and
+        idx_ratio > 0 and e.end() <= idx_ratio * @as(i64, e.cfg.index_topk);
     // the indexer's head weights (a bf16 GEMV over the normed input)
     const iw = try e.buf("L.ix_w", .{}, .bf16, &.{ n, IH });
     // index layer: fork, side indexer chain, main q group, join, attn; other layers: side SWA store, main q group
-    if (indexer) e.fork();
-    if (indexer) try e.triton("_plain", .{ n, IH, 1 }, &.{
+    if (indexer and !skip_index) e.fork();
+    if (indexer and !skip_index) try e.triton("_plain", .{ n, IH, 1 }, &.{
         .{ .name = "X", .arg = x },                                                        .{ .name = "x_rs", .arg = .{ .i = D } },
         .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_wp", .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
         .{ .name = "OUT", .arg = iw },                                                     .{ .name = "K", .arg = .{ .i = D } },
@@ -231,8 +295,9 @@ pub fn attention(e: *Emitter, L: u32) !void {
     if (fused_n > 0) try e.fused("x", ps[0..fused_n]);
     const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
     const kvn = try e.buf("L.kvn", .{}, .bf16, &.{ n, hd });
-    // `r1` (RMS_FOLD): no launch here; q_norm runs in its consumers' rot_in, kv_norm beside the SWA store
-    const qnorm: ?Norm = if (e.o.r1) .{ .w = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}), .eps = dec(e.cfg.eps) } else null;
+    // `r1` (RMS_FOLD): on EXL3 q_norm runs in its consumers' rot_in; on release_fp8 (SiOQ) q_norm runs via e.rms while kv_norm stays folded into swaStore.
+    const rms_fold = e.o.r1 and e.o.format != .release_fp8;
+    const qnorm: ?Norm = if (rms_fold) .{ .w = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}), .eps = dec(e.cfg.eps) } else null;
     if (!e.o.r1) try e.triton("_rms2", .{ n, 2, 1 }, &.{
         .{ .name = "XA", .arg = qa },                                                             .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
         .{ .name = "WA", .arg = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}) }, .{ .name = "OA", .arg = qn },
@@ -243,7 +308,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
         .{ .name = "KB", .arg = .{ .i = hd } },                                                   .{ .name = "inv_kb", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(hd)) } },
         .{ .name = "eps", .arg = .{ .f = dec(e.cfg.eps) } },                                      .{ .name = "BK", .arg = .{ .i = 512 } },
         .{ .name = "NARROW", .arg = .{ .b = true } },                                             .{ .name = "PDL", .arg = .{ .b = false } },
-    });
+    }) else if (!rms_fold) try e.rms(qa, try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}), qn, e.cfg.q_lora);
     if (!indexer) {
         e.fork();
         try e.swaStore(L, kv, kvn); // `r1` (RMS_FOLD): its kv_norm with it, on the side
@@ -282,7 +347,14 @@ pub fn attention(e: *Emitter, L: u32) !void {
             .{ .name = "ROWS", .arg = .{ .b = false } },                                     .{ .name = "PDL", .arg = .{ .b = false } },
         });
     }
-    if (indexer) try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
+    if (indexer) {
+        if (skip_index) {
+            const sel = try e.selection(L);
+            try e.glue("iota_vis", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = idx_ratio } });
+        } else {
+            try e.index(L, if (rms_fold) qa else qn, iw, qnorm);
+        }
+    }
     const early: ?Received = if (indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows))
         try e.exchange(kv_src.?, e.cfg.compressRatio(kv_src.?), (try e.selection(L))[0])
     else
@@ -290,7 +362,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
     e.onMain();
     // q group: wq_b
     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
-    try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = if (e.o.r1) qa else qn, .y = q, .k = e.cfg.q_lora, .n = @intCast(H * hd) }}, qnorm);
+    try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = if (rms_fold) qa else qn, .y = q, .k = e.cfg.q_lora, .n = @intCast(H * hd) }}, qnorm);
     try e.prefetchO(L);
     const rel_attn_fast = !e.o.r1 and e.o.format == .release_fp8;
     if (!e.o.r1 and !rel_attn_fast) try e.rope(q, H, hd, hd - 64);
@@ -306,11 +378,21 @@ pub fn attention(e: *Emitter, L: u32) !void {
     var apg: Paging = .{ .pt = try e.empty(.i32), .psh = 0, .vs = 0, .ss = 0 };
     if (ratio > 0) {
         const src_ratio = e.cfg.compressRatio(kv_src.?);
-        const sel = try e.selection(e.cfg.indexSource(L).?);
+        const ix_src = e.cfg.indexSource(L).?;
+        const sel = try e.selection(ix_src);
         cnt = sel[1];
         if (e.o.pool != null and e.o.pool.?.split) {
             // split: an index layer's selection brings its rows over the exchange; its reuse layers read them too
             const got = early orelse if (indexer) try e.exchange(kv_src.?, src_ratio, sel[0]) else try e.received(kv_src.?, src_ratio);
+            cv = got.cv;
+            cs = got.cs;
+            tok = got.tok;
+        } else if (localGatherEligible(e, L, local_gather_max_rows)) {
+            // P10: gather paged compressed KV once per index group (8 groups) and reuse across all 30 `.reuse` layers.
+            const got = if (hasLocalGather(e, ix_src, kv_src.?))
+                try gatheredLocal(e)
+            else
+                try gatherLocal(e, ix_src, kv_src.?, src_ratio, sel[0]);
             cv = got.cv;
             cs = got.cs;
             tok = got.tok;

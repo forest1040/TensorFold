@@ -6,13 +6,16 @@ const fwd = @import("forward.zig");
 const iface = @import("draft/iface.zig");
 const partition = @import("partition.zig");
 const ph = @import("phases.zig");
+const rowtab = @import("rowtab.zig");
 const Allocator = std.mem.Allocator;
 
 /// One "w.logits" row's allowed tokens for the next picks: token t is bit t % 32 of word t / 32 (lanes/grammar.zig).
 pub const Row = struct { row: u32, bits: []const u32 };
 
-/// The most masked rows one forward stages (a row window's).
-pub const max_rows = 64;
+/// The most masked rows one forward stages (a row window's at TF_DSV41_ROWS_CAP 128).
+pub const max_rows = rowtab.rows_max;
+/// The pinned rows a forward of at most 64 rows needs: Masks holds max(this, the row cap).
+pub const pinned_rows = 64;
 
 /// The rows the next picks mask, as rank 0 staged them and its followers received them.
 pub const Staged = struct {
@@ -40,6 +43,10 @@ pub const Staged = struct {
 
     /// Replaces the staged rows with `rows` (one width of bits); a row that allows every token is left out.
     pub fn set(st: *Staged, gpa: Allocator, rows: []const Row) !void {
+        return st.setWithin(gpa, rows, max_rows);
+    }
+
+    pub fn setWithin(st: *Staged, gpa: Allocator, rows: []const Row, limit: usize) !void {
         var words: usize = 0;
         var n: usize = 0;
         for (rows) |r| {
@@ -48,7 +55,7 @@ pub const Staged = struct {
             words = r.bits.len;
             n += 1;
         }
-        if (n > max_rows) return error.InvalidGrammarMasks;
+        if (n > @min(max_rows, limit)) return error.InvalidGrammarMasks;
         try st.rows.ensureTotalCapacity(gpa, n);
         try st.bits.ensureTotalCapacity(gpa, n * words);
         try st.done.ensureTotalCapacity(gpa, n);
@@ -76,7 +83,11 @@ pub const Staged = struct {
 
     /// The rows a follower received in `encode`'s message; a malformed one is error.BadPlan.
     pub fn decode(st: *Staged, gpa: Allocator, msg: []const i64) !void {
-        if (msg.len < 3 or msg[1] < 0 or msg[1] > max_rows or msg[2] < 0 or msg[2] > 1 << 20) return error.BadPlan;
+        return st.decodeWithin(gpa, msg, max_rows);
+    }
+
+    pub fn decodeWithin(st: *Staged, gpa: Allocator, msg: []const i64, limit: usize) !void {
+        if (msg.len < 3 or msg[1] < 0 or msg[1] > @min(max_rows, limit) or msg[2] < 0 or msg[2] > 1 << 20) return error.BadPlan;
         const n: usize = @intCast(msg[1]);
         const words: usize = @intCast(msg[2]);
         const total = n * words;
@@ -165,15 +176,17 @@ pub const Masks = struct {
     width: u32, // its columns: a "w.logits" row
     st: Staged = .{},
     msg: std.ArrayList(i64) = .empty,
-    host: cuda.HostBuffer, // max_rows rows: a staged row's slot is its place in the staged list
+    host: cuda.HostBuffer, // `rows` rows: a staged row's slot is its place in the staged list
+    rows: u32,
 
-    /// Every rank, at load: the forward's grammar hook over this rank's part of the vocabulary, its pinned rows.
-    pub fn init(gpa: Allocator, f: *fwd.Forward) !*Masks {
+    /// Every rank, at load: the grammar hook over this rank's vocabulary part, pinned rows for `rows_cap` (>= 64).
+    pub fn init(gpa: Allocator, f: *fwd.Forward, rows_cap: u32) !*Masks {
+        const rows: u32 = @min(@max(pinned_rows, rows_cap), max_rows);
         const part = try partition.share(f.cfg.vocab, f.comm.rank(), f.comm.world());
-        var host = try cuda.HostBuffer.alloc(f.runner.d, max_rows * 4 * @as(usize, part.len));
+        var host = try cuda.HostBuffer.alloc(f.runner.d, rows * 4 * @as(usize, part.len));
         errdefer host.free();
         const x = try gpa.create(Masks);
-        x.* = .{ .gpa = gpa, .f = f, .lo = part.lo, .width = part.len, .host = host };
+        x.* = .{ .gpa = gpa, .f = f, .lo = part.lo, .width = part.len, .host = host, .rows = rows };
         f.grammar = .{ .ptr = x, .follow = follow, .apply = apply };
         return x;
     }
@@ -193,7 +206,7 @@ pub const Masks = struct {
     /// Rank 0: the next picks' masked rows (none: unconstrained), sent to the followers whenever something is staged.
     pub fn stage(x: *Masks, rows: []const Row) !void {
         const had = x.st.count() > 0;
-        try x.st.set(x.gpa, rows);
+        try x.st.setWithin(x.gpa, rows, x.rows);
         if (!had and x.st.count() == 0) return;
         if (!x.f.leads()) return;
         try x.st.encode(x.gpa, &x.msg);
@@ -202,7 +215,7 @@ pub const Masks = struct {
 
     fn follow(ptr: *anyopaque, msg: []const i64) anyerror!void {
         const x = self(ptr);
-        try x.st.decode(x.gpa, msg);
+        try x.st.decodeWithin(x.gpa, msg, x.rows);
     }
 
     /// Before a pick of rows [row0, row0 + n): the staged rows there, masked once in the pinned copy and written back.

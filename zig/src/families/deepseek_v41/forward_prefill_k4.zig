@@ -1,6 +1,7 @@
 //! The prefill's own workspace (TF_DSV41_PF_4K / _PF_TBO): plan, agreement, acquire, release.
 
 const std = @import("std");
+const scratch = @import("prefill_scratch.zig");
 const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
 const cuda = @import("cuda");
 const calls = @import("block_calls.zig");
@@ -46,25 +47,27 @@ pub fn planWorkspace(f: *Forward, wp: *buffers.Plan, rows: u32, layers: []const 
     const replay = pf.state(f).mode == .replay;
     if (pf.state(f).k4) {
         const enc = try encoderLayers(f, layers);
-        const o4 = k4Options(image_opts.planOptions(f));
-        const top4 = try lastStartWith(f, o4, enc, K4.rows, .encoder);
+        const seg_rows = pf.state(f).k4ws.seg_rows;
+        const o4 = k4OptionsRows(image_opts.planOptions(f), seg_rows);
+        const top4 = try lastStartWith(f, o4, enc, seg_rows, .encoder);
         for ([_]i64{ 0, top4 }) |start| {
             var ka = std.heap.ArenaAllocator.init(f.gpa);
             defer ka.deinit();
-            const cs = try block_prefill.emitReplay(ka.allocator(), f.cfg, f.widths, o4, enc, K4.rows, start, .encoder);
+            const cs = try block_prefill.emitReplay(ka.allocator(), f.cfg, f.widths, o4, enc, seg_rows, start, .encoder);
             try wp.add(try block_prefill.ownCalls(ka.allocator(), cs, K4.tag));
         }
-        try @import("index_scratch.zig").plan(wp, K4.rows, o4, f.cfg, K4.tag);
+        try @import("index_scratch.zig").plan(wp, seg_rows, o4, f.cfg, K4.tag);
     }
     if (replay and f.opts.pf_tbo and rows >= 2 * block_prefill.tbo_min) {
         const enc = try encoderLayers(f, layers);
         const k4 = pf.state(f).k4;
-        var op = if (k4) k4Options(image_opts.planOptions(f)) else image_opts.planOptions(f);
+        const seg_rows = pf.state(f).k4ws.seg_rows;
+        var op = if (k4) k4OptionsRows(image_opts.planOptions(f), seg_rows) else image_opts.planOptions(f);
         if (op.image_rows != 0) {
             op.image_rows = 0;
             op.image_keep = false;
         }
-        const seg: u32 = if (k4) K4.rows else rows;
+        const seg: u32 = if (k4) seg_rows else rows;
         const top = @max(0, try lastStartWith(f, op, enc, seg, .encoder) - seg); // B at the last start a segment takes
         for ([_]i64{ 0, top }) |start| {
             var ta = std.heap.ArenaAllocator.init(f.gpa);
@@ -99,7 +102,7 @@ pub fn workspaceBytes(f: *Forward, rows: u32) !u64 {
         var keep: block_prefill.Keep = .empty;
         try k4Trim(la.allocator(), &wp, &fp, &keep);
     }
-    return planBytes(&wp);
+    return scratch.Layout.init(&wp, try scratch.enabled(f.opts.pf_tbo)).bytes;
 }
 
 pub fn planBytes(wp: *const buffers.Plan) u64 {
@@ -115,11 +118,14 @@ pub fn planBytes(wp: *const buffers.Plan) u64 {
 pub const K4 = struct {
     pub const rows: u32 = serve_knobs.pf4k_rows;
     pub const tag = "k4~";
+    seg_rows: u32 = serve_knobs.pf4k_rows,
     plan: ?buffers.Plan = null,
     /// the bare roles a 4K segment shares with the forward (k4Trim under TF_DSV41_PF_WS_SHARE=1; else none)
     keep: block_prefill.Keep = .empty,
     buf: ?cuda.DeviceBuffer = null,
     ready: bool = false,
+    keep_ws: bool = false,
+    alias: bool = false,
     bytes: u64 = 0,
     allocs: u64 = 0,
     releases: u64 = 0,
@@ -131,7 +137,7 @@ pub const K4 = struct {
 /// The rows a prompt segment holds: 4,096 under TF_DSV41_PF_4K, else the forward's (the round planner's rows too).
 pub fn segmentRows(f: *const Forward) usize {
     const st = pf.state(f);
-    return if (st.k4 and st.ws_ok) K4.rows else @intCast(f.opts.prefill_rows);
+    return if (st.k4 and st.ws_ok) st.k4ws.seg_rows else @intCast(f.opts.prefill_rows);
 }
 
 /// Whether this prompt call may use the workspace, agreed by every rank; no: 2,048-row segments, same bits, logged.
@@ -140,7 +146,7 @@ pub fn wsAgreed(f: *Forward) !bool {
     const ws = &st.k4ws;
     if (ws.buf != null) return true;
     const pl = ws.plan orelse return false;
-    const bytes = planBytes(&pl);
+    const bytes = scratch.Layout.init(&pl, ws.alias).bytes;
     const hard = (try wsFloorGiB());
     const avail = graphs.memAvailableGiB();
     const left = if (avail) |v| v - @as(f64, @floatFromInt(bytes)) / (1 << 30) else hard;
@@ -156,9 +162,14 @@ pub fn wsAgreed(f: *Forward) !bool {
 
 /// The options a 4,096-row segment emits with: the forward's at 4,096 rows with x3gm one block a segment.
 pub fn k4Options(o: block.Options) block.Options {
+    return k4OptionsRows(o, K4.rows);
+}
+
+pub fn k4OptionsRows(o: block.Options, seg_rows: u32) block.Options {
     var x = o;
-    x.prefill_rows = K4.rows;
+    x.prefill_rows = seg_rows;
     x.pf4k = true;
+    x.pf8k = seg_rows > K4.rows;
     return x;
 }
 
@@ -192,12 +203,20 @@ pub fn wsArg(a: std.mem.Allocator, x: calls.Arg) !calls.Arg {
     }
 }
 
+/// Validate the actual segment before acquiring or reusing its workspace; smaller segments use the forward's roles.
+pub fn acquireSegment(f: *Forward, big: bool, cs: []const calls.Call) !void {
+    if (!big) return;
+    if (pf.state(f).k4ws.alias) try scratch.validate(cs);
+    try k4Acquire(f);
+}
+
 /// The workspace's roles bound to one fresh zeroed allocation (the first 4K segment of a prompt).
 pub fn k4Acquire(f: *Forward) !void {
     const ws = &pf.state(f).k4ws;
     if (ws.ready) return;
     const pl = ws.plan orelse return error.Unbound;
-    const total = planBytes(&pl);
+    var layout = scratch.Layout.init(&pl, ws.alias);
+    const total = layout.bytes;
     // the room was agreed first (wsAgreed): every rank fits the workspace above the hard floor
     const t0 = nowMs();
     if (ws.buf != null) try f.runner.stream.synchronize();
@@ -211,16 +230,14 @@ pub fn k4Acquire(f: *Forward) !void {
         if (std.mem.indexOf(u8, k, K4.tag) != null) f.runner.forget(k);
     };
     try b.fill8(0, null);
-    var at: u64 = 0;
     for (pl.sizes.keys(), pl.sizes.values()) |k, v| {
         if (std.mem.indexOf(u8, k, K4.tag) == null) continue;
-        try f.runner.external(k, b.ptr + at);
-        at += std.mem.alignForward(u64, v, 256);
+        try f.runner.external(k, b.ptr + layout.next(k, v));
     }
     try f.runner.stream.synchronize();
     ws.ready = true;
     const ms = nowMs() - t0;
-    if (ws.allocs <= 4 or ws.allocs % 64 == 0) log.info("prefill 4K: rank {d}: workspace {d} MiB allocated and zeroed in {d:.1} ms (prompt {d}), held while the prompt prefills", .{ f.comm.rank(), total >> 20, ms, ws.allocs });
+    if (ws.allocs <= 4 or ws.allocs % 64 == 0) log.info("prefill {s}: rank {d}: workspace {d} MiB allocated and zeroed in {d:.1} ms (prompt {d}), held while the prompt prefills", .{ if (ws.seg_rows > K4.rows) "8K" else "4K", f.comm.rank(), total >> 20, ms, ws.allocs });
 }
 
 pub fn nowMs() f64 {
@@ -239,10 +256,16 @@ pub fn hardFloorGiB() !f64 {
     return @import("kv").budget.hardFloorGiB();
 }
 
+/// TF_DSV41_PF_KEEP_WS: retain the 4K/8K prefill workspace across prompts until shutdown (default false).
+pub fn keepWsEnv() !bool {
+    return @import("sys").environment.read(bool, "TF_DSV41_PF_KEEP_WS", false);
+}
+
 /// The workspace back (a prompt's CED finish: no 4K segment runs until the next prompt's first).
 pub fn k4Release(f: *Forward) !void {
     const ws = &pf.state(f).k4ws;
     var b = ws.buf orelse return;
+    if (ws.keep_ws and ws.ready) return;
     try f.runner.stream.synchronize();
     const before = graphs.memAvailableGiB();
     if (ws.plan) |pl| for (pl.sizes.keys()) |k| {
@@ -254,7 +277,7 @@ pub fn k4Release(f: *Forward) !void {
     // the prefill -> decode handoff: the row graphs' memory floor right after the free (first prompts, then every 64th)
     ws.releases += 1;
     if (ws.releases <= 4 or ws.releases % 64 == 0)
-        log.info("prefill 4K: rank {d}: workspace {d} MiB freed at the prompt's end (release {d}); MemAvailable {d:.2} -> {d:.2} GiB", .{ f.comm.rank(), ws.bytes >> 20, ws.releases, before orelse -1, graphs.memAvailableGiB() orelse -1 });
+        log.info("prefill {s}: rank {d}: workspace {d} MiB freed at the prompt's end (release {d}); MemAvailable {d:.2} -> {d:.2} GiB", .{ if (ws.seg_rows > K4.rows) "8K" else "4K", f.comm.rank(), ws.bytes >> 20, ws.releases, before orelse -1, graphs.memAvailableGiB() orelse -1 });
     if (ws.send) |*x| x.free();
     if (ws.gathered) |*x| x.free();
     ws.send = null;

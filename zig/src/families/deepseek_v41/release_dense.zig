@@ -11,8 +11,8 @@ const Emitter = block.Emitter;
 /// The extension the runner dispatches to kernels_release.zig (kernels_replay_release.zig).
 pub const ext = "tf_dsv41_rel_v1";
 
-/// How a release projection's weight is stored: FP8 codes with 32x32 block scales, or BF16.
-pub const Form = enum { fp8, bf16, mxfp4 };
+/// How a release projection's weight is stored: FP8 32x32, BF16, MXFP4, W2 P5 INT8-g32, or v0.9.8 HI6+LUT64 (ROT_NONE / ROT_H128).
+pub const Form = enum { fp8, bf16, mxfp4, int8_g32, hi6_lut64, hi6_lut64_h128 };
 
 /// An input's FP8 operands: E4M3 codes [m, k] and UE8M0 scales [m, k / 32].
 pub const Operands = struct { codes: Arg, scales: Arg };
@@ -69,6 +69,30 @@ pub fn project(e: *Emitter, w: []const u8, form: Form, src: Src, m: i64, k: i64,
             try e.weight("{s}.w", .{w}, .u8, &.{ n, @divExact(k, 2) }), try e.weight("{s}.s", .{w}, .u8, &.{ n, @divExact(k, 32) }),
             y,                                                          .{ .i = col },
             p,
+        }),
+        .int8_g32 => try e.ext(ext ++ ".int8_g32", &.{
+            src.bf16,
+            try e.weight("{s}.w", .{w}, .u8, &.{ n, k }),
+            try e.weight("{s}.s", .{w}, .f16, &.{ n, @divExact(k, 32) }),
+            y,
+            .{ .i = col },
+            p,
+        }),
+        .hi6_lut64 => try e.ext(ext ++ ".hi6_lut64", &.{
+            src.bf16,
+            try e.weight("{s}.w", .{w}, .u8, &.{ n, @divExact(k, 4) * 3 }),
+            try e.weight("{s}.s", .{w}, .u8, &.{64 + n * @divExact(k, 128) * 2}),
+            try e.empty(.f32),
+            y,
+            .{ .i = col },
+        }),
+        .hi6_lut64_h128 => try e.ext(ext ++ ".hi6_lut64", &.{
+            src.bf16,
+            try e.weight("{s}.w", .{w}, .u8, &.{ n, @divExact(k, 4) * 3 }),
+            try e.weight("{s}.s", .{w}, .u8, &.{64 + n * @divExact(k, 128) * 2}),
+            try e.weight("{s}.rot", .{w}, .f32, &.{k}),
+            y,
+            .{ .i = col },
         }),
         .bf16 => try e.ext(ext ++ ".bf16", &.{ src.bf16, try e.weight("{s}.w", .{w}, .bf16, &.{ n, k }), y, .{ .i = col }, p }),
     }
@@ -164,6 +188,11 @@ pub fn fusedWith(e: *Emitter, tag: []const u8, ps: []const Emitter.Proj, allow_f
     for (ps, ops) |p, o| {
         const form = try formOf(e, p.w);
         try project(e, p.w, form, if (o) |v| Src{ .fp8 = v } else Src{ .bf16 = p.x }, m, @intCast(p.k), @intCast(p.n), p.y, @intCast(p.col));
+        if (e.o.has_lora) if (@import("cuda_lora.zig").Slot.parseWeightName(p.w)) |ls| {
+            if (e.cfg.isBackbone(ls.layer)) {
+                try e.glue("lora_apply", &.{ p.x, p.y, .{ .i = ls.layer }, .{ .i = @backingInt(ls.slot) }, .{ .i = m }, .{ .i = @intFromBool(p.y.t.dt == .f32) } });
+            }
+        };
     }
 }
 

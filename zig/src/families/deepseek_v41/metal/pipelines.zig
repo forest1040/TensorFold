@@ -24,9 +24,10 @@ pub const Mode = exl3.Mode;
 pub const gate_fast = @import("gate_fast.zig");
 pub const tfq6 = @import("moe_tfq6.zig");
 pub const topk_bounded = @import("topk_bounded.zig");
+pub const lora = @import("lora.zig");
 
-/// Rows a decode launch carries at most (the row kernels' widest tier).
-pub const max_rows = 16;
+/// Rows a decode launch carries at most (matches 64-slot high-concurrency batching).
+pub const max_rows = 64;
 
 /// The shapes the kernels fix at compile time: a config that differs is refused before anything is built.
 pub fn check(c: *const Config) !void {
@@ -66,7 +67,10 @@ pub const Pipelines = struct {
     gate_plan: mtl.Pipeline,
     /// the DSpark blocks' fused gate matvec, route and experts' plan (null without blocks)
     gate_plan_dspark: ?mtl.Pipeline = null,
+    gate_plan_256_dspark: ?mtl.Pipeline = null,
     gate_plan_256: ?mtl.Pipeline,
+    m3_opt: bool = true,
+    prefill_mode: xmma.PrefillMode = .exact,
     topk512: mtl.Pipeline,
     /// the decode top-512 of rows past topk_bounded.long keys: chunk bounds, then their candidates
     topk_bounded: topk_bounded.Pipelines,
@@ -83,6 +87,7 @@ pub const Pipelines = struct {
     fold: fold.Pipelines,
     gate_fast: gate_fast.Pipelines,
     lbf11: ?mtl.lbf11.GemvPipelines = null,
+    lora: lora.Pipelines,
 
     pub const LoadOptions = struct {
         exl3_fast: bool = false,
@@ -113,8 +118,33 @@ pub const Pipelines = struct {
         errdefer p.mma.deinit();
         p.attn = if (c.mtp_layers > 0) try attn.Pipelines.loadWithDspark(device) else try attn.Pipelines.load(device);
         errdefer p.attn.deinit();
-        if (try @import("sys").environment.read(bool, "TF_DSV41_CSA2_SGMM", false)) try p.attn.enableSgmm(device);
+        p.prefill_mode = xmma.prefillMode(device);
+        const sgmm_env = std.c.getenv("TF_DSV41_CSA2_SGMM");
+        const sgmm_decode = try @import("sys").environment.read(bool, "TF_DSV41_CSA2_SGMM", false);
+        const exact_prefill_requested = blk: {
+            if (std.c.getenv("TF_DSV41_PREFILL_MODE")) |raw| {
+                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                if (std.ascii.eqlIgnoreCase(s, "exact")) break :blk true;
+            }
+            if (std.c.getenv("TF_DSV41_EXACT_PREFILL")) |raw| {
+                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) break :blk true;
+            }
+            break :blk false;
+        };
+        // P8: csa2_sgmm uses pure Metal 3.2 simdgroup_matrix (zero Metal 4 dependency) and works on Apple M2-M5;
+        // do not gate prompt SGMM out on device.tensorUnits() (e.g., M3 Ultra).
+        const sgmm_prompt = if (sgmm_env != null) sgmm_decode else !exact_prefill_requested;
+        if (sgmm_decode or sgmm_prompt) try p.attn.enableSgmm(device, sgmm_decode);
+        // P8 (`mlx #5155`): D=512 4-head shared-KV absorbed-MLA vector SDPA decode (benchmarked on M3 Ultra via TF_DSV41_M3_SDPA_V2).
+        const mla4_decode = try @import("sys").environment.read(bool, "TF_DSV41_M3_SDPA_V2", false);
+        if (mla4_decode and !sgmm_decode) try p.attn.enableMla4Decode(device);
         if (try attn.nax.chosen()) try p.attn.enableNax(device);
+        std.log.info("dsv41 metal: prefill={s}, prompt_attn={s}, decode_attn={s} (TF_DSV41_PREFILL_MODE=exact|bf16|int8_experts|int8)", .{
+            @tagName(p.prefill_mode),
+            if (p.attn.nax_pipes != null) "nax" else if (p.attn.sgmm_pipes) |sp| (if (sp.nax_bf16 != null) "nax-sgmm" else "sgmm") else "exact",
+            if (p.attn.sgmm_decode) "sgmm" else if (p.attn.mla4_decode) "mla4" else "vec",
+        });
         p.index = try index.Pipelines.load(device);
         errdefer p.index.deinit();
         p.experts = try experts.Pipelines.load(a, device);
@@ -133,8 +163,11 @@ pub const Pipelines = struct {
         errdefer if (p.route_dspark) |r| r.deinit();
         p.gate_plan = try routeAt(a, device, c.experts, c.topk, "tf_dsv41_route_gate_plan");
         errdefer p.gate_plan.deinit();
+        p.m3_opt = @import("sys").environment.read(bool, "TF_DSV41_M3_OPT", true) catch true;
         p.gate_plan_dspark = if (c.mtp_layers > 0 and c.dspark_experts > 0) try routeAt(a, device, c.dspark_experts, c.dspark_topk, "tf_dsv41_route_gate_plan") else null;
         errdefer if (p.gate_plan_dspark) |gp| gp.deinit();
+        p.gate_plan_256_dspark = if (p.m3_opt and c.mtp_layers > 0 and c.dspark_experts > 0 and c.dspark_experts <= 512) try routeAt(a, device, c.dspark_experts, c.dspark_topk, "tf_dsv41_route_gate_plan_256") else null;
+        errdefer if (p.gate_plan_256_dspark) |gp| gp.deinit();
         p.gate_plan_256 = if (c.experts <= 512) try routeAt(a, device, c.experts, c.topk, "tf_dsv41_route_gate_plan_256") else null;
         errdefer if (p.gate_plan_256) |r| r.deinit();
         p.topk512 = try one(device, sources.dsv41.topk512, "tf_topk512");
@@ -162,6 +195,8 @@ pub const Pipelines = struct {
         else
             null;
         errdefer if (p.lbf11) |*lb| lb.deinit();
+        p.lora = try lora.Pipelines.load(device);
+        errdefer p.lora.deinit();
         p.x3 = if (c.format == .exl3) try exl3.Pipes.loadWith(device, .{ .fast_moe = opts.exl3_fast, .moe128 = opts.exl3_moe128, .split_k = opts.split_k, .prefill_tensorops = opts.prefill_tensorops, .reglean = opts.exl3_reglean, .fast_decode = opts.fast_decode }) else null;
         return p;
     }
@@ -181,6 +216,7 @@ pub const Pipelines = struct {
         if (p.route_dspark) |r| r.deinit();
         p.gate_plan.deinit();
         if (p.gate_plan_dspark) |gp| gp.deinit();
+        if (p.gate_plan_256_dspark) |gp| gp.deinit();
         if (p.gate_plan_256) |r| r.deinit();
         p.topk512.deinit();
         p.topk_bounded.deinit();
@@ -195,6 +231,7 @@ pub const Pipelines = struct {
         p.fold.deinit();
         if (p.lbf11) |*lb| lb.deinit();
         p.gate_fast.deinit();
+        p.lora.deinit();
     }
 
     /// Loads native Metal 4 TFQ routed MoE pipelines on demand when TFQ sidecars are active.

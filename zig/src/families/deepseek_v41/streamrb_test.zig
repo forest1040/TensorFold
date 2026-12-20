@@ -91,3 +91,30 @@ test "TF_DSV41_STREAM_RB on the long-context prefill: _stream_rb<N> in place of 
         }
     };
 }
+
+test "TF_DSV41_ATTN_PF_CUDA + TF_DSV41_STREAM_RB=4 emits native stream_topk with identical buf and merge" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const cfg: Config = .{};
+    var w: block.Widths = .{};
+    try check.parseDense(aa, &w, @embedFile("fixtures/dense-k2.txt"));
+    try check.parseExperts(aa, &w, @embedFile("fixtures/expert-k2.txt"));
+    var enc: [21]u32 = undefined;
+    for (&enc, 0..) |*l, i| l.* = @intCast(i);
+    var o: block.Options = .{ .gm_v2 = .one, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048, .index_budget = 64 << 20, .attn_pf_cuda = true, .stream_rb = 4 };
+    const on = try bp.emitReplay(aa, &cfg, &w, o, &enc, 2048, 2 * 4096, .encoder);
+    var native: usize = 0;
+    var triton_rb4: usize = 0;
+    for (on) |c| {
+        if (std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.stream_topk")) native += 1;
+        if (std.mem.eql(u8, c.name, "_stream_rb4")) triton_rb4 += 1;
+    }
+    try testing.expect(native > 0);
+    try testing.expectEqual(@as(usize, 0), triton_rb4);
+    o.stream_rb = 2;
+    const rb2 = try bp.emitReplay(aa, &cfg, &w, o, &enc, 2048, 2 * 4096, .encoder);
+    var seen_rb2: usize = 0;
+    for (rb2) |c| seen_rb2 += @intFromBool(std.mem.eql(u8, c.name, "_stream_rb2"));
+    try testing.expectEqual(native, seen_rb2);
+}

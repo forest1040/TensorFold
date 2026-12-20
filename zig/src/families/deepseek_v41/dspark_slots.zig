@@ -58,17 +58,21 @@ pub const SlotPass = struct {
     cur_at: usize = 0,
     /// the group being issued: its slot count (its program)
     cur_k: usize = 1,
+    cur_full: bool = false,
+    cur_pos_off: usize = 0,
+    draft_temp_scale: f64 = 1.0,
+    draft_temp_adapt: bool = false,
     last_logits: u64 = 0,
     last_v: usize = 0,
     /// the speculative pass's asks (sorted by slot) and its groups, between `begin` and `collect`
     begun: ?Begun = null,
     begun_host: bool = false,
-    order: [16]usize = undefined,
-    begun_asks: [16]iface.Ask = undefined,
+    order: [iface.max_slots]usize = undefined,
+    begun_asks: [iface.max_slots]iface.Ask = undefined,
 
     /// the speculative round from the row window's device pick: the row windows' state, armed windows, scratch
     bat: ?*const batch.Batch = null,
-    armed: [16]?Arm = @splat(null),
+    armed: [iface.max_slots]?Arm = @splat(null),
     dl: ?Dl = null,
     begun_dev: bool = false,
     dscr: ?cuda.DeviceBuffer = null,
@@ -84,23 +88,24 @@ pub const SlotPass = struct {
     bstats: struct { rounds: u64 = 0, slots: u64 = 0, checked: u64 = 0, check_rows: u64 = 0, differ: u64 = 0 } = .{},
     /// TF_DSV41_DRAFT_CAPTURE=1: pass keys (size << 16 | row) regular rounds issued since graphs mode; others run once.
     capture_first: bool = false,
-    seen: [32]u32 = undefined,
+    seen: [64]u32 = undefined,
     nseen: usize = 0,
     declined: u64 = 0,
 
     const Side = struct { stream: cuda.Stream, done: cuda.Event, mark: cuda.Event, rounds: u64 = 0, slots: u64 = 0, serial: u64 = 0 };
 
-    pub const Begun = struct { n: usize, groups: [16][2]usize, ng: usize };
+    pub const Begun = struct { n: usize, groups: [iface.max_slots][2]usize, ng: usize, full: bool = false };
 
-    const Arm = struct { start: u64, n: u32, sampled: bool, chosen: bool = false };
-    const Dl = struct { k: usize, slots: [16]u32 };
-    /// dscr / hscr layout (i64): ids [64], picks [64], segs [16][3], acc [16][3], mem [16][16][3]
+    const Arm = struct { start: u64, n: u32, sampled: bool, chosen: bool = false, s: ?fwd.Forward.SampleInfo = null };
+    const FullSlotParam = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
+    const Dl = struct { k: usize, slots: [iface.max_slots]u32, full: bool = false, full_params: [4]FullSlotParam = @splat(.{}) };
+    /// dscr / hscr layout (i64): ids [64], picks [64], segs [S][3], acc [S][3], mem [S][3] (a group at its first slot)
     pub const scr_ids = 0;
     pub const scr_picks = 64;
     pub const scr_segs = 128;
-    pub const scr_acc = scr_segs + 48;
-    pub const scr_mem = scr_acc + 48;
-    pub const scr_len = scr_mem + 16 * 48;
+    pub const scr_acc = scr_segs + 3 * iface.max_slots;
+    pub const scr_mem = scr_acc + 3 * iface.max_slots;
+    pub const scr_len = scr_mem + 3 * iface.max_slots;
 
     /// Multi-slot DSpark pass options: pin batch-invariant dispatch so slot grouping preserves solo order.
     pub fn slotOptions(f: *const fwd.Forward) @import("block.zig").Options {
@@ -172,6 +177,8 @@ pub const SlotPass = struct {
             .one = one,
             .nslots = nslots,
             .group = group,
+            .draft_temp_scale = dspark.draftTempScale() catch 1.0,
+            .draft_temp_adapt = dspark.draftTempAdapt() catch false,
             .valid = valid,
             .arena = std.heap.ArenaAllocator.init(gpa),
             .programs = undefined,
@@ -210,10 +217,17 @@ pub const SlotPass = struct {
                 if (!quiet) std.log.scoped(.dsv41).warn("draft graphs: TF_DSV41_DRAFT_GRAPHS set, but the glue fatbin has no ds_cands kernel: the host step", .{});
             } else {
                 _ = try x.device(&x.send, 2 * R * f.cfg.hidden); // the embedding's and exchanges' send, at its largest
-                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, one.k, f.cfg.hidden, n * nslots, one.conf != null, dsd.Dev.regionBytes(@intCast(lay.len64), @intCast(lay.len32)), nslots, (try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world())).lo);
+                const vshare = try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world());
+                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, one.k, f.cfg.hidden, n * nslots, one.conf != null, dsd.Dev.regionBytes(@intCast(lay.len64), @intCast(lay.len32)), nslots, vshare.lo);
+                try x.dev.?.initFull(r.kernels.others(r.stream).f.ds_markov_scores_full != null);
+                try x.dev.?.initMarkovFp8(r, vshare.len, f.cfg.vocab, f.cfg.dspark_markov_rank);
+                try x.dev.?.initMarkovQ4M256(r, vshare.len, f.cfg.vocab, f.cfg.dspark_markov_rank);
+                try x.dev.?.initDistTopK(r, vshare.len);
+                try x.dev.?.initQ2Head(r, vshare.len);
+                try x.dev.?.initLmHeadScreen(r, vshare.len);
                 // the speculative round from the row window's device pick: this pass takes the forward's hook over
                 const ko = r.kernels.others(r.stream).f;
-                if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= 16) {
+                if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= iface.max_slots) {
                     x.bat = b;
                     x.dscr = try cuda.DeviceBuffer.alloc(r.d, 8 * scr_len);
                     x.hscr = try cuda.HostBuffer.alloc(r.d, 8 * scr_len);
@@ -225,10 +239,10 @@ pub const SlotPass = struct {
                     // refused, not a silent host chain: the variant comes from the AOT fill (aot-needs lists it)
                     const ch = try dsd.Chain.init(gpa, r, n, nslots, c, f.cfg.hidden, one.conf != null);
                     errdefer ch.deinit();
-                    if (try ch.probe(r, f.cfg, f.widths, f.opts)) |S| {
+                    if (!ch.useCuda()) if (try ch.probe(r, f.cfg, f.widths, f.opts)) |S| {
                         std.log.err("draft chain: TF_DSV41_DRAFT_CHAIN=1, but the AOT set has no _chain variant for {d} slot(s) (N {d}, KP {d}, candidates {d}, confidence head {}): merge a fill that holds it (tf-dsv41 aot-needs lists it, recipe/triton_fill.py compile), or set TF_DSV41_DRAFT_CHAIN=0", .{ S, n, emit.chain_kp, c, one.conf != null });
                         return error.MissingChainVariant;
-                    }
+                    };
                     x.dev.?.chain = ch;
                 }
                 if (try overlapFromEnv()) {
@@ -391,10 +405,10 @@ pub const SlotPass = struct {
             try x.devLaunchRound(asks);
             return x.devFinishRound(asks, out);
         }
-        var order: [16]usize = undefined;
+        var order: [iface.max_slots]usize = undefined;
         for (order[0..asks.len], 0..) |*o, i| o.* = i;
         std.sort.insertion(usize, order[0..asks.len], asks, bySlot);
-        var gs: [16][2]usize = undefined;
+        var gs: [iface.max_slots][2]usize = undefined;
         const ng = rows.groups(asks.len, x.group, &gs);
         const n: usize = x.f.cfg.dspark_block;
         const c: usize = x.f.comm.world() * x.one.k;
@@ -402,14 +416,14 @@ pub const SlotPass = struct {
         var scratch = std.heap.ArenaAllocator.init(x.gpa);
         defer scratch.deinit();
         for (gs[0..ng]) |g| {
-            var ms: [16]rows.Member = undefined;
+            var ms: [iface.max_slots]rows.Member = undefined;
             const idx = order[g[0]..g[1]];
             for (idx, ms[0..idx.len]) |i, *m| {
                 const a = asks[i];
                 if (a.slot >= x.nslots) return error.Slots;
                 m.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .valid = x.valid[a.slot] };
             }
-            var buf: [2 + 3 * 16]i64 = undefined;
+            var buf: [2 + 3 * iface.max_slots]i64 = undefined;
             try x.sendOp(try rows.proposeMsg(ms[0..idx.len], &buf));
             try x.runGroup(ms[0..idx.len]);
             // each slot's chain over its own rows of the pass
@@ -440,6 +454,7 @@ pub const SlotPass = struct {
     pub const devFinishRound = slots_device.devFinishRound;
     pub const chainResults = slots_device.chainResults;
     pub const devGroup = slots_device.devGroup;
+    pub const devGroupFull = slots_device.devGroupFull;
     pub const passKey = slots_device.passKey;
     pub const wasSeen = slots_device.wasSeen;
     pub const markSeen = slots_device.markSeen;
@@ -487,7 +502,7 @@ pub const SlotPass = struct {
                 try e.run(e.ptr, msg);
             },
             rows.op_propose => {
-                var ms: [16]rows.Member = undefined;
+                var ms: [iface.max_slots]rows.Member = undefined;
                 if (x.devOn()) {
                     // the leader's group, run alike at its row of the round: same graph keys and order on every rank
                     if (msg.len < 3) return error.BadPlan;
@@ -504,6 +519,16 @@ pub const SlotPass = struct {
                     return;
                 }
                 try x.runGroup(try rows.proposeOf(msg, x.valid, ms[0..x.group]));
+            },
+            rows.op_propose_full => {
+                var ms: [4]rows.Member = undefined;
+                var fms: [4]rows.FullSlotMsg = undefined;
+                const got = try rows.proposeFullOf(msg, x.valid, &ms, &fms);
+                var fp: [4]FullSlotParam = undefined;
+                for (got.params, 0..) |gp, i| fp[i] = .{ .seed = gp.seed, .temp = gp.temp, .sampled = 1 };
+                try x.devGroupFull(got.ms, fp[0..got.ms.len], got.at);
+                try x.dev.?.settle();
+                return;
             },
             else => {
                 const e = x.prev_ext orelse return error.BadPlan;
@@ -550,6 +575,6 @@ pub fn batchProjFromEnv() !BatchProj {
 }
 
 /// The batched projection's most rows: a row window's (rowtab's largest bucket; linear.cu takes up to 128).
-pub const proj_rows_max = rowtab.buckets[rowtab.buckets.len - 1];
+pub const proj_rows_max = rowtab.seg_max;
 /// TF_DSV41_DRAFT_BATCH_PROJ=check: rounds whose rows are compared
 pub const proj_check_rounds = 8;

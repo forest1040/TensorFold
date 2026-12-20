@@ -40,6 +40,49 @@ fn gathered(e: *E, which: []const u8) !Arg {
     return e.buf("L.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D });
 }
 
+pub fn fusedOk(e: *const E, m: i64) bool {
+    return e.o.mhc_pf_fused and m >= pf_rows and e.cfg.hidden == 5120 and e.cfg.hc_mult == 4;
+}
+
+pub fn emitFused(
+    e: *E,
+    L: u32,
+    which: []const u8,
+    mode: moe.Mode,
+    x: Arg,
+    xout: Arg,
+    g0: Arg,
+    g1: Arg,
+    prev: [3]Arg,
+    next: [3]Arg,
+    out: Arg,
+    tap: ?Arg,
+    m: i64,
+) !void {
+    const D: i64 = e.cfg.hidden;
+    const hm: i64 = e.cfg.hc_mult;
+    const post = mode == .boundary;
+    const b0 = try e.empty(.bf16);
+    const f0 = try e.empty(.f32);
+    const fnw = try e.buf("s.L{d}.{s}.fn16", .{ L, which }, .bf16, &.{ 6 * hm, hm * D });
+    const base = try e.weight("L{d}.{s}.base", .{ L, which }, .f32, &.{6 * hm});
+    const scale = try e.weight("L{d}.{s}.scale", .{ L, which }, .f32, &.{3});
+    const nw = try e.weight("L{d}.{s}", .{ L, if (std.mem.eql(u8, which, "hc_attn")) "attn_norm" else "ffn_norm" }, .f32, &.{D});
+    try e.ext("tf_dsv41_mhc_pf_v1.fused", &.{
+        x,                                    if (post) xout else b0,
+        if (post) g0 else b0,                 if (post) g1 else b0,
+        if (post) prev[1] else f0,            if (post) prev[2] else f0,
+        if (mode != .site1) prev[0] else f0,  fnw,
+        base,                                 scale,
+        nw,                                   out,
+        next[0],                              next[1],
+        next[2],                              tap orelse b0,
+        .{ .i = m },                          .{ .i = @backingInt(mode) },
+        .{ .f = E.dec(e.cfg.eps) },           .{ .f = E.dec(e.cfg.hc_eps) },
+        .{ .f = E.dec(e.cfg.hc_post_alpha) }, .{ .i = e.cfg.hc_sinkhorn_iters },
+    });
+}
+
 /// One mixing site of layer L (`which`: hc_attn / hc_ffn): site or boundary, then `_finish_k` (short: mhc_cuda).
 pub fn site(s: *Seg, L: u32, which: []const u8, mode: moe.Mode) !void {
     const e = s.e;
@@ -50,7 +93,7 @@ pub fn site(s: *Seg, L: u32, which: []const u8, mode: moe.Mode) !void {
     const n = e.n;
     if (pend > 1 and mode == .boundary and n >= pend * pf_rows and n > split_rows) return s.sitePieces(L, which, pend, true);
     // TF_DSV41_MHC_SITE_ROWS: the boundary in row pieces, each piece's inputs still in L2 for its `_finish_k`
-    if (mode == .boundary and e.o.mhc_site_rows > 0 and n > e.o.mhc_site_rows) {
+    if (!fusedOk(e, n) and mode == .boundary and e.o.mhc_site_rows > 0 and n > e.o.mhc_site_rows) {
         const k = cdiv(n, e.o.mhc_site_rows);
         if (n >= k * pf_rows) return s.sitePieces(L, which, k, false);
     }
@@ -61,10 +104,16 @@ pub fn site(s: *Seg, L: u32, which: []const u8, mode: moe.Mode) !void {
     const next = try coefs(e, 1 - e.coef);
     const b0 = try e.empty(.bf16);
     const f0 = try e.empty(.f32);
+    const tap = try tapOf(e, L, which, mode);
+    if (fusedOk(e, n)) {
+        const out = try e.buf("w.out", .{}, .bf16, &.{ n, D });
+        try emitFused(e, L, which, mode, x, x, if (post) try gathered(e, which) else b0, b0, prev, next, out, tap, n);
+        e.coef = 1 - e.coef;
+        return;
+    }
     const fnw = try e.buf("s.L{d}.{s}.fn16", .{ L, which }, .bf16, &.{ 6 * @as(i64, e.cfg.hc_mult), 4 * D });
     const part = try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
     const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
-    const tap = try tapOf(e, L, which, mode);
     // the forward's second streams buffer (mhc.out_of_place): a boundary of at most 32 rows writes it
     const spare = post and n <= split_rows and s.part != .decoder;
     const xout = if (spare) try e.spare() else x;
@@ -93,9 +142,10 @@ pub fn sitePieces(s: *Seg, L: u32, which: []const u8, k: i64, overlapped: bool) 
     const prev = try coefs(e, e.coef);
     const next = try coefs(e, 1 - e.coef);
     const b0 = try e.empty(.bf16);
-    const fnw = try e.buf("s.L{d}.{s}.fn16", .{ L, which }, .bf16, &.{ 6 * @as(i64, e.cfg.hc_mult), 4 * D });
-    const part = try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
-    const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
+    const use_fused = fusedOk(e, n);
+    const fnw = if (use_fused) b0 else try e.buf("s.L{d}.{s}.fn16", .{ L, which }, .bf16, &.{ 6 * @as(i64, e.cfg.hc_mult), 4 * D });
+    const part = if (use_fused) b0 else try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
+    const c = if (use_fused) b0 else try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
     const g = try gathered(e, which);
     const tap = try tapOf(e, L, which, .boundary);
     const nw = try e.weight("L{d}.{s}", .{ L, if (std.mem.eql(u8, which, "hc_attn")) "attn_norm" else "ffn_norm" }, .f32, &.{D});
@@ -111,15 +161,23 @@ pub fn sitePieces(s: *Seg, L: u32, which: []const u8, k: i64, overlapped: bool) 
         }
         const xr = try rowsOf(e, x, .bf16, r[0], m, 4 * D);
         const nx: [3]Arg = .{ try rowsOf(e, next[0], .f32, r[0], m, 4), try rowsOf(e, next[1], .f32, r[0], m, 4), try rowsOf(e, next[2], .f32, r[0], m, 16) };
+        const gr = try e.view(g.t.role, .bf16, &.{ W, m, D }, &.{ n * D, D, 1 }, r[0] * D * 2);
+        const tr: ?Arg = if (tap) |t| try e.view(t.t.role, .bf16, &.{ m, D }, t.t.stride, t.t.offset + r[0] * t.t.stride[0] * 2) else null;
+        if (use_fused) {
+            const pv: [3]Arg = .{ try rowsOf(e, prev[0], .f32, r[0], m, 4), try rowsOf(e, prev[1], .f32, r[0], m, 4), try rowsOf(e, prev[2], .f32, r[0], m, 16) };
+            const out_r = try rowsOf(e, try e.buf("w.out", .{}, .bf16, &.{ n, D }), .bf16, r[0], m, D);
+            try emitFused(e, L, which, .boundary, xr, xr, gr, b0, pv, nx, out_r, tr, m);
+            continue;
+        }
         const pr = try e.view(part.t.role, .f32, &.{ m, 4, 40, 32 }, &.{ 4 * 40 * 32, 40 * 32, 32, 1 }, r[0] * 4 * 40 * 32 * 4);
         const cr = try rowsOf(e, c, .bf16, r[0], m, D);
         try e.ext("tf_dsv41_mhc_pf_v1.run", &.{
-            xr,                                                                          xr,
-            try e.view(g.t.role, .bf16, &.{ W, m, D }, &.{ n * D, D, 1 }, r[0] * D * 2), try rowsOf(e, prev[1], .f32, r[0], m, 4),
-            try rowsOf(e, prev[2], .f32, r[0], m, 16),                                   try rowsOf(e, prev[0], .f32, r[0], m, 4),
-            fnw,                                                                         pr,
-            cr,                                                                          if (tap) |t| try e.view(t.t.role, .bf16, &.{ m, D }, t.t.stride, t.t.offset + r[0] * t.t.stride[0] * 2) else b0,
-            .{ .i = m },                                                                 .{ .i = @backingInt(moe.Mode.boundary) },
+            xr,                                        xr,
+            gr,                                        try rowsOf(e, prev[1], .f32, r[0], m, 4),
+            try rowsOf(e, prev[2], .f32, r[0], m, 16), try rowsOf(e, prev[0], .f32, r[0], m, 4),
+            fnw,                                       pr,
+            cr,                                        tr orelse b0,
+            .{ .i = m },                               .{ .i = @backingInt(moe.Mode.boundary) },
         });
         try s.finish(.{ L, which }, nx, nw, pr, cr, r[0]);
     }
@@ -179,7 +237,12 @@ pub fn postOnly(s: *Seg, xout: Arg) !void {
     if (s.short) return moe.postOnly(e, xout);
     const prev = try coefs(e, e.coef);
     const x = try e.streams();
-    try s.siteTriton(x, xout, try gathered(e, ""), prev, null, null, x, x, null, 0, false);
+    const g = try gathered(e, "");
+    if (fusedOk(e, e.n)) {
+        try e.ext("tf_dsv41_mhc_pf_v1.post", &.{ x, xout, g, try e.empty(.bf16), prev[1], prev[2], .{ .i = e.n } });
+        return;
+    }
+    try s.siteTriton(x, xout, g, prev, null, null, x, x, null, 0, false);
 }
 
 /// mhc.final: the last post, collapse 2, the final norm; then the head's columns over every row.

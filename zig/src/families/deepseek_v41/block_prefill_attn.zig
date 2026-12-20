@@ -1,8 +1,11 @@
 //! A prefill segment's attention: rope, the KV stores, the compressor, CSA2's core over the selected blocks.
 
+const dk = @import("dsv41_kernels");
 const calls = @import("block_calls.zig");
 const moe = @import("block_moe.zig");
 const prefill = @import("block_prefill.zig");
+const csa2_tc = dk.ops.csa2_tc;
+const cdiv = prefill.cdiv;
 const E = prefill.E;
 const Arg = calls.Arg;
 const bmq = prefill.bmq;
@@ -191,16 +194,23 @@ pub fn attention(s: *Seg, L: u32) !void {
     const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
     const kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
     const pdl = s.pdlEnabled();
-    try e.triton("_rms2", .{ n, 2, 1 }, &.{
-        .{ .name = "XA", .arg = qa },                                                             .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
-        .{ .name = "WA", .arg = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}) }, .{ .name = "OA", .arg = qn },
-        .{ .name = "oa_rs", .arg = .{ .i = e.cfg.q_lora } },                                      .{ .name = "KA", .arg = .{ .i = e.cfg.q_lora } },
-        .{ .name = "inv_ka", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(e.cfg.q_lora)) } },      .{ .name = "XB", .arg = kva },
-        .{ .name = "xb_rs", .arg = .{ .i = hd } },                                                .{ .name = "WB", .arg = try e.weight("L{d}.attn.kv_norm", .{L}, .f32, &.{hd}) },
-        .{ .name = "OB", .arg = kv },                                                             .{ .name = "ob_rs", .arg = .{ .i = hd } },
-        .{ .name = "KB", .arg = .{ .i = hd } },                                                   .{ .name = "inv_kb", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(hd)) } },
-        .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },                                    .{ .name = "BK", .arg = .{ .i = 512 } },
-        .{ .name = "NARROW", .arg = .{ .b = true } },                                             .{ .name = "PDL", .arg = .{ .b = pdl } },
+    const q_norm = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora});
+    const kv_norm = try e.weight("L{d}.attn.kv_norm", .{L}, .f32, &.{hd});
+    const inv_ka = 1.0 / @as(f64, @floatFromInt(e.cfg.q_lora));
+    const inv_kb = 1.0 / @as(f64, @floatFromInt(hd));
+    const eps = E.dec(e.cfg.eps);
+    if (e.o.attn_pf_cuda and n > 0 and e.cfg.q_lora > 0 and hd > 0 and @rem(e.cfg.q_lora, 8) == 0 and @rem(hd, 8) == 0) {
+        try e.ext("tf_dsv41_attn_cuda_v1.rms2", &.{ qa, q_norm, qn, .{ .f = inv_ka }, kva, kv_norm, kv, .{ .f = inv_kb }, .{ .f = eps }, .{ .b = pdl } });
+    } else try e.triton("_rms2", .{ n, 2, 1 }, &.{
+        .{ .name = "XA", .arg = qa },                        .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
+        .{ .name = "WA", .arg = q_norm },                    .{ .name = "OA", .arg = qn },
+        .{ .name = "oa_rs", .arg = .{ .i = e.cfg.q_lora } }, .{ .name = "KA", .arg = .{ .i = e.cfg.q_lora } },
+        .{ .name = "inv_ka", .arg = .{ .f = inv_ka } },      .{ .name = "XB", .arg = kva },
+        .{ .name = "xb_rs", .arg = .{ .i = hd } },           .{ .name = "WB", .arg = kv_norm },
+        .{ .name = "OB", .arg = kv },                        .{ .name = "ob_rs", .arg = .{ .i = hd } },
+        .{ .name = "KB", .arg = .{ .i = hd } },              .{ .name = "inv_kb", .arg = .{ .f = inv_kb } },
+        .{ .name = "eps", .arg = .{ .f = eps } },            .{ .name = "BK", .arg = .{ .i = 512 } },
+        .{ .name = "NARROW", .arg = .{ .b = true } },        .{ .name = "PDL", .arg = .{ .b = pdl } },
     });
     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
     try s.proj(try e.fmt("L{d}.attn.wq_b", .{L}), .lanes, qn, e.cfg.q_lora, H * hd, q);
@@ -211,16 +221,22 @@ pub fn attention(s: *Seg, L: u32) !void {
     try ropeAt(e, q, H, hd, positions, pdl);
     if (indexer) {
         try ropeAt(e, qi, IH, ID, positions, pdl);
-        // the head weights: `_plain`'s fp64 sums, cast to bf16 then fp32 by torch
-        const w64 = try e.buf("L.ix_w64", .{}, .f64, &.{ n, IH });
-        try e.triton("_plain", .{ n, IH, 1 }, &.{
-            .{ .name = "X", .arg = x },                                                        .{ .name = "x_rs", .arg = .{ .i = D } },
-            .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_wp", .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
-            .{ .name = "OUT", .arg = w64 },                                                    .{ .name = "K", .arg = .{ .i = D } },
-            .{ .name = "N", .arg = .{ .i = IH } },                                             .{ .name = "BK", .arg = .{ .i = 256 } },
-            .{ .name = "PDL", .arg = .{ .b = pdl } },                                          .{ .name = "BF16", .arg = .{ .b = false } },
-        });
-        try e.glue("ix_w", &.{ w64, try e.buf("L.ix_w", .{}, .f32, &.{ n, IH }) });
+        const wp = "L{d}.attn.ix_wp";
+        if (e.o.rg_tc and n >= prefill.rg_tc_rows) {
+            // TF_DSV41_RG_TC: router_tc.cuh's bf16 mma.sync, fp32 sums rounded to bf16 (the same rounding, other sums)
+            try e.ext("tf_dsv41_router_gemv_v2.ix_wp", &.{ x, try e.weight(wp, .{L}, .f32, &.{ IH, D }), try e.buf("L.ix_w", .{}, .f32, &.{ n, IH }) });
+        } else {
+            // the head weights: `_plain`'s fp64 sums, cast to bf16 then fp32 by torch
+            const w64 = try e.buf("L.ix_w64", .{}, .f64, &.{ n, IH });
+            try e.triton("_plain", .{ n, IH, 1 }, &.{
+                .{ .name = "X", .arg = x },                                         .{ .name = "x_rs", .arg = .{ .i = D } },
+                .{ .name = "W", .arg = try e.weight(wp, .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
+                .{ .name = "OUT", .arg = w64 },                                     .{ .name = "K", .arg = .{ .i = D } },
+                .{ .name = "N", .arg = .{ .i = IH } },                              .{ .name = "BK", .arg = .{ .i = 256 } },
+                .{ .name = "PDL", .arg = .{ .b = pdl } },                           .{ .name = "BF16", .arg = .{ .b = false } },
+            });
+            try e.glue("ix_w", &.{ w64, try e.buf("L.ix_w", .{}, .f32, &.{ n, IH }) });
+        }
     }
     // the CSA2 steps a segment at a time, into the group-major core output
     const groups: i64 = try e.rankGroups();
@@ -243,6 +259,25 @@ pub fn attention(s: *Seg, L: u32) !void {
     const z: Out = .{ .role = .{ .buf = "L.z" }, .dt = .bf16, .stride = groups * ol };
     const k = s.pieces();
     if (k == 1) {
+        const strip = e.o.prefill_l2_strip;
+        if (strip > 0 and n > strip) {
+            const part = try e.buf("L.part", .{}, .bf16, &.{ n, D });
+            const zstrip = try e.buf("L.z", .{}, .bf16, &.{ strip, groups * ol });
+            defer e.n = n;
+            var r0: i64 = 0;
+            while (r0 < n) : (r0 += strip) {
+                const m = @min(strip, n - r0);
+                e.n = m;
+                var g: i64 = 0;
+                while (g < groups) : (g += 1) {
+                    var zg = z;
+                    zg.offset = g * ol * 2;
+                    try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ m, gk }, &.{ gk, 1 }, (g * n + r0) * gk * 2), gk, ol, zg);
+                }
+                try s.matmul(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try e.view(zstrip.t.role, .bf16, &.{ m, groups * ol }, &.{ groups * ol, 1 }, 0), groups * ol, D, .{ .role = part.t.role, .dt = .bf16, .stride = D, .offset = r0 * D * 2 });
+            }
+            return;
+        }
         var g: i64 = 0;
         while (g < groups) : (g += 1) {
             var zg = z;
@@ -303,13 +338,25 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
     var t_stride: i64 = 0;
     var fpg: E.Paging = .{ .pt = .none, .psh = 0, .vs = 0, .ss = 0 };
     if (ratio > 0) {
+        const block_attn = @import("block_attn.zig");
         const src = e.cfg.kvSource(L).?;
-        const sel = try selection(e, e.cfg.indexSource(L).?);
+        const ix_src = e.cfg.indexSource(L).?;
+        const src_ratio: i64 = e.cfg.compressRatio(src);
+        const sel = try selection(e, ix_src);
         cnt = sel[1];
         t_stride = e.cfg.index_topk;
         if (e.o.pool != null and e.o.pool.?.split) {
             // split: an index layer's selection brings its rows over the exchange; its reuse layers read them too
-            const got = if (indexer) try e.exchange(src, e.cfg.compressRatio(src), sel[0]) else try e.received(src, e.cfg.compressRatio(src));
+            const got = if (indexer) try e.exchange(src, src_ratio, sel[0]) else try e.received(src, src_ratio);
+            cv = got.cv;
+            cs = got.cs;
+            tok = got.tok;
+        } else if (s.multi == null and block_attn.localGatherEligible(e, L, block_attn.prefill_gather_max_rows)) {
+            // P10: gather paged compressed KV once per index group (8 groups) and reuse across `.reuse` layers (`n <= 64`).
+            const got = if (block_attn.hasLocalGather(e, ix_src, src))
+                try block_attn.gatheredLocal(e)
+            else
+                try block_attn.gatherLocal(e, ix_src, src, src_ratio, sel[0]);
             cv = got.cv;
             cs = got.cs;
             tok = got.tok;
@@ -318,7 +365,7 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
             cv = p[0];
             cs = p[1];
             tok = sel[0];
-            fpg = try e.paging(e.cfg.compressRatio(src), false);
+            fpg = try e.paging(src_ratio, false);
         }
     }
     const real_sink = try e.weight("L{d}.attn.sink", .{L}, .f32, &.{real_heads});
@@ -326,38 +373,107 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
     // a padded rank's 32 heads are whole groups of its width (attention() refuses others): its own lead, zeros follow
     const output = if (pad) try e.buf("L.pf.o32", .{}, .bf16, &.{ @divExact(H, hg), total, hg * hd }) else o;
     const out_view = try e.view(output.t.role, .bf16, &.{ @divExact(H, hg), n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2);
-    try e.triton("_fused", .{ n, @divExact(H, bmq), 1 }, &.{
-        .{ .name = "Q", .arg = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2) },
-        .{ .name = "CV", .arg = cv },
-        .{ .name = "CSC", .arg = cs },
-        .{ .name = "cvs", .arg = .{ .i = cv.t.stride[0] } },
-        .{ .name = "css", .arg = .{ .i = cs.t.stride[0] } },
-        .{ .name = "TOK", .arg = tok },
-        .{ .name = "t_stride", .arg = .{ .i = t_stride } },
-        .{ .name = "CNT", .arg = cnt },
-        .{ .name = "SV", .arg = rows[0] },
-        .{ .name = "SSC", .arg = rows[1] },
-        .{ .name = "svs", .arg = .{ .i = 576 } },
-        .{ .name = "sss", .arg = .{ .i = 8 } },
-        .{ .name = "LO", .arg = lo },
-        .{ .name = "POS", .arg = try pos(e) },
-        .{ .name = "SINK", .arg = sink },
-        .{ .name = "CS", .arg = try e.ropeTable() },
-        .{ .name = "cs_stride", .arg = .{ .i = 64 } },
-        .{ .name = "OUT", .arg = out_view },
-        .{ .name = "H", .arg = .{ .i = H } },
-        .{ .name = "KT", .arg = .{ .i = kt } },
-        .{ .name = "BMQ", .arg = .{ .i = bmq } },
-        // D ** -0.5 (libm pow, correctly rounded): sqrt of the exact 1 / 512 rounds the same way
-        .{ .name = "SCALE", .arg = .{ .f = @sqrt(1.0 / @as(f64, @floatFromInt(hd))) } },
-        .{ .name = "RING", .arg = .{ .i = s.ring } },
-        .{ .name = "WINDOW", .arg = .{ .i = W } },
-        .{ .name = "COMP", .arg = .{ .b = ratio > 0 } },
-        .{ .name = "PT", .arg = fpg.pt },
-        .{ .name = "PSH", .arg = .{ .i = fpg.psh } },
-        .{ .name = "HG", .arg = .{ .i = hg } },
-        .{ .name = "OR", .arg = .{ .i = total } },
-    });
+    const q_view = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2);
+    const split_kv = e.o.pool != null and e.o.pool.?.split;
+    const use_cuda_pf = e.o.attn_pf_cuda and hd == 512 and W == 128 and s.ring >= W and (s.ring & (s.ring - 1)) == 0 and
+        @mod(H, 32) == 0 and !split_kv;
+    if (csa2_tc.blockUnionEligible(e.o.block_union, ratio, n, real_heads, pad, s.multi != null, split_kv)) {
+        // Wave 2 P1: 8-query BlockUnion shared-KV sparse MLA (<= 1,280 unique records in 67.1 KB SMEM,
+        // exact online softmax rescaling, automatic in-kernel fallback to exact per-query path on > 1,280 overflow).
+        const n_groups = cdiv(n, csa2_tc.GROUP_Q);
+        const u_phys = try e.buf("L.bu.phys", .{}, .i32, &.{ n_groups, csa2_tc.MAX_UNION });
+        const u_mask = try e.buf("L.bu.mask", .{}, .u8, &.{ n_groups, csa2_tc.MAX_UNION });
+        const u_cnt = try e.buf("L.bu.cnt", .{}, .i32, &.{n_groups});
+        try e.ext("tf_dsv41_csa2_tc_v1.block_union_plan", &.{
+            tok,
+            cnt,
+            fpg.pt,
+            u_phys,
+            u_mask,
+            u_cnt,
+            .{ .i = n },
+            .{ .i = fpg.psh },
+        });
+        try e.ext("tf_dsv41_csa2_tc_v1.block_union_attn", &.{
+            q_view,
+            cv,
+            cs,
+            tok,
+            cnt,
+            u_phys,
+            u_mask,
+            u_cnt,
+            rows[0],
+            rows[1],
+            lo,
+            try pos(e),
+            fpg.pt,
+            sink,
+            try e.ropeTable(),
+            out_view,
+            .{ .i = n },
+            .{ .i = H },
+            .{ .i = hg },
+            .{ .i = total },
+            .{ .i = s.ring },
+            .{ .i = W },
+            .{ .i = fpg.psh },
+            .{ .f = @sqrt(1.0 / @as(f64, @floatFromInt(hd))) },
+        });
+    } else if (use_cuda_pf) {
+        try e.ext("tf_dsv41_attn_cuda_v1.pf", &.{
+            q_view,
+            if (ratio > 0) cv else .none,
+            if (ratio > 0) cs else .none,
+            if (ratio > 0) tok else .none,
+            if (ratio > 0) cnt else .none,
+            rows[0],
+            rows[1],
+            lo,
+            try pos(e),
+            if (ratio > 0) fpg.pt else .none,
+            sink,
+            try e.ropeTable(),
+            out_view,
+            .{ .i = s.ring },
+            .{ .i = if (ratio > 0) fpg.psh else 0 },
+            .{ .i = hg },
+            .{ .i = total },
+        });
+    } else {
+        try e.triton("_fused", .{ n, @divExact(H, bmq), 1 }, &.{
+            .{ .name = "Q", .arg = q_view },
+            .{ .name = "CV", .arg = cv },
+            .{ .name = "CSC", .arg = cs },
+            .{ .name = "cvs", .arg = .{ .i = cv.t.stride[0] } },
+            .{ .name = "css", .arg = .{ .i = cs.t.stride[0] } },
+            .{ .name = "TOK", .arg = tok },
+            .{ .name = "t_stride", .arg = .{ .i = t_stride } },
+            .{ .name = "CNT", .arg = cnt },
+            .{ .name = "SV", .arg = rows[0] },
+            .{ .name = "SSC", .arg = rows[1] },
+            .{ .name = "svs", .arg = .{ .i = 576 } },
+            .{ .name = "sss", .arg = .{ .i = 8 } },
+            .{ .name = "LO", .arg = lo },
+            .{ .name = "POS", .arg = try pos(e) },
+            .{ .name = "SINK", .arg = sink },
+            .{ .name = "CS", .arg = try e.ropeTable() },
+            .{ .name = "cs_stride", .arg = .{ .i = 64 } },
+            .{ .name = "OUT", .arg = out_view },
+            .{ .name = "H", .arg = .{ .i = H } },
+            .{ .name = "KT", .arg = .{ .i = kt } },
+            .{ .name = "BMQ", .arg = .{ .i = bmq } },
+            // D ** -0.5 (libm pow, correctly rounded): sqrt of the exact 1 / 512 rounds the same way
+            .{ .name = "SCALE", .arg = .{ .f = @sqrt(1.0 / @as(f64, @floatFromInt(hd))) } },
+            .{ .name = "RING", .arg = .{ .i = s.ring } },
+            .{ .name = "WINDOW", .arg = .{ .i = W } },
+            .{ .name = "COMP", .arg = .{ .b = ratio > 0 } },
+            .{ .name = "PT", .arg = fpg.pt },
+            .{ .name = "PSH", .arg = .{ .i = fpg.psh } },
+            .{ .name = "HG", .arg = .{ .i = hg } },
+            .{ .name = "OR", .arg = .{ .i = total } },
+        });
+    }
     if (pad) try pf_heads.extract(e, out_view, try e.view(o.t.role, .bf16, &.{ groups, n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2));
     if (s.staged) try e.glue("stage_out", &.{ slot[0], slot[1], .{ .i = ring0 }, rows[0], rows[1], .{ .i = s.ring }, .{ .i = @max(0, e.end() - W) }, .{ .i = e.end() } });
 }
@@ -380,5 +496,33 @@ test "prefill attention Triton kernels propagate opt-in PDL flag" {
             saw = true;
         };
         try std.testing.expect(saw);
+    }
+}
+
+test "prefill attention emits tf_dsv41_attn_cuda_v1.pf when TF_DSV41_ATTN_PF_CUDA is enabled and KV is not split" {
+    const std = @import("std");
+    const cfg: @import("config.zig").Config = .{};
+    var w: @import("block.zig").Widths = .{};
+    for ([_]struct { on: bool, split: bool, layer: u32, want: []const u8 }{
+        .{ .on = false, .split = false, .layer = 2, .want = "_fused" },
+        .{ .on = true, .split = false, .layer = 0, .want = "tf_dsv41_attn_cuda_v1.pf" },
+        .{ .on = true, .split = false, .layer = 2, .want = "tf_dsv41_attn_cuda_v1.pf" },
+        .{ .on = true, .split = true, .layer = 2, .want = "_fused" },
+    }) |tc| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var o: @import("block.zig").Options = .{ .attn_pf_cuda = tc.on };
+        if (tc.split) o.pool = .{ .comp_pages = 16, .ik_pages = 16, .pts = 16, .split = true };
+        var e: E = .{ .a = arena.allocator(), .cfg = &cfg, .w = &w, .o = o, .n = 32, .start = 0 };
+        var seg: Seg = .{ .e = &e, .staged = false, .ring = 256 };
+        const q = try e.buf("L.q", .{}, .bf16, &.{ 32, 32 * 512 });
+        const kv = try e.buf("L.kv", .{}, .bf16, &.{ 32, 512 });
+        const out = try e.buf("L.o", .{}, .bf16, &.{ 4, 32, 8 * 512 });
+        try seg.core(tc.layer, q, kv, .none, false, false, out, 32);
+        var found: ?[]const u8 = null;
+        for (e.out.items) |c| if (std.mem.eql(u8, c.name, "_fused") or std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.pf")) {
+            found = c.name;
+        };
+        try std.testing.expectEqualStrings(tc.want, found.?);
     }
 }

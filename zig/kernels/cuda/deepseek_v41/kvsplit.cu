@@ -316,4 +316,42 @@ __global__ void __launch_bounds__(256) hist_tok_kernel(const HistArgs a) {
     }
 }
 
+// P10: Single-device local paged-KV gather splitting 584 B records into separate 576 B values (div16!) and 8 B scales.
+// Matches existing AOT Triton `_fused` cubins (CV/CSC div16, cvs=576 div16, css=8, COMP=1, PSH=0) with 0-ULP exactness.
+struct LocalSplitArgs {
+    const int* sel;          // int32 [R, K] logical rows (-1: none)
+    uint32_t rows, k;
+    const int* table;        // int32 [pages] page table
+    uint32_t psh, row_bytes; // row_bytes == 584 (576 values + 8 scales)
+    const uint8_t* base;     // paged comp family [phys_rows, 584]
+    uint8_t* dst_v;          // contiguous [R * K, 576] (16-byte aligned, stride 576 % 16 == 0)
+    uint8_t* dst_s;          // contiguous [R * K, 8]   (16-byte aligned, stride 8)
+    int* tok;                // int32 [R, K]: -1 if sel < 0 else i
+};
+static_assert(sizeof(LocalSplitArgs) == 64, "kernels_ops.zig LocalSplitArgs");
+
 }  // namespace dsv41_kvsplit
+
+extern "C" __global__ void __launch_bounds__(256)
+dsv41_kvsplit_local_split(const dsv41_kvsplit::LocalSplitArgs a) {
+    const uint32_t wpr = a.row_bytes >> 3;  // 73 8-byte words: 0..71 values (576 B), 72 scale (8 B)
+    const uint32_t vwords = wpr - 1u;       // 72 words = 576 B
+    const long long n = (long long)a.rows * a.k;
+    const long long words = n * wpr;
+    const uint32_t mask = (1u << a.psh) - 1u;
+    for (long long w = (long long)blockIdx.x * blockDim.x + threadIdx.x; w < words; w += (long long)gridDim.x * blockDim.x) {
+        const long long i = w / wpr;
+        const uint32_t q = (uint32_t)(w - i * wpr);
+        const int sv = a.sel[i];
+        const uint32_t t = sv > 0 ? (uint32_t)sv : 0u;
+        const uint32_t phys_pg = (uint32_t)a.table[t >> a.psh];
+        const unsigned long long row = ((unsigned long long)phys_pg << a.psh) | (t & mask);
+        const uint64_t val = reinterpret_cast<const uint64_t*>(a.base + row * a.row_bytes)[q];
+        if (q < vwords) {
+            reinterpret_cast<uint64_t*>(a.dst_v + (unsigned long long)i * (vwords << 3))[q] = val;
+        } else {
+            reinterpret_cast<uint64_t*>(a.dst_s)[i] = val;
+        }
+        if (q == 0u) a.tok[i] = sv < 0 ? -1 : (int)i;
+    }
+}

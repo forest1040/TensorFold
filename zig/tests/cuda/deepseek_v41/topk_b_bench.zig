@@ -34,7 +34,8 @@ fn median(xs: []f32) f32 {
     return xs[xs.len / 2];
 }
 
-const Kind = enum { cuda_select, cuda_both, cuda_blocks, dtopk_select, dtopk_blocks };
+/// stream_*: topk_b_stream_kernel (twin) against topk_b_kernel at 31 entries a thread or less, else the `_dtopk_b` path
+const Kind = enum { cuda_select, cuda_both, cuda_blocks, dtopk_select, dtopk_blocks, stream_both, stream_select, stream_long_both };
 
 const Shape = struct { name: []const u8, kind: Kind, ratio: i64, long: i64 };
 const shapes = [_]Shape{
@@ -43,6 +44,9 @@ const shapes = [_]Shape{
     .{ .name = "CUDA blocks only, ratio 1", .kind = .cuda_blocks, .ratio = 1, .long = LONG },
     .{ .name = "_dtopk select (mode 0), ratio 1", .kind = .dtopk_select, .ratio = 1, .long = LONG },
     .{ .name = "_dtopk blocks (mode 2), ratio 1", .kind = .dtopk_blocks, .ratio = 1, .long = 1_040_000 },
+    .{ .name = "stream select + blocks vs topk_b, ratio 1", .kind = .stream_both, .ratio = 1, .long = 120_000 },
+    .{ .name = "stream select vs _dtopk_b, ratio 1 (192K)", .kind = .stream_select, .ratio = 1, .long = 196_000 },
+    .{ .name = "stream select + blocks vs _dtopk_b + topk_b, ratio 1", .kind = .stream_long_both, .ratio = 1, .long = LONG },
 };
 
 const Set = enum { mixed, all_long, one_slot };
@@ -111,64 +115,81 @@ fn fillScores(rng: *Rng, out: []f32, pos: []const i64, ratio: i64, nk: usize) vo
 const Bufs = struct { s: u64, ss: i64, nk: i64, pos: u64, pos64: bool, R: usize, out0: u64, cnt0: u64, out1: u64 };
 
 fn launch(k: *const dsv41.Kernels, set: *const aot.Set, stream: cuda.Stream, a: std.mem.Allocator, bounded: bool, sh: Shape, b: Bufs) !void {
+    const as = struct {
+        fn kind(x: Shape, to: Kind) Shape {
+            return .{ .name = x.name, .kind = to, .ratio = x.ratio, .long = x.long };
+        }
+    };
+    switch (sh.kind) {
+        .stream_select, .stream_long_both => if (!bounded) {
+            try dtopkLaunch(set, stream, a, true, as.kind(sh, .dtopk_select), b);
+            if (sh.kind == .stream_long_both) try cudaLaunch(k, stream, .bound, as.kind(sh, .cuda_blocks), b);
+        } else try cudaLaunch(k, stream, .bound, as.kind(sh, if (sh.kind == .stream_select) .cuda_select else .cuda_both), b),
+        .stream_both => try cudaLaunch(k, stream, if (bounded) .stream else .bound, as.kind(sh, .cuda_both), b),
+        .cuda_select, .cuda_both, .cuda_blocks => try cudaLaunch(k, stream, if (bounded) .bound else .served, sh, b),
+        .dtopk_select, .dtopk_blocks => try dtopkLaunch(set, stream, a, bounded, sh, b),
+    }
+}
+
+/// `_dtopk` (`bounded`: `_dtopk_b`) select (mode 0, counts) or candidate blocks (mode 2).
+fn dtopkLaunch(set: *const aot.Set, stream: cuda.Stream, a: std.mem.Allocator, bounded: bool, sh: Shape, b: Bufs) !void {
+    const nb = std.math.divCeil(i64, b.nk, BS) catch unreachable;
+    const blocks = sh.kind == .dtopk_blocks;
+    const kk: i64 = if (blocks) CB else K;
+    const out = if (blocks) b.out1 else b.out0;
+    var args: std.ArrayList(aot.Arg) = .empty;
+    try args.appendSlice(a, &.{
+        aot.ptr("S", "*fp32", b.s),                             aot.int("s_stride", @intCast(b.ss)),
+        aot.ptr("P", "*fp32", b.s),                             aot.int("p_stride", 0),
+        aot.ptr("POS", if (b.pos64) "*i64" else "*i32", b.pos), aot.int("NK", @intCast(if (blocks) nb else b.nk)),
+        aot.ptr("OUT", "*i32", out),                            aot.int("o_stride", @intCast(kk)),
+        aot.ptr("CNT", "*i32", if (blocks) out else b.cnt0),
+    });
+    const consts = [_]aot.Const{
+        aot.ci("RATIO", sh.ratio),              aot.ci("K", kk),    aot.ci("MODE", if (blocks) 2 else 0),
+        aot.ci("ROWS", @intFromBool(b.pos64)),  aot.ci("T", 4096),  aot.ci("BS", BS),
+        aot.ci("RB", 8),                        aot.ci("NPASS", 8), aot.ci("SORT", 0),
+        aot.ci("COUNT", @intFromBool(!blocks)), aot.ci("KP", kk),
+    };
+    return set.run(stream, if (bounded) "_dtopk_b" else "_dtopk", .{ @intCast(b.R), 1, 1 }, args.items, &consts);
+}
+
+/// The CUDA selection (`kind`'s kernel): the select job, select + candidate blocks, or candidate blocks only.
+fn cudaLaunch(k: *const dsv41.Kernels, stream: cuda.Stream, kind: tk.Kind, sh: Shape, b: Bufs) !void {
     const o = k.others(stream);
     const nb = std.math.divCeil(i64, b.nk, BS) catch unreachable;
+    const sel: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out0, .os = K, .cnt = b.cnt0, .nk = @intCast(b.nk), .k = @intCast(K), .mode = 0, .ept = 0 };
+    const pl = plan(b.nk, null);
+    var args: tk.Args = .{ .job = undefined, .pos = b.pos, .pos64 = @intFromBool(b.pos64), .ratio = @intCast(sh.ratio), .bs = 1 };
+    var jobs: usize = 1;
+    var cl: usize = @intCast(pl[0]);
+    var ept: usize = @intCast(pl[1]);
     switch (sh.kind) {
-        .cuda_select, .cuda_both, .cuda_blocks => {
-            const sel: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out0, .os = K, .cnt = b.cnt0, .nk = @intCast(b.nk), .k = @intCast(K), .mode = 0, .ept = 0 };
-            const pl = plan(b.nk, null);
-            var args: tk.Args = .{ .job = undefined, .pos = b.pos, .pos64 = @intFromBool(b.pos64), .ratio = @intCast(sh.ratio), .bs = 1 };
-            var jobs: usize = 1;
-            var cl: usize = @intCast(pl[0]);
-            var ept: usize = @intCast(pl[1]);
-            switch (sh.kind) {
-                .cuda_select => {
-                    args.job = .{ sel, sel };
-                    args.job[0].ept = @intCast(pl[1]);
-                    args.job[1] = args.job[0];
-                },
-                .cuda_both => {
-                    args.bs = @intCast(BS);
-                    jobs = 2;
-                    var s0 = sel;
-                    s0.ept = @intCast(pl[1]);
-                    const e1 = plan(nb, pl[0])[1];
-                    const s1: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out1, .os = CB, .cnt = 0, .nk = @intCast(nb), .k = @intCast(CB), .mode = 2, .ept = @intCast(e1) };
-                    args.job = .{ s0, s1 };
-                    ept = @intCast(@max(pl[1], e1));
-                },
-                else => {
-                    args.bs = @intCast(BS);
-                    const bp = plan(nb, null);
-                    const s1: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out1, .os = CB, .cnt = 0, .nk = @intCast(nb), .k = @intCast(CB), .mode = 2, .ept = @intCast(bp[1]) };
-                    args.job = .{ s1, s1 };
-                    cl = @intCast(bp[0]);
-                    ept = @intCast(bp[1]);
-                },
-            }
-            return if (bounded) o.topKB(args, jobs, b.R, cl, ept) else o.topK(args, jobs, b.R, cl, ept);
+        .cuda_select => {
+            args.job = .{ sel, sel };
+            args.job[0].ept = @intCast(pl[1]);
+            args.job[1] = args.job[0];
         },
-        .dtopk_select, .dtopk_blocks => {
-            const blocks = sh.kind == .dtopk_blocks;
-            const kk: i64 = if (blocks) CB else K;
-            const out = if (blocks) b.out1 else b.out0;
-            var args: std.ArrayList(aot.Arg) = .empty;
-            try args.appendSlice(a, &.{
-                aot.ptr("S", "*fp32", b.s),                             aot.int("s_stride", @intCast(b.ss)),
-                aot.ptr("P", "*fp32", b.s),                             aot.int("p_stride", 0),
-                aot.ptr("POS", if (b.pos64) "*i64" else "*i32", b.pos), aot.int("NK", @intCast(if (blocks) nb else b.nk)),
-                aot.ptr("OUT", "*i32", out),                            aot.int("o_stride", @intCast(kk)),
-                aot.ptr("CNT", "*i32", if (blocks) out else b.cnt0),
-            });
-            const consts = [_]aot.Const{
-                aot.ci("RATIO", sh.ratio),              aot.ci("K", kk),    aot.ci("MODE", if (blocks) 2 else 0),
-                aot.ci("ROWS", @intFromBool(b.pos64)),  aot.ci("T", 4096),  aot.ci("BS", BS),
-                aot.ci("RB", 8),                        aot.ci("NPASS", 8), aot.ci("SORT", 0),
-                aot.ci("COUNT", @intFromBool(!blocks)), aot.ci("KP", kk),
-            };
-            return set.run(stream, if (bounded) "_dtopk_b" else "_dtopk", .{ @intCast(b.R), 1, 1 }, args.items, &consts);
+        .cuda_both => {
+            args.bs = @intCast(BS);
+            jobs = 2;
+            var s0 = sel;
+            s0.ept = @intCast(pl[1]);
+            const e1 = plan(nb, pl[0])[1];
+            const s1: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out1, .os = CB, .cnt = 0, .nk = @intCast(nb), .k = @intCast(CB), .mode = 2, .ept = @intCast(e1) };
+            args.job = .{ s0, s1 };
+            ept = @intCast(@max(pl[1], e1));
+        },
+        else => {
+            args.bs = @intCast(BS);
+            const bp = plan(nb, null);
+            const s1: tk.Job = .{ .s = b.s, .ss = b.ss, .out = b.out1, .os = CB, .cnt = 0, .nk = @intCast(nb), .k = @intCast(CB), .mode = 2, .ept = @intCast(bp[1]) };
+            args.job = .{ s1, s1 };
+            cl = @intCast(bp[0]);
+            ept = @intCast(bp[1]);
         },
     }
+    return o.topK(args, jobs, b.R, cl, ept, kind);
 }
 
 pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rest: []const [:0]const u8) !void {
@@ -258,8 +279,8 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rest: []const [:0]const u8) !void 
         if (!have[0] or !have[1]) continue;
         // the poison differs, so a word neither kernel wrote differs too: every output word must be written alike
         const used: usize = switch (sh.kind) {
-            .cuda_select, .dtopk_select => R * @as(usize, @intCast(K)) + R,
-            .cuda_both => words,
+            .cuda_select, .dtopk_select, .stream_select => R * @as(usize, @intCast(K)) + R,
+            .cuda_both, .stream_both, .stream_long_both => words,
             .cuda_blocks, .dtopk_blocks => words, // the selection / counts regions stay poisoned: compared below
         };
         const lo: usize = switch (sh.kind) {

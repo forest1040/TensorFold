@@ -1,8 +1,10 @@
 //! A prefill segment's index selection: indexer scores, candidates, top-k (whole or streamed).
 
+const dk = @import("dsv41_kernels");
 const calls = @import("block_calls.zig");
 const longpf = @import("longpf.zig");
 const prefill = @import("block_prefill.zig");
+const csa2_tc = dk.ops.csa2_tc;
 const E = prefill.E;
 const Arg = calls.Arg;
 const Dt = calls.Dt;
@@ -155,6 +157,10 @@ pub fn select(s: *Seg, L: u32) !void {
         }
     } else {
         const cand = e.cfg.isCandidateSource(L);
+        // Wave 2 P1: 2D TC throwaway-logit CSA2 indexer + 12-bit radix topk=512 (gated >= 8,192 blocks & >= 128 rows).
+        if (csa2_tc.indexEligible(e.o.index_tc, e.o.rows, md == .full, cand, reindexing, n, nvis, topk)) {
+            return s.tcSelect(src, ratio, topk, sel);
+        }
         // backend.select's stream path (full-mode layers without the candidates' scores): stream_topk.select
         if (streamed) {
             try s.streamSelect(src, ratio, topk, sel[0]);
@@ -200,6 +206,15 @@ pub fn streamSelect(s: *Seg, src: u32, ratio: i64, topk: i64, out: Arg) !void {
         const nk = @max(@divFloor(e.start + a + rows, ratio), 1);
         const ns = longpf.splits(nk);
         const buf = try e.buf("L.ix.stream", .{}, .i64, &.{ rows, ns, 2 * topk });
+        if (e.o.attn_pf_cuda and e.o.stream_rb == 4 and IH == 32 and ID == 128 and topk == 512 and ratio == 2 and
+            (spg.psh == 0 or (spg.psh < 31 and spg.pt != .none)))
+        {
+            const qi = try e.view(.{ .buf = "L.qi" }, .bf16, &.{ rows, IH, ID }, &.{ IH * ID, ID, 1 }, (e.row0 + a) * IH * ID * 2);
+            const w = try e.view(.{ .buf = "L.ix_w" }, .f32, &.{ rows, IH }, &.{ IH, 1 }, (e.row0 + a) * IH * 4);
+            try e.ext("tf_dsv41_attn_cuda_v1.stream_topk", &.{ qi, w, try indexKeys(e, src), p, spg.pt, buf, .{ .i = spg.psh }, .{ .i = longpf.split_keys }, .{ .i = ratio } });
+            try e.glue("stream_merge", &.{ buf, try rowsOf(e, out, .i32, a, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
+            continue;
+        }
         if (e.o.stream_rb == 1 or e.o.stream_rb == 2 or e.o.stream_rb == 4) {
             // TF_DSV41_STREAM_RB: `_stream_pf` (1) or `_stream_rb<N>`, N rows a program (same buffers and merge)
             const rb = e.o.stream_rb;
@@ -260,5 +275,50 @@ pub fn streamSelect(s: *Seg, src: u32, ratio: i64, topk: i64, out: Arg) !void {
         });
         // the merge's gathered keys [rows, ns x topk] share the materialised path's sort keys' storage
         try e.glue("stream_merge", &.{ buf, try rowsOf(e, out, .i32, a, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
+    }
+}
+
+/// Wave 2 P1: 2D TC "Throwaway-Logit" CSA2 Indexer (BM=64 x BN=64 over shared 132 B FP8 comp_ik in SMEM,
+/// in-CTA 12-bit radix / warp-ballot topk=512 with deterministic (score_bits, ~pos) ties; zero [Q, K] HBM scores).
+/// Slices into 64-row passes past 131K tokens (yasakani #94) so MoE prefill chunks stay wide.
+pub fn tcSelect(s: *Seg, src: u32, ratio: i64, topk: i64, sel: [2]Arg) !void {
+    const e = s.e;
+    const n = e.n;
+    const IH: i64 = e.cfg.index_heads;
+    const ID: i64 = e.cfg.index_dim;
+    const st = csa2_tc.sliceRows(e.end(), n);
+    const spg = try e.paging(ratio, false);
+    const w_scale: f64 = (1.0 / @sqrt(@as(f64, @floatFromInt(IH)))) * (1.0 / @sqrt(@as(f64, @floatFromInt(ID))));
+    var a: i64 = 0;
+    var j: usize = 0;
+    while (a < n) : ({
+        a += st;
+        j += 1;
+    }) {
+        const rows = @min(st, n - a);
+        const p = if (st >= n) try pos(e) else try s.blockPos(j, a);
+        const nk = @max(@divFloor(e.start + a + rows, ratio), 1);
+        const nsplits = csa2_tc.splitsFor(rows, nk);
+        const ring = try e.buf("L.ix.tc_ring", .{}, .i64, &.{ rows, nsplits, csa2_tc.RING_CAP });
+        const qi_v = try e.view(.{ .buf = "L.qi" }, .bf16, &.{ rows, IH, ID }, &.{ IH * ID, ID, 1 }, (e.row0 + a) * IH * ID * 2);
+        const w_v = try e.view(.{ .buf = "L.ix_w" }, .f32, &.{ rows, IH }, &.{ IH, 1 }, (e.row0 + a) * IH * 4);
+        const sel_v = try rowsOf(e, sel[0], .i32, a, rows, topk);
+        const cnt_v = try e.view(sel[1].t.role, .i32, &.{rows}, &.{1}, sel[1].t.offset + a * 4);
+        try e.ext("tf_dsv41_csa2_tc_v1.index_tc", &.{
+            qi_v,
+            w_v,
+            try indexKeys(e, src),
+            spg.pt,
+            p,
+            ring,
+            sel_v,
+            cnt_v,
+            .{ .i = rows },
+            .{ .i = nk },
+            .{ .i = ratio },
+            .{ .i = spg.psh },
+            .{ .i = nsplits },
+            .{ .f = w_scale },
+        });
     }
 }

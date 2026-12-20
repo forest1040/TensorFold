@@ -10,6 +10,8 @@ pub const Projection = union(enum) {
     fp8_block: struct { weight: pk.Info, scale: pk.Info, k: usize, n: usize },
     /// The release's routed experts: I8 [N,K/2] holding two E2M1 codes a byte, one E8M0 scale per 32 of K.
     mxfp4: struct { weight: pk.Info, scale: pk.Info, k: usize, n: usize },
+    /// W2 P5 dense trunk: signed I8 [N,K] with one FP16 scale per 32 of K (`SIOQ_TIER_HI8=17`, `SIOQ_SCALE_G32_FP16_A8=7`).
+    int8_g32: struct { weight: pk.Info, scale: pk.Info, k: usize, n: usize },
     /// The release's Engram table: E4M3 [rows,256] with one E8M0 scale per row and 32 columns.
     fp8_rows: struct { weight: pk.Info, scale: pk.Info, k: usize, n: usize },
     /// CUDA's current rank image executes only trellises with F16 scales. Refuse after shared admission.
@@ -17,7 +19,7 @@ pub const Projection = union(enum) {
         return switch (p) {
             .dense => error.UnsupportedDenseProjection,
             .exl3 => |g| if (g.scales.format == .f16) g.geometry else error.UnsupportedPackedScales,
-            .fp8_block, .mxfp4, .fp8_rows => error.UnsupportedProjection,
+            .fp8_block, .mxfp4, .int8_g32, .fp8_rows => error.UnsupportedProjection,
         };
     }
 };
@@ -63,25 +65,49 @@ fn release(p: *const pk.Pack, prefix: []const u8, w: pk.Info) !Projection {
             return error.BadScales;
         },
         .i8 => {
-            // two E2M1 codes a byte: the stored width is half the logical K and the scales run one per 32 of it
+            var sbuf: [256]u8 = undefined;
+            const s = (try p.scale(prefix, &sbuf)) orelse {
+                if (!@import("builtin").is_test) std.log.warn("{s}: no release scale", .{prefix});
+                return error.MissingTensor;
+            };
+            // W2 P5 INT8-g32: signed I8 [N, K] + FP16 scale [N, K/32]
+            if (k % 32 == 0 and s.is(.f16, &.{ n, k / 32 })) {
+                return .{ .int8_g32 = .{ .weight = w, .scale = s, .k = k, .n = n } };
+            }
+            // MXFP4: two E2M1 codes a byte: stored width is half the logical K and E8M0 scales run one per 32 of it
             if (k % 2 != 0) return error.BadScales;
-            const s = (try releaseScale(p, prefix, &.{ n, k / 16 })) orelse return error.BadScales;
+            if (!s.is(.f8_e8m0, &.{ n, k / 16 })) return error.BadScales;
             return .{ .mxfp4 = .{ .weight = w, .scale = s, .k = k * 2, .n = n } };
         },
         else => return error.UnsupportedProjection,
     }
 }
-/// A release projection as stored: FP8 blocks, MXFP4 experts, or a raw BF16 matrix (no rotation scales).
+/// A release projection as stored: FP8 blocks, INT8-g32, HI6+LUT64, MXFP4 experts, raw BF16, or lossless SC12 BF16.
 pub const Release = union(enum) {
     fp8_block: struct { weight: pk.Info, scale: pk.Info, k: usize, n: usize },
+    int8_g32: struct { weight: pk.Info, scale: pk.Info, k: usize, n: usize },
+    hi6_lut64: struct { meta: pk.Hi6Meta, k: usize, n: usize },
     mxfp4: struct { weight: pk.Info, scale: pk.Info, k: usize, n: usize },
     bf16: struct { weight: pk.Info, k: usize, n: usize },
+    bf16_c12: struct { blob: pk.Info },
 };
 
-/// The release's `{prefix}.weight` by its stored class; the EXL3 readers (`read`, `cudaGroup`) are unaffected.
+/// The release's `{prefix}.weight` (or lossless `{prefix}.weight.c12` / SiOQ v0.9.8 `HI6+LUT64`) by its stored class; EXL3 readers are unaffected.
 pub fn releaseOf(p: *const pk.Pack, prefix: []const u8) !Release {
     var buf: [256]u8 = undefined;
-    const w = try p.need(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}));
+    const wname = try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix});
+    if (p.getHi6(wname)) |m| {
+        return .{ .hi6_lut64 = .{ .meta = m, .k = m.cols, .n = m.rows } };
+    }
+    const w_opt = p.get(wname);
+    if (w_opt == null) {
+        if (p.get(try std.fmt.bufPrint(&buf, "{s}.weight.c12", .{prefix}))) |c12| {
+            if (c12.dtype != .u8 or c12.rank != 1 or c12.nbytes < 20) return error.UnsupportedProjection;
+            return .{ .bf16_c12 = .{ .blob = c12 } };
+        }
+        return error.MissingTensor;
+    }
+    const w = w_opt.?;
     if (w.dtype == .bf16) {
         if (w.rank != 2 or w.shape[0] == 0 or w.shape[1] == 0) return error.UnsupportedProjection;
         return .{ .bf16 = .{ .weight = w, .k = w.shape[1], .n = w.shape[0] } };
@@ -89,6 +115,7 @@ pub fn releaseOf(p: *const pk.Pack, prefix: []const u8) !Release {
     if (w.dtype != .f8_e4m3 and w.dtype != .i8) return error.UnsupportedProjection;
     return switch (try release(p, prefix, w)) {
         .fp8_block => |f| .{ .fp8_block = .{ .weight = f.weight, .scale = f.scale, .k = f.k, .n = f.n } },
+        .int8_g32 => |f| .{ .int8_g32 = .{ .weight = f.weight, .scale = f.scale, .k = f.k, .n = f.n } },
         .mxfp4 => |f| .{ .mxfp4 = .{ .weight = f.weight, .scale = f.scale, .k = f.k, .n = f.n } },
         else => error.UnsupportedProjection,
     };

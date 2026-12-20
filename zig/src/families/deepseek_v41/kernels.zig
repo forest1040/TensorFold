@@ -10,6 +10,9 @@ pub const kv_glue = @import("kernels_kv_glue.zig");
 pub const replay = @import("kernels_replay.zig");
 pub const ops = @import("kernels_ops.zig");
 pub const release = @import("kernels_release.zig");
+/// TF_DSV41_ATTN_PF_CUDA: native CUDA CSA2/SWA prefill attention (attn_pf.cuh in dsv41_attn)
+pub const attn_pf = @import("kernels_attn_pf.zig");
+pub const mhc_pf_fused = @import("kernels_mhc_pf.zig");
 /// sampling.cu (its own module, loaded by the keyed sampler)
 pub const sampling = @import("sampling_kernels.zig");
 
@@ -62,20 +65,32 @@ const Lin2Blob = struct {
 };
 pub const lin2_image: []const u8 = &Lin2Blob.bytes;
 
+/// csa2_indexer_tc.cu (Wave 2 P1: TF_DSV41_INDEX_TC / TF_DSV41_BLOCK_UNION): optional fatbin image.
+const Csa2IndexerTcBlob = struct {
+    pub const bytes align(16) = @embedFile("dsv41_fatbin_dsv41_csa2_indexer_tc").*;
+};
+pub const csa2_indexer_tc_image: []const u8 = &Csa2IndexerTcBlob.bytes;
+
 /// The release-format images (sm_121a only, zig/build/dsv41_units.zig `release`); empty when the build has none.
 pub const release_images = struct {
     pub const proj: []const u8 = &Blob("dsv41_fatbin_dsv41_rel").bytes;
     pub const glue: []const u8 = &Blob("dsv41_fatbin_dsv41_rel_glue").bytes;
     pub const ex: []const u8 = &Blob("dsv41_fatbin_dsv41_rel_ex").bytes;
+    pub const sioq_cpt: []const u8 = &Blob("dsv41_fatbin_dsv41_sioq_cpt").bytes;
 };
 
 /// The release kernels' modules and functions, loaded beside the EXL3 set only for a release_fp8 checkpoint.
 pub const Release = struct {
     mods: [3]cuda.Module,
+    sioq_mod: ?cuda.Module = null,
+    hi6_lut64: ?cuda.sioq_hi6_lut64.Kernels = null,
     f: release.Functions,
     ex: release.ex.Functions,
+    sioq: ?release.sioq.Functions = null,
 
     pub fn unload(r: *Release) void {
+        if (r.hi6_lut64) |*h| h.unload();
+        if (r.sioq_mod) |*m| m.unload();
         for (&r.mods) |*m| m.unload();
     }
 };
@@ -91,8 +106,11 @@ pub const Kernels = struct {
     dense: dense.Functions,
     ops: ops.Functions,
     sms: usize,
+    csa2_tc_mod: ?cuda.Module = null,
     rel: ?Release = null,
     tfq6_moe: ?*Tfq6Moe = null,
+    /// TF_DSV41_ATTN_PF_CUDA, resolved only when set (an older image still loads)
+    attn_pf: ?attn_pf.Set = null,
 
     pub const Tfq6Moe = struct {
         gpa: std.mem.Allocator,
@@ -115,8 +133,10 @@ pub const Kernels = struct {
         if (!available) return error.BuiltWithoutKernels;
         const d = ctx.d;
         var k: Kernels = undefined;
+        k.csa2_tc_mod = null;
         k.rel = null;
         k.tfq6_moe = null;
+        k.attn_pf = null;
         const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi, images.topk_b };
         comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
         var loaded: usize = 0;
@@ -132,7 +152,15 @@ pub const Kernels = struct {
         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
         const m = k.mods;
         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+        if (csa2_indexer_tc_image.len > 0) {
+            var m_tc = try cuda.Module.load(d, csa2_indexer_tc_image);
+            errdefer m_tc.unload();
+            try k.ops.resolveCsa2Tc(m_tc, optin);
+            k.csa2_tc_mod = m_tc;
+        }
         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
+        if (try @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_FUSED", env("TF_DSV41_MHC_PF_FUSED"), false) and k.ops.mhc_pf_fused == null) return error.MhcPfFusedNotLoaded;
+        if (try attn_pf.knob(env(attn_pf.name))) k.attn_pf = try attn_pf.Set.resolve(m[7], optin);
         try k.loadLin2(d, blk: {
             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
@@ -166,7 +194,26 @@ pub const Kernels = struct {
         errdefer r.mods[2].unload();
         r.f = try release.Functions.resolve(r.mods[0], r.mods[1]);
         r.ex = try release.ex.Functions.resolve(r.mods[2]);
+        r.sioq_mod = null;
+        r.sioq = null;
+        if (release_images.sioq_cpt.len > 0) {
+            r.sioq_mod = try cuda.Module.load(ctx.d, release_images.sioq_cpt);
+            errdefer r.sioq_mod.?.unload();
+            r.sioq = try release.sioq.Functions.resolve(r.sioq_mod.?);
+        }
+        r.hi6_lut64 = null;
+        if (cuda.kernels.available and cuda.kernels.sioq_hi6_lut64.len > 0) {
+            r.hi6_lut64 = try cuda.sioq_hi6_lut64.Kernels.load(ctx.d);
+        }
+        errdefer if (r.hi6_lut64) |*h| h.unload();
         k.rel = r;
+    }
+
+    /// The SiOQ CPT-I8 + hot MXFP4 launches on one stream (after `loadRelease`).
+    pub fn releaseSioqOps(k: *const Kernels, s: cuda.Stream) !release.sioq.Ops {
+        const rel = &(k.rel orelse return error.ReleaseKernelsNotLoaded);
+        const f = &(rel.sioq orelse return error.SioqKernelsNotBuilt);
+        return .{ .f = f, .s = s };
     }
 
     /// Whether logits keep every fp32 bit (a release checkpoint, its kernels loaded): top-k takes 48-bit keys.
@@ -240,6 +287,7 @@ pub const Kernels = struct {
     pub fn deinit(k: *Kernels) void {
         if (k.tfq6_moe) |t| t.deinit();
         if (k.rel) |*r| r.unload();
+        if (k.csa2_tc_mod) |*m| m.unload();
         if (k.dense.lin2) |*l| l.module.unload();
         for (&k.mods) |*m| m.unload();
     }
@@ -251,7 +299,7 @@ pub const Kernels = struct {
 
     /// Attention, top-k, mHC, router, pfdense, Engram gate and L2 launches on one stream.
     pub fn others(k: *const Kernels, s: cuda.Stream) ops.Ops {
-        return .{ .f = &k.ops, .s = s };
+        return .{ .f = &k.ops, .s = s, .sms = k.sms };
     }
 
     pub fn kvStore(k: *const Kernels, s: cuda.Stream) kv_glue.Ops {
@@ -387,6 +435,8 @@ test {
     _ = @import("release_split.zig");
     std.testing.refAllDecls(@import("kernels_replay_release.zig"));
     _ = @import("kernels_shapes.zig");
+    _ = @import("router_gemv_ops.zig");
+    _ = attn_pf;
 }
 
 test "DeepSeek refuses pre-cluster GPUs before loading any image" {

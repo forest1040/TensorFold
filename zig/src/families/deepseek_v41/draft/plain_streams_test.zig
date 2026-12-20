@@ -24,11 +24,11 @@ fn plainStreams(raw: []const u8) !usize {
     return (try calib_env.depthSettings(&Env.get)).plain_streams;
 }
 
-test "TF_DSV41_DRAFT_PLAIN_STREAMS: 0 when unset, 0 to 16 taken, anything else refused by name" {
+test "TF_DSV41_DRAFT_PLAIN_STREAMS: 0 when unset, 0 to 32 taken, anything else refused by name" {
     Env.pairs = &.{};
     try t_.expectEqual(@as(usize, 0), (try calib_env.depthSettings(&Env.get)).plain_streams);
-    for ([_][]const u8{ "0", "3", " 16 " }, [_]usize{ 0, 3, 16 }) |raw, want| try t_.expectEqual(want, try plainStreams(raw));
-    for ([_][]const u8{ "17", "4294967296", "18446744073709551616", "-1", "oops", "3x" }) |raw|
+    for ([_][]const u8{ "0", "3", " 16 ", "32" }, [_]usize{ 0, 3, 16, 32 }) |raw, want| try t_.expectEqual(want, try plainStreams(raw));
+    for ([_][]const u8{ "33", "4294967296", "18446744073709551616", "-1", "oops", "3x" }) |raw|
         try t_.expectError(error.InvalidEnvironment, plainStreams(raw));
 }
 

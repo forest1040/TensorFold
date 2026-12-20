@@ -5,8 +5,8 @@ const std = @import("std");
 pub const Resumed = struct { at: u64 = 0, damaged: bool = false, miss: @import("kv").sessions.store.Miss = .{} };
 
 /// A failed cache restore loses its shared-page credit; re-price the empty slot before any prompt row runs.
-pub fn resumeRequest(s: anytype, prompt: []const u32, max_new: u64) !Resumed {
-    const hit = try s.find(prompt);
+pub fn resumeRequest(s: anytype, prompt: []const u32, max_new: u64, lora_active: bool) !Resumed {
+    const hit = try s.find(prompt, lora_active);
     const r = try apply(s, prompt, max_new, hit);
     if (r.damaged) {
         try afterMiss(s, prompt, max_new);
@@ -22,6 +22,11 @@ pub fn afterMiss(s: anytype, prompt: []const u32, max_new: u64) !void {
     const reply = covered -| (@as(u64, prompt.len) + kv.sess.slack);
     s.kx.slot.reserve(null);
     _ = try apply(s, prompt, @max(max_new, reply), @as(?kv.sessions.store.Hit, null));
+}
+
+/// Reserve fresh KV pages for a full-prompt pass without resuming any prefix-cache entry (e.g. prompt_logprobs).
+pub fn freshRequest(s: anytype, prompt: []const u32, max_new: u64) !Resumed {
+    return apply(s, prompt, max_new, @as(?@import("kv").sessions.store.Hit, null));
 }
 
 fn apply(s: anytype, prompt: []const u32, max_new: u64, hit: anytype) !Resumed {

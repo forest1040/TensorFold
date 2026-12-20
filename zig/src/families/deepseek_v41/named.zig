@@ -102,6 +102,28 @@ pub fn bf16Widen(h: u16) f32 {
     return @bitCast(@as(u32, h) << 16);
 }
 
+fn splitmix64Next(st: *u64) u64 {
+    st.* +%= 0x9E3779B97F4A7C15;
+    var z = st.*;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+/// Exact SiOQ SplitMix64 sign sequence (`+/-1.0f`) for `ROT_H128` (`seed == 0` -> all `+1.0f`).
+pub fn fillHi6RotSigns(seed: u64, dst: []f32) void {
+    if (seed == 0) {
+        @memset(dst, 1.0);
+        return;
+    }
+    var st = seed;
+    var bits: u64 = 0;
+    for (dst, 0..) |*out, i| {
+        if ((i & 63) == 0) bits = splitmix64Next(&st);
+        out.* = if (((bits >> @intCast(i & 63)) & 1) != 0) 1.0 else -1.0;
+    }
+}
+
 /// One stored element as fp32 (bf16, fp16 and fp32 storage).
 fn load(dtype: DType, src: []const u8, i: usize) !f32 {
     return switch (dtype) {
@@ -180,7 +202,26 @@ pub const Builder = struct {
                     try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len / 32, f.cols.len / 32 }, try b.copy(img.s));
                 }
             },
-            .bf16 => |f| {
+            .int8_g32 => |f| {
+                try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len }, try b.copy(img.w));
+                try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .f16, &.{ f.rows.len, f.cols.len / 32 }, try b.copy(img.s));
+            },
+            .hi6_lut64 => |f| {
+                const w_cols: usize = @intCast((f.cols.len / 4) * 3);
+                const s_len: usize = 64 + @as(usize, f.rows.len) * @as(usize, f.cols.len / 128) * 2;
+                try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, w_cols }, try b.copy(img.w));
+                try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{s_len}, try b.copy(img.s));
+                if (f.meta.rotation != 0) {
+                    if (b.metadata_only) {
+                        try b.put(try std.fmt.bufPrint(&nb, "{s}.rot", .{base}), .f32, &.{f.cols.len}, try b.copy(&.{}));
+                    } else {
+                        const rot_bytes = try b.gpa.alignedAlloc(u8, .@"16", @as(usize, f.cols.len) * @sizeOf(f32));
+                        fillHi6RotSigns(f.meta.rot_seed_right, std.mem.bytesAsSlice(f32, rot_bytes));
+                        try b.put(try std.fmt.bufPrint(&nb, "{s}.rot", .{base}), .f32, &.{f.cols.len}, rot_bytes);
+                    }
+                }
+            },
+            inline .bf16, .bf16_c12 => |f| {
                 const hm = if (std.mem.eql(u8, base, "head") and f.rows.len % 32 == 0 and f.cols.len % 32 == 0) try mxfp4.headMode() else mxfp4.HeadMode.bf16;
                 switch (hm) {
                     .mxfp4 => {
@@ -255,6 +296,35 @@ pub const Builder = struct {
     /// A native tensor in its forward form; Engram's q waits for its k (`pending`).
     fn native(b: *Builder, name: []const u8, rule: Rule, v: plan.NativePlan, rank: u32, world: u32, heads: ?partition.Share, pending: *?[]f32) !void {
         if ((v.slice == .heads) != (heads != null)) return error.UnexpectedTensor;
+        if (v.c12) {
+            const rows_total: u32 = @intCast(v.c12_shape[0]);
+            const cols: usize = v.c12_shape[1];
+            const s_opt = if (v.slice == .vocab_rows) try partition.share(rows_total, rank, world) else heads;
+            const row_lo: usize = if (s_opt) |part| part.lo else 0;
+            const row_len: usize = if (s_opt) |part| part.len else rows_total;
+            const shape = [_]usize{ row_len, cols };
+            if (b.metadata_only) {
+                return b.put(name, if (rule.out == .bf16) .bf16 else .f32, &shape, try b.copy(&.{}));
+            }
+            const blob = try b.gpa.alloc(u8, @intCast(v.info.nbytes));
+            defer b.gpa.free(blob);
+            try b.pack.read(b.io, v.info, .{ .offset = 0, .len = v.info.nbytes }, blob);
+            const out = try b.gpa.alignedAlloc(u8, .@"16", 2 * row_len * cols);
+            errdefer b.gpa.free(out);
+            try @import("core").sioq_c12.decodeRowSlice(blob, cols, row_lo, row_len, std.mem.bytesAsSlice(u16, out));
+            if (rule.out == .bf16) {
+                return b.put(name, .bf16, &shape, out);
+            }
+            defer b.gpa.free(out);
+            const f32_out = try b.gpa.alignedAlloc(u8, .@"16", 4 * row_len * cols);
+            errdefer b.gpa.free(f32_out);
+            const u16s = std.mem.bytesAsSlice(u16, out);
+            for (u16s, 0..) |u, i| {
+                const y = bf16Widen(u);
+                std.mem.writeInt(u32, f32_out[4 * i ..][0..4], @bitCast(y), .little);
+            }
+            return b.put(name, .f32, &shape, f32_out);
+        }
         var shape: [4]usize = @splat(1);
         const dims = v.info.dims();
         @memcpy(shape[0..dims.len], dims);
@@ -313,11 +383,12 @@ pub const Builder = struct {
         }
         if (pending != null) return error.EngramHalf;
         for (&l.experts, [_][]const u8{ "w1", "w2", "w3" }) |*x, w| {
+            if (x.form == .sioq_cpt) continue;
             const base = try std.fmt.bufPrint(&nb, "L{d}.moe.{s}", .{ l.index, w });
             switch (x.form) {
                 .mxfp4 => try b.releaseExperts(base, l.prefix, x),
                 .exl3 => try b.experts(base, x),
-                .tfq6 => {},
+                .sioq_cpt, .tfq6 => {},
             }
         }
     }

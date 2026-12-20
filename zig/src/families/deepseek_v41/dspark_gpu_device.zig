@@ -32,8 +32,12 @@ pub fn afterPick(ctx: *anyopaque, pick: fwd.Forward.PickDevice) anyerror!void {
 }
 
 /// after_sample, every rank: the window's accept on the device (ds_accept_rows), then the pass as afterPick.
-pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void {
+pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64, _: ?fwd.Forward.SampleInfo) anyerror!void {
     const x: *GpuPass = @ptrCast(@alignCast(ctx));
+    if (chosen == 0 or n == 0) {
+        x.armed = null;
+        return;
+    }
     const a = x.armed orelse return;
     if (!a.sampled) return;
     x.armed = null;
@@ -158,6 +162,27 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
     const comm = x.f.comm;
     const D: usize = x.f.cfg.hidden;
     const Wd: usize = comm.world();
+    if (std.mem.eql(u8, step, "sioq_moe")) {
+        const dm = x.f.sioq_moe orelse return error.GlueNotBuilt;
+        const ops = try r.kernels.releaseSioqOps(r.stream);
+        const x_t = c.args[1].arg.t;
+        return dm.dispatch(ops, .{
+            .layer = @intCast(c.args[0].arg.i),
+            .n_rows = @intCast(x_t.shape[0]),
+            .x_bf16 = try r.tensorAddr(x_t),
+            .xq_codes = try r.tensorAddr(c.args[2].arg.t),
+            .xq_scales = try r.tensorAddr(c.args[3].arg.t),
+            .wts = try r.tensorAddr(c.args[4].arg.t),
+            .pair_tok = try r.tensorAddr(c.args[5].arg.t),
+            .offs = try r.tensorAddr(c.args[6].arg.t),
+            .active = try r.tensorAddr(c.args[7].arg.t),
+            .nactive = try r.tensorAddr(c.args[8].arg.t),
+            .hq_codes = try r.tensorAddr(c.args[9].arg.t),
+            .hq_scales = try r.tensorAddr(c.args[10].arg.t),
+            .act_cold = try r.tensorAddr(c.args[11].arg.t),
+            .part_bf16 = try r.tensorAddr(c.args[12].arg.t),
+        });
+    }
     if (std.mem.eql(u8, step, "ds_embed")) {
         // the block's ids (staged) through this rank's vocabulary rows, their all-sum, x hc_mult into the streams
         const n: usize = @intCast(x.st.n);

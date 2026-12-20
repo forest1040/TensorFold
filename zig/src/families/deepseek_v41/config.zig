@@ -106,10 +106,11 @@ pub const Config = struct {
     engram_table_dir: List(u8, 4096) = .{},
     bos: u32 = 0,
     eos: u32 = 1,
-    /// the release vocabulary's <｜User｜>, <｜Assistant｜> and <think> (serve/template.zig)
+    /// the release vocabulary's <｜User｜>, <｜Assistant｜>, <think> and </think> (serve/template.zig)
     user: u32 = 128803,
     assistant: u32 = 128804,
     think_open: u32 = 128821,
+    think_close: u32 = 128822,
 
     fn detectTfq6Moe(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
         const p = std.fs.path.join(gpa, &.{ dir, "moe_L00.tffp6" }) catch return false;
@@ -424,6 +425,7 @@ pub fn tiny() Config {
         .user = 199,
         .assistant = 200,
         .think_open = 201,
+        .think_close = 202,
         .dspark_targets = Ids.of(&.{ 5, 6, 7 }),
         .dspark_markov_rank = 8,
         .dspark_experts = 4,

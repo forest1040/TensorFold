@@ -32,7 +32,11 @@ pub const split_rows: i64 = 32; // TF_DSV41_MHC_SPLIT_ROWS: out-of-place boundar
 pub const stream_min = @import("forward_types.zig").stream_min;
 pub const bmq: i64 = 32; // TF_DSV41_PREFILL_ATTN_BMQ
 pub const kt: i64 = 32; // csa2.attn.KT
-pub const router_chunk: i64 = 2048; // router_gemv.CHUNK: rows a route launch
+pub const router_chunk: i64 = 2048; // router_gemv.CHUNK: rows a route launch (128 x 16)
+/// TF_DSV41_RG_TC: rows a tensor-core route launch (ceil(8064 / 64) = 126 <= 128 counters in s.router.cnt)
+pub const router_tc_chunk: i64 = 8064;
+/// TF_DSV41_RG_TC: a router chunk or segment of at least this many rows runs router_tc.cuh (one 64-row tile)
+pub const rg_tc_rows: i64 = 64;
 pub const gm_bm: i64 = 64; // x3gm: members a pass of the gate/up (cfg 1) and down (cfg 0) tiles below 3,072 rows
 pub const gm_widths: u32 = 7; // x3gm.MAX_WIDTHS: the ticket's down half starts there
 const index_budget: i64 = 256 << 20; // TF_DSV41_INDEX_BUDGET_MIB's default: block.Options.index_budget is the run's
@@ -250,6 +254,7 @@ pub const Seg = struct {
     pub const candidates = block_prefill_select.candidates;
     pub const select = block_prefill_select.select;
     pub const streamSelect = block_prefill_select.streamSelect;
+    pub const tcSelect = block_prefill_select.tcSelect;
     pub const blockPos = block_prefill_attn.blockPos;
     pub const compProj = block_prefill_attn.compProj;
     pub const encoderEnd = block_prefill_attn.encoderEnd;

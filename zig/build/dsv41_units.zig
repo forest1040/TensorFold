@@ -32,10 +32,11 @@ pub const units = [_]cuda_build.Kernel{
     .{ .name = "dsv41_topk_b", .src = "deepseek_v41/topk_b", .min_sm = 90, .flags = &.{ "-O3", "--fmad=false" } }, // ours: topk_cuda.cu row-bounded
 };
 
-/// Optional images: the keyed sampler (TF_DSV41_SAMPLING) and two-tile linears (TF_DSV41_LIN2); empty, they refuse.
+/// Optional images: the keyed sampler (TF_DSV41_SAMPLING), two-tile linears (TF_DSV41_LIN2), and P1 CSA2 TC indexer / BlockUnion; empty, they refuse.
 pub const optional = [_]cuda_build.Kernel{
     .{ .name = "dsv41_sampling", .src = "deepseek_v41/sampling", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "dsv41_lin2", .src = "exl3_block/lin2", .min_sm = 90, .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+    .{ .name = "dsv41_csa2_indexer_tc", .src = "deepseek_v41/csa2_indexer_tc", .min_sm = 90, .flags = &.{ "-O3", "--fmad=false" } },
 };
 
 /// The release-format set (release_fp8 checkpoints): sm_121a's block-scaled mma only, IEEE glue arithmetic.
@@ -43,4 +44,5 @@ pub const release = [_]cuda_build.Kernel{
     .{ .name = "dsv41_rel", .src = "deepseek_v41/release_proj", .min_sm = 121, .arch_specific = true, .flags = &.{ "-O3", "--fmad=false", "--ftz=false" } }, // ours: FP8 and BF16 projections
     .{ .name = "dsv41_rel_ex", .src = "deepseek_v41/release_experts", .min_sm = 121, .arch_specific = true, .flags = &.{ "-O3", "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true" } }, // ours: MXFP4 experts
     .{ .name = "dsv41_rel_glue", .src = "deepseek_v41/release_glue", .min_sm = 121, .arch_specific = true, .flags = &.{ "-O3", "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true" } }, // ours: FP8 round trips
+    .{ .name = "dsv41_sioq_cpt", .src = "deepseek_v41/dsv41_sioq_cpt", .min_sm = 121, .arch_specific = true, .flags = &.{ "-O3", "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true" } }, // ours: SiOQ CPT-I8 + DynaMoE hot MXFP4 experts
 };

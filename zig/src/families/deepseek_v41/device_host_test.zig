@@ -57,6 +57,9 @@ test {
     _ = @import("session_restore_test.zig");
     _ = @import("session_codec_test.zig");
     _ = @import("session_protocol.zig");
+    _ = @import("cuda_lora.zig");
+    _ = @import("sessions_gpu.zig");
+    _ = @import("forward_follow.zig");
 }
 
 test "slide admission: DeepSeek refuses before assets or checkpoint access" {

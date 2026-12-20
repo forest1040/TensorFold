@@ -15,9 +15,11 @@ const Seg = prefill.Seg;
 const Span = prefill.Span;
 const Part = prefill.Part;
 
-/// The most rows a prefill program takes: one router CHUNK, 4,096 under TF_DSV41_PF_4K.
+pub const pf8k_rows: i64 = 4 * router_chunk - 128;
+
+/// The most rows a prefill program takes: one router CHUNK, 4,096 under PF_4K, or 8,064 under PF_8K.
 fn rowsCap(o: block.Options) i64 {
-    return if (o.pf4k or o.prefill_rows > router_chunk) 2 * router_chunk else router_chunk;
+    return if (o.pf8k) pf8k_rows else if (o.pf4k or o.prefill_rows > router_chunk) 2 * router_chunk else router_chunk;
 }
 
 /// Several slots' prompt segments or CED decoder replays in one run; each segment's CSA2 steps on its own slot.
@@ -51,16 +53,16 @@ pub fn planRuns(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths
         const sp = [_]Span{ .{ .slot = 0, .start = 0, .n = rows - 17 }, .{ .slot = 1, .start = 0, .n = 17 } };
         if (emitMulti(a, cfg, w, o, enc, &sp, part)) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;
     }
-    // the counts' widest layout: 15 segments of 17 rows (each padded 3 to the next multiple of 4) and the rest
-    if (rows > 16 * 17) {
-        var sp: [16]Span = undefined;
-        for (sp[0..15], 0..) |*x, i| x.* = .{ .slot = @intCast(i), .start = 0, .n = 17 };
-        sp[15] = .{ .slot = 15, .start = 0, .n = rows - 15 * 17 };
+    // the counts' widest layout: 31 segments of 17 rows (each padded 3 to the next multiple of 4) and the rest
+    if (rows > 32 * 17) {
+        var sp: [32]Span = undefined;
+        for (sp[0..31], 0..) |*x, i| x.* = .{ .slot = @intCast(i), .start = 0, .n = 17 };
+        sp[31] = .{ .slot = 31, .start = 0, .n = rows - 31 * 17 };
         if (emitMulti(a, cfg, w, o, enc, &sp, part)) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;
     }
     if (dec) |d| {
-        var tails: [16]Span = undefined;
-        const k: usize = @intCast(@min(16, @divFloor(rows, ced.keep)));
+        var tails: [32]Span = undefined;
+        const k: usize = @intCast(@min(32, @divFloor(rows, ced.keep)));
         if (k >= 2) {
             for (tails[0..k], 0..) |*t, i| t.* = .{ .slot = @intCast(i), .start = 0, .n = ced.keep };
             if (emitMulti(a, cfg, w, o, d, tails[0..k], .decoder)) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;

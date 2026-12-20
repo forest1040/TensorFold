@@ -80,6 +80,11 @@ pub fn engramSource(f: *Forward, h: *const eh.Host) !?eh.Source {
         if (try @import("sys").environment.path("TF_DSV41_ENGRAM_DIR", @import("sys").environment.Process.get(.{}, "TF_DSV41_ENGRAM_DIR"))) |dir| {
             const cap = try @import("env_validate.zig").engramCache(@import("sys").environment.rawText("TF_DSV41_ENGRAM_CACHE"));
             f.engram_rows = try er.Rows.open(f.gpa, dir, f.comm.rank(), f.comm.world(), h.layer_ids, cap);
+            if (@hasField(er.Rows, "spare_cap") and f.prefill_state != null) {
+                if (hooks.set.prefill) |ph_| if (ph_.ahead(f) != null) {
+                    f.engram_rows.?.spare_cap = er.Rows.max_spare_bufs;
+                };
+            }
             std.log.scoped(.dsv41).info("engram: rows from {s} (io_uring {s}, {d} records a layer cached)", .{ dir, if (@hasField(er.Rows, "ring") and f.engram_rows.?.ring != null) "on" else "off", cap });
         } else if (!quiet) std.log.scoped(.dsv41).warn("engram: TF_DSV41_ENGRAM_DIR unset: synthetic index rows (the forward gate's), not the model's table", .{});
         try (try hooks.gate()).open(f, h);

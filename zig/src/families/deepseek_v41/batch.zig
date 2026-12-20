@@ -28,7 +28,7 @@ const batch_prof = @import("batch_prof.zig");
 
 pub const Error = error{ BadWindow, NotAChain, RowsCap, BadPlan, TreeWindow, Sampling, Slots };
 
-/// With taps (drafts): each slot's taps rows of a round's earlier forwards, [S, seg_max, taps width] bf16.
+/// With taps (drafts): each slot's taps rows of a round's earlier forwards, [S, seg, taps width] bf16 (Batch.seg).
 pub const taps_stash_role = "s.rows.taps";
 
 /// TF_DSV41_ROWS_CAP: rows one forward takes (a bucket; default 16).
@@ -44,9 +44,11 @@ pub const Batch = struct {
     f: *fwd.Forward,
     ss: *slots_mod.SlotSet,
     cap: u32,
+    /// rows a slot's window holds at most under the cap: the stashes' stride a slot
+    seg: u32,
     settings: graphs.Settings,
     tab: Table,
-    /// each ratio-2 kv source's projection rows of pending slots, [S, seg_max, 2D] bf16 (a round split over forwards)
+    /// each ratio-2 kv source's projection rows of pending slots, [S, seg, 2D] bf16 (a round split over forwards)
     stash: std.ArrayList(Stash) = .empty,
     /// with taps: the pending windows' taps rows of a round split over forwards (taps_stash_role), null without
     taps_stash: ?cuda.DeviceBuffer = null,
@@ -100,7 +102,8 @@ pub const Batch = struct {
         errdefer if (!assembled) tab.deinit();
         const pend = try gpa.alloc(?Pend, ss.n);
         errdefer if (!assembled) gpa.free(pend);
-        b.* = .{ .gpa = gpa, .f = f, .ss = ss, .cap = cap, .settings = s, .tab = tab, .pend = pend, .rg = try round_graph.current() };
+        const seg = segRows(cap);
+        b.* = .{ .gpa = gpa, .f = f, .ss = ss, .cap = cap, .seg = seg, .settings = s, .tab = tab, .pend = pend, .rg = try round_graph.current() };
         assembled = true;
         if (try WinProf.fromEnv()) b.prof = try gpa.create(WinProf);
         if (b.prof) |p| p.* = .{};
@@ -111,11 +114,11 @@ pub const Batch = struct {
             const w = 2 * @as(usize, f.cfg.head_dim);
             for (try f.backbone(la.allocator())) |L| if (f.cfg.isKvSource(L) and f.cfg.compressRatio(L) == 2) {
                 try b.stash.ensureUnusedCapacity(gpa, 1);
-                b.stash.appendAssumeCapacity(.{ .layer = L, .buf = try cuda.DeviceBuffer.alloc(r.d, 2 * w * rowtab.seg_max * @as(usize, ss.n)) });
+                b.stash.appendAssumeCapacity(.{ .layer = L, .buf = try cuda.DeviceBuffer.alloc(r.d, 2 * w * seg * @as(usize, ss.n)) });
             };
         }
         if (f.opts.taps) {
-            b.taps_stash = try cuda.DeviceBuffer.alloc(r.d, tapsBytes(f) * rowtab.seg_max * @as(usize, ss.n));
+            b.taps_stash = try cuda.DeviceBuffer.alloc(r.d, tapsBytes(f) * seg * @as(usize, ss.n));
         }
         // every buffer a row window bakes in, at its largest: the exchanges' send, Engram's gathered rows
         const D: usize = f.cfg.hidden;
@@ -199,7 +202,7 @@ pub const Batch = struct {
         const row = tapsBytes(b.f);
         if (p.stashed) {
             const x = b.taps_stash orelse return null;
-            return .{ .address = x.ptr + row * rowtab.seg_max * slot, .rows = p.n };
+            return .{ .address = x.ptr + row * b.seg * slot, .rows = p.n };
         }
         const base = b.f.runner.addressOf("w.taps") orelse return null;
         return .{ .address = base + row * p.a, .rows = p.n };
@@ -235,7 +238,7 @@ pub const Batch = struct {
         pt.mark(.send);
         // every slot's pages for its positions, the changed table rows up before the launches
         const k = f.kv.?;
-        var needs: [16]@import("pool_growth.zig").Need = undefined;
+        var needs: [iface.max_slots]@import("pool_growth.zig").Need = undefined;
         for (mix, needs[0..mix.len]) |m, *need| {
             need.* = .{ .slot = k.slots[m.slot], .end = m.start + m.rows };
         }
@@ -249,6 +252,7 @@ pub const Batch = struct {
         const r = f.runner;
         b.lap(&tp, &b.stats.prep_ns);
         try b.tab.stage(r.stream, mix, ids, R, b.ss.n);
+        if (f.lora) |la| try la.stageMeta(r.stream, f.lora_mask);
         pt.mark(.rowtab);
         try b.stageEngram(mix, ids, R);
         b.lap(&tp, &b.stats.stage_ns);
@@ -351,7 +355,7 @@ pub const Batch = struct {
             const dst = b.ss.base(try std.fmt.bufPrint(&nb, "s.L{d}.carry", .{L})) orelse return error.Unbound;
             if (p.stashed) {
                 const x = b.stashOf(L) orelse return error.Unbound;
-                try r.kernels.others(r.stream).carry(x.buf.ptr + 2 * w * rowtab.seg_max * slot, w, 0, accepted, w, dst.base + slot * dst.bytes);
+                try r.kernels.others(r.stream).carry(x.buf.ptr + 2 * w * b.seg * slot, w, 0, accepted, w, dst.base + slot * dst.bytes);
             } else {
                 const src = r.addressOf(try std.fmt.bufPrint(&nb, "w.L{d}.comp", .{L})) orelse return error.Unbound;
                 try r.kernels.others(r.stream).carry(src, w, 0, p.a + accepted, w, dst.base + slot * dst.bytes);
@@ -364,6 +368,7 @@ pub const Batch = struct {
         st.pos = p.start + accepted + 1;
         st.pending = null;
         b.pend[slot] = null;
+        if (f.sioq_moe) |dm| dm.stepAndCommit(r.stream, false);
     }
 
     /// [op, n, (slot, start, rows, ids...) an ask]: the Engram warm (TF_DSV41_ENGRAM_WARM), every rank's own columns
@@ -390,6 +395,7 @@ pub const Batch = struct {
         if (tx.state.pending != null) try tx.rollback();
         b.pend[slot] = null;
         b.ss.state(slot).pending = null;
+        if (b.f.sioq_moe) |dm| dm.discardTally(b.f.runner.stream);
     }
 
     fn stashOf(b: *const Batch, L: u32) ?*const Stash {
@@ -411,12 +417,12 @@ pub const Batch = struct {
         for (b.pend, 0..) |*pp, s| if (pp.*) |*p| if (!p.stashed) {
             for (b.stash.items) |*x| {
                 const src = r.addressOf(try std.fmt.bufPrint(&nb, "w.L{d}.comp", .{x.layer})) orelse return error.Unbound;
-                try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.buf.ptr + 2 * w * rowtab.seg_max * s, src + 2 * w * p.a, 2 * w * p.n, r.stream.handle), "cuMemcpyDtoDAsync");
+                try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.buf.ptr + 2 * w * b.seg * s, src + 2 * w * p.a, 2 * w * p.n, r.stream.handle), "cuMemcpyDtoDAsync");
             }
             if (b.taps_stash) |x| {
                 const t = tapsBytes(b.f);
                 const src = r.addressOf("w.taps") orelse return error.Unbound;
-                try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.ptr + t * rowtab.seg_max * s, src + t * p.a, t * p.n, r.stream.handle), "cuMemcpyDtoDAsync");
+                try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.ptr + t * b.seg * s, src + t * p.a, t * p.n, r.stream.handle), "cuMemcpyDtoDAsync");
             }
             p.stashed = true;
         };
@@ -434,13 +440,13 @@ pub const Batch = struct {
     }
 
     /// A slot leaves as a session turn: pending window kept, slot activated, entry saved, slot emptied (every rank).
-    pub fn saveTurn(b: *Batch, slot: u32, ss: *sessions_gpu.Sessions) !void {
+    pub fn saveTurn(b: *Batch, slot: u32, ss: *sessions_gpu.Sessions, lora_active: bool) !void {
         if (slot >= b.ss.n) return error.Slots;
         try batch_tree.cleanupSlotShadows(b, slot);
         b.tree.clearSlot(slot);
         if (b.pend[slot]) |p| try b.keep(slot, p.n - 1);
         try b.ss.activate(slot);
-        _ = try ss.save();
+        _ = try ss.save(lora_active);
     }
 
     // -- draft/iface.zig's Target over row windows ----------------------------------------------------------------
@@ -449,19 +455,42 @@ pub const Batch = struct {
     pub const keepPath = batch_target.keepPath;
     pub const beginPrefill = batch_target.beginPrefill;
 
-    fn send(b: *Batch, mix: []const rowtab.Seg, ids: []const u32, more: bool) !void {
-        var msg: [2 + 3 * 16 + 64]i64 = undefined;
-        if (mix.len > 16 or ids.len > 64) return error.BadWindow;
-        msg[0] = slots_mod.op_rows;
-        msg[1] = @as(i64, @intCast(mix.len)) | (@as(i64, @intFromBool(more)) << 8);
+    pub const op_rows_max_words = 2 + 3 * iface.max_slots + rowtab.rows_max;
+
+    pub fn encodeRows(mix: []const rowtab.Seg, ids: []const u32, more: bool, buf: *[op_rows_max_words]i64) ![]const i64 {
+        if (mix.len > iface.max_slots or ids.len > rowtab.rows_max) return error.BadWindow;
+        buf[0] = slots_mod.op_rows;
+        buf[1] = @as(i64, @intCast(mix.len)) | (@as(i64, @intFromBool(more)) << 8);
         for (mix, 0..) |m, i| {
-            msg[2 + 3 * i] = m.slot;
-            msg[3 + 3 * i] = @intCast(m.start);
-            msg[4 + 3 * i] = m.rows;
+            buf[2 + 3 * i] = m.slot;
+            buf[3 + 3 * i] = @intCast(m.start);
+            buf[4 + 3 * i] = m.rows;
         }
         const at = 2 + 3 * mix.len;
-        for (ids, msg[at .. at + ids.len]) |t, *y| y.* = t;
-        try b.f.link.?.send(msg[0 .. at + ids.len]);
+        for (ids, buf[at .. at + ids.len]) |t, *y| y.* = t;
+        return buf[0 .. at + ids.len];
+    }
+
+    pub const DecodedRows = struct { mix: []rowtab.Seg, ids: []u32, more: bool };
+
+    pub fn decodeRows(msg: []const i64, mix_buf: *[iface.max_slots]rowtab.Seg, ids_buf: *[rowtab.rows_max]u32) !DecodedRows {
+        if (msg.len < 2 or msg[0] != slots_mod.op_rows or msg[1] < 0) return error.BadPlan;
+        const k: usize = @intCast(msg[1] & 0xff);
+        const more = (msg[1] >> 8) & 1 == 1;
+        if (k == 0 or k > iface.max_slots or msg.len < 2 + 3 * k) return error.BadPlan;
+        for (mix_buf[0..k], 0..) |*m, i| m.* = .{ .slot = @intCast(msg[2 + 3 * i]), .start = @intCast(msg[3 + 3 * i]), .rows = @intCast(msg[4 + 3 * i]) };
+        const rest = msg[2 + 3 * k ..];
+        if (rest.len > ids_buf.len) return error.BadPlan;
+        for (rest, ids_buf[0..rest.len]) |t, *y| {
+            if (t < 0 or t > std.math.maxInt(u32)) return error.BadPlan;
+            y.* = @intCast(t);
+        }
+        return .{ .mix = mix_buf[0..k], .ids = ids_buf[0..rest.len], .more = more };
+    }
+
+    fn send(b: *Batch, mix: []const rowtab.Seg, ids: []const u32, more: bool) !void {
+        var msg: [op_rows_max_words]i64 = undefined;
+        try b.f.link.?.send(try encodeRows(mix, ids, more, &msg));
     }
 
     /// A follower: the leader's op_rows / op_rows_keep / op_select (Forward.follow's extension).
@@ -480,16 +509,10 @@ pub const Batch = struct {
                 b.warmLocal(asks[0..n]);
             },
             slots_mod.op_rows => {
-                const k: usize = @intCast(msg[1] & 0xff);
-                const more = (msg[1] >> 8) & 1 == 1;
-                if (k == 0 or k > 16 or msg.len < 2 + 3 * k) return error.BadPlan;
-                var mix: [16]rowtab.Seg = undefined;
-                for (mix[0..k], 0..) |*m, i| m.* = .{ .slot = @intCast(msg[2 + 3 * i]), .start = @intCast(msg[3 + 3 * i]), .rows = @intCast(msg[4 + 3 * i]) };
-                var ids: [64]u32 = undefined;
-                const rest = msg[2 + 3 * k ..];
-                if (rest.len > ids.len) return error.BadPlan;
-                for (rest, ids[0..rest.len]) |t, *y| y.* = @intCast(t);
-                try b.runRows(mix[0..k], ids[0..rest.len], more);
+                var mix_buf: [iface.max_slots]rowtab.Seg = undefined;
+                var ids_buf: [rowtab.rows_max]u32 = undefined;
+                const d = try decodeRows(msg, &mix_buf, &ids_buf);
+                try b.runRows(d.mix, d.ids, d.more);
             },
             else => return error.BadPlan,
         }
@@ -530,6 +553,11 @@ pub fn rowOptions(f: *const fwd.Forward) block.Options {
     return o;
 }
 
+/// Rows one slot's window holds at most under `cap` (rowtab.check's and rowtab.pack's bounds together).
+pub fn segRows(cap: u32) u32 {
+    return @min(cap, rowtab.seg_max);
+}
+
 pub fn tapsBytes(f: *const fwd.Forward) usize {
     return 2 * f.cfg.dspark_targets.items().len * @as(usize, f.cfg.hidden);
 }
@@ -556,4 +584,26 @@ pub const WinProf = batch_prof.WinProf;
 
 test {
     _ = @import("batch_prof.zig");
+}
+
+test "op_rows wire codec round-trips 128 rows across 32 slots and rejects 129" {
+    const t = std.testing;
+    var mix: [iface.max_slots]rowtab.Seg = undefined;
+    for (&mix, 0..) |*m, i| m.* = .{ .slot = @intCast(i), .start = 100 + i, .rows = 4 };
+    var ids: [rowtab.rows_max]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(1000 + i);
+    var buf: [Batch.op_rows_max_words]i64 = undefined;
+    const wire = try Batch.encodeRows(&mix, &ids, true, &buf);
+    var dmix: [iface.max_slots]rowtab.Seg = undefined;
+    var dids: [rowtab.rows_max]u32 = undefined;
+    const dec = try Batch.decodeRows(wire, &dmix, &dids);
+    try t.expect(dec.more);
+    try t.expectEqualDeep(&mix, dec.mix);
+    try t.expectEqualSlices(u32, &ids, dec.ids);
+    var too_many: [rowtab.rows_max + 1]u32 = @splat(1);
+    try t.expectError(error.BadWindow, Batch.encodeRows(&mix, &too_many, false, &buf));
+    var over: [Batch.op_rows_max_words + 1]i64 = undefined;
+    @memcpy(over[0..wire.len], wire);
+    over[wire.len] = 9;
+    try t.expectError(error.BadPlan, Batch.decodeRows(over[0 .. wire.len + 1], &dmix, &dids));
 }

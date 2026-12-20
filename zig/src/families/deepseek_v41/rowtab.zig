@@ -2,9 +2,15 @@
 
 const std = @import("std");
 
-pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 };
-/// rows a slot's window holds at most (graphs.MAX_ROWS)
-pub const seg_max = 16;
+pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96, 128 };
+/// rows one forward holds at most: the largest bucket (TF_DSV41_ROWS_CAP 128, several slots' windows)
+pub const rows_max = buckets[buckets.len - 1];
+/// rows a slot's window holds at most (Hybrid Spark's and the copy drafter's 64-row windows), below rows_max
+pub const seg_max = 64;
+
+comptime {
+    std.debug.assert(std.mem.indexOfScalar(u32, &buckets, seg_max) != null and seg_max <= rows_max);
+}
 pub const Col = enum(u32) { ids, pos, rslot, wslot, prev, src };
 pub const ncol = 6;
 
@@ -142,11 +148,16 @@ const testing = std.testing;
 test "rowtab: buckets and the largest bucket a cap allows" {
     try testing.expectEqual(@as(?u32, 1), bucketRows(1, 64));
     try testing.expectEqual(@as(?u32, 8), bucketRows(8, 64));
-    try testing.expectEqual(@as(?u32, 12), bucketRows(9, 64));
+    try testing.expectEqual(@as(?u32, 9), bucketRows(9, 64));
+    try testing.expectEqual(@as(?u32, 12), bucketRows(10, 64));
     try testing.expectEqual(@as(?u32, 16), bucketRows(13, 64));
     try testing.expectEqual(@as(?u32, 64), bucketRows(49, 64));
     try testing.expectEqual(@as(?u32, null), bucketRows(65, 64));
     try testing.expectEqual(@as(?u32, null), bucketRows(17, 16));
+    try testing.expectEqual(@as(?u32, 96), bucketRows(65, 128));
+    try testing.expectEqual(@as(?u32, 128), bucketRows(97, 128));
+    try testing.expectEqual(@as(?u32, null), bucketRows(97, 96));
+    try testing.expectEqual(@as(?u32, null), bucketRows(129, 128));
 }
 
 test "rowtab: the plan of a mix as Python's plan_rows (padding mirrors the last real row and writes nothing)" {
@@ -181,8 +192,10 @@ test "rowtab: the plan of a mix as Python's plan_rows (padding mirrors the last 
 
 test "rowtab: checks (a slot twice, rows a window, the limit, the slots)" {
     try check(&.{ .{ .slot = 0, .start = 0, .rows = 1 }, .{ .slot = 3, .start = 5, .rows = 16 } }, 4, 4096);
+    try check(&.{.{ .slot = 0, .start = 0, .rows = 17 }}, 4, 4096);
     try testing.expectError(error.SlotTwice, check(&.{ .{ .slot = 1, .start = 0, .rows = 1 }, .{ .slot = 1, .start = 5, .rows = 1 } }, 4, 4096));
-    try testing.expectError(error.SegmentRows, check(&.{.{ .slot = 0, .start = 0, .rows = 17 }}, 4, 4096));
+    try testing.expectError(error.SegmentRows, check(&.{.{ .slot = 0, .start = 0, .rows = 65 }}, 4, 4096));
+    try testing.expectError(error.SegmentRows, check(&.{.{ .slot = 0, .start = 0, .rows = 0 }}, 4, 4096));
     try testing.expectError(error.PastLimit, check(&.{.{ .slot = 0, .start = 4095, .rows = 2 }}, 4, 4096));
     try testing.expectError(error.SlotRange, check(&.{.{ .slot = 4, .start = 0, .rows = 1 }}, 4, 4096));
     try testing.expectError(error.NoWindow, check(&.{}, 4, 4096));
@@ -197,6 +210,59 @@ test "rowtab: a mix packed into forwards under the row cap, each segment whole" 
     try testing.expectEqual([2]usize{ 3, 4 }, out[2]);
     try testing.expectEqual(@as(usize, 1), try pack(&mix, 64, &out));
     try testing.expectError(error.SegmentRows, pack(&mix, 8, &out));
+}
+
+test "rowtab: one slot's 17..64-row window checks, plans and packs whole under a 64-row cap" {
+    try testing.expectEqual(@as(u32, 64), seg_max);
+    const rmax = 64;
+    var t: [ncol * rmax]i64 = undefined;
+    var r32: [rmax]i32 = undefined;
+    var ids: [rmax]u32 = undefined;
+    for (&ids, 0..) |*d, i| d.* = @intCast(1000 + i);
+    var out: [2][2]usize = undefined;
+    for (17..65) |n| {
+        const rows: u32 = @intCast(n);
+        const mix = [_]Seg{.{ .slot = 3, .start = 100, .rows = rows }};
+        try check(&mix, 4, 4096);
+        const R = bucketRows(rows, rmax).?;
+        try plan(&mix, ids[0..n], R, rmax, 4, &t, &r32);
+        const pos = t[@backingInt(Col.pos) * rmax ..][0..R];
+        const ws = t[@backingInt(Col.wslot) * rmax ..][0..R];
+        const prev = t[@backingInt(Col.prev) * rmax ..][0..R];
+        for (0..R) |r| {
+            const real = r < n;
+            try testing.expectEqual(@as(i64, if (real) @intCast(100 + r) else @intCast(100 + n - 1)), pos[r]);
+            try testing.expectEqual(@as(i64, if (real) 3 else -1), ws[r]);
+            try testing.expectEqual(@as(i64, if (r == 0) 3 else if (real) @intCast(4 + r - 1) else @intCast(4 + n - 2)), prev[r]);
+        }
+        try testing.expectEqual(@as(usize, 1), try pack(&mix, 64, &out));
+        try testing.expectEqual([2]usize{ 0, 1 }, out[0]);
+        try testing.expectError(error.SegmentRows, pack(&mix, 16, &out));
+        // beside a short window: two forwards under the 64-row cap once both do not fit, each window whole
+        const two = [_]Seg{ .{ .slot = 0, .start = 7, .rows = 4 }, mix[0] };
+        try check(&two, 4, 4096);
+        try testing.expectEqual(@as(usize, if (n + 4 <= 64) 1 else 2), try pack(&two, 64, &out));
+    }
+}
+
+test "rowtab: a 128-row cap packs 32 slots' windows into one forward, each window still at most 64 rows" {
+    try testing.expectEqual(@as(u32, 128), rows_max);
+    var mix: [32]Seg = undefined;
+    for (&mix, 0..) |*m, i| m.* = .{ .slot = @intCast(i), .start = 100, .rows = 4 };
+    try check(&mix, 32, 4096);
+    var out: [32][2]usize = undefined;
+    try testing.expectEqual(@as(usize, 1), try pack(&mix, 128, &out));
+    try testing.expectEqual([2]usize{ 0, 32 }, out[0]);
+    try testing.expectEqual(@as(usize, 2), try pack(&mix, 64, &out));
+    const rmax = 128;
+    var t: [ncol * rmax]i64 = undefined;
+    var r32: [rmax]i32 = undefined;
+    var ids: [rmax]u32 = undefined;
+    for (&ids, 0..) |*d, i| d.* = @intCast(i);
+    try plan(mix[0..25], ids[0..100], bucketRows(100, rmax).?, rmax, 32, &t, &r32);
+    try testing.expectEqual(@as(i64, -1), t[@backingInt(Col.wslot) * rmax + 127]);
+    try testing.expectEqual(@as(i64, 24), t[@backingInt(Col.wslot) * rmax + 99]);
+    try testing.expectError(error.SegmentRows, check(&.{.{ .slot = 0, .start = 0, .rows = 65 }}, 4, 4096));
 }
 
 test "rowtab: the device table's layout" {

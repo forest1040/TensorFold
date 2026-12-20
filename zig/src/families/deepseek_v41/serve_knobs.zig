@@ -30,8 +30,10 @@ pub fn pfDense(a: std.mem.Allocator, io: std.Io, get: Get) !?*const PfDense {
     return p;
 }
 
-/// pf4k.TARGET: the only prefill segment above 2,048 rows
+/// pf4k.TARGET: the 4K prefill workspace segment above 2,048 rows
 pub const pf4k_rows: u32 = 4096;
+/// TF_DSV41_PF_8K: 8,064 rows (63 x 128), largest 128-aligned segment in RING=8192 (8064 + 127 <= 8192)
+pub const pf8k_rows: u32 = 8064;
 
 /// TF_DSV41_PF_4K ("0" or "1"): 4,096-row prefill segments, refused without TF_DSV41_PF_4K_MEMORY_OK=1.
 pub fn pf4k(get: Get) !bool {
@@ -43,19 +45,36 @@ pub fn pf4k(get: Get) !bool {
     return true;
 }
 
-/// A prompt segment's rows: min(TF_DSV41_PREFILL_CHUNK, _ROWS) on the 16-row grid, 32-2,048; 4,096 under PF_4K.
+/// TF_DSV41_PF_8K ("0" or "1"): 8,064-row prefill segments, refused without TF_DSV41_PF_8K_MEMORY_OK=1.
+pub fn pf8k(get: Get) !bool {
+    if (!try @import("sys").environment.value(bool, "TF_DSV41_PF_8K", get("TF_DSV41_PF_8K"), false)) return false;
+    if (!try @import("sys").environment.value(bool, "TF_DSV41_PF_8K_MEMORY_OK", get("TF_DSV41_PF_8K_MEMORY_OK"), false)) {
+        if (!quiet) std.log.warn("TF_DSV41_PF_8K=1 requires TF_DSV41_PF_8K_MEMORY_OK=1", .{});
+        return error.InvalidEnvironment;
+    }
+    return true;
+}
+
+/// Workspace segment size: 8,064 under PF_8K, 4,096 under PF_4K, or 0 when neither is enabled.
+pub fn pfBigRows(get: Get) !u32 {
+    const k8 = try pf8k(get);
+    const k4 = try pf4k(get);
+    return if (k8) pf8k_rows else if (k4) pf4k_rows else 0;
+}
+
+/// A prompt segment's rows: min(TF_DSV41_PREFILL_CHUNK, _ROWS) on the 16-row grid, 32-3,840; 4,096 under PF_4K; 8,064 under PF_8K.
 pub fn prefillRows(get: Get) !?u32 {
-    const big = try pf4k(get);
+    const big = try pfBigRows(get);
     var rows: ?u32 = null;
     for ([_][:0]const u8{ "TF_DSV41_PREFILL_CHUNK", "TF_DSV41_PREFILL_ROWS" }) |name| {
         const v = (try @import("sys").environment.value(?u64, name, get(name), null)) orelse continue;
-        if ((big and v != pf4k_rows) or v < 32 or (v > 3840 and !big) or v % 16 != 0) {
-            if (!quiet) std.log.warn("{s}={d}: expected multiples of 16 in 32..3840, or exactly 4096 with TF_DSV41_PF_4K=1", .{ name, v });
+        if ((big > 0 and v != big) or v < 32 or (v > 3840 and big == 0) or v % 16 != 0) {
+            if (!quiet) std.log.warn("{s}={d}: expected multiples of 16 in 32..3840, 4096 with TF_DSV41_PF_4K=1, or 8064 with TF_DSV41_PF_8K=1", .{ name, v });
             return error.InvalidEnvironment;
         }
         rows = if (rows) |r| @min(r, @as(u32, @intCast(v))) else @intCast(v);
     }
-    return if (big) pf4k_rows else rows;
+    return if (big > 0) big else rows;
 }
 
 /// TF_DSV41_PF_OVERLAP (unset / 0 / 1: off): a prefill segment's two exchanges a layer in this many row pieces (2-8).
@@ -67,6 +86,21 @@ pub fn pfOverlap(get: Get) !i64 {
 /// TF_DSV41_MHC_SITE_ROWS (unset / 0 off, else 256-4,096, a multiple of 16): a prefill boundary site's rows a piece.
 pub fn mhcSiteRows(get: Get) !i64 {
     return @import("sys").environment.value(i64, "TF_DSV41_MHC_SITE_ROWS", get("TF_DSV41_MHC_SITE_ROWS"), 0);
+}
+
+/// TF_DSV41_MHC_PF_FUSED (0 / 1, default 0): fuse prefill mHC site + finish and run CUDA post-only.
+pub fn mhcPfFused(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_FUSED", get("TF_DSV41_MHC_PF_FUSED"), false);
+}
+
+/// TF_DSV41_ATTN_PF_CUDA (0 / 1, default 0): native CUDA CSA2/SWA prefill attention (attn_pf.cuh).
+pub fn attnPfCuda(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_ATTN_PF_CUDA", get("TF_DSV41_ATTN_PF_CUDA"), false);
+}
+
+/// P3 Step 2: TF_DSV41_PREFILL_L2_STRIP (unset / 0 off, else 128-2,048, multiple of 16): L2-resident row-strip prefill lowering.
+pub fn prefillL2Strip(get: Get) !i64 {
+    return @import("sys").environment.value(i64, "TF_DSV41_PREFILL_L2_STRIP", get("TF_DSV41_PREFILL_L2_STRIP"), 0);
 }
 
 /// TF_DSV41_GM_GU2 (0 / 1, with TF_DSV41_GM_V2=1): a 4,096-row segment's routed gate / up at x3gm's 128-member tile.
@@ -98,6 +132,49 @@ pub fn streamRb(get: Get) !i64 {
 /// TF_DSV41_INDEX_BOUND (0 by default): decode windows' dense index scores as `_scores_b` (block.Options.index_bound).
 pub fn indexBound(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_INDEX_BOUND", get("TF_DSV41_INDEX_BOUND"), false);
+}
+
+/// TF_DSV41_RG_TC (0 by default): prefill router logits and ix_wp on bf16 mma.sync (block.Options.rg_tc).
+pub fn rgTc(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_RG_TC", get("TF_DSV41_RG_TC"), false);
+}
+
+/// TF_DSV41_IDX_IOTA (unset / 0 off, 1 on, else refused): block_index.iotaSelects' layers skip their index scores.
+pub fn idxIota(get: Get) !bool {
+    const raw = std.mem.trim(u8, get("TF_DSV41_IDX_IOTA") orelse "0", " ");
+    if (std.mem.eql(u8, raw, "0")) return false;
+    if (std.mem.eql(u8, raw, "1")) return true;
+    return error.InvalidEnvironment;
+}
+
+/// Wave 2 P1: TF_DSV41_INDEX_TC (0 by default): 2D TC throwaway-logit CSA2 prefill indexer + 12-bit radix topk=512.
+pub fn indexTc(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_INDEX_TC", get("TF_DSV41_INDEX_TC"), false);
+}
+
+/// Wave 2 P1: TF_DSV41_BLOCK_UNION (0 by default): 8-query BlockUnion shared-KV sparse MLA prefill.
+pub fn blockUnion(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_BLOCK_UNION", get("TF_DSV41_BLOCK_UNION"), false);
+}
+
+/// TF_DSV41_SHORT_IDX_SKIP (1 by default): skip decode indexer scoring/top-k when end <= ratio * index_topk.
+pub fn shortIdxSkip(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_SHORT_IDX_SKIP", get("TF_DSV41_SHORT_IDX_SKIP"), true);
+}
+
+/// P10: TF_DSV41_KV_REUSE_GATHER (0 by default on CUDA; requires AOT Triton variant for cvs=584,css=584,COMP=1,PSH=0): gather paged compressed KV once per index group (`38 -> 8`) and reuse across `.reuse` layers.
+pub fn kvReuseGather(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_KV_REUSE_GATHER", get("TF_DSV41_KV_REUSE_GATHER"), false);
+}
+
+/// P3 Step 3: TF_DSV41_ROCE_DIRECT_AG (0 by default): opt-in zero-SM dual-rail CX-7 Direct-MR RoCEv2 ring for TP=2 prefill AllGather.
+pub fn roceDirectAg(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_ROCE_DIRECT_AG", get("TF_DSV41_ROCE_DIRECT_AG"), false);
+}
+
+/// Strict `world == 2` + RoCE backend activation guard (`world == 1` is always a no-op).
+pub fn roceDirectAgActive(world: u32, is_roce_backend: bool, enabled: bool) bool {
+    return enabled and world == 2 and is_roce_backend;
 }
 
 /// TF_DSV41_PREFETCH_AHEAD (0 by default): the next prompt segment's Engram reads before this one runs.

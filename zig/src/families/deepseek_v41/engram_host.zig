@@ -18,6 +18,8 @@ pub const Source = struct {
         issue: *const fn (ptr: *anyopaque, li: usize, idx: []const i64) anyerror!void,
         /// Layer index `li`'s rows `idx` as bf16 bits [idx.len, dim] (waits for any still in flight).
         rows: *const fn (ptr: *anyopaque, li: usize, idx: []const i64, dim: usize, out: []u16) anyerror!void,
+        /// Optional best-effort active-inference NVMe keepalive touch (prevents APST sleep during cache-hit runs).
+        keepalive: ?*const fn (ptr: *anyopaque, now_ns: u64) void = null,
     };
 };
 
@@ -101,18 +103,71 @@ pub const Host = struct {
         return .{ h0, @min(h0 + part, n) - h0 };
     }
 
+    /// Exact 64-bit unsigned remainder for divisor `d >= 2` via `m = floor(2^64 / d)` and one conditional subtract.
+    const FastMod = struct {
+        d: u64,
+        m: u64,
+
+        fn init(d: u64) FastMod {
+            if (d <= 1) return .{ .d = 1, .m = 0 };
+            return .{ .d = d, .m = @intCast((@as(u128, 1) << 64) / d) };
+        }
+
+        inline fn rem(self: FastMod, x: u64) u64 {
+            if (self.m == 0) return 0;
+            const q: u64 = @intCast((@as(u128, x) * self.m) >> 64);
+            const r = x -% q *% self.d;
+            return if (r >= self.d) r - self.d else r;
+        }
+    };
+
+    fn hashShardLayers(h: *const Host, ids: []const u32, lookback: []const u32, layers: []const usize, sh: [2]u32, out: []const []i64) void {
+        const cnt: usize = sh[1];
+        if (ids.len == 0 or cnt == 0 or layers.len == 0) return;
+        const h0: usize = sh[0];
+        const h1: usize = h0 + cnt;
+        const nb = lookback.len;
+        const heads_u: usize = h.heads;
+        var fms: [max_layers][max_cols]FastMod = undefined;
+        for (layers, 0..) |li, k| {
+            for (0..cnt) |c| fms[k][c] = FastMod.init(@intCast(h.primes[li][h0 + c]));
+        }
+        for (0..ids.len) |t| {
+            var blocked = false;
+            var tokens: [max_ngram]u64 = undefined;
+            for (0..h.max_ngram) |shift| {
+                const j = @as(i64, @intCast(t + nb)) - @as(i64, @intCast(shift));
+                const before = j < 0;
+                const v: i64 = if (before) h.pad_id else h.src(if (j < @as(i64, @intCast(nb)))
+                    lookback[@intCast(j)]
+                else
+                    ids[@as(usize, @intCast(j)) - nb]);
+                blocked = blocked or before or v == dead_id;
+                tokens[shift] = @intCast(if (blocked) h.pad_id else v);
+            }
+            for (layers, out, 0..) |li, o, k| {
+                var rolling: u64 = 0;
+                const dst = o[t * cnt ..][0..cnt];
+                for (0..h.max_ngram) |shift| {
+                    rolling ^= tokens[shift] *% @as(u64, @intCast(h.mult[li][shift]));
+                    if (shift == 0) continue;
+                    const lo_c = @max((shift - 1) * heads_u, h0);
+                    const hi_c = @min(shift * heads_u, h1);
+                    if (lo_c < hi_c) for (lo_c..hi_c) |col| {
+                        dst[col - h0] = @intCast(fms[k][col - h0].rem(rolling) + @as(u64, @intCast(h.offsets[li][col])));
+                    };
+                }
+            }
+        }
+    }
+
     /// This rank's heads' global rows of Engram layer `layer` for a window's `ids` after `lookback`: idx [n][heads].
     pub fn shardIndex(h: *const Host, a: std.mem.Allocator, ids: []const u32, lookback: []const u32, layer: u32, rank: u32, world: u32) ![]i64 {
         if (world == 0 or rank >= world) return error.BadEngramHost;
         const li = std.mem.indexOfScalar(u32, h.layer_ids, layer) orelse return error.NotEngram;
-        const L = h.layer_ids.len;
-        const C = h.cols();
         const sh = h.headShard(rank, world);
-        const hashes = try a.alloc(i64, ids.len * L * C);
-        defer a.free(hashes);
-        h.hash(ids, lookback, hashes);
         const idx = try a.alloc(i64, ids.len * sh[1]);
-        for (0..ids.len) |t| @memcpy(idx[t * sh[1] ..][0..sh[1]], hashes[(t * L + li) * C + sh[0] ..][0..sh[1]]);
+        h.hashShardLayers(ids, lookback, &.{li}, sh, &.{idx});
         return idx;
     }
 
@@ -124,8 +179,9 @@ pub const Host = struct {
         const sh = h.headShard(rank, world);
         if (out.len != L or hashes.len != ids.len * L * C) return error.BadEngramHost;
         for (out) |o| if (o.len != ids.len * sh[1]) return error.BadEngramHost;
-        h.hash(ids, lookback, hashes);
-        for (out, 0..) |o, li| for (0..ids.len) |t| @memcpy(o[t * sh[1] ..][0..sh[1]], hashes[(t * L + li) * C + sh[0] ..][0..sh[1]]);
+        var layers: [max_layers]usize = undefined;
+        for (0..L) |li| layers[li] = li;
+        h.hashShardLayers(ids, lookback, layers[0..L], sh, out);
     }
 
     /// Engram layer `layer`'s window rows, this rank's heads, bf16 [ids.len, heads x dim]: from `source` or index rows.
@@ -149,10 +205,22 @@ pub const Host = struct {
     /// Starts reading a coming window's rows on every Engram layer; a wrong guess costs a read; errors only logged.
     pub fn prefetch(h: *const Host, a: std.mem.Allocator, source: ?Source, ids: []const u32, lookback: []const u32, rank: u32, world: u32) void {
         const s = source orelse return;
+        const L = h.layer_ids.len;
+        if (L == 0 or L > max_layers or world == 0 or rank >= world) return;
+        if (L == 1) return h.prefetchLayer(a, s, ids, lookback, h.layer_ids[0], rank, world);
+        const sh = h.headShard(rank, world);
+        const per = ids.len * sh[1];
+        const flat = a.alloc(i64, L * per) catch return;
+        defer a.free(flat);
+        var layers: [max_layers]usize = undefined;
+        var outs: [max_layers][]i64 = undefined;
+        for (0..L) |li| {
+            layers[li] = li;
+            outs[li] = flat[li * per ..][0..per];
+        }
+        h.hashShardLayers(ids, lookback, layers[0..L], sh, outs[0..L]);
         for (h.layer_ids, 0..) |layer, li| {
-            const idx = h.shardIndex(a, ids, lookback, layer, rank, world) catch return;
-            defer a.free(idx);
-            s.vtable.issue(s.ptr, li, idx) catch |e| if (!quiet) std.log.scoped(.dsv41).warn("engram: prefetch of layer {d} failed ({t})", .{ layer, e });
+            s.vtable.issue(s.ptr, li, outs[li]) catch |e| if (!quiet) std.log.scoped(.dsv41).warn("engram: prefetch of layer {d} failed ({t})", .{ layer, e });
         }
     }
 

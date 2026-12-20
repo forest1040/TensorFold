@@ -50,12 +50,23 @@ struct XmArgs {
   }
 }
 
-// The four E4M3 codes of a word (k steps 0..3) as ds_val gives them: half bits of value/256, times 256 in half.
-inline float4 xm_x8(uint q) {
+// The four E4M3 codes of a word (k steps 0..3) as exact half4 (all E4M3 values are 100% exact in IEEE FP16!).
+inline half4 xm_x8_h(uint q) {
   const uint a = ((q & 0x007F007Fu) << 7) | ((q & 0x00800080u) << 8);
   const uint b = (((q >> 8) & 0x007F007Fu) << 7) | (((q >> 8) & 0x00800080u) << 8);
   const half2 ha = as_type<half2>(a) * half2(256.0h), hb = as_type<half2>(b) * half2(256.0h);
-  return float4(float(ha.x), float(hb.x), float(ha.y), float(hb.y));
+  return half4(ha.x, hb.x, ha.y, hb.y);
+}
+
+inline bool xm_bf16_half_exact(ushort bits) {
+  const uint mag = uint(bits) & 0x7FFFu;
+  return mag == 0u || (mag >= 0x3880u && mag <= 0x477Fu);
+}
+
+// The four E4M3 codes of a word (k steps 0..3) as ds_val gives them: half bits of value/256, times 256 in half.
+inline float4 xm_x8(uint q) {
+  const half4 h = xm_x8_h(q);
+  return float4(h);
 }
 
 // The four bf16 activations of a row at k steps 0..3 (stride 8) from element `o`.
@@ -71,12 +82,12 @@ inline float4 xm_x16(device const ushort* x, uint o) {
 // A group's sums (times the row scale if fp8) into the chains by k3_scaled_fma, or its own fma when all lanes allow.
 template <bool FP8>
 inline void xm_scale(thread float (&cur)[XM_E], thread simdgroup_matrix<float, 8, 8> (&acc)[XM_RF][4],
-                     device const uchar* sb, uint sj, uint g, device const float* xs, const thread uint (&so)[XM_RF][2]) {
+                     const thread K3ScaleView& sb, uint sj, uint g, device const float* xs, const thread uint (&so)[XM_RF][2]) {
   uchar sc[4];
   bool normal = true;
   _Pragma("unroll")
   for (int j = 0; j < 4; ++j) {
-    sc[j] = sb[j * sj + g];
+    sc[j] = k3_scale_at(sb, j * sj + g);
     normal = normal && (sc[j] - 1u < 240u);
   }
   float xsv[XM_RF][2];
@@ -115,7 +126,7 @@ inline void xm_scale(thread float (&cur)[XM_E], thread simdgroup_matrix<float, 8
 
 // Kimi's output chains on MMA (groups c, c+8, ...; 32 products in k order from zero a group), then the decode tree.
 template <bool FP8>
-inline void xm_sums(thread float (&res)[XM_E], device const uchar* wb, device const uchar* sb, uint wj, uint sj,
+inline void xm_sums(thread float (&res)[XM_E], device const uchar* wb, const thread K3ScaleView& sb, uint wj, uint sj,
                     device const uchar* x, const thread uint (&xo)[XM_RF][2], device const float* xs,
                     const thread uint (&so)[XM_RF][2], uint G) {
   float stack[3][XM_E];
@@ -126,17 +137,98 @@ inline void xm_sums(thread float (&res)[XM_E], device const uchar* wb, device co
     _Pragma("unroll")
     for (int i = 0; i < XM_E; ++i) cur[i] = 0.0f;
     for (uint g = c; g < Ge; g += 8) {
+      simdgroup_matrix<float, 8, 8> acc[XM_RF][4];
+      _Pragma("unroll")
+      for (int t = 0; t < XM_RF; ++t)
+        _Pragma("unroll")
+        for (int j = 0; j < 4; ++j) acc[t][j] = simdgroup_matrix<float, 8, 8>(0.0f);
+#if TF_DSV41_M3_OPT
+      if (FP8) {
+        // E4M3 activations and MXFP4 weights are 100% exact in FP16 -> 2x faster half MMA with 0-ULP bit identity!
+        half4 xvh[XM_RF][2];
+        _Pragma("unroll")
+        for (int t = 0; t < XM_RF; ++t)
+          _Pragma("unroll")
+          for (int e = 0; e < 2; ++e) xvh[t][e] = xm_x8_h(*(device const uint*)(x + xo[t][e] + 32 * g));
+        _Pragma("unroll")
+        for (int s = 0; s < 4; ++s) {
+          simdgroup_matrix<half, 8, 8> xb[XM_RF];
+          _Pragma("unroll")
+          for (int t = 0; t < XM_RF; ++t)
+            _Pragma("unroll")
+            for (int e = 0; e < 2; ++e) xb[t].thread_elements()[e] = xvh[t][e][s];
+          _Pragma("unroll")
+          for (int j = 0; j < 4; ++j) {
+            simdgroup_matrix<half, 8, 8> wa;
+            const float2 f = k3_fp4_pair(wb[j * wj + g * 16 + 4 * s]);
+            wa.thread_elements()[0] = half(f.x);
+            wa.thread_elements()[1] = half(f.y);
+            _Pragma("unroll")
+            for (int t = 0; t < XM_RF; ++t) simdgroup_multiply_accumulate(acc[t][j], wa, xb[t], acc[t][j]);
+          }
+        }
+      } else {
+        float4 xv[XM_RF][2];
+        bool x_ok = true;
+        _Pragma("unroll")
+        for (int t = 0; t < XM_RF; ++t)
+          _Pragma("unroll")
+          for (int e = 0; e < 2; ++e) {
+            const device ushort* xp = (device const ushort*)x + xo[t][e] + 32 * g;
+            float4 r;
+            _Pragma("unroll")
+            for (int s = 0; s < 4; ++s) {
+              const ushort b = xp[8 * s];
+              x_ok = x_ok && xm_bf16_half_exact(b);
+              const float v = as_type<float>(uint(b) << 16);
+              r[s] = (TF_CTL == 1 && !isfinite(v)) ? 0.0f : v;
+            }
+            xv[t][e] = r;
+          }
+        if (simd_all(x_ok)) {
+          _Pragma("unroll")
+          for (int s = 0; s < 4; ++s) {
+            simdgroup_matrix<half, 8, 8> xb[XM_RF];
+            _Pragma("unroll")
+            for (int t = 0; t < XM_RF; ++t)
+              _Pragma("unroll")
+              for (int e = 0; e < 2; ++e) xb[t].thread_elements()[e] = half(xv[t][e][s]);
+            _Pragma("unroll")
+            for (int j = 0; j < 4; ++j) {
+              simdgroup_matrix<half, 8, 8> wa;
+              const float2 f = k3_fp4_pair(wb[j * wj + g * 16 + 4 * s]);
+              wa.thread_elements()[0] = half(f.x);
+              wa.thread_elements()[1] = half(f.y);
+              _Pragma("unroll")
+              for (int t = 0; t < XM_RF; ++t) simdgroup_multiply_accumulate(acc[t][j], wa, xb[t], acc[t][j]);
+            }
+          }
+        } else {
+          _Pragma("unroll")
+          for (int s = 0; s < 4; ++s) {
+            simdgroup_matrix<float, 8, 8> xb[XM_RF];
+            _Pragma("unroll")
+            for (int t = 0; t < XM_RF; ++t)
+              _Pragma("unroll")
+              for (int e = 0; e < 2; ++e) xb[t].thread_elements()[e] = xv[t][e][s];
+            _Pragma("unroll")
+            for (int j = 0; j < 4; ++j) {
+              simdgroup_matrix<float, 8, 8> wa;
+              const float2 f = k3_fp4_pair(wb[j * wj + g * 16 + 4 * s]);
+              wa.thread_elements()[0] = f.x, wa.thread_elements()[1] = f.y;
+              _Pragma("unroll")
+              for (int t = 0; t < XM_RF; ++t) simdgroup_multiply_accumulate(acc[t][j], wa, xb[t], acc[t][j]);
+            }
+          }
+        }
+      }
+#else
       float4 xv[XM_RF][2];
       _Pragma("unroll")
       for (int t = 0; t < XM_RF; ++t)
         _Pragma("unroll")
         for (int e = 0; e < 2; ++e)
           xv[t][e] = FP8 ? xm_x8(*(device const uint*)(x + xo[t][e] + 32 * g)) : xm_x16((device const ushort*)x, xo[t][e] + 32 * g);
-      simdgroup_matrix<float, 8, 8> acc[XM_RF][4];
-      _Pragma("unroll")
-      for (int t = 0; t < XM_RF; ++t)
-        _Pragma("unroll")
-        for (int j = 0; j < 4; ++j) acc[t][j] = simdgroup_matrix<float, 8, 8>(0.0f);
       _Pragma("unroll")
       for (int s = 0; s < 4; ++s) {
         simdgroup_matrix<float, 8, 8> xb[XM_RF];
@@ -153,6 +245,7 @@ inline void xm_sums(thread float (&res)[XM_E], device const uchar* wb, device co
           for (int t = 0; t < XM_RF; ++t) simdgroup_multiply_accumulate(acc[t][j], wa, xb[t], acc[t][j]);
         }
       }
+#endif
       xm_scale<FP8>(cur, acc, sb, sj, g, xs, so);
     }
     int lv = 0;
@@ -190,6 +283,7 @@ inline XmCell xm_cell(uint lane) {
   if (tg.y >= tiles[0].x) return;
   const uint4 tile = tiles[1 + tg.y];
   const ExpertPtrs w = table[tile.x];
+  if (w.w1p == nullptr) return;
   const XmCell cell = xm_cell(lane);
   const uint K = a.K, G = K / 32, n0 = tg.x * 32, first = tile.y, nr = tile.z, n = n0 + cell.fm;
   uint xo[XM_RF][2], so[XM_RF][2];
@@ -200,8 +294,8 @@ inline XmCell xm_cell(uint lane) {
     }
   float res[XM_E];
   device const uchar* wp = sg == 0 ? w.w1p : w.w3p;
-  device const uchar* ws = sg == 0 ? w.w1s : w.w3s;
-  xm_sums<true>(res, wp + n * (K / 2) + cell.fn / 2, ws + n * G, 8 * (K / 2), 8 * G, xc, xo, xs, so, G);
+  const K3ScaleView ws = k3_scale_view(sg == 0 ? w.w1s : w.w3s, n, G);
+  xm_sums<true>(res, wp + n * (K / 2) + cell.fn / 2, ws, 8 * (K / 2), 8 * G, xc, xo, xs, so, G);
   if (sg == 0)
     for (int t = 0; t < XM_RF; ++t)
       for (int j = 0; j < 4; ++j)
@@ -237,13 +331,15 @@ inline XmCell xm_cell(uint lane) {
   if (tg.y >= tiles[0].x) return;
   const uint4 tile = tiles[1 + tg.y];
   const ExpertPtrs w = table[tile.x];
+  if (w.w2p == nullptr) return;
   const XmCell cell = xm_cell(lane);
   const uint K = a.K, G = K / 32, n0 = tg.x * 32, first = tile.y, nr = tile.z, n = n0 + cell.fm;
   uint xo[XM_RF][2];
   for (int t = 0; t < XM_RF; ++t)
     for (int e = 0; e < 2; ++e) xo[t][e] = (first + min(uint(8 * t + cell.fn + e), nr - 1)) * K + cell.fm;
   float res[XM_E];
-  xm_sums<false>(res, w.w2p + n * (K / 2) + cell.fn / 2, w.w2s + n * G, 8 * (K / 2), 8 * G, (device const uchar*)act, xo,
+  const K3ScaleView ws = k3_scale_view(w.w2s, n, G);
+  xm_sums<false>(res, w.w2p + n * (K / 2) + cell.fn / 2, ws, 8 * (K / 2), 8 * G, (device const uchar*)act, xo,
                  nullptr, xo, G);
   for (int t = 0; t < XM_RF; ++t)
     for (int j = 0; j < 4; ++j)

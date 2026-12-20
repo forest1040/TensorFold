@@ -16,11 +16,24 @@ pub fn operators(f: dk.ops.Functions) void {
     if (f.attn_part) |s| for (s.split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(if (pi == 0) 1 else 4), if (pi == 0) 1 else 4);
     note(f.topk, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
     note(f.topk_b, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
+    note(f.topk_b_stream, o.topk.NT, 0, o.topk.MAXCL);
     for (f.mhc) |row| for (row) |fun| note(fun, o.mhc.NT, o.mhc.MAXR * o.mhc.ROWB, 1);
     note(f.mhc_coef, o.mhc.NT, 0, 1);
+    note(f.mhc_proj_coef, o.mhc.NT, 0, 1);
     for (f.mhc_pf, 0..) |fun, i| note(fun, o.mhc_pf.NT, o.mhc_pf.smem(o.mhc_pf.instances[i].fn32), 1);
+    if (f.mhc_pf_fused) |s| {
+        for (s.site) |fun| note(fun, dk.mhc_pf_fused.NT, dk.mhc_pf_fused.smem, 1);
+        note(s.post, dk.mhc_pf_fused.POST_NT, 0, 1);
+    }
     for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
+    for (f.narrow_extra) |fun| note(fun, 2 * 32, 0, 1);
+    note(f.rg_tc.route, o.rg.tc_threads, 0, 1);
+    note(f.rg_tc.ix_wp, o.rg.wp_threads, 0, 1);
+    if (f.rg_sel) |s| {
+        for (s.group) |fun| note(fun, o.rg.select_threads, 0, 1);
+        note(s.row, o.rg.select_row_threads, 0, 1);
+    }
     for (f.pfd, 0..) |width, ki| for (width) |row| for (row, 0..) |fun, i| if (fun) |value| {
         note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
     };
@@ -34,6 +47,7 @@ pub fn operators(f: dk.ops.Functions) void {
     note(f.topk_keys_wide, 1024, 0, 1);
     inline for (.{ "swiglu", "add", "add_bf16", "kv_dense", "kv_gather" }) |name| note(@field(f, name), 256, 0, 1);
     if (f.kv_pack) |fun| note(fun, 256, 0, 1);
+    if (f.kv_local_split) |fun| note(fun, 256, 0, 1);
     if (f.kv_dedup) |row| for (row) |fun| {
         note(fun, 256, 0, 1);
     };
@@ -49,6 +63,19 @@ pub fn operators(f: dk.ops.Functions) void {
     if (f.pick_merge) |fun| note(fun, 1024, 0, 1);
     if (f.ds_accept_rows) |fun| note(fun, 32, 0, 1);
     if (f.engram_fuse_dec) |fun| note(fun, 128, 0, 1);
+    inline for (.{ "ds_cands_part", "ds_cands_part_anchor", "ds_markov_anchor_scores", "ds_markov_anchor_scores_q4_m256", "ds_markov_scores_full", "ds_markov_pack_fp8", "ds_markov_scores_full_fp8", "ds_markov_pack_q4_m256", "ds_markov_scores_full_q4_m256", "ds_dist_topk_pack", "ds_dist_topk_merge", "head_pack_i8_cs", "head_i8_screen", "head_cs_rescore", "q2_s64_pack", "q2_s64_head_screen", "bf16_head_rerank_top128", "vision_fill", "image_keep", "image_split", "image_merge", "lora_b_bf16", "lora_b_f32", "lora_b_bf16_graph", "lora_b_f32_graph", "lora_expert_bank_b_bf16_graph", "iota_vis" }) |name| if (@field(f, name)) |fun| {
+        note(fun, 256, 0, 1);
+    };
+    inline for (.{ "ds_cands_merge", "ds_cands_merge_markov" }) |name| if (@field(f, name)) |fun| {
+        note(fun, 512, 0, 1);
+    };
+    inline for (.{ "lora_a", "lora_a_graph", "lora_a_fp8_graph", "lora_expert_bank_a_fp8_graph" }) |name| if (@field(f, name)) |fun| {
+        note(fun, 128, 0, 1);
+    };
+    if (f.csa2_tc_index) |fun| note(fun, o.csa2_tc.NT, o.csa2_tc.index_smem, 1);
+    if (f.csa2_tc_merge) |fun| note(fun, o.csa2_tc.NT, o.csa2_tc.merge_smem, 1);
+    if (f.csa2_block_union_plan) |fun| note(fun, o.csa2_tc.NT, o.csa2_tc.plan_smem, 1);
+    if (f.csa2_block_union_attn) |fun| note(fun, o.csa2_tc.NT, o.csa2_tc.attn_smem, 1);
 }
 fn gm(f: dk.exl3.Gm) void {
     note(f.f, f.threads, f.smem, 1);
@@ -102,6 +129,12 @@ pub fn dense(f: dk.dense.Functions) void {
     note(f.to_lanes, 256, 0, 1);
     note(f.to_strips, 256, 0, 1);
 }
+pub fn attnPf(f: dk.attn_pf.Set) void {
+    note(f.swa, dk.attn_pf.NT, dk.attn_pf.smem, 1);
+    note(f.comp, dk.attn_pf.NT, dk.attn_pf.smem, 1);
+    note(f.stream, dk.attn_pf.stream.NT, dk.attn_pf.stream.smem, 1);
+    note(f.rms2, dk.attn_pf.rms2.NT, dk.attn_pf.rms2.smem, 1);
+}
 pub fn lin2(f: dk.dense.Lin2) void {
     for (f.lanes) |row| for (row, 0..) |fun, i| {
         const wk: u32 = if (i == 0) 4 else 8;
@@ -128,11 +161,51 @@ pub fn sampling(f: dk.sampling.Functions) void {
         note(gumbel.chunk, 256, 0, 1);
         note(gumbel.fin, 32, 0, 1);
     }
+    if (f.gpu_pick) |gp| {
+        note(gp.max_fin, 32, 0, 1);
+        note(gp.max_merge, 32, 0, 1);
+        note(gp.gumbel_chunk, 256, 0, 1);
+        note(gp.gumbel_fin, 32, 0, 1);
+        note(gp.gumbel_merge, 32, 0, 1);
+        note(gp.nucleus_choose, 256, 0, 1);
+    }
+    if (f.draft_chain_fn) |fun| note(fun, 128, 0, 1);
+    if (f.draft_chain_search_fn) |fun| note(fun, 256, 0, 1);
+    if (f.full_chain) |fc| {
+        note(fc.top2_chunk, 256, 0, 1);
+        note(fc.top2_fin, 32, 0, 1);
+        note(fc.top2_merge, 32, 0, 1);
+        note(fc.conf_finalize, 256, 0, 1);
+    }
+    if (f.nuc_fast) |nf| {
+        note(nf.top_part, 256, 0, 1);
+        note(nf.top_merge, 512, 0, 1);
+        note(nf.stats_sum, 256, 0, 1);
+        note(nf.stats_fin_pack, 32, 0, 1);
+        note(nf.choose_packed, 256, 0, 1);
+        if (nf.top_part_bf16) |fun| note(fun, 256, 0, 1);
+        if (nf.top_merge_bf16) |fun| note(fun, 512, 0, 1);
+    }
+    if (f.nuc_top3) |t3| {
+        note(t3.top3_chunk, 256, 0, 1);
+        note(t3.top3_fin, 32, 0, 1);
+        note(t3.top3_merge, 32, 0, 1);
+        note(t3.mass_chunk, 256, 0, 1);
+        note(t3.mass_fin, 32, 0, 1);
+        note(t3.certify, 32, 0, 1);
+    }
+    if (f.emc) |ef| {
+        note(ef.stats_max, 256, 0, 1);
+        note(ef.stats_sum, 256, 0, 1);
+        note(ef.stats_fin, 32, 0, 1);
+        note(ef.gumbel_chunk, 256, 0, 1);
+        note(ef.nucleus_choose_packed, 256, 0, 1);
+    }
 }
 /// The release projections at their staged tiles' threads and shared bytes, the warp tiles and the glue.
 pub fn release(f: dk.release.Functions) void {
     const r = dk.release;
-    for ([_]r.Form{ .fp8, .bf16, .mxfp4 }, f.staged) |form, row| for (row, [_]r.Size{ .decode, .mid, .prompt }) |fun, size| {
+    for ([_]r.Form{ .fp8, .bf16, .mxfp4, .int8_g32 }, f.staged) |form, row| for (row, [_]r.Size{ .decode, .mid, .prompt }) |fun, size| {
         const t = r.tile(form, size);
         note(fun, t.threads, t.smem, 1);
     };
@@ -140,6 +213,8 @@ pub fn release(f: dk.release.Functions) void {
     note(f.mxfp4_grp, r.tile(.mxfp4, .decode).threads, r.tile(.mxfp4, .decode).smem, 1);
     for (f.warp) |fun| note(fun, r.warp_threads, 0, 1);
     for ([_]cuda.Function{ f.sum, f.actq, f.rms_actq }) |fun| note(fun, r.glue_threads, 0, 1);
+    if (f.actq_i8_blk128) |fun| note(fun, r.glue_threads, 0, 1);
+    if (f.scatter_f32) |fun| note(fun, r.glue_threads, 0, 1);
 }
 /// The release experts: a CTA grouping, four-warp tiles, and the glue at eight warps.
 pub fn releaseExperts(f: dk.release.ex.Functions) void {

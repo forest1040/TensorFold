@@ -44,7 +44,7 @@ fn firstDiff(got: []const u32, want: []const u32) i64 {
 
 /// Submits lines[i] for each i in `which` at once and waits for all of them.
 fn submitAll(eng: api.Engine, io: std.Io, lines: []const Line, which: []const usize, boxes: []Box, id0: api.Id, drafts: bool) !void {
-    var reqs: [16]api.Request = undefined;
+    var reqs: [@import("draft/iface.zig").max_slots]api.Request = undefined;
     if (which.len > reqs.len) return error.TooManyLines;
     for (which, 0..) |i, k| {
         reqs[k] = .{ .prompt = lines[i].prompt, .max_tokens = @intCast(lines[i].tokens.len), .drafts = drafts };
@@ -67,7 +67,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []cons
     var it = std.mem.tokenizeScalar(u8, text, '\n');
     while (it.next()) |l| try lines.append(a, try std.json.parseFromSliceLeaky(Line, a, l, .{ .ignore_unknown_fields = true }));
     const n = lines.items.len;
-    if (n == 0 or n > 16) return error.BadTrace;
+    if (n == 0 or n > @import("draft/iface.zig").max_slots) return error.BadTrace;
     const drafts = try @import("sys").environment.read(bool, "TF_DSV41_DRAFTS", false);
     const s = try se.Served.open(gpa, io, pack, assets, drafts, null, null);
     defer se.Served.close(s);

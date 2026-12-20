@@ -313,13 +313,13 @@ pub fn cleanupPendingShadows(b: *Batch) !void {
 }
 
 /// Collect up to `max_branches` idle slots not reserved by `reserved_mask` or active as shadows.
-pub fn findFreeShadows(b: *const Batch, primary: u32, reserved_mask: u16, out: *[max_branches]u32) usize {
+pub fn findFreeShadows(b: *const Batch, primary: u32, reserved_mask: u32, out: *[max_branches]u32) usize {
     const k = b.f.kv orelse return 0;
     var n_free: usize = 0;
     for (0..b.ss.n) |s_usize| {
         const s: u32 = @intCast(s_usize);
         if (s == primary) continue;
-        if ((reserved_mask & (@as(u16, 1) << @intCast(s))) != 0) continue;
+        if ((reserved_mask & (@as(u32, 1) << @intCast(s))) != 0) continue;
         if (b.tree.isShadow(s)) continue;
         if (b.ss.states[s].pos == 0 and b.ss.states[s].pending == null and b.pend[s] == null and k.slots[s].len == 0) {
             if (n_free < out.len) {
@@ -343,7 +343,7 @@ pub fn parallelTreeEligible(n_branches: usize, n_free: usize, total_rows: usize,
 }
 
 /// Execute a tree segment via parallel shadow slots in one forward, falling back to serial chains when needed.
-pub fn targetTreeWindow(b: *Batch, sg: iface.Segment, choice_out: []u32, sampler: ?*samp.GpuSampler, grammar: ?*gg.Masks, more: bool, reserved_mask: u16) !void {
+pub fn targetTreeWindow(b: *Batch, sg: iface.Segment, choice_out: []u32, sampler: ?*samp.GpuSampler, grammar: ?*gg.Masks, more: bool, reserved_mask: u32) !void {
     var masked: [gg.max_rows]gg.Row = undefined;
     if ((try gg.segmentRows(&masked, &.{sg})).len > 0 and grammar == null) return error.StructuresUnsupported;
     if (sg.logrows.len != (if (sg.logprobs != null) sg.tokens.len else @as(usize, 0))) return error.LogprobRow;

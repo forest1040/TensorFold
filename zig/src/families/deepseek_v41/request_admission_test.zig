@@ -32,11 +32,12 @@ const Host = struct {
     damage: bool = false,
     fail: ?anyerror = null,
 
-    pub fn find(h: *Host, prompt: []const u32) !?sessions.store.Hit {
+    pub fn find(h: *Host, prompt: []const u32, lora_active: bool) !?sessions.store.Hit {
         const ids = try h.gpa.alloc(i32, prompt.len);
         defer h.gpa.free(ids);
         for (prompt, ids) |id, *out| out.* = @intCast(id);
-        return h.store.find(41, ids);
+        const tag: u32 = if (lora_active) (41 | (1 << 9)) else 41;
+        return h.store.find(tag, ids);
     }
     pub fn poolPlan(h: *Host, n: u64, max_new: u64, hit: ?sessions.store.Hit, held: []const u32, extra: u32, spills: *std.ArrayList(u32)) !kv.sess.Plan {
         return kv.sess.admit(h.store, hit, n, max_new, h.kx.slot.capacity, held, extra, spills);
@@ -88,12 +89,12 @@ fn stockGrowth(world: u32, rank: u32) !void {
     @memset(prompt, 9);
     var h: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = active } };
     try t.expect(pool.available() > 0 and @as(u64, pool.available()) * pool.page < prompt.len);
-    _ = try admission.resumeRequest(&h, prompt, 256);
+    _ = try admission.resumeRequest(&h, prompt, 256, false);
     try t.expect(h.spills > 0 and bound.released);
     try t.expect(active.quota.? >= (prompt.len + 256 + kv.sess.slack + 511) / 512);
     // A concurrent request cannot consume the active request's unmapped reservation.
     var h2: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = next } };
-    _ = try admission.resumeRequest(&h2, prompt, 256);
+    _ = try admission.resumeRequest(&h2, prompt, 256, false);
     try active.ensure(65536);
     try next.ensure(65536);
     try active.ensure(prompt.len + 256);
@@ -121,12 +122,12 @@ test "pool growth: active reservations refuse without mutation, partial prefill 
     const next = try pool.newSlot(512);
     var h: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = active } };
     const prompt: [300]u32 = @splat(4);
-    _ = try admission.resumeRequest(&h, &prompt, 64);
+    _ = try admission.resumeRequest(&h, &prompt, 64, false);
     try active.ensure(128);
     const free = pool.freePages();
     const available = pool.available();
     var h2: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = next } };
-    try t.expectError(error.LaneMemory, admission.resumeRequest(&h2, &prompt, 64));
+    try t.expectError(error.LaneMemory, admission.resumeRequest(&h2, &prompt, 64, false));
     try t.expectEqual(@as(usize, 0), h2.sent);
     try t.expectEqual(free, pool.freePages());
     try t.expectEqual(available, pool.available());
@@ -136,7 +137,7 @@ test "pool growth: active reservations refuse without mutation, partial prefill 
     try t.expectError(error.PoolExhausted, next.ensure(512));
     try t.expectEqual(@as(u32, 8), active.len);
     _ = try active.releaseAll();
-    _ = try admission.resumeRequest(&h2, &prompt, 64);
+    _ = try admission.resumeRequest(&h2, &prompt, 64, false);
     try next.ensure(prompt.len + 64);
     _ = try next.releaseAll();
     try t.expectEqual(pool.npages, pool.available());
@@ -157,13 +158,13 @@ test "pool growth: a damaged RAM hit re-prices its lost shared credit, device an
     _ = try save(&store, idle, &ids, &bound);
     const prompt: [300]u32 = @splat(7);
     var h: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = active }, .damage = true };
-    const r = try admission.resumeRequest(&h, &prompt, 64);
+    const r = try admission.resumeRequest(&h, &prompt, 64, false);
     try t.expect(r.damaged and r.at == 0 and h.sent == 2);
     try active.ensure(prompt.len + 64);
     _ = try active.releaseAll();
     for ([_]anyerror{ error.CudaFailed, error.PeerFailed }) |err| {
         h.fail = err;
-        try t.expectError(err, admission.resumeRequest(&h, &prompt, 64));
+        try t.expectError(err, admission.resumeRequest(&h, &prompt, 64, false));
         try t.expectEqual(@as(u32, 0), active.len);
     }
 }

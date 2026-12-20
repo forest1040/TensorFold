@@ -214,7 +214,7 @@ pub fn ingest(x: *const Ctx, e: mtl.ComputeEncoder, d: *const dw.Weights, taps: 
     for (d.stages, rings) |*w, ring| try keys(x, e, w, x.s.hq, ring, pos, dest);
 }
 
-/// Dense FP8 projection for ingest: decode kernels up to 16 rows, bit-equal prompt MMA above 16 rows.
+/// Dense FP8 projection for ingest: unified x.proj (M5 NAX up to 64 rows, M3 tiled/MMA), prompt MMA above max_rows.
 fn projIngest(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: weights.Fp8, out: Ref) !void {
     if (x.rows > pipelines.max_rows) {
         const m = pipelines.fp8_mma;
@@ -230,6 +230,44 @@ fn projIngestLayer(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: *const weig
         return x.x3Proj(e, mat, in, out, false);
     }
     return projIngest(x, e, in, ctx_.fp8Of(w, f) orelse return error.MissingProjection, out);
+}
+
+/// One slot's slice in a batched multi-slot concurrent ingest (rows land at `[r0 .. r0 + rows)` in `ib.quant`).
+pub const IngestPiece = struct { taps: Ref, r0: u32, rows: u32 };
+
+/// Batched multi-slot concurrent ingest: runs `actqRows` per slot in parallel, then ONE single `main_proj` (78.6 MB) +
+/// `normq` + `wkv` + `key` across all `x.rows` combined (eliminates 3x redundant weight streaming & 15 barriers at c=4!).
+pub fn ingestBatch(x: *const Ctx, e: mtl.ComputeEncoder, d: *const dw.Weights, ib: *const IngestBuf, pieces: []const IngestPiece, rings: []const mtl.Buffer, pos: Ref, dest: Ref) !void {
+    const c = x.c;
+    const f = pipelines.fused;
+    const cv = ctx_.cv;
+    for (pieces) |pc| {
+        try cl.actqRows(x.p, e, pc.taps, plus(ib.quant, @as(usize, pc.r0) * d.main_proj.k * 2), pc.rows, d.main_proj.k);
+    }
+    e.barrier();
+    try projIngest(x, e, ib.quant, d.main_proj, ib.h);
+    e.barrier();
+    try cl.normq(x.p, e, ib.h, d.main_norm, ib.hn, ib.hq, x.rows, c.hidden, c.eps);
+    e.barrier();
+    for (d.stages, 0..) |*w, i| {
+        try projIngest(x, e, ib.hq, w.wkv, ib.stageRef(ib.kv, i));
+    }
+    e.barrier();
+    for (d.stages, rings, 0..) |*w, ring, i| {
+        const k: f.Kv = .{
+            .kv = cv(f.Ref, ib.stageRef(ib.kv, i)),
+            .w = cv(f.Ref, w.kv_norm),
+            .kvn = cv(f.Ref, ib.stageRef(ib.kvn, i)),
+            .kvr = cv(f.Ref, ib.stageRef(ib.kvr, i)),
+            .kvq = cv(f.Ref, ib.stageRef(ib.kvq, i)),
+            .ring = .{ .buf = ring },
+            .pos = cv(f.Ref, pos),
+            .table = cv(f.Ref, x.table(w.layer)),
+            .dest = cv(f.Ref, dest),
+            .reps = 1,
+        };
+        try cl.key(x.p, e, k, x.rows, c.head_dim, c.eps);
+    }
 }
 
 /// Concurrent batched ingest (1..window rows): mainRows, parallel stages' wkv, then parallel stages' keyStore.
@@ -296,7 +334,8 @@ pub const Rows = struct {
 };
 
 /// A stage's attention: q and the block's keys, then bidirectional DSpark block attention (or decode fallback).
-fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring: mtl.Buffer, rows: Rows) !void {
+/// Optionally finishes an overlapping `hc_attn` mixSums (`fin`) after Wave 1's barrier.
+fn attentionWith(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring: mtl.Buffer, rows: Rows, fin: ?pipelines.fused.Mix) !void {
     const c = x.c;
     const s = x.s;
     const gp = &x.p.glue;
@@ -307,6 +346,7 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
     try x.lin(e, s.hq, w, .wq_a, s.qa);
     try x.lin(e, s.hq, w, .wkv, s.kv);
     e.barrier();
+    if (fin) |m| pipelines.fused.mixFinish(&x.p.fused, e, m, R);
     try cl.normq(x.p, e, s.qa, w.q_norm, s.qr, s.qrq, R, c.q_lora, c.eps);
     try keyStore(x, e, w, ring, rows.pos, rows.dest);
     e.barrier();
@@ -340,18 +380,86 @@ pub fn shape(x: *const Ctx) !moe.Shape {
         .topk = x.c.dspark_topk,
         .route = x.p.route_dspark orelse return error.NoDspark,
         .plan = x.p.gate_plan_dspark,
+        .plan_256 = x.p.gate_plan_256_dspark,
     };
 }
 
 /// One stage as layer.encode runs a layer, with the draft attention and the drafter's MoE.
 pub fn stage(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io: layer.Io, ring: mtl.Buffer, rows: Rows) !void {
+    return stageFused(x, e, w, io, ring, rows, false, null);
+}
+
+/// Cross-stage fused variant mirroring `layer.encodeFused`: `pre_done` skips o_prenorm and overlaps hc_attn
+/// mixSums/mixFinish inside attention; `next_attn_norm` fuses this stage's MoE combpost with the next stage's prenorm.
+pub fn stageFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io: layer.Io, ring: mtl.Buffer, rows: Rows, pre_done: bool, next_attn_norm: ?Ref) !void {
     const s = x.s;
-    const ma = try layer.mixNorm(x, e, io.x, w.hc_attn, s.mix_a, io.pre, w.attn_norm, .{ s.h, s.hn, s.hq });
+    if (pre_done) {
+        const f = pipelines.fused;
+        const cr = ctx_.cv;
+        const h = layer.hc(x);
+        const ma: f.Mix = .{
+            .x = cr(f.Ref, io.x),
+            .w = .{ cr(f.Ref, w.hc_attn[0]), cr(f.Ref, w.hc_attn[1]), cr(f.Ref, w.hc_attn[2]) },
+            .out = .{ cr(f.Ref, s.mix_a[0]), cr(f.Ref, s.mix_a[1]), cr(f.Ref, s.mix_a[2]) },
+            .part = cr(f.Ref, s.hcp),
+            .h = .{ .dim = h.dim, .iters = h.iters, .eps = h.eps, .hc_eps = h.hc_eps, .alpha = h.alpha },
+        };
+        f.mixSums(&x.p.fused, e, ma, x.rows);
+        try attentionWith(x, e, w, ring, rows, ma);
+        e.barrier();
+    } else {
+        const ma = try layer.mixNorm(x, e, io.x, w.hc_attn, s.mix_a, io.pre, w.attn_norm, .{ s.h, s.hn, s.hq });
+        e.barrier();
+        layer.mixFin(x, e, ma);
+        try attentionWith(x, e, w, ring, rows, null);
+        e.barrier();
+    }
+    try ffnWith(x, e, w, io, try shape(x), next_attn_norm);
+}
+
+fn ffnWith(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io: layer.Io, sh: moe.Shape, next_attn_norm: ?Ref) !void {
+    const s = x.s;
+    const R = x.rows;
+    const H = x.c.hidden;
+    const j: moe.Join = .{
+        .res = s.x1,
+        .post = s.mix_f[1],
+        .comb = s.mix_f[2],
+        .out = io.x_out,
+        .next_pre = if (next_attn_norm != null and layer.wide(H)) io.pre_out else null,
+        .next_w = if (layer.wide(H)) next_attn_norm else null,
+    };
+    if (!layer.wide(H)) {
+        cl.hcpost(x.p, e, s.aout, io.x, s.mix_a[1], s.mix_a[2], s.x1, R, H);
+        e.barrier();
+        const mf = try layer.mixNorm(x, e, s.x1, w.hc_ffn, .{ io.pre_out, s.mix_f[1], s.mix_f[2] }, s.mix_a[0], w.ffn_norm, .{ s.h2, s.hn2, s.hq2 });
+        e.barrier();
+        layer.mixFin(x, e, mf);
+        try moe.encodeWith(x, e, w, sh, j, null);
+        return e.barrier();
+    }
+    const f = pipelines.fused;
+    const o = pipelines.fold;
+    const cr = ctx_.cv;
+    const post: o.Post = .{ .branch = cr(o.Ref, s.aout), .post = cr(o.Ref, s.mix_a[1]), .comb = cr(o.Ref, s.mix_a[2]), .x1 = cr(o.Ref, s.x1) };
+    const run_hot = moe.runsHot(x, w);
+    if (run_hot) {
+        try o.prenormPostXq(&x.p.fold, e, cr(o.Ref, io.x), cr(o.Ref, s.mix_a[0]), cr(o.Ref, w.ffn_norm), cr(o.Ref, s.h2), cr(o.Ref, s.hn2), cr(o.Ref, s.hq2), post, cr(o.Ref, s.xq), cr(o.Ref, s.xqs), R, H, x.c.eps);
+    } else {
+        try o.prenormPost(&x.p.fold, e, cr(o.Ref, io.x), cr(o.Ref, s.mix_a[0]), cr(o.Ref, w.ffn_norm), cr(o.Ref, s.h2), cr(o.Ref, s.hn2), cr(o.Ref, s.hq2), post, R, H, x.c.eps);
+    }
     e.barrier();
-    layer.mixFin(x, e, ma);
-    try attention(x, e, w, ring, rows);
+    const h = layer.hc(x);
+    const m: f.Mix = .{
+        .x = cr(f.Ref, s.x1),
+        .w = .{ cr(f.Ref, w.hc_ffn[0]), cr(f.Ref, w.hc_ffn[1]), cr(f.Ref, w.hc_ffn[2]) },
+        .out = .{ cr(f.Ref, io.pre_out), cr(f.Ref, s.mix_f[1]), cr(f.Ref, s.mix_f[2]) },
+        .part = cr(f.Ref, s.hcp),
+        .h = .{ .dim = h.dim, .iters = h.iters, .eps = h.eps, .hc_eps = h.hc_eps, .alpha = h.alpha },
+    };
+    f.mixSums(&x.p.fused, e, m, R);
+    try moe.encodeWithXq(x, e, w, sh, j, m, run_hot);
     e.barrier();
-    try layer.ffn(x, e, w, io, try shape(x));
 }
 
 /// The block's token ids into all four streams of streams[0] (the shared embedding), the pre mix one-hot.
@@ -368,7 +476,19 @@ pub fn head(x: *const Ctx, e: mtl.ComputeEncoder, top: *const weights.Top, d: *c
     e.barrier();
     g.rmsnorm(gp, e, b.hf, d.norm, b.hfn, x.rows, c.hidden, c.eps);
     e.barrier();
-    if (d.head) |h| return x.proj(e, b.hfn, h.fp8, b.logits, true);
+    if (d.head) |h| {
+        if (h.is_q2_s64 and top.head_x3 == null) {
+            const o = pipelines.fold;
+            o.q2S64HeadRerank(&x.p.fold, e, ctx_.cv(o.Ref, b.hfn), ctx_.cv(o.Ref, h.fp8.w), ctx_.cv(o.Ref, h.fp8.s), ctx_.cv(o.Ref, top.head), ctx_.cv(o.Ref, b.logits), x.rows, h.fp8.k, h.fp8.n);
+            return;
+        }
+        if (h.is_fp4) {
+            const o = pipelines.fold;
+            o.mxfp4Head(&x.p.fold, e, ctx_.cv(o.Ref, b.hfn), ctx_.cv(o.Ref, h.fp8.w), ctx_.cv(o.Ref, h.fp8.s), ctx_.cv(o.Ref, b.logits), x.rows, h.fp8.k, h.fp8.n);
+            return;
+        }
+        return x.proj(e, b.hfn, h.fp8, b.logits, true);
+    }
     // an EXL3 pack's head is the target's shared trellis group; its `top.head` is a stub, never read
     if (top.head_x3) |m| return x.x3Proj(e, m, b.hfn, b.logits, true);
     if (c.format == .exl3) return error.MissingProjection;

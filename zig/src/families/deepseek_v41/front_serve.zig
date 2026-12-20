@@ -146,13 +146,14 @@ fn handlePrefill(
     @memcpy(std.mem.sliceAsBytes(ids_buf[0..total]), payload[12..][0 .. @as(usize, total) * 4]);
     try ch.release();
 
+    const lora_on = if (m.f.lora) |la| la.alias == null else false;
     var resumed: usize = 0;
     const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
     const ok: ?anyerror = blk: {
         if (m.f.slot.pending != null) m.f.drop() catch |err| break :blk err;
         if (m.f.slot.pos == 0) {
             if (m.sessions) |ss| {
-                resumed = @intCast(ss.resume_(ids_buf[0..total], null) catch |err| break :blk err);
+                resumed = @intCast(ss.resume_(ids_buf[0..total], null, lora_on) catch |err| break :blk err);
             }
         } else {
             resumed = @intCast(m.f.slot.pos);
@@ -161,7 +162,7 @@ fn handlePrefill(
         if (save_at) |s_at| {
             const cut: usize = @intCast(s_at);
             if (cut > resumed) m.f.prefill(ids_buf[resumed..cut]) catch |err| break :blk err;
-            _ = m.sessions.?.savePrompt() catch |err| {
+            _ = m.sessions.?.savePrompt(lora_on) catch |err| {
                 log.warn("savePrompt at {d} skipped: {s}", .{ cut, @errorName(err) });
             };
             if (total > cut) m.f.prefill(ids_buf[cut..total]) catch |err| break :blk err;

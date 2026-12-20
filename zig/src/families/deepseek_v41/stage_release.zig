@@ -51,10 +51,111 @@ pub fn group(gpa: std.mem.Allocator, io: Io, pack: *const Pack, form: plan.Form)
             try cut(io, pack, gpa, f.scale, (f.k + 31) / 32, div(f.rows, 32), div(f.cols, 32), s);
             return .{ .w = w, .s = s };
         },
+        .int8_g32 => |f| {
+            const w = try gpa.alignedAlloc(u8, .@"16", @as(usize, f.rows.len) * f.cols.len);
+            errdefer gpa.free(w);
+            try cut(io, pack, gpa, f.weight, f.k, f.rows, f.cols, w);
+            const s_cols: Share = .{ .lo = 2 * (f.cols.lo / 32), .len = 2 * (f.cols.len / 32) };
+            const s = try gpa.alignedAlloc(u8, .@"16", @as(usize, f.rows.len) * s_cols.len);
+            errdefer gpa.free(s);
+            try cut(io, pack, gpa, f.scale, 2 * @as(u64, f.k / 32), f.rows, s_cols, s);
+            return .{ .w = w, .s = s };
+        },
+        .hi6_lut64 => |f| {
+            const pk = @import("pack.zig");
+            if (f.k == 0 or (f.k & 127) != 0 or (f.cols.lo & 127) != 0 or (f.cols.len & 127) != 0 or
+                f.rows.len == 0 or f.cols.len == 0 or
+                f.rows.lo + f.rows.len > f.n or f.cols.lo + f.cols.len > f.k)
+            {
+                return error.UnexpectedShape;
+            }
+            if (f.meta.rotation != 0 and (f.cols.lo != 0 or f.cols.len != f.k)) {
+                return error.SplitNotOnBlocks;
+            }
+            const need_full_codes: u64 = @as(u64, f.n) * @as(u64, f.k >> 2) * 3;
+            const need_full_scales: u64 = 64 + @as(u64, f.n) * @as(u64, f.k >> 7) * 2;
+            if (f.meta.data_bytes != need_full_codes or f.meta.scale_bytes != need_full_scales or f.meta.aux_bytes != 0) {
+                return error.BadScales;
+            }
+            const data_info: Info = .{
+                .file = f.meta.file,
+                .dtype = .u8,
+                .rank = 1,
+                .shape = .{ @intCast(f.meta.data_bytes), 1, 1, 1, 1 },
+                .start = f.meta.data_offset,
+                .nbytes = f.meta.data_bytes,
+            };
+            const scale_info: Info = .{
+                .file = f.meta.file,
+                .dtype = .u8,
+                .rank = 1,
+                .shape = .{ @intCast(f.meta.scale_bytes), 1, 1, 1, 1 },
+                .start = f.meta.scale_offset,
+                .nbytes = f.meta.scale_bytes,
+            };
+            const dst_lo_bytes: usize = @intCast(f.cols.len >> 1);
+            const dst_hi_bytes: usize = @intCast(f.cols.len >> 2);
+            const dst_row_bytes: usize = dst_lo_bytes + dst_hi_bytes;
+            const dst_sc_row: usize = @intCast((f.cols.len >> 7) * 2);
+            const w = try gpa.alignedAlloc(u8, .@"16", @as(usize, f.rows.len) * dst_row_bytes);
+            errdefer gpa.free(w);
+            const s = try gpa.alignedAlloc(u8, .@"16", 64 + @as(usize, f.rows.len) * dst_sc_row);
+            errdefer gpa.free(s);
+            try pack.read(io, scale_info, .{ .offset = 0, .len = 64 }, s[0..64]);
+            if (f.cols.lo == 0 and f.cols.len == f.k) {
+                try pack.read(io, data_info, .{ .offset = @as(u64, f.rows.lo) * dst_row_bytes, .len = w.len }, w);
+                try pack.read(io, scale_info, .{ .offset = 64 + @as(u64, f.rows.lo) * dst_sc_row, .len = s.len - 64 }, s[64..]);
+            } else {
+                const src_lo_bytes: u64 = f.k >> 1;
+                const src_hi_bytes: u64 = f.k >> 2;
+                const src_row_bytes: u64 = src_lo_bytes + src_hi_bytes;
+                const src_sc_row: u64 = (f.k >> 7) * 2;
+                const lo_off: usize = @intCast(f.cols.lo >> 1);
+                const hi_off: usize = @intCast(f.cols.lo >> 2);
+                const sc_off: usize = @intCast((f.cols.lo >> 7) * 2);
+                const tmp_w = try gpa.alloc(u8, @intCast(src_row_bytes));
+                defer gpa.free(tmp_w);
+                const tmp_s = try gpa.alloc(u8, @intCast(src_sc_row));
+                defer gpa.free(tmp_s);
+                for (0..f.rows.len) |r| {
+                    const row_idx: u64 = f.rows.lo + r;
+                    try pack.read(io, data_info, .{ .offset = row_idx * src_row_bytes, .len = src_row_bytes }, tmp_w);
+                    const dst_row = w[r * dst_row_bytes ..][0..dst_row_bytes];
+                    @memcpy(dst_row[0..dst_lo_bytes], tmp_w[lo_off..][0..dst_lo_bytes]);
+                    @memcpy(dst_row[dst_lo_bytes..dst_row_bytes], tmp_w[@as(usize, @intCast(src_lo_bytes)) + hi_off ..][0..dst_hi_bytes]);
+                    try pack.read(io, scale_info, .{ .offset = 64 + row_idx * src_sc_row, .len = src_sc_row }, tmp_s);
+                    @memcpy(s[64 + r * dst_sc_row ..][0..dst_sc_row], tmp_s[sc_off..][0..dst_sc_row]);
+                }
+            }
+            try pk.validateHi6LutAndScales(s, f.rows.len, f.cols.len);
+            return .{ .w = w, .s = s };
+        },
         .bf16 => |f| {
             const w = try gpa.alignedAlloc(u8, .@"16", 2 * @as(usize, f.rows.len) * f.cols.len);
             errdefer gpa.free(w);
             try cut(io, pack, gpa, f.weight, 2 * @as(u64, f.k), f.rows, .{ .lo = 2 * f.cols.lo, .len = 2 * f.cols.len }, w);
+            return .{ .w = w, .s = try gpa.alignedAlloc(u8, .@"16", 0) };
+        },
+        .bf16_c12 => |f| {
+            const c12 = @import("core").sioq_c12;
+            const blob = try gpa.alloc(u8, @intCast(f.blob.nbytes));
+            defer gpa.free(blob);
+            try pack.read(io, f.blob, .{ .offset = 0, .len = f.blob.nbytes }, blob);
+            if (f.cols.lo == 0 and f.cols.len == f.k) {
+                const w = try gpa.alignedAlloc(u8, .@"16", 2 * @as(usize, f.rows.len) * f.cols.len);
+                errdefer gpa.free(w);
+                try c12.decodeRowSlice(blob, f.k, f.rows.lo, f.rows.len, std.mem.bytesAsSlice(u16, w));
+                return .{ .w = w, .s = try gpa.alignedAlloc(u8, .@"16", 0) };
+            }
+            const full_rows = try gpa.alloc(u16, @as(usize, f.rows.len) * f.k);
+            defer gpa.free(full_rows);
+            try c12.decodeRowSlice(blob, f.k, f.rows.lo, f.rows.len, full_rows);
+            const w = try gpa.alignedAlloc(u8, .@"16", 2 * @as(usize, f.rows.len) * f.cols.len);
+            errdefer gpa.free(w);
+            const dst = std.mem.bytesAsSlice(u16, w);
+            for (0..f.rows.len) |r| {
+                @memcpy(dst[r * f.cols.len ..][0..f.cols.len], full_rows[r * f.k + f.cols.lo ..][0..f.cols.len]);
+            }
             return .{ .w = w, .s = try gpa.alignedAlloc(u8, .@"16", 0) };
         },
         .exl3 => return error.UnexpectedTensor,
@@ -65,7 +166,7 @@ pub fn group(gpa: std.mem.Allocator, io: Io, pack: *const Pack, form: plan.Form)
 pub fn experts(gpa: std.mem.Allocator, io: Io, pack: *const Pack, block: []const u8, x: *const plan.ExpertsPlan) !GroupImage {
     const f = switch (x.form) {
         .mxfp4 => |m| m,
-        .exl3, .tfq6 => return error.UnexpectedTensor,
+        .exl3, .sioq_cpt, .tfq6 => return error.UnexpectedTensor,
     };
     const wb = @as(usize, f.rows.len) * f.cols.len / 2;
     const sb = @as(usize, f.rows.len) * f.cols.len / 32;
@@ -166,4 +267,55 @@ test "release images: FP8 rows, columns and block scales, BF16 columns and MXFP4
         for (0..16) |c| try std.testing.expectEqual(pattern(3 + 2 * ex, r * 32 + 16 + c), e.w[(ex * 64 + r) * 16 + c]);
         try std.testing.expectEqual(pattern(4 + 2 * ex, r * 2 + 1), e.s[ex * 64 + r]);
     };
+}
+
+test "release images: INT8-g32 and lossless SC12 stage with 0-ULP roundtrip" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const pk = @import("pack.zig");
+    const c12 = @import("core").sioq_c12;
+
+    var bf16_src: [4 * 64]u16 = undefined;
+    for (&bf16_src, 0..) |*v, i| v.* = @intCast(0x3C00 + (i * 19) % 512);
+    const c12_buf = try a.alloc(u8, c12.maxBytes(bf16_src.len));
+    defer a.free(c12_buf);
+    const c12_len = try c12.encode(&bf16_src, c12_buf);
+
+    const specs = [_]pk.Spec{
+        .{ .name = "i8.weight", .dtype = "I8", .shape = &.{ 4, 64 } },
+        .{ .name = "i8.scale", .dtype = "F16", .shape = &.{ 4, 2 } },
+        .{ .name = "c12.weight.c12", .dtype = "U8", .shape = &.{c12_len} },
+    };
+    const sizes = [_]usize{ 4 * 64, 4 * 2 * 2, c12_len };
+    const img = try pk.image(a, &specs);
+    defer a.free(img);
+    var total: usize = 0;
+    for (sizes) |n| total += n;
+    var at = img.len - total;
+    for (0..sizes[0]) |i| img[at + i] = pattern(7, i);
+    at += sizes[0];
+    for (0..sizes[1]) |i| img[at + i] = pattern(8, i);
+    at += sizes[1];
+    @memcpy(img[at..][0..c12_len], c12_buf[0..c12_len]);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = img });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var p = try Pack.open(a, io, dir);
+    defer p.deinit();
+
+    // INT8-g32 column slice [32..64) -> scale column 1 (bytes 2..3 of each 4-byte scale row)
+    var g = try group(a, io, &p, .{ .int8_g32 = .{ .weight = try p.need("i8.weight"), .scale = try p.need("i8.scale"), .n = 4, .k = 64, .rows = .{ .lo = 1, .len = 2 }, .cols = .{ .lo = 32, .len = 32 } } });
+    defer g.deinit(a);
+    for (0..2) |r| {
+        for (0..32) |c| try std.testing.expectEqual(pattern(7, (1 + r) * 64 + 32 + c), g.w[r * 32 + c]);
+        for (0..2) |b| try std.testing.expectEqual(pattern(8, (1 + r) * 4 + 2 + b), g.s[r * 2 + b]);
+    }
+
+    // SC12 row slice [1..3) -> 0-ULP bit-exact match with bf16_src[64..192)
+    var h = try group(a, io, &p, .{ .bf16_c12 = .{ .blob = try p.need("c12.weight.c12"), .n = 4, .k = 64, .rows = .{ .lo = 1, .len = 2 }, .cols = .{ .lo = 0, .len = 64 } } });
+    defer h.deinit(a);
+    try std.testing.expectEqualSlices(u16, bf16_src[64..192], std.mem.bytesAsSlice(u16, h.w));
 }
