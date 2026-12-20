@@ -26,6 +26,7 @@
     "TF_DFLASH_GRAPH",
     "TF_DFLASH_QL_SPAN",
     "TF_DRAFT_NODES",
+    "TF_DRAFT_NOISE_WEIGHT",
     "TF_DSPINE_WINDOW",
     "TF_EXL3_DISP",
     "TF_EXPLAIN",
@@ -42,9 +43,26 @@
     "TF_GLM_CONTEXT_CEILING",
     "TF_GLM_RANK",
     "TF_GLM_WORLD",
+    "TF_INK2_DF2_BETA",
+    "TF_INK2_DF2_GUMBEL",
+    "TF_INK2_DF2_SOFTCAP",
+    "TF_INK2_DF2_SOFTCAP_MODE",
+    "TF_INK2_DF2_VOCAB_BUCKETS",
+    "TF_INK2_EXPERTS_LEGACY",
     "TF_INK2_GPU_TOKENS",
+    "TF_INK2_KV_Q8",
+    "TF_INK2_LOOP_LEGACY",
     "TF_INK2_PREFILL_1024",
     "TF_INK2_PROF",
+    "TF_INK2_PROF_PREFILL",
+    "TF_INK2_ROUTER_LEGACY",
+    "TF_INK2_SIOQ_KV_ABI_SALT",
+    "TF_INK2_SIOQ_KV_DIR",
+    "TF_INK2_SIOQ_KV_MAX_GIB",
+    "TF_INK2_SIOQ_KV_SKIP_CRC",
+    "TF_INK2_SLIDE_LEGACY",
+    "TF_INK2_SMALL_DUMP_LOGITS",
+    "TF_INK2_SMALL_PROF",
     "TF_INKLING2_BATCH_RESET",
     "TF_INKLING2_CKPT",
     "TF_INKLING2_COMMIT_VISITS",
@@ -61,6 +79,7 @@
     "TF_INKLING2_REAL",
     "TF_INKLING2_RELBIAS",
     "TF_INKLING2_SLIDING_V2",
+    "TF_INKLING2_SIOQ_TRUNK",
     "TF_INKLING2_TINY",
     "TF_INKLING2_UNIT_SUMS",
     "TF_INK_AUTO_DRAFTER",
@@ -3208,9 +3227,111 @@
       "family": "inkling2"
     },
     {
+      "name": "TF_INK2_DF2_BETA",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 DFlash2 inverse temperature tuning for sampled drafts; verified target acceptance preserves exact distribution.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_DF2_GUMBEL",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 keyed Gumbel coupling toggle for DFlash2 drafting; target acceptance preserves exact distribution.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_DF2_SOFTCAP",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 DFlash2 selector softcap override; target acceptance preserves exact distribution.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_DF2_SOFTCAP_MODE",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 DFlash2 selector softcap placement override; target acceptance preserves exact distribution.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_DF2_VOCAB_BUCKETS",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 script-range dynamic draft vocabulary bucket toggle for DFlash2; target acceptance preserves exact distribution.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_EXPERTS_LEGACY",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 Metal 4.1 NAX routed expert fallback toggle for Inkling 2 Mini.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_KV_Q8",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 Q8_g32 Global-8 KV cache toggle for Inkling 2 Mini.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_LOOP_LEGACY",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 Metal 4.1 NAX loop kernel fallback toggle for Inkling 2 Mini.",
+      "family": "inkling2"
+    },
+    {
       "name": "TF_INK2_PROF",
       "kind": "environment",
       "reason": "Decode stage timings and host counts; profiling splits command buffers at stage boundaries but selects no kernel or path.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_PROF_PREFILL",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 prefill stage timing logger; logs only, never changes kernel arithmetic.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_ROUTER_LEGACY",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 Metal 4.1 NAX router fallback toggle for Inkling 2 Mini.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_SIOQ_KV_ABI_SALT",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 ABI key salt for .sioq-kv prefix cache invalidation.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_SIOQ_KV_DIR",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 directory path for decoupled .sioq-kv NVMe prefix cache storage.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_SIOQ_KV_MAX_GIB",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 disk budget cap in GiB for .sioq-kv prefix cache storage.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_SIOQ_KV_SKIP_CRC",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 optional stripe CRC skip flag on .sioq-kv reload.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_SLIDE_LEGACY",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 Metal 4.1 NAX sliding prompt attention fallback toggle for Inkling 2 Mini.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_SMALL_DUMP_LOGITS",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 diagnostic logits dump path for Inkling 2 Small.",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INK2_SMALL_PROF",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 forward stage timing logger for Inkling 2 Small; logs only.",
       "family": "inkling2"
     },
     {
@@ -3259,6 +3380,12 @@
       "name": "TF_INKLING2_REAL",
       "kind": "lenient",
       "reason": "Real Mini checkpoint directory consumed by names_test.zig header comparisons, not an execution selector",
+      "family": "inkling2"
+    },
+    {
+      "name": "TF_INKLING2_SIOQ_TRUNK",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 zero-copy mmap weight trunk file path for Inkling 2.",
       "family": "inkling2"
     },
     {
@@ -3385,6 +3512,12 @@
       "name": "TF_CUDA_SCHED",
       "kind": "environment",
       "reason": "Host-thread GPU wait policy only; no model kernel arithmetic is selected.",
+      "family": "qwen35"
+    },
+    {
+      "name": "TF_DRAFT_NOISE_WEIGHT",
+      "kind": "environment",
+      "reason": "Tunes keyed Gumbel draft coupling weight in draft_tree.zig; verified target acceptance preserves exact distribution.",
       "family": "qwen35"
     },
     {

@@ -13,9 +13,9 @@ const Value = json.Value;
 const Cx = errors.Cx;
 
 /// images.py's limits: an image's and a request's encoded bytes, and the visual tokens of a low-detail image.
-pub const max_image_bytes = 10 << 20;
-pub const max_request_bytes = 20 << 20;
-pub const max_request_pixels: u64 = 32 << 20;
+pub const max_image_bytes = 32 << 20;
+pub const max_request_bytes = 128 << 20;
+pub const max_request_pixels: u64 = 320 << 20;
 const low_detail_tokens = 256;
 
 /// A request's encoded image bytes: each image's and all of them together; the defaults are chat's.

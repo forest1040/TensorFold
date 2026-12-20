@@ -55,6 +55,8 @@ pub const Set = struct {
     /// TFQ5 (1.5..5.0 bpw Gaussian Trellis) dense matmul kernels when loaded for a TFQ5 checkpoint.
     tfq5: ?*const cuda.tfq5.Kernels = null,
     tfq5_prefill: cuda.tfq5.PrefillKind = .fp16,
+    /// Pure-SiOQ v0.9.8 (`HI6_LUT64` / uniform `HI6`) runtime when loaded for a `.sioq` checkpoint.
+    sioq: ?*@import("cuda_sioq.zig").Runtime = null,
 };
 
 /// A hidden-size norm's weight: bf16, or float32 (FP4-Local's) read as float32 by the _f32w kernels.

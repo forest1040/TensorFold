@@ -195,6 +195,7 @@ pub const Store = struct {
 
     // RAM ownership transfers live in a separate module; helpers below also serve disk policy work.
     pub const save = @import("store_ram.zig").save;
+    pub const savePages = @import("store_ram.zig").savePages;
     pub const restoreRam = @import("store_ram.zig").restoreRam;
 
     /// A restored entry's ids (pos long): RAM from the index, else `given`, the prompt's prefix, checked.

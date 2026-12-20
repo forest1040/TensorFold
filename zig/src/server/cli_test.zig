@@ -248,6 +248,20 @@ test "parse and capabilities share the table" {
     try std.testing.expectEqualStrings("/r", (try parse(a, &.{ "m", "--record", "/r" }, &u)).record.?);
     try std.testing.expectEqualStrings("fp8", (try parse(a, &.{ "m", "--kv-cache", "fp8" }, &u)).kv_cache);
     try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--kv-cache", "int4" }, &u));
+    // Curvature W6: opt-in --indexer-kv-dtype {bf16,fp16,q8_0,q4_0} defaults to bf16 and reaches Open request
+    try std.testing.expectEqual(api.IndexerKvDtype.bf16, (try parse(a, &.{"m"}, &u)).indexer_kv_dtype);
+    for ([_]struct { text: []const u8, want: api.IndexerKvDtype, expect_row_bytes: usize }{
+        .{ .text = "bf16", .want = .bf16, .expect_row_bytes = 256 },
+        .{ .text = "fp16", .want = .fp16, .expect_row_bytes = 256 },
+        .{ .text = "q8_0", .want = .q8_0, .expect_row_bytes = 136 }, // 46.9% compression vs BF16
+        .{ .text = "q4_0", .want = .q4_0, .expect_row_bytes = 72 }, // 71.9% compression vs BF16
+    }) |case| {
+        const parsed = try parse(a, &.{ "m", "--indexer-kv-dtype", case.text }, &u);
+        try std.testing.expectEqual(case.want, parsed.indexer_kv_dtype);
+        try std.testing.expectEqual(case.want, (try request(a, "d", "t", parsed)).indexer_kv_dtype);
+        try std.testing.expectEqual(case.expect_row_bytes, try case.want.rowBytes(1, 128));
+    }
+    try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--indexer-kv-dtype", "fp4" }, &u));
     try std.testing.expectEqualStrings("int8", (try parse(a, &.{ "m", "--prompt-precision", "int8" }, &u)).prompt_precision);
     try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--prompt-precision", "fp4" }, &u));
     try std.testing.expectEqualStrings("max", (try parse(a, &.{ "m", "--reasoning-effort", "max" }, &u)).reasoning_effort.?);

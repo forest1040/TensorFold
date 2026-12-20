@@ -9,10 +9,12 @@ pub const budget = @import("budget.zig");
 pub const residency = @import("residency.zig");
 pub const draft = @import("draft.zig");
 pub const snapshot = @import("snapshot.zig");
+pub const sioq_v098 = @import("sioq_v098.zig");
 
 test {
     _ = backend;
     _ = config;
     _ = budget;
     _ = snapshot;
+    _ = sioq_v098;
 }

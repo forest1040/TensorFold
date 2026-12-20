@@ -7,6 +7,7 @@ const affine_mm = @import("../../core/affine_mm.zig");
 const kernels = @import("kernels.zig");
 const fp8 = @import("fp8.zig");
 pub const tfq3 = @import("tfq3.zig");
+pub const sioq_hint = @import("sioq_hint.zig");
 pub const gather = @import("gather.zig");
 pub const route = @import("wide_route.zig");
 const Affine = affine.Affine;
@@ -44,6 +45,7 @@ pub const Pipes = struct {
     mm6: affine_mm.Pipes,
     zeros: mtl.Buffer, // expert ids all 0: a dense GLU through the by-ids kernel (the shared expert)
     tfq3: ?tfq3.Pipes = null,
+    sioq_hint: ?sioq_hint.Pipes = null,
     hash: u64, // every source compiled here
     mm_bm: u32, // affine_mm dense row-tile height: 32 pre-M5 (TF_GLM_M3_FAST), 64 on M5
     nax_wide: bool, // TF_GLM_ROUTED_NAX_WIDE=1: routed experts at 5, 6 and 8 bits take mm5, mm6 and mm8
@@ -70,6 +72,7 @@ pub const Pipes = struct {
         p.kda_pre.deinit();
         p.zeros.deinit();
         if (p.tfq3) |*t| t.deinit();
+        if (p.sioq_hint) |*sh| sh.deinit();
         inline for (.{ p.mm8, p.mm2, p.mm5, p.mm6 }) |set| for (set) |x| x.deinit();
     }
 };
@@ -193,8 +196,12 @@ fn build(gpa: std.mem.Allocator, device: mtl.Device, kda: []const u8, made: *Mad
     try lib(made, device, fg_src, &fg_names, &p.kda_fg);
     h.update(sources.ops_embed_norm);
     try lib(made, device, sources.ops_embed_norm, &.{ "tf_embed_b6_g64", "tf_embed_b8_g64" }, &p.embed);
+    const a8_nax = if (std.c.getenv("TF_GLM_NAX_A8")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (a8_nax and device.tensorUnits() and !@import("builtin").is_test) {
+        std.log.info("glm wide: TF_GLM_NAX_A8=1 active on Q8_g64 dense trunk (Metal 4.1 NAX int8xint8->int32)", .{});
+    }
     for ([_]u8{ 8, 2, 5, 6 }, [_]*affine_mm.Pipes{ &p.mm8, &p.mm2, &p.mm5, &p.mm6 }) |bits, out| {
-        const src = try affine_mm.source(device, gpa, .{ .bits = bits, .group = 64, .glm_m3_fast = !device.tensorUnits() });
+        const src = try affine_mm.source(device, gpa, .{ .bits = bits, .group = 64, .glm_m3_fast = !device.tensorUnits(), .a8_nax = a8_nax and bits == 8 });
         defer gpa.free(src);
         h.update(src);
         try lib(made, device, src, &affine_mm.names, out);
@@ -204,6 +211,7 @@ fn build(gpa: std.mem.Allocator, device: mtl.Device, kda: []const u8, made: *Mad
     @memset(p.zeros.slice(i32, 64), 0);
     p.tfq3 = null;
     p.nax_wide = false;
+    p.sioq_hint = null;
     p.hash = h.final();
     return p;
 }
@@ -253,6 +261,7 @@ fn launch(p: *const Pipes, e: mtl.ComputeEncoder, w: [3]Ref, bits: u8, d: RowDim
 
 /// x through every member of `q` at its own width, each into its own output rows.
 pub fn dense(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, io: Io) void {
+    if (sioq_hint.isDenseSioq(q)) return sioq_hint.denseDecode(&p.sioq_hint.?, e, q, io.in, io.ldx, io.out, io.ldo, io.rows);
     if (p.tfq3) |*t| if (tfq3.dispatch.tryKdaIn(t, e, q, io.in, io.out, io.rows, io.ldx, io.ldo)) return;
     for (0..@as(usize, q.more) + 1) |i| {
         const r = q.run(i);
@@ -469,6 +478,7 @@ pub fn mm(p: *const Pipes, q: Affine) ?affine_mm.Pipes {
 
 /// A chunk's product into io.out: each member on affine_mm at its width if it fills 64-row tiles, else the row kernels.
 pub fn denseMm(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, io: Io, sums: Ref) void {
+    if (sioq_hint.isDenseSioq(q)) return sioq_hint.densePrefill(&p.sioq_hint.?, e, q, io.in, io.ldx, io.out, io.ldo, io.rows);
     var summed = false;
     for (0..@as(usize, q.more) + 1) |i| {
         const r = q.run(i);
@@ -495,6 +505,9 @@ pub const routedMm = route.routedMm;
 pub const KdaGate = union(enum) { generated, fused: mtl.Pipeline, pre: mtl.Pipeline };
 
 pub fn kdaGate(p: ?*const Pipes, f: Affine, g: Affine) KdaGate {
+    if (sioq_hint.isHi6(f) or sioq_hint.isHi6(g)) return .{ .pre = p.?.kda_pre };
+    if (sioq_hint.isHint8(f) and sioq_hint.isHint8(g)) if (p) |wp| if (wp.sioq_hint) |*sh| if (sh.kda_hint8) |kh| return .{ .fused = kh[1] };
+    if (sioq_hint.isHint8(f) or sioq_hint.isHint8(g)) return .{ .pre = p.?.kda_pre };
     if (native(f) and native(g)) return .generated;
     if (f.more == 0 and g.more == 0 and f.group == 64 and g.group == 64 and f.bits == g.bits)
         return .{ .fused = p.?.kda_fg[at(f.bits)] };

@@ -82,7 +82,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     const draft_stream: u64 = if (draft) |d| d.streamBytes() + fl.state.prompt_rows * model.config.hidden * 5 * 2 else 0;
     const c = &model.config; // the decode window's and the prompt chunk's buffers
     const scratch: u64 = fl.state.scratchBytes(c, fl.state.batch_rows) + fl.state.scratchBytes(c, fl.state.prompt_rows);
-    const budget = fl.budget.caches(ram, model.device.maxWorkingSet(), text, model.checkpoint.residentBytes() + scratch + if (draft) |d| try d.fixedBytes() else 0) catch {
+    const budget = fl.budget.caches(ram, model.device.maxWorkingSet(), text, model.residentBytes() + scratch + if (draft) |d| try d.fixedBytes() else 0) catch {
         if (draft) |d| d.deinit();
         model.deinit();
         problem.* = "FLINT_LOAD_LIMIT_GB is not a load limit: give a number of GB above 0 and at most this Mac's RAM, or unset it for 75% of RAM";

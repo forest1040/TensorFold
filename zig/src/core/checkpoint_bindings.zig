@@ -6,12 +6,10 @@ pub fn validate(a: std.mem.Allocator, io: std.Io, dir: []const u8, paths: []cons
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const path = try std.fs.path.join(scratch, &.{ dir, "model.safetensors.index.json" });
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(st.index.max_bytes)) catch |err|
-        return if (err == error.FileNotFound) {} else err;
+    const found = (try st.index.readIndex(scratch, io, dir)) orelse return;
     const names = try scratch.alloc([]const u8, paths.len);
     for (paths, names) |p, *n| n.* = p[dir.len + 1 ..];
-    return validateText(scratch, text, names, files, prefixes);
+    return validateText(scratch, found.text, names, files, prefixes);
 }
 
 pub fn validateText(scratch: std.mem.Allocator, text: []const u8, names: []const []const u8, files: []const st.File, prefixes: []const []const u8) !void {

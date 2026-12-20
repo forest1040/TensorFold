@@ -28,11 +28,12 @@ const stackDequant = deq.stackDequant;
 const stackDequantSliced = deq.stackDequantSliced;
 const tryLoadFp8gSlice = deq.tryLoadFp8gSlice;
 
-/// Draft vocabulary projection shared by MTP and DFlash2: Q4 (NVFP4/EXL3), TFQ3, TFQ5, or BF16 lm_head.
+/// Draft vocabulary projection shared by MTP and DFlash2: Q4 (NVFP4/EXL3), TFQ3, TFQ5, SiOQ, or BF16 lm_head.
 pub const DraftHead = union(enum) {
     q4: q4.Q4,
     tfq3: cuda.tfq3.DenseWeight,
     tfq5: cuda.tfq5.DenseWeight,
+    sioq: @import("cuda_sioq.zig").Weight,
     bf16: struct { w: u64, n: usize, k: usize },
 
     pub fn outputs(h: DraftHead) usize {
@@ -40,6 +41,7 @@ pub const DraftHead = union(enum) {
             .q4 => |q| q.n,
             .tfq3 => |w| w.n,
             .tfq5 => |w| w.n,
+            .sioq => |w| w.n,
             .bf16 => |b| b.n,
         };
     }
@@ -60,6 +62,10 @@ pub const DraftHead = union(enum) {
             .tfq5 => |w| {
                 const tk = set.tfq5 orelse return error.FormatNotLoaded;
                 try tk.dense(stream, w, x, w.k, out, w.n, rows, false, false, set.tfq5_prefill);
+            },
+            .sioq => |w| {
+                const sr = set.sioq orelse return error.FormatNotLoaded;
+                try sr.project(stream, w, x, w.k, out, rows, false);
             },
             .bf16 => |b| {
                 try b16.matmul(set, stream, x, b.k, b.w, out, 0, rows, b.n, b.k, false);

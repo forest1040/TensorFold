@@ -5,6 +5,7 @@ const bf = @import("bf16_round");
 const ck = @import("../../../core/checkpoint_metal.zig");
 const cfg = @import("../config.zig");
 const Model = @import("small_model.zig").Model;
+const sioq_dspark = @import("small_dspark_sioq.zig");
 
 pub const hidden: usize = 4608;
 pub const query: usize = 6144;
@@ -57,9 +58,11 @@ pub const Loaded = struct {
     beta: mtl.Buffer, // [vocab] BF16
     rnn_kappa: mtl.Buffer, // [9216, 768] BF16: y then newest_f columns
     rnn_rec: mtl.Buffer, // [512, 768] BF16: state then markov columns
+    sioq_pack: ?sioq_dspark.Pack = null,
     owned_bufs: []mtl.Buffer = &.{},
 
     pub fn deinit(l: *Loaded) void {
+        if (l.sioq_pack) |*sp| sp.deinit();
         for (l.owned_bufs) |b| b.deinit();
         if (l.owned_bufs.len > 0) l.gpa.free(l.owned_bufs);
         l.rnn_rec.deinit();
@@ -74,7 +77,8 @@ pub const Loaded = struct {
     pub fn fixedBytes(l: *const Loaded) u64 {
         var extra: u64 = 0;
         for (l.owned_bufs) |b| extra += b.length();
-        return l.checkpoint.residentBytes() + extra + l.dflare.length() + l.phi.length() + l.beta.length() +
+        const sp_bytes: u64 = if (l.sioq_pack) |*sp| sp.residentBytes() else 0;
+        return l.checkpoint.residentBytes() + sp_bytes + extra + l.dflare.length() + l.phi.length() + l.beta.length() +
             l.rnn_kappa.length() + l.rnn_rec.length();
     }
 };
@@ -190,7 +194,7 @@ pub fn admit(c: *const cfg.Config) !void {
         return error.UnsupportedDSparkConfig;
 }
 
-fn loadLayer(c: *const ck.Checkpoint, i: usize) !Layer {
+fn loadLayer(c: *const ck.Checkpoint, i: usize, has_sioq: bool) !Layer {
     var b: [128]u8 = undefined;
     const g = struct {
         fn layerTensor(cp: *const ck.Checkpoint, buf: []u8, i_: usize, suffix: []const u8, dims: []const usize) !ck.Tensor {
@@ -198,6 +202,7 @@ fn loadLayer(c: *const ck.Checkpoint, i: usize) !Layer {
             return get(cp, name, dims);
         }
     }.layerTensor;
+    const empty: ck.Tensor = undefined;
     return .{
         .dflare = try g(c, &b, i, "dflare_norm.weight", &.{hidden}),
         .input_norm = try g(c, &b, i, "input_layernorm.weight", &.{hidden}),
@@ -205,35 +210,62 @@ fn loadLayer(c: *const ck.Checkpoint, i: usize) !Layer {
         .q_norm = try g(c, &b, i, "self_attn.q_norm.weight", &.{128}),
         .k_norm = try g(c, &b, i, "self_attn.k_norm.weight", &.{128}),
         .k_norm_ctx = try g(c, &b, i, "self_attn.k_norm_ctx.weight", &.{128}),
-        .q = try g(c, &b, i, "self_attn.q_proj.weight", &.{ query, hidden }),
-        .k = try g(c, &b, i, "self_attn.k_proj.weight", &.{ kv, hidden }),
-        .v = try g(c, &b, i, "self_attn.v_proj.weight", &.{ kv, hidden }),
-        .k_ctx = try g(c, &b, i, "self_attn.k_proj_ctx.weight", &.{ kv, hidden }),
-        .v_ctx = try g(c, &b, i, "self_attn.v_proj_ctx.weight", &.{ kv, hidden }),
-        .o = try g(c, &b, i, "self_attn.o_proj.weight", &.{ hidden, query }),
-        .gate = try g(c, &b, i, "mlp.gate_proj.weight", &.{ intermediate, hidden }),
-        .up = try g(c, &b, i, "mlp.up_proj.weight", &.{ intermediate, hidden }),
-        .down = try g(c, &b, i, "mlp.down_proj.weight", &.{ hidden, intermediate }),
+        .q = if (has_sioq) empty else try g(c, &b, i, "self_attn.q_proj.weight", &.{ query, hidden }),
+        .k = if (has_sioq) empty else try g(c, &b, i, "self_attn.k_proj.weight", &.{ kv, hidden }),
+        .v = if (has_sioq) empty else try g(c, &b, i, "self_attn.v_proj.weight", &.{ kv, hidden }),
+        .k_ctx = if (has_sioq) empty else try g(c, &b, i, "self_attn.k_proj_ctx.weight", &.{ kv, hidden }),
+        .v_ctx = if (has_sioq) empty else try g(c, &b, i, "self_attn.v_proj_ctx.weight", &.{ kv, hidden }),
+        .o = if (has_sioq) empty else try g(c, &b, i, "self_attn.o_proj.weight", &.{ hidden, query }),
+        .gate = if (has_sioq) empty else try g(c, &b, i, "mlp.gate_proj.weight", &.{ intermediate, hidden }),
+        .up = if (has_sioq) empty else try g(c, &b, i, "mlp.up_proj.weight", &.{ intermediate, hidden }),
+        .down = if (has_sioq) empty else try g(c, &b, i, "mlp.down_proj.weight", &.{ hidden, intermediate }),
     };
 }
 
 pub fn load(gpa: std.mem.Allocator, target: *const Model, dir: []const u8) !Loaded {
     try admit(&target.config);
     const vocab_n = target.config.text.vocab;
+    var sioq_pack: ?sioq_dspark.Pack = null;
+    errdefer if (sioq_pack) |*sp| sp.deinit();
+    if (target.device.tensorUnits()) {
+        const base_dir = if (std.mem.endsWith(u8, dir, ".safetensors") or std.mem.endsWith(u8, dir, ".sioq"))
+            std.fs.path.dirname(dir) orelse "."
+        else
+            dir;
+        const target_sha: ?[32]u8 = if (target.sioq_trunk) |*st| st.weights_sha256 else null;
+        for ([_][]const u8{ "dspark-q6.sioq", "dspark-q4.sioq" }) |fname| {
+            const spath = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ base_dir, fname });
+            defer gpa.free(spath);
+            if (sioq_dspark.Pack.load(gpa, target.device, spath, target_sha)) |pack| {
+                sioq_pack = pack;
+                break;
+            } else |err| {
+                if (err == error.DrafterTargetShaMismatch) return err;
+            }
+        }
+    }
     var checkpoint = ck.Checkpoint.init(gpa);
     errdefer checkpoint.deinit();
-    const path: [:0]u8 = if (std.mem.endsWith(u8, dir, ".safetensors"))
+    const path: [:0]u8 = if (std.mem.endsWith(u8, dir, ".safetensors") or std.mem.endsWith(u8, dir, ".sioq"))
         try std.fmt.allocPrintSentinel(gpa, "{s}", .{dir}, 0)
-    else
-        try std.fmt.allocPrintSentinel(gpa, "{s}/mtp.safetensors", .{dir}, 0);
+    else blk: {
+        const sioq_path = try std.fmt.allocPrintSentinel(gpa, "{s}/mtp.sioq", .{dir}, 0);
+        if (std.c.access(sioq_path.ptr, 0) == 0) break :blk sioq_path;
+        gpa.free(sioq_path);
+        break :blk try std.fmt.allocPrintSentinel(gpa, "{s}/mtp.safetensors", .{dir}, 0);
+    };
     defer gpa.free(path);
-    checkpoint.addFile(target.device, path, "") catch |err| {
+    const add_res = if (sioq_pack != null)
+        checkpoint.addFileSplit(target.device, path, "", null, sioq_dspark.isDsparkLinearName)
+    else
+        checkpoint.addFile(target.device, path, "");
+    add_res catch |err| {
         std.log.err("Small DSpark cannot open {s}: {s}", .{ path, @errorName(err) });
         return error.DSparkMissingFile;
     };
     const c = &checkpoint;
     var layers: [layers_count]Layer = undefined;
-    for (&layers, 0..) |*l, i| l.* = try loadLayer(c, i);
+    for (&layers, 0..) |*l, i| l.* = try loadLayer(c, i, sioq_pack != null);
     const weights: Weights = .{
         .fuse = try get(c, "fuse_weight", &.{ fusions_count, taps_count }),
         .mask = try get(c, "mask_embed", &.{hidden}),
@@ -255,14 +287,28 @@ pub fn load(gpa: std.mem.Allocator, target: *const Model, dir: []const u8) !Load
     errdefer phi.deinit();
     const beta = try target.device.buffer(vocab_n * 2, mtl.ResourceOptions.shared);
     errdefer beta.deinit();
-    try fold(
-        gpa,
-        target.weights.unembed.host(u16),
-        weights.hidden_out.host(u16),
-        weights.hidden_bias.host(u16),
-        phi.slice(u16, vocab_n * rank),
-        beta.slice(u16, vocab_n),
-    );
+    if (target.sioq_trunk) |*st| {
+        const tmp_unembed = try gpa.alloc(u16, vocab_n * hidden);
+        defer gpa.free(tmp_unembed);
+        st.dequantUnembedBf16(tmp_unembed, vocab_n);
+        try fold(
+            gpa,
+            tmp_unembed,
+            weights.hidden_out.host(u16),
+            weights.hidden_bias.host(u16),
+            phi.slice(u16, vocab_n * rank),
+            beta.slice(u16, vocab_n),
+        );
+    } else {
+        try fold(
+            gpa,
+            target.weights.unembed.host(u16),
+            weights.hidden_out.host(u16),
+            weights.hidden_bias.host(u16),
+            phi.slice(u16, vocab_n * rank),
+            beta.slice(u16, vocab_n),
+        );
+    }
     const rnn_kappa = try target.device.buffer(2 * hidden * 3 * rank * 2, mtl.ResourceOptions.shared);
     errdefer rnn_kappa.deinit();
     const rnn_rec = try target.device.buffer(2 * rank * 3 * rank * 2, mtl.ResourceOptions.shared);
@@ -278,6 +324,7 @@ pub fn load(gpa: std.mem.Allocator, target: *const Model, dir: []const u8) !Load
         .beta = beta,
         .rnn_kappa = rnn_kappa,
         .rnn_rec = rnn_rec,
+        .sioq_pack = sioq_pack,
     };
 }
 

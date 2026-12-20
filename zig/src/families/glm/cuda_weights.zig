@@ -51,10 +51,12 @@ pub const Weights = struct {
     mtp: ?Mtp = null,
     rope_inv: u64 = 0, // full GLM-5.3's roped dims' fp32 frequencies, every layer's (cuda_dsa_load)
     tfq3: ?*@import("cuda_tfq3.zig").Store = null,
+    sioq: ?*@import("cuda_sioq.zig").Runtime = null,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     named: std.ArrayList(Named) = .empty,
 
     pub fn deinit(w: *Weights) void {
+        if (w.sioq) |s| s.deinit();
         if (w.tfq3) |t| t.deinit(w.gpa);
         for (w.buffers.items) |*b| b.free();
         for (w.named.items) |n| w.gpa.free(n.name);

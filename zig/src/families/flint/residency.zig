@@ -9,9 +9,13 @@ pub const drop = Inventory.drop;
 
 fn appendFamily(h: anytype, list: *std.ArrayList(mtl.Buffer)) !void {
     const m = h.model;
-    for (m.weights.layers) |l| if (l.ffn == .moe) try list.append(h.gpa, l.ffn.moe.router);
-    try list.append(h.gpa, m.weights.no_bias);
-    try list.appendSlice(h.gpa, m.weights.stacked.items);
+    if (m.sioq) |*sq| {
+        try sq.appendBuffers(h.gpa, list);
+    } else {
+        for (m.weights.layers) |l| if (l.ffn == .moe) try list.append(h.gpa, l.ffn.moe.router);
+        try list.append(h.gpa, m.weights.no_bias);
+        try list.appendSlice(h.gpa, m.weights.stacked.items);
+    }
     try mtl.resident.fields.append(h.gpa, list, &h.metal.scratch);
     try mtl.resident.fields.append(h.gpa, list, &h.metal.prompt);
     if (h.drafter) |d| try d.buffers(list);

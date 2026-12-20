@@ -241,11 +241,14 @@ pub const PlanLink = struct {
                 return;
             },
         };
+        const cpu_affinity = @import("sys").cpu_affinity;
+        cpu_affinity.captureAllowedOnce();
         pinTo(cpu) catch |e| {
             log.warn("[tensorfold] tp: TF_TP_PLAN_PIN: CPU {d} refused ({t}); the plan thread stays unpinned", .{ cpu, e });
             return;
         };
         pinned_cpu.store(@intCast(cpu), .release);
+        cpu_affinity.recordPinned(.plan, cpu);
         log.info("[tensorfold] tp: plan link rank {d} pinned to CPU {d}", .{ p.rank, cpu });
     }
 

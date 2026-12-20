@@ -74,7 +74,7 @@ pub const DraftRequest = struct {
     plan: ?*const @import("proposal_head.zig").Plan = null,
     ranks: bool = false, // also keep each chained level's best tokens (alternatives(), for grafts)
     pub fn heldDepth(r: DraftRequest, b: Backend) u32 {
-        return if (b.proposals()) r.stream.proposal_depth orelse r.depth else r.depth;
+        return if (b.proposals() or b.variable_draft_depth) r.stream.proposal_depth orelse r.depth else r.depth;
     }
 };
 
@@ -96,6 +96,8 @@ pub const RoundObserver = struct {
 
 pub const Backend = struct {
     proposal_head: ?*const @import("proposal_head.zig").Service = null,
+    /// A native head can stop on confidence and report the realized chain in proposal_depth.
+    variable_draft_depth: bool = false,
     round_observer: ?RoundObserver = null,
     first_before_draft: bool = false,
     /// A single-slot target lets its asynchronous keep progress between host steps before drafting again.
@@ -211,6 +213,10 @@ pub const Backend = struct {
         restore_lane: ?*const fn (ptr: *anyopaque, s: *Stream, swap: SwapHandle) anyerror!void = null,
         /// Free an unconsumed swap handle (cancelled stream, failed restore, or engine shutdown).
         drop_swap: ?*const fn (ptr: *anyopaque, swap: SwapHandle) void = null,
+        /// R4 W1: Live-mount raw adapter safetensors bytes into GPU bank slot `1..16` (called on engine thread).
+        mount_adapter: ?*const fn (ptr: *anyopaque, slot_id: u8, bytes: []const u8) anyerror!void = null,
+        /// R4 W1: Live-unmount adapter from GPU bank slot `1..16` (called on engine thread).
+        unmount_adapter: ?*const fn (ptr: *anyopaque, slot_id: u8) void = null,
     };
 
     /// One stream's prompt rows [start, end) of a round (`save`: the prompt's snapshot right after them).

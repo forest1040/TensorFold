@@ -10,6 +10,9 @@ const QkParams = owner_mod.QkParams;
 const mtl = owner_mod.mtl;
 const dispatchAffine = owner_mod.Model.dispatchAffine;
 const dispatchBf16 = owner_mod.Model.dispatchBf16;
+const dispatchQk8 = owner_mod.Model.dispatchQk8;
+const dispatchQk6 = owner_mod.Model.dispatchQk6;
+const dispatchSparseQ8Nm = owner_mod.Model.dispatchSparseQ8Nm;
 const dispatchTfq3 = owner_mod.Model.dispatchTfq3;
 const dispatchTfq3FwhtX = owner_mod.Model.dispatchTfq3FwhtX;
 const dispatchTfq3Rotated = owner_mod.Model.dispatchTfq3Rotated;
@@ -19,6 +22,9 @@ pub const Methods = struct {
     pub fn dispatchQkOpt(self: *const Model, enc: *mtl.Encoder, x: BufferRef, lw: LinearWeight, sums: BufferRef, y: BufferRef, rows: u32, parts: u32, add_residual: bool) void {
         switch (lw) {
             .qk4 => |w| self.dispatchQk4Opt(enc, x, w, sums, y, rows, parts, add_residual),
+            .q8 => |m| self.dispatchQk8(enc, x, m, y, rows, add_residual),
+            .q6 => |m| self.dispatchQk6(enc, x, m, y, rows, add_residual),
+            .sparse_q8_nm => |m| self.dispatchSparseQ8Nm(enc, x, m, y, rows, add_residual),
             .affine => |m| self.dispatchAffine(enc, x, m, y, m.k, m.n, rows, add_residual),
             .bf16 => |m| self.dispatchBf16(enc, x, m, y, m.k, m.n, rows, add_residual),
             .tfq3 => |m| self.dispatchTfq3(enc, x, m, y, m.k, m.n, rows, add_residual),

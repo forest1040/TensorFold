@@ -9,6 +9,7 @@ const b16 = @import("cuda_b16.zig");
 const prof = @import("cuda_prof.zig");
 const l2pf = @import("cuda_l2pf.zig");
 const projection = @import("cuda_proj.zig");
+const sioq = @import("cuda_sioq.zig");
 
 /// The input projection [q | k | v | f_a | g_a | b] [3 heads 128 + 256 + heads][dims]: one bf16 stack, or split.
 pub const In = union(enum) {
@@ -17,6 +18,7 @@ pub const In = union(enum) {
     split: struct { qkv: cuda.qmmf.Weight, rest: u64 }, // MXFP8 [q | k | v] for the lane (FP4-Local's), bf16 the rest
     tfq3_split: struct { q: cuda.tfq3.DenseWeight, k: cuda.tfq3.DenseWeight, v: cuda.tfq3.DenseWeight, rest: u64 },
     tfq5_split: struct { q: cuda.tfq5.DenseWeight, k: cuda.tfq5.DenseWeight, v: cuda.tfq5.DenseWeight, rest: u64 },
+    sioq_split: struct { parts: [6]projection.Proj, widths: [6]usize },
 };
 
 /// One KDA layer, `heads` heads: its input projection, f_b, g_b, o (bf16 or MXFP8), the chain's taps and norm.
@@ -24,6 +26,8 @@ pub const Layer = struct {
     proj: In,
     fb: u64,
     gb: u64,
+    fb_sioq: ?sioq.Weight = null,
+    gb_sioq: ?sioq.Weight = null,
     o: projection.Proj,
     conv_w: u64,
     a_log: u64,
@@ -159,9 +163,33 @@ pub fn project(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
             try b16.matmul(selected, stream, x, x_stride, sp.rest, if (one) s.p + fa * 2 else s.tmp, s.mm_part, rows, w - fa, l.dims, false);
             if (!one) try columns(set, stream, s.tmp, w - fa, s.p + fa * 2, w, rows);
         },
+        .sioq_split => |sp| {
+            const sr = set.sioq orelse return error.FormatNotLoaded;
+            var col_off: usize = 0;
+            for (sp.parts, sp.widths) |part, pw| {
+                const dst = s.p + col_off * 2;
+                switch (part) {
+                    .sioq => |sw| try sr.projectTo(stream, sw, x, x_stride, dst, w, rows, false),
+                    .bf16 => |bw| {
+                        try sr.ensureScratch(stream, rows, 128, rows * pw * 2);
+                        const tmp = sr.tmp_out.?.ptr;
+                        try b16.matmul(selected, stream, x, x_stride, bw, tmp, s.mm_part, rows, pw, l.dims, false);
+                        try columns(set, stream, tmp, pw, dst, w, rows);
+                    },
+                    else => return error.UnreadableFormat,
+                }
+                col_off += pw;
+            }
+        },
     }
-    try b16.matmul(selected, stream, s.p + fa * 2, w, l.fb, s.ka, s.mm_part, rows, n, kda.dk, false);
-    try b16.matmul(selected, stream, s.p + (fa + kda.dk) * 2, w, l.gb, s.kg, s.mm_part, rows, n, kda.dk, false);
+    if (l.fb_sioq) |fb_w| {
+        const sr = set.sioq orelse return error.FormatNotLoaded;
+        try sr.project(stream, fb_w, s.p + fa * 2, w, s.ka, rows, false);
+    } else try b16.matmul(selected, stream, s.p + fa * 2, w, l.fb, s.ka, s.mm_part, rows, n, kda.dk, false);
+    if (l.gb_sioq) |gb_w| {
+        const sr = set.sioq orelse return error.FormatNotLoaded;
+        try sr.project(stream, gb_w, s.p + (fa + kda.dk) * 2, w, s.kg, rows, false);
+    } else try b16.matmul(selected, stream, s.p + (fa + kda.dk) * 2, w, l.gb, s.kg, s.mm_part, rows, n, kda.dk, false);
 }
 
 /// `rows` rows of `cols` bf16 packed at `src` into `dst`, rows `stride` apart (tf_glm_copy_rows).

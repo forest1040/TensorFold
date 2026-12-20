@@ -59,7 +59,9 @@ pub const Methods = struct {
     }
 
     pub fn prefill(self: *Model, prompt: []const u32, chunk_size: u32) !u32 {
-        return prefillGeneric(self, prompt, chunk_size);
+        const req_base = if (chunk_size == 0) self.prefillChunkSize() else chunk_size;
+        const req = if (self.c.arch == .ergo and (req_base == 128 or req_base == 64)) self.max_rows else req_base;
+        return prefillGeneric(self, prompt, req);
     }
 
     pub fn prefillWithEmbeddings(

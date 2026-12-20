@@ -12,6 +12,61 @@ struct ExpertPtrs {
   device const uchar* w2s;
 };
 
+// Lossless 2-bit Top-3 E8M0 LUT scale reader (bit 0 of ExpertPtrs.w*s == 1 => LUT + sorted escapes, 0 => raw uchar*).
+struct K3ScaleView {
+  device const uchar* ptr;      // raw: base + row * groups; LUT: packed 2-bit base (base + 16)
+  device const uint* esc;       // LUT: sorted (flat_idx << 8 | e8m0) escape table; raw: nullptr
+  uint lut_u32;                 // lut[0] | (lut[1] << 8) | (lut[2] << 16) | (0xE8 << 24)
+  uint n_esc;                   // exact escape count
+  uint row_base;                // LUT: row * groups
+  bool is_lut;
+};
+
+inline K3ScaleView k3_scale_view(device const uchar* base_tagged, uint row, uint groups) {
+  K3ScaleView v;
+  const ulong raw = ulong(base_tagged);
+  v.is_lut = (raw & 1ul) != 0ul;
+  if (!v.is_lut) {
+    v.ptr = base_tagged + ulong(row) * groups;
+    v.esc = nullptr;
+    v.lut_u32 = 0u;
+    v.n_esc = 0u;
+    v.row_base = 0u;
+  } else {
+    device const uchar* base = (device const uchar*)(raw & ~1ul);
+    device const uint* hdr = (device const uint*)base;
+    const uint total = hdr[2];
+    const uint packed_len = (((total + 3u) >> 2) + 3u) & ~3u;
+    v.lut_u32 = hdr[0];
+    v.n_esc = hdr[1];
+    v.ptr = base + 16u;
+    v.esc = (device const uint*)(base + 16u + packed_len);
+    v.row_base = row * groups;
+  }
+  return v;
+}
+
+inline uchar k3_scale_esc_lookup(device const uint* esc, uint n_esc, uint flat_idx) {
+  uint lo = 0u, hi = n_esc;
+  while (lo < hi) {
+    const uint mid = (lo + hi) >> 1;
+    const uint e = esc[mid];
+    const uint k = e >> 8;
+    if (k < flat_idx) lo = mid + 1u;
+    else if (k > flat_idx) hi = mid;
+    else return uchar(e & 0xFFu);
+  }
+  return 0u;
+}
+
+inline uchar k3_scale_at(thread const K3ScaleView& v, uint off) {
+  if (!v.is_lut) return v.ptr[off];
+  const uint idx = v.row_base + off;
+  const uint code = (uint(v.ptr[idx >> 2]) >> ((idx & 3u) << 1)) & 3u;
+  if (__builtin_expect(code < 3u, 1)) return uchar((v.lut_u32 >> (code << 3)) & 0xFFu);
+  return k3_scale_esc_lookup(v.esc, v.n_esc, idx);
+}
+
 struct PlanArgs {
   uint pairs, experts, first, last;
 };
@@ -87,7 +142,7 @@ inline uint k3_stage(threadgroup bfloat* xs, device const bfloat* X, device cons
 // Lane 8o+c runs chain c (groups c, c+8, ...) of output o: 32 codes from zero, fma by scale.
 template <int RP, int NW>
 inline void k3_xp_chains(thread float (&acc)[NW][RP], threadgroup const bfloat* xs, uint K, uint rn,
-                         device const uchar* const thread (&wp)[NW], device const uchar* const thread (&ws)[NW],
+                         device const uchar* const thread (&wp)[NW], const thread K3ScaleView (&ws)[NW],
                          uint c) {
   for (int v = 0; v < NW; ++v)
     for (int r = 0; r < RP; ++r) acc[v][r] = 0.0f;
@@ -118,10 +173,11 @@ inline void k3_xp_chains(thread float (&acc)[NW][RP], threadgroup const bfloat* 
       }
     }
     for (int v = 0; v < NW; ++v) {
+      const uchar sw = k3_scale_at(ws[v], g);
 #if defined(TF_MXFP4_E8M0_FULL)
-      for (int r = 0; r < RP; ++r) acc[v][r] = k3_scaled_fma(p[v][r], ws[v][g], acc[v][r]);
+      for (int r = 0; r < RP; ++r) acc[v][r] = k3_scaled_fma(p[v][r], sw, acc[v][r]);
 #else
-      const float sc = k3_e8m0(ws[v][g]);
+      const float sc = k3_e8m0(sw);
       for (int r = 0; r < RP; ++r) acc[v][r] = fma(p[v][r], sc, acc[v][r]);
 #endif
     }

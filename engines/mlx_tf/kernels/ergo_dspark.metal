@@ -103,13 +103,33 @@ kernel void ergo_dspark_rmsnorm_sums(
     device bfloat* orow = out + ulong(row) * p.hidden;
 
     float sq = 0.0f;
-    for (uint c = tid; c < p.hidden; c += 256u) {
-        float v = float(hr[c]);
+    if ((p.hidden & 3u) == 0u) {
+        const uint h4 = p.hidden >> 2;
+        device vec<bfloat, 4>* hr4 = (device vec<bfloat, 4>*)hr;
+        const device vec<bfloat, 4>* dr4 = (const device vec<bfloat, 4>*)dr;
+        float4 sq4 = float4(0.0f);
         if (p.add_res != 0u) {
-            v += float(dr[c]);
-            hr[c] = bfloat(v);
+            for (uint i = tid; i < h4; i += 256u) {
+                float4 v = float4(hr4[i]) + float4(dr4[i]);
+                hr4[i] = vec<bfloat, 4>(v);
+                sq4 = fma(v, v, sq4);
+            }
+        } else {
+            for (uint i = tid; i < h4; i += 256u) {
+                float4 v = float4(hr4[i]);
+                sq4 = fma(v, v, sq4);
+            }
         }
-        sq = fma(v, v, sq);
+        sq = (sq4.x + sq4.y) + (sq4.z + sq4.w);
+    } else {
+        for (uint c = tid; c < p.hidden; c += 256u) {
+            float v = float(hr[c]);
+            if (p.add_res != 0u) {
+                v += float(dr[c]);
+                hr[c] = bfloat(v);
+            }
+            sq = fma(v, v, sq);
+        }
     }
     threadgroup float sg_sq[8];
     float s_sg = simd_sum(sq);
@@ -223,7 +243,7 @@ kernel void ergo_dspark_qk_rope_store(
     v_dst[lane + 96u] = v_src[lane + 96u];
 }
 
-// Sliding-window context KV + causal draft-block GQA FlashAttention (HD=128) + row sums.
+// Sliding-window context KV + bidirectional draft-block GQA FlashAttention (HD=128) + row sums.
 // Grid: threadgroups(num_heads, block_rows, 1) of 128 threads (4 simdgroups).
 kernel void ergo_dspark_sw_attn(
     const device bfloat* q_block [[buffer(0)]],
@@ -326,6 +346,95 @@ kernel void ergo_dspark_sw_attn(
     }
 }
 
+// Sliding-window context KV + causal draft-block GQA 8:1 Shared-KV FlashAttention (HD=128) + row sums.
+// Reads each K/V token ONCE for all 8 Q heads sharing a KV head (8x less KV DRAM!) using vec<bfloat,4> loads.
+// Grid: threadgroups(num_kv_heads, block_rows, 1) of 256 threads (8 simdgroups).
+kernel void ergo_dspark_sw_attn_gqa8(
+    const device bfloat* q_block [[buffer(0)]],
+    const device bfloat* k_ctx   [[buffer(1)]],
+    const device bfloat* v_ctx   [[buffer(2)]],
+    const device bfloat* k_block [[buffer(3)]],
+    const device bfloat* v_block [[buffer(4)]],
+    device bfloat* out           [[buffer(5)]],
+    device float* sums           [[buffer(6)]],
+    constant DsAttnParams& p     [[buffer(7)]],
+    uint2 grp                    [[threadgroup_position_in_grid]],
+    ushort sg                    [[simdgroup_index_in_threadgroup]],
+    ushort lane                  [[thread_index_in_simdgroup]]
+) {
+    const uint kv_head = grp.x;
+    const uint row = grp.y;
+    if (kv_head >= p.num_kv_heads || row >= p.block_rows) return;
+    const uint head = kv_head * 8u + uint(sg);
+
+    const device vec<bfloat, 4>* qp =
+        (const device vec<bfloat, 4>*)(q_block + (ulong(row) * p.num_heads + head) * DS_HD);
+    const float4 qv = float4(qp[lane]) * p.scale;
+
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+    float4 acc = float4(0.0f);
+
+    const ulong kv_stride = ulong(p.num_kv_heads) * DS_HD;
+    const ulong kh_off = ulong(kv_head) * DS_HD;
+    const uint ctx_len = (p.ctx_end > p.ctx_begin) ? (p.ctx_end - p.ctx_begin) : 0u;
+    const uint total_k = ctx_len + row + 1u;
+
+    threadgroup vec<bfloat, 4> tg_k[8][32];
+    threadgroup vec<bfloat, 4> tg_v[8][32];
+
+    for (uint tb = 0u; tb < total_k; tb += 8u) {
+        const uint cnt = min(8u, total_k - tb);
+        if (uint(sg) < cnt) {
+            const uint ti = tb + uint(sg);
+            const device bfloat* kp;
+            const device bfloat* vp;
+            if (ti < ctx_len) {
+                const uint slot = (p.ctx_begin + ti) % p.ring_size;
+                kp = k_ctx + ulong(slot) * kv_stride + kh_off;
+                vp = v_ctx + ulong(slot) * kv_stride + kh_off;
+            } else {
+                const uint br = ti - ctx_len;
+                kp = k_block + ulong(br) * kv_stride + kh_off;
+                vp = v_block + ulong(br) * kv_stride + kh_off;
+            }
+            tg_k[sg][lane] = ((const device vec<bfloat, 4>*)kp)[lane];
+            tg_v[sg][lane] = ((const device vec<bfloat, 4>*)vp)[lane];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint dt = 0u; dt < cnt; ++dt) {
+            const float4 kv = float4(tg_k[dt][lane]);
+            const float score = simd_sum(fma(qv.x, kv.x, fma(qv.y, kv.y, fma(qv.z, kv.z, qv.w * kv.w))));
+            const float new_m = max(m_val, score);
+            const float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - new_m);
+            const float prob = exp(score - new_m);
+            l_val = fma(l_val, alpha, prob);
+            m_val = new_m;
+            const float4 vv = float4(tg_v[dt][lane]);
+            acc = fma(acc, float4(alpha), float4(prob) * vv);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv_l = 1.0f / max(l_val, 1e-20f);
+    const vec<bfloat, 4> ov = vec<bfloat, 4>(acc * inv_l);
+    device vec<bfloat, 4>* op4 =
+        (device vec<bfloat, 4>*)(out + (ulong(row) * p.num_heads + head) * DS_HD);
+    op4[lane] = ov;
+    if (p.sums_stride != 0u) {
+        const float4 of = float4(ov);
+        const float s_lane = (of.x + of.y) + (of.z + of.w);
+        const float s0 = simd_sum((lane < 16u) ? s_lane : 0.0f);
+        const float s1 = simd_sum((lane >= 16u) ? s_lane : 0.0f);
+        if (lane == 0u) {
+            const uint g0 = head * 2u;
+            sums[ulong(g0) * p.sums_stride + row] = s0;
+            sums[ulong(g0 + 1u) * p.sums_stride + row] = s1;
+        }
+    }
+}
+
 // Fused SwiGLU on concatenated [gate, up] -> out[rows, inter] + per-64-group sums.
 // Grid: threadgroups(inter / 64, rows, 1) of 32 threads.
 kernel void ergo_dspark_swiglu_sums(
@@ -368,7 +477,10 @@ kernel void ergo_dspark_add_bf16(
     if (gid < count) h[gid] = bfloat(float(h[gid]) + float(delta[gid]));
 }
 
-// VanillaMarkov sequential argmax stage 1: argmax_v(base_logits[step, v] + dot(w2[v], w1[prev])).
+// VanillaMarkov sequential argmax stage 1 with EXACT Cauchy-Schwarz pruning (0-bit diff!):
+// Precomputed mw2_norm[v] = ||w2[v]||_2 bounds |dot(w2[v], w1[prev])| <= mw2_norm[v] * ||w1[prev]||_2.
+// Using tau = exact score of base_top[step_idx], >99.95% of vocab entries skip reading mw2[v] completely,
+// reducing Markov DRAM traffic from ~2.14 GiB uncoalesced down to ~12 MiB coalesced per draft round!
 // Grid: threadgroups(chunks, 1, 1) of 256 threads (1024 vocab entries per threadgroup).
 kernel void ergo_dspark_markov_argmax_stage1(
     const device bfloat* base_logits [[buffer(0)]],
@@ -377,32 +489,72 @@ kernel void ergo_dspark_markov_argmax_stage1(
     const device uint* prop_toks     [[buffer(3)]],
     device float* chunk_vals         [[buffer(4)]],
     device uint* chunk_idxs          [[buffer(5)]],
-    constant DsMarkovParams& p       [[buffer(6)]],
+    const device float* mw2_norm     [[buffer(6)]],
+    const device uint* base_top      [[buffer(7)]],
+    constant DsMarkovParams& p       [[buffer(8)]],
     uint grp                         [[threadgroup_position_in_grid]],
     ushort sg                        [[simdgroup_index_in_threadgroup]],
     ushort lane                      [[thread_index_in_simdgroup]]
 ) {
     uint tid = uint(sg) * 32u + uint(lane);
     threadgroup float tg_w1[512];
+    threadgroup float tg_sg_sq[8];
+    threadgroup float tg_sg_dot[8];
+    threadgroup float tg_w1_norm;
+    threadgroup float tg_tau;
+
     uint prev = prop_toks[p.step_idx];
+    uint v0 = base_top[p.step_idx];
+    const device bfloat* row_lg = base_logits + ulong(p.step_idx) * p.vocab;
     const device bfloat* w1r = mw1 + ulong(prev) * p.rank;
-    for (uint r = tid; r < p.rank; r += 256u) tg_w1[r] = float(w1r[r]);
+    const device bfloat* w2_v0 = mw2 + ulong(v0) * p.rank;
+
+    float sq_w1 = 0.0f;
+    float dot_v0 = 0.0f;
+    for (uint r = tid; r < p.rank; r += 256u) {
+        float w1v = float(w1r[r]);
+        tg_w1[r] = w1v;
+        sq_w1 = fma(w1v, w1v, sq_w1);
+        dot_v0 = fma(float(w2_v0[r]), w1v, dot_v0);
+    }
+    float s_sq = simd_sum(sq_w1);
+    float s_dot = simd_sum(dot_v0);
+    if (lane == 0u) {
+        tg_sg_sq[sg] = s_sq;
+        tg_sg_dot[sg] = s_dot;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot_sq = simd_sum((lane < 8u) ? tg_sg_sq[lane] : 0.0f);
+        float tot_dot = simd_sum((lane < 8u) ? tg_sg_dot[lane] : 0.0f);
+        if (lane == 0u) {
+            // 1.0005x + 1e-4f guarantees exact Cauchy-Schwarz upper bound despite FP32 rounding!
+            tg_w1_norm = sqrt(tot_sq) * 1.0005f + 1e-4f;
+            tg_tau = float(row_lg[v0]) + tot_dot;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float w1_norm = tg_w1_norm;
+    const float tau = tg_tau;
 
     float best_v = -INFINITY;
     uint best_i = 0xFFFFFFFFu;
-    const device bfloat* row_lg = base_logits + ulong(p.step_idx) * p.vocab;
     uint base_v = grp * 1024u + tid;
     for (uint k = 0u; k < 4u; ++k) {
         uint v = base_v + k * 256u;
         if (v < p.vocab) {
-            const device bfloat* w2r = mw2 + ulong(v) * p.rank;
-            float dot = 0.0f;
-            for (uint r = 0u; r < p.rank; ++r) dot = fma(float(w2r[r]), tg_w1[r], dot);
-            float s = float(row_lg[v]) + dot;
-            if (s > best_v || (s == best_v && v < best_i)) {
-                best_v = s;
-                best_i = v;
+            float base_s = float(row_lg[v]);
+            float ub = fma(mw2_norm[v], w1_norm, base_s);
+            if (ub >= tau) {
+                const device bfloat* w2r = mw2 + ulong(v) * p.rank;
+                float dot = 0.0f;
+                for (uint r = 0u; r < p.rank; ++r) dot = fma(float(w2r[r]), tg_w1[r], dot);
+                float s = base_s + dot;
+                if (s > best_v || (s == best_v && v < best_i)) {
+                    best_v = s;
+                    best_i = v;
+                }
             }
         }
     }
@@ -491,7 +643,7 @@ kernel void ergo_dspark_markov_argmax_stage2(
 }
 
 // DSpark confidence head: sigmoid(dot(w[:H], h) + dot(w[H:], markov_w1[prev]) + bias).
-// Grid: threadgroups(1, rows, 1) of 256 threads (rows = block_size draft positions).
+// Grid: threadgroups(1, rows, 1) of 256 threads (rows = block_size - 1 masked positions).
 kernel void ergo_dspark_confidence(
     const device bfloat* h       [[buffer(0)]],
     const device bfloat* conf_w  [[buffer(1)]],

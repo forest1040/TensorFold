@@ -264,9 +264,9 @@ pub const Store = struct {
     pub fn usable(s: *const Store, at: u32, starts: []const u32) bool {
         return at > 0 and (!s.rules.planned or s.startAt(starts, at) == at);
     }
-    /// The chunk start at or before `at`: the request's, else the family's grid (0 when none).
+    /// The chunk start at or before `at`: the family's grid when `grid_only` or no starts, else the request's starts.
     fn startAt(s: *const Store, starts: []const u32, at: u32) u32 {
-        if (starts.len == 0 and s.rules.grid > 0) return at - at % s.rules.grid;
+        if ((s.rules.grid_only or starts.len == 0) and s.rules.grid > 0) return at - at % s.rules.grid;
         return cuts.floorStart(starts, at);
     }
 

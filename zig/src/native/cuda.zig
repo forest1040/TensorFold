@@ -199,8 +199,13 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .not_mine => {},
         .opened => |engine| return engine,
     }
-    inline for (registry) |F| if (std.mem.eql(u8, o.model_type, F.model_type) and open_family.ranked(F, o)) return openWith(F, a, gpa, io, o, problem);
-    const at = @import("cuda_alias.zig").which(o.model_type);
+    const effective_type = if (cuda.kernels.flashnext_qwen4_moe and
+        (std.mem.eql(u8, o.model_type, "qwen4_moe") or std.mem.eql(u8, o.model_type, "qwen4_moe_text")))
+        "qwen4_exp"
+    else
+        o.model_type;
+    inline for (registry) |F| if (std.mem.eql(u8, effective_type, F.model_type) and open_family.ranked(F, o)) return openWith(F, a, gpa, io, o, problem);
+    const at = @import("cuda_alias.zig").which(effective_type);
     inline for (registry, 0..) |F, i| if (at == i and open_family.ranked(F, o)) return openWith(F, a, gpa, io, o, problem);
     inline for (registry) |F| if (comptime @hasDecl(F, "ranks")) if (std.mem.eql(u8, o.model_type, F.model_type)) {
         problem.* = F.ranks_refusal; // a family that serves only at its own --tp, and no other family took this one
@@ -270,7 +275,10 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     var stamps = if (o.remote_prefill.produce != null) try @import("core").checkpoint_identity.Bound.stamp(gpa, io, o.dir) else null;
     defer if (stamps) |*b| b.deinit(); // the hand-off's name binds this load
     // the weights and pool come from the same plan the switch preflight reads (cuda_plan.zig)
+    const t_cp0 = std.Io.Clock.awake.now(io).toNanoseconds();
     const weighed = (try cuda_plan.weigh(F, a, io, &g.ctx, o, true, problem)) orelse return null;
+    const t_cp1 = std.Io.Clock.awake.now(io).toNanoseconds();
+    @import("sys").switch_timers.addPlanMs(@intCast(@max(@as(i128, 0), @divTrunc(t_cp1 - t_cp0, std.time.ns_per_ms))));
     const before = weighed.pool;
     const weights = weighed.weights;
     const held0 = weighed.held;
@@ -303,6 +311,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         problem.* = try std.fmt.allocPrint(a, "the checkpoint's {d:.1} GiB of weights do not fit the {d:.1} GiB the CUDA memory budget grants ({d:.1} GiB free less a {d:.1} GiB reserve{s}); free device memory or adjust TENSORFOLD_MEMORY_RESERVE_GIB / TENSORFOLD_CUDA_MEMORY_LIMIT_GB", .{ toGib(weights), toGib(before.room(held0)), toGib(before.free), toGib(before.reserve), if (before.limit != null) ", under TENSORFOLD_CUDA_MEMORY_LIMIT_GB" else "" });
         return null;
     }
+    const t_cm0 = std.Io.Clock.awake.now(io).toNanoseconds();
     const loaded = F.open(gpa, io, &g.ctx, o.dir, kernels, opts) catch |e| {
         cuda.tp_watch.fail(@errorName(e)); // a family over hosts: its other ranks stop with this error
         if (@import("sys").optional_libraries.explain(e) orelse (if (@hasDecl(F, "explains_open")) F.explain(null, e) else null) orelse cuda.tp_watch.explain(e)) |text| {
@@ -342,6 +351,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
             },
         }
     };
+    const t_cm1 = std.Io.Clock.awake.now(io).toNanoseconds();
+    @import("sys").switch_timers.addMapMs(@intCast(@max(@as(i128, 0), @divTrunc(t_cm1 - t_cm0, std.time.ns_per_ms))));
     defer if (!opened) loaded.deinit(loaded.ctx);
     if (o.learn_conversations and kv_pages.ownCache(loaded)) {
         problem.* = "--learn-conversations writes the host prompt cache's states, and TF_QWEN_KV_SHARE keeps prompts as pool pages instead: serve with one of the two";

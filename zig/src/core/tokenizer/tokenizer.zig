@@ -108,12 +108,14 @@ pub const Tokenizer = struct {
     normalized_masked: Trie = .{},
     specials: std.StringHashMapUnmanaged(void) = .empty,
     memo: ?*Memo = null, // long segments' ids kept between encodes (null: each encode tokenizes everything)
+    piece_memo: ?*Memo = null, // opt-in post-normalized segments' ids (separate from `memo` so masks never collide)
     fast: ?fast_bpe.FastPath = null,
 
     pub fn deinit(t: *Tokenizer) void {
         t.vocab.deinit();
         t.id_to_token.deinit();
         if (t.memo) |m| m.destroy();
+        if (t.piece_memo) |m| m.destroy();
         if (t.arena) |arena| {
             arena.deinit();
             t.allocator.destroy(arena);
@@ -128,12 +130,8 @@ pub const Tokenizer = struct {
         split.pattern = .{ .regex = try regex.Regex.compile(t.arena.?.allocator(), pattern) };
         split.fast_split = fast_split.detect(pattern);
         t.fast = fast_bpe.detect(&t.model, &t.vocab, t.normalizer, t.pre_tokenizer);
-        if (t.memo) |m| {
-            const gpa = m.gpa;
-            const cap = m.cap;
-            m.destroy();
-            t.memo = Memo.create(gpa, cap) catch null; // without a memo every encode tokenizes, which is only slower
-        }
+        Memo.reset(&t.memo);
+        Memo.reset(&t.piece_memo);
     }
 
     /// Id of a token written out whole, such as a chat template's special token.
@@ -300,14 +298,22 @@ pub const Tokenizer = struct {
                 continue;
             }
             if (seg.end == seg.start) continue;
+            const plain = normalized[seg.start..seg.end];
+            const seg_first = seg.start < zero;
+            const seg_from = ids.items.len;
+            if (t.piece_memo) |pm| if (plain.len >= @import("memo.zig").min_bytes and try pm.append(plain, seg_first, ctx.a, ids)) {
+                if (spans.len > 0) try t.refuseAdded(ids.items[seg_from..]);
+                continue;
+            };
             var pieces: std.ArrayList(steps.Piece) = .empty;
-            try pieces.append(ctx.a, .{ .text = normalized[seg.start..seg.end], .first = seg.start < zero });
+            try pieces.append(ctx.a, .{ .text = plain, .first = seg_first });
             if (t.pre_tokenizer) |*p| try p.apply(ctx, &pieces);
             for (pieces.items) |piece| {
                 const from = ids.items.len;
                 try t.model.tokenize(ctx, &t.vocab, piece.text, ids);
                 if (spans.len > 0) try t.refuseAdded(ids.items[from..]);
             }
+            if (t.piece_memo) |pm| if (plain.len >= @import("memo.zig").min_bytes) pm.put(plain, seg_first, ids.items[seg_from..]);
         }
     }
 
@@ -596,4 +602,8 @@ fn firstSplit(p: *steps.PreTokenizer) ?*@FieldType(steps.PreTokenizer, "split") 
         else => {},
     }
     return null;
+}
+
+test {
+    _ = split_barrier;
 }

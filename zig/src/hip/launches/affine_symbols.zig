@@ -16,16 +16,48 @@ const stream_cbs = affine.stream_cbs;
 
 /// Every width's tiles into `k`: `dot` the dot2 type's mangled name, `shape` the GEMM tile's rows of x a lane keeps.
 pub fn resolve(k: *Kernels, comptime dot: []const u8, comptime shape: []const u8, m: Module) Error!void {
-    @setEvalBranchQuota(300_000);
+    @setEvalBranchQuota(600_000);
+    k.quant_bf16_i8 = if (k.matrix_item) try m.function("tf_quant_bf16_i8_g64") else null;
     inline for (bit_widths, 0..) |bits, b| {
         k.block[b] = try m.function(std.fmt.comptimePrint("_ZN2tf4rocm17affine_dot2_blockINS0_{s}ELi{d}EEEvNS0_6AffineE", .{ dot, bits }));
         if (k.matrix_item) {
             k.wmma_gemm[b] = try m.function(std.fmt.comptimePrint("_ZN2tf4rocm16affine_wmma_gemmILi{d}EEEvNS0_6AffineE", .{bits}));
             k.wmma_skew[b] = try m.function(std.fmt.comptimePrint("_ZN2tf4rocm16affine_wmma_skewILi{d}EEEvNS0_6AffineE", .{bits}));
+            k.wmma_g64_32k[b] = if (bits == 4 or bits == 6 or bits == 8)
+                try m.function(std.fmt.comptimePrint("_ZN2tf4rocm19affine_wmma_g64_32kILi{d}EEEvNS0_6AffineE", .{bits}))
+            else
+                null;
+            k.wmma_iu8[b] = if (bits == 4 or bits == 6)
+                try m.function(std.fmt.comptimePrint("_ZN2tf4rocm15affine_wmma_iu8ILi{d}EEEvNS0_6AffineE", .{bits}))
+            else
+                null;
+            k.wmma_iu8_hoisted[b] = if (bits == 4)
+                try m.function("tf_affine_wmma_iu8_hoisted_4")
+            else if (bits == 6)
+                try m.function("tf_affine_wmma_iu8_hoisted_6")
+            else
+                null;
+            k.wmma_m64[b] = if (bits == 4)
+                try m.function("tf_affine_wmma_m64_4")
+            else if (bits == 6)
+                try m.function("tf_affine_wmma_m64_6")
+            else if (bits == 8)
+                try m.function("tf_affine_wmma_m64_8")
+            else
+                null;
             k.item[b] = try matrix_item.load(m, bits);
         } else if (k.matrix) {
+            k.wmma_g64_32k[b] = null;
+            k.wmma_iu8[b] = null;
+            k.wmma_iu8_hoisted[b] = null;
+            k.wmma_m64[b] = null;
             k.wmma_gemm[b] = try m.function(std.fmt.comptimePrint("_ZN2tf4rocm18affine_wmma12_gemmILi{d}EEEvNS0_6AffineE", .{bits}));
             k.rows12[b] = try matrix_rows.load(m, bits);
+        } else {
+            k.wmma_g64_32k[b] = null;
+            k.wmma_iu8[b] = null;
+            k.wmma_iu8_hoisted[b] = null;
+            k.wmma_m64[b] = null;
         }
         k.gemm[b] = try m.function(std.fmt.comptimePrint("_ZN2tf4rocm17affine_gemm_blockINS0_{s}ELi{d}E{s}EEvNS0_6AffineE", .{ dot, bits, shape }));
         inline for (kp_tiles, 0..) |t, i| {

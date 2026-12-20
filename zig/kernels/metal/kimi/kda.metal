@@ -56,10 +56,12 @@ kernel void k3_kda(device const bfloat* proj [[buffer(0)]], device const bfloat*
   const uint lr = a.log_rows, sz = a.heads * D;
   const KdaState s = {base.S + seg.slot * sz * D, base.conv + seg.slot * 9 * W, base.log_a + seg.slot * lr * sz,
                       base.log_k + seg.slot * lr * sz, base.log_u + seg.slot * lr * sz, base.log_x + seg.slot * lr * 3 * W};
-  device float* S = s.S + hl * D * D;
+  device float4* S4 = (device float4*)(s.S + hl * D * D);
   float st[16][4];
-  for (int j = 0; j < 16; ++j)
-    for (int i = 0; i < 4; ++i) st[j][i] = S[(16 * sg + j) * D + 4 * lane + i];
+  for (int j = 0; j < 16; ++j) {
+    const float4 v = S4[(16 * sg + j) * (D / 4) + lane];
+    st[j][0] = v.x; st[j][1] = v.y; st[j][2] = v.z; st[j][3] = v.w;
+  }
   uint ch[2];
   float cw[2][TAPS], win[2][TAPS - 1];
   const uint nch = t < 128 ? 2 : 1;
@@ -87,7 +89,7 @@ kernel void k3_kda(device const bfloat* proj [[buffer(0)]], device const bfloat*
   for (uint r = 0; r <= seg.rows; ++r) {
     if ((r == 0 && seg.kept > 0) || (r == seg.rows && (seg.flags & SEG_COMMIT) != 0)) {
       for (int j = 0; j < 16; ++j)
-        for (int i = 0; i < 4; ++i) S[(16 * sg + j) * D + 4 * lane + i] = st[j][i];
+        S4[(16 * sg + j) * (D / 4) + lane] = float4(st[j][0], st[j][1], st[j][2], st[j][3]);
       for (uint c = 0; c < nch; ++c)
         for (uint j = 0; j < TAPS - 1; ++j) s.conv[j * 3 * W + ch[c]] = bfloat(win[c][j]);
     }

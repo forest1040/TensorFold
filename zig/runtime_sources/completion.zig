@@ -164,6 +164,15 @@ fn glm(s: *Set) !void {
         ks.glm_kda_parts,
         ks.glm_tfq3.kda_q8,
     }));
+    if (s.units) try s.raw("glm", "sioq-hint", ks.glm_hint);
+    try s.rawFrom("glm", "sioq-kda-hint8", &.{ kda, ks.glm_kda_prompt, ks.glm_kda_window, ks.glm_kda_parts, ks.glm_kda_hint8 }, try std.mem.concat(s.a, u8, &.{
+        kda,
+        m3_def,
+        ks.glm_kda_prompt,
+        ks.glm_kda_window,
+        ks.glm_kda_parts,
+        ks.glm_kda_hint8,
+    }));
 }
 
 fn inkling2(s: *Set) !void {
@@ -179,7 +188,14 @@ fn inkling2(s: *Set) !void {
     try s.fragments("inkling2", "vision", src.vision);
     try s.add("inkling2", "affine4", src.affine4, precise());
     try s.add("inkling2", "inkling2_dflash2", src.inkling2_dflash2, precise());
+    try s.add("inkling2", if (s.units) "inkling2_dflash2_fast" else "inkling2_dflash2_fast_pre_m5", if (s.units) src.inkling2_dflash2_fast else src.inkling2_dflash2_fast_pre_m5, precise());
     if (s.units) try s.raw("inkling2", "experts_units", src.experts_units);
+    try s.raw("inkling2", "attention_q8", src.attention_q8);
+    try s.raw("inkling2", if (s.units) "prompt_attention_q8" else "prompt_attention_q8_pre_m5", if (s.units) src.prompt_attention_q8 else src.prompt_attention_q8_pre_m5);
+    if (s.units) try s.raw("inkling2", "prompt_attention_sliding_nax", src.prompt_attention_sliding_nax);
+    if (s.units) try s.raw("inkling2", "router_nax", src.router_nax);
+    if (s.units) try s.raw("inkling2", "experts_nax", src.experts_nax);
+    if (s.units) try s.raw("inkling2", "loop_nax", src.loop_nax);
     try s.raw("inkling2", if (s.units) "inkling2_dspark" else "inkling2_dspark_pre_m5", if (s.units) src.inkling2_dspark else src.inkling2_dspark_pre_m5);
     if (s.units) try s.raw("inkling2", "inkling2_dspark_units", src.inkling2_dspark_units);
     try s.raw("inkling2", if (s.units) "inkling2_small_dspark" else "inkling2_small_dspark_pre_m5", if (s.units) src.inkling2_small_dspark else src.inkling2_small_dspark_pre_m5);

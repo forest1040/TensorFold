@@ -3,6 +3,7 @@
 pub const experts = @import("cuda_experts.zig");
 pub const exl3 = @import("cuda_exl3.zig");
 pub const tfq3 = @import("cuda_tfq3.zig");
+pub const sioq = @import("cuda_sioq.zig");
 pub const vision = @import("cuda_vision.zig");
 pub const vision_attn = @import("cuda_vision_attn.zig");
 pub const mm = @import("cuda_mm.zig");
@@ -124,6 +125,7 @@ test {
     _ = experts;
     _ = exl3;
     _ = tfq3;
+    _ = sioq;
     _ = vision;
     _ = vision_attn;
     _ = @import("vision_names.zig");

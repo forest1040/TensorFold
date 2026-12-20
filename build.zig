@@ -513,7 +513,14 @@ pub fn build(b: *std.Build) void {
     const warning_run = b.addRunArtifact(warning);
     test_step.dependOn(&warning_run.step);
     b.step("test-learn-warning", "CPU production-log refusal, backoff and recovery test").dependOn(&warning_run.step);
-    grammar_build.steps(b, target, xgrammar, lanes_cpu);
+    const grammar_lib = grammar_build.steps(b, target, xgrammar, lanes_cpu);
+    if (with_hip) if (b.top_level_steps.get("native-hip")) |native_hip| {
+        if (grammar_lib) |lib| {
+            native_hip.step.dependOn(&grammar_build.installForDir(b, lib, "native-hip/lib").step);
+        } else if (xgrammar) |root| {
+            native_hip.step.dependOn(&b.addFail(b.fmt("-Dxgrammar={s} is not an xgrammar " ++ grammar_build.pinned ++ " checkout: " ++ grammar_build.clone, .{root})).step);
+        }
+    };
     grammar_build.hostTests(b, test_step, lanes_cpu);
     contract_build.hostTests(b, gemma4_contract_host);
     @import("zig/build/startup_states_timing.zig").step(b);

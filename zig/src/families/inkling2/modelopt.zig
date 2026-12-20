@@ -50,6 +50,7 @@ pub const Kernels = struct {
     combine: cuda.Function,
     combine_v2: cuda.Function,
     resident: usize,
+    is_sm70: bool = false,
 
     pub fn load(d: *const cuda.Driver, sms: usize) !Kernels {
         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_modelopt);
@@ -64,6 +65,7 @@ pub const Kernels = struct {
             .combine = try mod.function("tf_ink2moe_combine"),
             .combine_v2 = try mod.function("tf_ink2moe_combine_v2"),
             .resident = @max(1, try decode.occupancy(128, 0)) * sms,
+            .is_sm70 = (cuda.kernels.built_sm == 70) or ((try d.currentCapability()) == 70),
         };
     }
 
@@ -135,14 +137,12 @@ pub fn weight(p: Projection, l: Layer, row0: i32, row_step: i32) Weight {
     };
 }
 
-/// Output columns a decode warp of tf_ink2moe_up owns (modelopt.cu kDecodeTiles n8 tiles); the prompt kernel owns 32.
-const decode_columns: usize = 8;
-
 /// `up` (decode only): w is w13 in row order, gate rows to `out` and up rows to `up`.
-fn projection(s: cuda.Stream, fn_: cuda.Function, prompt: bool, resident: usize, x: u64, x_stride: usize, slots: usize, w: Weight, items: u64, item_count: u64, members: u64, out: u64, up: u64, item_bound: usize) !void {
+fn projection(s: cuda.Stream, fn_: cuda.Function, prompt: bool, is_sm70: bool, resident: usize, x: u64, x_stride: usize, slots: usize, w: Weight, items: u64, item_count: u64, members: u64, out: u64, up: u64, item_bound: usize) !void {
     const kg: usize = @intCast(@divExact(w.k, 32));
     const outputs: usize = @intCast(if (w.row_step == 2) @divExact(w.n, 2) else w.n);
-    const nb = outputs / if (prompt) @as(usize, 32) else decode_columns;
+    const decode_cols: usize = if (is_sm70) 32 else 8;
+    const nb = outputs / if (prompt) @as(usize, 32) else decode_cols;
     var a: cuda.Args = .{};
     a.add(x);
     a.add(i32d(x_stride));
@@ -155,7 +155,7 @@ fn projection(s: cuda.Stream, fn_: cuda.Function, prompt: bool, resident: usize,
     a.add(@as(i32, -1));
     if (!prompt) a.add(up);
     const bound = item_bound * nb;
-    const grid = if (prompt) (bound + 3) / 4 else @min((bound + 3) / 4, resident);
+    const grid = if (prompt) (bound + 3) / 4 else if (is_sm70) @min(bound, @max(resident, 320)) else @min((bound + 3) / 4, resident);
     if (grid == 0) return;
     try cuda.launch.launch(fn_, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
 }
@@ -180,10 +180,10 @@ pub fn run(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u
 
     const fn_ = if (listed) k.prompt else k.decode;
     if (listed) {
-        try projection(s, fn_, true, k.resident, x, x_stride, slots, weight(l.w13, l, 0, 2), b.items, b.item_count, b.members, b.gate, 0, item_bound);
-        try projection(s, fn_, true, k.resident, x, x_stride, slots, weight(l.w13, l, 1, 2), b.items, b.item_count, b.members, b.up, 0, item_bound);
+        try projection(s, fn_, true, k.is_sm70, k.resident, x, x_stride, slots, weight(l.w13, l, 0, 2), b.items, b.item_count, b.members, b.gate, 0, item_bound);
+        try projection(s, fn_, true, k.is_sm70, k.resident, x, x_stride, slots, weight(l.w13, l, 1, 2), b.items, b.item_count, b.members, b.up, 0, item_bound);
     } else {
-        try projection(s, fn_, false, k.resident, x, x_stride, slots, weight(l.w13, l, 0, 1), b.items, b.item_count, b.members, b.gate, b.up, item_bound);
+        try projection(s, fn_, false, k.is_sm70, k.resident, x, x_stride, slots, weight(l.w13, l, 0, 1), b.items, b.item_count, b.members, b.gate, b.up, item_bound);
     }
 
     var aa: cuda.Args = .{};
@@ -192,7 +192,7 @@ pub fn run(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u
     aa.add(caps.gate);
     aa.add(caps.up);
     try cuda.launch.launch(k.act, .{ .grid = .{ .x = @intCast((pairs * intermediate + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &aa);
-    try projection(s, fn_, listed, k.resident, b.act, intermediate, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, 0, item_bound);
+    try projection(s, fn_, listed, k.is_sm70, k.resident, b.act, intermediate, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, 0, item_bound);
     try combine(k, s, pick, weights, b.down, out, rows, hidden, slots, l.experts);
 }
 

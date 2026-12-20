@@ -21,7 +21,7 @@ kernel void k3_xp_up(device const bfloat* X [[buffer(0)]], device const ExpertPt
   const ExpertPtrs w = table[e];
   const uint n = (tg.x * nsg + sg) * 4 + (lane >> 3), c = lane & 7, rowb = a.K / 2, groups = a.K / 32;
   device const uchar* const wp[2] = {w.w1p + n * rowb, w.w3p + n * rowb};
-  device const uchar* const ws[2] = {w.w1s + n * groups, w.w3s + n * groups};
+  K3ScaleView ws[2] = {k3_scale_view(w.w1s, n, groups), k3_scale_view(w.w3s, n, groups)};
   for (uint r0 = 0; r0 < count; r0 += RP) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint rn = k3_stage<RP>(xs, X, pairs, first, count, r0, a.K, a.topk, true, t, nsg * 32);
@@ -49,7 +49,7 @@ kernel void k3_xp_down(device const bfloat* act [[buffer(0)]], device const Expe
   const ExpertPtrs w = table[e];
   const uint n = (tg.x * nsg + sg) * 4 + (lane >> 3), c = lane & 7, rowb = a.K / 2, groups = a.K / 32;
   device const uchar* const wp[1] = {w.w2p + n * rowb};
-  device const uchar* const ws[1] = {w.w2s + n * groups};
+  K3ScaleView ws[1] = {k3_scale_view(w.w2s, n, groups)};
   for (uint r0 = 0; r0 < count; r0 += RP) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint rn = k3_stage<RP>(xs, act, pairs, first, count, r0, a.K, a.topk, false, t, nsg * 32);

@@ -88,6 +88,9 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     }
     const glm = glmCuda(b, host, .debug, cuda, mods.core, mods.lanes, mods.heat, mods.api);
     b.step("test-glm-grants-host", "GLM CUDA head-cost policy without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"shared head costs:"} })).step);
+    const sioq_cuda = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM SiOQ CUDA:"} }));
+    b.step("test-glm-sioq-cuda-host", "GLM CUDA pure-SiOQ v0.9.8 loader, col slicing, ws2, and ABI checks without a GPU").dependOn(&sioq_cuda.step);
+    step.dependOn(&sioq_cuda.step);
     skip_drafts.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"zero grant:"} })).step);
     @import("glm_family_host.zig").steps(b, cuda, glm, mods, step);
     const prefill_exact = b.step("test-glm-prefill-exact-host", "GLM exact prefill dead-work and launch regressions without a GPU");

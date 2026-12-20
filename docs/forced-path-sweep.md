@@ -188,7 +188,24 @@ These are test/checkpoint paths, logging, resource or admission settings, not ex
 | inkling2 | `TENSORFOLD_CUDA_KERNELS` | Global CUDA kernel-source override rejected by the Inkling native engine, not an Inkling family path selector |
 | inkling2 | `TF_EXL3_DISP` | Logs EXL3 dispatch and barrier totals; execution path unchanged. |
 | inkling2 | `TF_EXPLAIN` | Logs the chosen kernel or path and why; selection, arithmetic and tokens are unchanged. |
+| inkling2 | `TF_INK2_DF2_BETA` | SiOQ v0.8 DFlash2 inverse temperature tuning for sampled drafts; verified target acceptance preserves exact distribution. |
+| inkling2 | `TF_INK2_DF2_GUMBEL` | SiOQ v0.8 keyed Gumbel coupling toggle for DFlash2 drafting; target acceptance preserves exact distribution. |
+| inkling2 | `TF_INK2_DF2_SOFTCAP` | SiOQ v0.8 DFlash2 selector softcap override; target acceptance preserves exact distribution. |
+| inkling2 | `TF_INK2_DF2_SOFTCAP_MODE` | SiOQ v0.8 DFlash2 selector softcap placement override; target acceptance preserves exact distribution. |
+| inkling2 | `TF_INK2_DF2_VOCAB_BUCKETS` | SiOQ v0.8 script-range dynamic draft vocabulary bucket toggle for DFlash2; target acceptance preserves exact distribution. |
+| inkling2 | `TF_INK2_EXPERTS_LEGACY` | SiOQ v0.8 Metal 4.1 NAX routed expert fallback toggle for Inkling 2 Mini. |
+| inkling2 | `TF_INK2_KV_Q8` | SiOQ v0.8 Q8_g32 Global-8 KV cache toggle for Inkling 2 Mini. |
+| inkling2 | `TF_INK2_LOOP_LEGACY` | SiOQ v0.8 Metal 4.1 NAX loop kernel fallback toggle for Inkling 2 Mini. |
 | inkling2 | `TF_INK2_PROF` | Decode stage timings and host counts; profiling splits command buffers at stage boundaries but selects no kernel or path. |
+| inkling2 | `TF_INK2_PROF_PREFILL` | SiOQ v0.8 prefill stage timing logger; logs only, never changes kernel arithmetic. |
+| inkling2 | `TF_INK2_ROUTER_LEGACY` | SiOQ v0.8 Metal 4.1 NAX router fallback toggle for Inkling 2 Mini. |
+| inkling2 | `TF_INK2_SIOQ_KV_ABI_SALT` | SiOQ v0.8 ABI key salt for .sioq-kv prefix cache invalidation. |
+| inkling2 | `TF_INK2_SIOQ_KV_DIR` | SiOQ v0.8 directory path for decoupled .sioq-kv NVMe prefix cache storage. |
+| inkling2 | `TF_INK2_SIOQ_KV_MAX_GIB` | SiOQ v0.8 disk budget cap in GiB for .sioq-kv prefix cache storage. |
+| inkling2 | `TF_INK2_SIOQ_KV_SKIP_CRC` | SiOQ v0.8 optional stripe CRC skip flag on .sioq-kv reload. |
+| inkling2 | `TF_INK2_SLIDE_LEGACY` | SiOQ v0.8 Metal 4.1 NAX sliding prompt attention fallback toggle for Inkling 2 Mini. |
+| inkling2 | `TF_INK2_SMALL_DUMP_LOGITS` | SiOQ v0.8 diagnostic logits dump path for Inkling 2 Small. |
+| inkling2 | `TF_INK2_SMALL_PROF` | SiOQ v0.8 forward stage timing logger for Inkling 2 Small; logs only. |
 | inkling2 | `TF_INKLING2_CKPT` | Real checkpoint manifest fixture path used to exercise single-directory and split Small layouts, not kernel dispatch |
 | inkling2 | `TF_INKLING2_DIR` | Real Small reference model directory used by model and forward tests, not a production arithmetic selector |
 | inkling2 | `TF_INKLING2_DSPARK_DIR` | DSpark checkpoint fixture directory used by native admission tests; drafter selection is covered separately |
@@ -197,6 +214,7 @@ These are test/checkpoint paths, logging, resource or admission settings, not ex
 | inkling2 | `TF_INKLING2_METAL_DIR` | Metal checkpoint/test fixture directory; it locates model data rather than forcing kernel arithmetic |
 | inkling2 | `TF_INKLING2_PROMPT_ROWS` | caps CUDA Inkling-2-Mini prefill pass rows for 32 GB VRAM budgets without selecting an alternate kernel path |
 | inkling2 | `TF_INKLING2_REAL` | Real Mini checkpoint directory consumed by names_test.zig header comparisons, not an execution selector |
+| inkling2 | `TF_INKLING2_SIOQ_TRUNK` | SiOQ v0.8 zero-copy mmap weight trunk file path for Inkling 2. |
 | inkling2 | `TF_INKLING2_TINY` | Tiny model/header fixture directory used by names_test.zig, not an execution-path switch |
 | inkling2 | `TF_INK_DF2_CHANCES` | Records DFlash2 draft token probabilities for diagnostics. |
 | inkling2 | `TF_INK_DF2_CONF_LOG` | Logs DFlash2 confidence metrics; execution path unchanged. |
@@ -218,6 +236,7 @@ These are test/checkpoint paths, logging, resource or admission settings, not ex
 | qwen35 | `TF_CUDA_POOL_AFTER_WARMUP` | Idle DFlash pool resize/rollback resource lifecycle, not an arithmetic path selector. |
 | qwen35 | `TF_CUDA_PREFILL_TRACE` | Prompt-stage ledger recording only; does not select a different kernel. |
 | qwen35 | `TF_CUDA_SCHED` | Host-thread GPU wait policy only; no model kernel arithmetic is selected. |
+| qwen35 | `TF_DRAFT_NOISE_WEIGHT` | Tunes keyed Gumbel draft coupling weight in draft_tree.zig; verified target acceptance preserves exact distribution. |
 | qwen35 | `TF_EXPLAIN` | Logs the chosen kernel or path and why; selection, arithmetic and tokens are unchanged. |
 | qwen35 | `TF_FLASHNEXT_CHUNK` | Flash Next family setting, not a Qwen path. |
 | qwen35 | `TF_FLASHNEXT_FACT_ROWS` | Flash Next family setting, not a Qwen path. |

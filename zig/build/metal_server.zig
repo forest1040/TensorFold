@@ -113,6 +113,25 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     const flint_draft_host = b.step("test-flint-draft-host", "Flint draft config, taps and first-token metadata without devices");
     for ([_]*std.Build.Module{ engine, api.import_table.get("lanes").? }) |module|
         flint_draft_host.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{"Flint DFlash2"} })).step);
+    {
+        const s_metal = b.createModule(.{ .root_source_file = b.path("zig/src/metal/metal.zig"), .target = target, .link_libc = true });
+        if (target.result.os.tag == .macos) {
+            s_metal.linkSystemLibrary("objc", .{});
+            s_metal.linkFramework("Foundation", .{});
+            s_metal.linkFramework("Metal", .{});
+        }
+        s_metal.addImport("gpu_memory", @import("gpu_memory.zig").module(b, target));
+        const s_sources = b.createModule(.{ .root_source_file = b.path("zig/kernels/metal/sources.zig") });
+        s_sources.addAnonymousImport("nemotron_packed_metallib", .{ .root_source_file = b.addWriteFiles().add("flint-sioq-empty.zig", "pub const bytes = \"\";\n") });
+        const flint_sioq_mod = b.createModule(.{
+            .root_source_file = b.path("zig/src/flint_sioq_v098_tests.zig"),
+            .target = target,
+            .link_libc = true,
+            .imports = &.{ .{ .name = "metal", .module = s_metal }, .{ .name = "kernel_sources", .module = s_sources } },
+        });
+        const flint_sioq_run = b.addRunArtifact(b.addTest(.{ .root_module = flint_sioq_mod }));
+        b.step("test-flint-sioq-v098-host", "Flint SiOQ v0.9.8 multi-shard loader, mixed-rotation MoE, and SplitMix64 sign tests").dependOn(&flint_sioq_run.step);
+    }
     const native_tests = b.step("test-native", "The Metal engines module's host-side tests");
     native_tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = engines })).step);
     const capabilities = b.createModule(.{ .root_source_file = b.path("zig/src/native/inkling2_capabilities_test.zig"), .target = target, .optimize = .Debug, .link_libc = true });

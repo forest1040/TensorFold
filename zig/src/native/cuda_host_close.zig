@@ -18,6 +18,7 @@ pub fn close(h: anytype) void {
     h.served.close(h.gpa);
     h.release(h.family);
     if (h.gpu) |g| {
+        g.driver.synchronize() catch {};
         g.ctx.deinit();
         g.driver.close();
         h.gpa.destroy(g);

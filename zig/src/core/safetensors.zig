@@ -4,9 +4,208 @@ const std = @import("std");
 pub const mapped_tables = @import("mapped_tables.zig");
 const Io = std.Io;
 pub const index = @import("checkpoint_index.zig");
+const sioq = @import("sioq_loader.zig");
 /// Rows a lookup reads from a mapped tensor, advised to the OS ahead of the reads (see mapped_rows.zig).
 pub const mapped_rows = @import("mapped_rows.zig");
 pub const max_header_bytes = 100_000_000;
+pub const sioq_magic: u64 = sioq.MAGIC_V8;
+pub const sioq_meta_name = "__sioq_tensor_meta__";
+pub const sioq_meta_aux_kind: u8 = 0x10;
+const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
+
+pub const HeaderSpan = struct {
+    /// JSON header bytes (owned by caller's mapping or arena).
+    json: []const u8,
+    /// Base byte offset added to every Entry.begin / Entry.end (`8 + header_len` for safetensors, `0` for SIOQ0001).
+    data_offset: usize,
+    /// Upper bound passed to `parseHeader*` (`file_size - data_offset`).
+    data_len: usize,
+    /// Lowest permitted file offset for non-empty tensors (0 for safetensors, `payload_offset` for SIOQ0001).
+    min_tensor_offset: usize = 0,
+    /// Byte range of `__sioq_tensor_meta__` AUX_BLOB in a SIOQ0001 shard (0..0 for safetensors).
+    meta_begin: usize = 0,
+    meta_end: usize = 0,
+    /// `FileHeader.abi_flags` for SIOQ0001 shards (0 for safetensors).
+    abi_flags: u16 = 0,
+};
+
+pub fn isSioqMagic(prefix: *const [8]u8) bool {
+    return std.mem.readInt(u64, prefix, .little) == sioq_magic;
+}
+
+const SioqHeaderInfo = struct {
+    hdr: sioq.FileHeader,
+    eff_align: u32,
+    table_offset: usize,
+    table_bytes: usize,
+    payload_offset: usize,
+};
+
+fn validateSioqRange(offset: u64, bytes: u64, file_size: u64, eff_align: u32) error{BadSafetensors}!void {
+    if (bytes == 0) return;
+    if ((offset & (@as(u64, eff_align) - 1)) != 0 or offset > file_size or bytes > file_size - offset)
+        return error.BadSafetensors;
+}
+
+fn validateSioqHeaderBytes(raw: *const [256]u8, file_size: usize) error{BadSafetensors}!SioqHeaderInfo {
+    var hdr: sioq.FileHeader = undefined;
+    @memcpy(std.mem.asBytes(&hdr), raw);
+    if (hdr.magic != sioq_magic) return error.BadSafetensors;
+    if (hdr.version_major < sioq.VERSION_MAJOR_V6 or hdr.version_major > sioq.VERSION_MAJOR_V9) return error.BadSafetensors;
+    if (hdr.header_bytes != @sizeOf(sioq.FileHeader)) return error.BadSafetensors;
+
+    var copy = hdr;
+    copy.header_crc32 = 0;
+    if (Crc32c.hash(std.mem.asBytes(&copy)) != hdr.header_crc32) return error.BadSafetensors;
+
+    if ((hdr.flags & sioq.HdrFlags.HAS_KV_PROFILE) != 0) {
+        var kvp: sioq.KvProfile = undefined;
+        @memcpy(std.mem.asBytes(&kvp), hdr.reserved[0..16]);
+        if (!kvp.isValid()) return error.BadSafetensors;
+    }
+    if (hdr.shard_count == 0 or hdr.shard_count > sioq.MAX_SHARDS or hdr.shard_index >= hdr.shard_count or !sioq.isValidLayoutAbi(hdr.layout_abi))
+        return error.BadSafetensors;
+    if ((hdr.abi_flags & ~sioq.AbiFlags.KNOWN_MASK) != 0)
+        return error.BadSafetensors;
+
+    const eff_align = if (hdr.payload_align_bytes != 0) hdr.payload_align_bytes else sioq.abiDefaultAlign(hdr.layout_abi);
+    if (eff_align != 64 and eff_align != 4096 and eff_align != 16384) return error.BadSafetensors;
+
+    const fsize: u64 = file_size;
+    const table_bytes_u64 = std.math.mul(u64, hdr.tensor_count, @sizeOf(sioq.TensorDesc)) catch return error.BadSafetensors;
+    if (hdr.tensor_table_offset < @sizeOf(sioq.FileHeader) or hdr.tensor_table_offset > fsize or table_bytes_u64 > fsize - hdr.tensor_table_offset)
+        return error.BadSafetensors;
+    if (hdr.payload_offset < @sizeOf(sioq.FileHeader) or hdr.payload_offset > fsize or hdr.payload_bytes > fsize - hdr.payload_offset)
+        return error.BadSafetensors;
+
+    return .{
+        .hdr = hdr,
+        .eff_align = eff_align,
+        .table_offset = std.math.cast(usize, hdr.tensor_table_offset) orelse return error.BadSafetensors,
+        .table_bytes = std.math.cast(usize, table_bytes_u64) orelse return error.BadSafetensors,
+        .payload_offset = std.math.cast(usize, hdr.payload_offset) orelse return error.BadSafetensors,
+    };
+}
+
+fn findSioqMetaDesc(table: []const u8, file_size: usize, eff_align: u32) error{BadSafetensors}!sioq.TensorDesc {
+    if (table.len % @sizeOf(sioq.TensorDesc) != 0) return error.BadSafetensors;
+    const count = table.len / @sizeOf(sioq.TensorDesc);
+    const fsize: u64 = file_size;
+    var found: ?sioq.TensorDesc = null;
+    for (0..count) |i| {
+        var d: sioq.TensorDesc = undefined;
+        @memcpy(std.mem.asBytes(&d), table[i * @sizeOf(sioq.TensorDesc) ..][0..@sizeOf(sioq.TensorDesc)]);
+        if (d.tier > sioq.TIER_MAX) return error.BadSafetensors;
+        try validateSioqRange(d.data_offset, d.data_bytes, fsize, eff_align);
+        try validateSioqRange(d.scale_offset, d.scale_bytes, fsize, eff_align);
+        try validateSioqRange(d.aux_offset, d.aux_bytes, fsize, eff_align);
+        if (d.tier == @backingInt(sioq.Tier.aux_blob) and
+            d.auxSubtype() == sioq_meta_aux_kind and
+            std.mem.eql(u8, d.nameSlice(), sioq_meta_name))
+        {
+            if (d.data_bytes == 0 or d.data_bytes > max_header_bytes or found != null) return error.BadSafetensors;
+            found = d;
+        }
+    }
+    return found orelse error.BadSafetensors;
+}
+
+/// Validates that parsed tensor entries stay inside the SIOQ0001 payload region and do not overlap metadata.
+pub fn validateSpanEntries(span: HeaderSpan, entries: Header) error{BadSafetensors}!void {
+    if (span.min_tensor_offset == 0 and span.meta_end == 0) return;
+    for (entries.values()) |e| {
+        if (e.begin == e.end) continue;
+        if (e.begin < span.min_tensor_offset) return error.BadSafetensors;
+        if (e.begin < span.meta_end and span.meta_begin < e.end) return error.BadSafetensors;
+    }
+}
+
+/// Locates the JSON header inside a mapped `.safetensors` or `SIOQ0001` `.sioq` buffer.
+pub fn locateHeaderInMemory(mem: []const u8) error{BadSafetensors}!HeaderSpan {
+    if (mem.len < 8) return error.BadSafetensors;
+    if (!isSioqMagic(mem[0..8])) {
+        const header_len = try headerSize(std.mem.readInt(u64, mem[0..8], .little), mem.len);
+        return .{
+            .json = mem[8..][0..header_len],
+            .data_offset = 8 + header_len,
+            .data_len = mem.len - 8 - header_len,
+        };
+    }
+    if (mem.len < @sizeOf(sioq.FileHeader)) return error.BadSafetensors;
+    const info = try validateSioqHeaderBytes(mem[0..@sizeOf(sioq.FileHeader)], mem.len);
+    const meta = try findSioqMetaDesc(mem[info.table_offset..][0..info.table_bytes], mem.len, info.eff_align);
+    const meta_off = std.math.cast(usize, meta.data_offset) orelse return error.BadSafetensors;
+    const meta_len = std.math.cast(usize, meta.data_bytes) orelse return error.BadSafetensors;
+    const meta_slice = mem[meta_off..][0..meta_len];
+    if (Crc32c.hash(meta_slice) != meta.payload_crc32) return error.BadSafetensors;
+    return .{
+        .json = meta_slice,
+        .data_offset = 0,
+        .data_len = mem.len,
+        .min_tensor_offset = info.payload_offset,
+        .meta_begin = meta_off,
+        .meta_end = meta_off + meta_len,
+        .abi_flags = info.hdr.abi_flags,
+    };
+}
+
+/// Reads the JSON header from any positional source (`readExact(ctx, dest, offset) !void`) for `.safetensors` or `SIOQ0001`.
+pub fn readHeaderWith(
+    out_alloc: std.mem.Allocator,
+    tmp_alloc: std.mem.Allocator,
+    file_size: usize,
+    ctx: anytype,
+    comptime readExact: anytype,
+) !HeaderSpan {
+    if (file_size < 8) return error.BadSafetensors;
+    var prefix: [8]u8 = undefined;
+    try readExact(ctx, &prefix, 0);
+    if (!isSioqMagic(&prefix)) {
+        const header_len = try headerSize(std.mem.readInt(u64, &prefix, .little), file_size);
+        const text = try out_alloc.alloc(u8, header_len);
+        errdefer out_alloc.free(text);
+        try readExact(ctx, text, 8);
+        return .{
+            .json = text,
+            .data_offset = 8 + header_len,
+            .data_len = file_size - 8 - header_len,
+        };
+    }
+    if (file_size < @sizeOf(sioq.FileHeader)) return error.BadSafetensors;
+    var raw_hdr: [@sizeOf(sioq.FileHeader)]u8 = undefined;
+    try readExact(ctx, &raw_hdr, 0);
+    const info = try validateSioqHeaderBytes(&raw_hdr, file_size);
+    const table_buf = try tmp_alloc.alloc(u8, info.table_bytes);
+    defer tmp_alloc.free(table_buf);
+    if (info.table_bytes > 0) try readExact(ctx, table_buf, info.table_offset);
+    const meta = try findSioqMetaDesc(table_buf, file_size, info.eff_align);
+    const meta_off = std.math.cast(usize, meta.data_offset) orelse return error.BadSafetensors;
+    const meta_len = std.math.cast(usize, meta.data_bytes) orelse return error.BadSafetensors;
+    const meta_buf = try out_alloc.alloc(u8, meta_len);
+    errdefer out_alloc.free(meta_buf);
+    try readExact(ctx, meta_buf, meta_off);
+    if (Crc32c.hash(meta_buf) != meta.payload_crc32) return error.BadSafetensors;
+    return .{
+        .json = meta_buf,
+        .data_offset = 0,
+        .data_len = file_size,
+        .min_tensor_offset = info.payload_offset,
+        .meta_begin = meta_off,
+        .meta_end = meta_off + meta_len,
+        .abi_flags = info.hdr.abi_flags,
+    };
+}
+
+const IoFileCtx = struct { io: Io, file: Io.File };
+
+fn readExactIoFile(ctx: IoFileCtx, dest: []u8, offset: usize) !void {
+    if (try ctx.file.readPositionalAll(ctx.io, dest, offset) != dest.len) return error.BadSafetensors;
+}
+
+/// Reads the JSON header from an `Io.File` for either `.safetensors` or `SIOQ0001`.
+pub fn readHeaderFromFile(out_alloc: std.mem.Allocator, tmp_alloc: std.mem.Allocator, io: Io, file: Io.File, file_size: usize) !HeaderSpan {
+    return readHeaderWith(out_alloc, tmp_alloc, file_size, IoFileCtx{ .io = io, .file = file }, readExactIoFile);
+}
 
 pub fn headerSize(header_len: u64, file_size: u64) error{BadSafetensors}!usize {
     if (file_size < 8 or header_len > max_header_bytes or header_len > file_size - 8) return error.BadSafetensors;
@@ -173,6 +372,8 @@ pub const Tensor = struct {
     rank: u8,
     shape: [max_rank]usize,
     bytes: []const u8,
+    /// True when this tensor comes from a SIOQ0001 v0.9.6 shard with `SIOQ_ABI_FLAG_FP6_SPLIT_4_2` set.
+    fp6_split_4_2: bool = false,
 
     pub fn dim(self: Tensor, i: usize) usize {
         return if (i < self.rank) self.shape[i] else 1;
@@ -201,21 +402,18 @@ pub const Metadata = struct {
         const file = try Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
         const size = std.math.cast(usize, try file.length(io)) orelse return error.BadSafetensors;
-        var prefix: [8]u8 = undefined;
-        if (try file.readPositionalAll(io, &prefix, 0) != prefix.len) return error.BadSafetensors;
-        const header_len = try headerSize(std.mem.readInt(u64, &prefix, .little), size);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
-        const text = try arena.allocator().alloc(u8, header_len);
-        if (try file.readPositionalAll(io, text, 8) != text.len) return error.BadSafetensors;
-        const object = try parseHeaderObject(arena.allocator(), text);
-        const names = try parseEntries(arena.allocator(), object, size - 8 - header_len, .{});
+        const span = try readHeaderFromFile(arena.allocator(), gpa, io, file, size);
+        const object = try parseHeaderObject(arena.allocator(), span.json);
+        const names = try parseEntries(arena.allocator(), object, span.data_len, .{});
+        try validateSpanEntries(span, names);
         // the length the ranges were checked against must still hold once the header is read
         if (try file.length(io) != size) return error.BadSafetensors;
         return .{
             .names = names,
             .user_metadata = object.get("__metadata__"),
-            .data = 8 + header_len,
+            .data = span.data_offset,
             .file_size = size,
             .arena = arena,
         };
@@ -239,6 +437,8 @@ pub const File = struct {
     snapshot_gpa: ?std.mem.Allocator = null,
     /// Set by `openLazy`: `map.memory` is empty, and `get` maps one tensor's pages at a time (safetensors_lazy.zig).
     lazy: ?*Lazy = null,
+    /// `FileHeader.abi_flags` for SIOQ0001 shards (0 for safetensors).
+    abi_flags: u16 = 0,
 
     pub const Lazy = @import("safetensors_lazy.zig").Views;
 
@@ -261,12 +461,13 @@ pub const File = struct {
         if (len < 8) return error.BadSafetensors;
         var map = try Io.File.MemoryMap.create(io, owned, .{ .len = len, .protection = .{ .read = true, .write = false }, .populate = false });
         errdefer map.destroy(io);
-        const header_len = try headerSize(std.mem.readInt(u64, map.memory[0..8], .little), len);
+        const span = try locateHeaderInMemory(map.memory);
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
-        const names = try parseHeaderPrefixes(arena.allocator(), map.memory[8..][0..header_len], len - 8 - header_len, prefixes);
+        const names = try parseHeaderPrefixes(arena.allocator(), span.json, span.data_len, prefixes);
+        try validateSpanEntries(span, names);
         const own = try arena.allocator().dupeSentinel(u8, label, 0);
-        return .{ .path = own, .file = owned, .map = map, .data = 8 + header_len, .names = names, .arena = arena };
+        return .{ .path = own, .file = owned, .map = map, .data = span.data_offset, .names = names, .arena = arena, .abi_flags = span.abi_flags };
     }
 
     /// As `openHandlePrefixes`, reading into an immutable private buffer and closing the descriptor immediately.
@@ -278,20 +479,22 @@ pub const File = struct {
         const snap = try gpa.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), len);
         errdefer gpa.free(snap);
         if (try owned.readPositionalAll(io, snap, 0) != len) return error.BadSafetensors;
-        const header_len = try headerSize(std.mem.readInt(u64, snap[0..8], .little), len);
+        const span = try locateHeaderInMemory(snap);
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
-        const names = try parseHeaderPrefixes(arena.allocator(), snap[8..][0..header_len], len - 8 - header_len, prefixes);
+        const names = try parseHeaderPrefixes(arena.allocator(), span.json, span.data_len, prefixes);
+        try validateSpanEntries(span, names);
         const own = try arena.allocator().dupeSentinel(u8, label, 0);
         return .{
             .path = own,
             .file = undefined,
             .map = .{ .file = undefined, .offset = 0, .memory = snap, .section = null },
-            .data = 8 + header_len,
+            .data = span.data_offset,
             .names = names,
             .arena = arena,
             .snapshot = snap,
             .snapshot_gpa = gpa,
+            .abi_flags = span.abi_flags,
         };
     }
 
@@ -302,20 +505,17 @@ pub const File = struct {
         errdefer file.close(io);
         const len = std.math.cast(usize, try file.length(io)) orelse return error.BadSafetensors;
         if (len < 8) return error.BadSafetensors;
-        var prefix: [8]u8 = undefined;
-        if (try file.readPositionalAll(io, &prefix, 0) != prefix.len) return error.BadSafetensors;
-        const header_len = try headerSize(std.mem.readInt(u64, &prefix, .little), len);
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
-        const text = try arena.allocator().alloc(u8, header_len);
-        if (try file.readPositionalAll(io, text, 8) != text.len) return error.BadSafetensors;
-        const names = try parseHeader(arena.allocator(), text, len - 8 - header_len);
+        const span = try readHeaderFromFile(arena.allocator(), gpa, io, file, len);
+        const names = try parseHeader(arena.allocator(), span.json, span.data_len);
+        try validateSpanEntries(span, names);
         const own = try arena.allocator().dupeSentinel(u8, path, 0);
         const lazy = try arena.allocator().create(Lazy);
         lazy.* = .{};
         lazy.clock = &lazy.ticks;
         const map: Io.File.MemoryMap = .{ .file = file, .offset = 0, .memory = Lazy.none, .section = null };
-        return .{ .path = own, .file = file, .map = map, .data = 8 + header_len, .names = names, .arena = arena, .lazy = lazy };
+        return .{ .path = own, .file = file, .map = map, .data = span.data_offset, .names = names, .arena = arena, .lazy = lazy, .abi_flags = span.abi_flags };
     }
 
     /// Bytes [from, from + dest.len) of tensor `name`, read and not mapped; false when this file does not hold it.
@@ -367,6 +567,11 @@ pub const File = struct {
     /// `release`, with `keep`'s bytes (parts of this mapping read later) left in the pages they live in.
     pub fn releaseExcept(self: *const File, keep: []const []const u8, scratch: std.mem.Allocator) void {
         if (self.snapshot != null or @import("builtin").os.tag != .linux) return;
+        // Preserve Linux VFS page cache for warm .sioq switches when TF_SIOQ_KEEP_PAGE_CACHE=1 (fixes B11)
+        if (std.c.getenv("TF_SIOQ_KEEP_PAGE_CACHE")) |raw| {
+            const s = std.mem.span(raw);
+            if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return;
+        }
         // a map that fell back to a heap copy (no mmap) holds the only bytes: DONTNEED would zero them
         const mem = self.map.memory;
         // page-cache advice goes through checkpoint_drop, which holds it until every TP rank has loaded
@@ -404,7 +609,13 @@ pub const File = struct {
             try l.view(self.arena.child_allocator, self.file.handle, self.names.keys()[at], self.data + e.begin, e.end - e.begin)
         else
             self.map.memory[self.data + e.begin .. self.data + e.end];
-        return .{ .dtype = e.dtype, .rank = e.rank, .shape = e.shape, .bytes = bytes };
+        return .{
+            .dtype = e.dtype,
+            .rank = e.rank,
+            .shape = e.shape,
+            .bytes = bytes,
+            .fp6_split_4_2 = (self.abi_flags & sioq.AbiFlags.FP6_SPLIT_4_2) != 0,
+        };
     }
 };
 
@@ -571,4 +782,5 @@ test {
     _ = @import("safetensors_security_test.zig");
     _ = @import("safetensors_copied_test.zig");
     _ = @import("safetensors_lazy_test.zig");
+    _ = @import("safetensors_sioq_test.zig");
 }

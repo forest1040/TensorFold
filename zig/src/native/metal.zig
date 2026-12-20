@@ -31,6 +31,9 @@ const gibBytes = metal_shared.gibBytes;
 pub const backends: []const []const u8 = &.{"metal"};
 pub const metal4 = true;
 pub const planMetal = @import("metal_plan.zig").run;
+const metal_switch_plan = @import("metal_switch_plan.zig");
+pub const plan = metal_switch_plan.plan;
+pub const owned = metal_switch_plan.owned;
 pub const fit = @import("fit_metal.zig");
 /// `tensorfold device`: the share of RAM the load limit grants (cache_fit's ceiling).
 pub const load_share_percent: u64 = cache_fit.SHARE_PERCENT;
@@ -150,37 +153,52 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         else => {},
     };
     const dense = q27_eng.isSenseNova(o.model_type) or q27_eng.ownsQwen27(a, io, o.model_type, o.dir);
-    if (try refusal(a, o, dense)) |why| {
+    // When TF_SIOQ_KV_DIR auto-wired learn_conversations for SiOQ-Switch, gracefully fall back to
+    // metadata-only KV park on Metal families that do not implement disk conversation imprints
+    // (e.g., Inkling-2-Mini) instead of refusing cross-family switch startup.
+    var open_o = o;
+    if (open_o.learn != null and open_o.learn_min_free_gib == 0.25 and platform.c.getenv("TF_SIOQ_KV_DIR") != null) {
+        if (metal_families.learnRefusalName(open_o.model_type, dense) != null) {
+            open_o.learn = null;
+            open_o.learn_conversations = false;
+        }
+    }
+    if (try refusal(a, open_o, dense)) |why| {
         problem.* = why;
         return null;
     }
-    if (o.myelin_day0) return day0_metal.tryOpenExplicit(a, gpa, io, o, problem);
-    if (route == .lfm3) return openOrDay0(a, gpa, io, o, problem, try @import("lfm3.zig").open(a, gpa, io, o, problem));
-    if (dense) return openOrDay0(a, gpa, io, o, problem, try openQwen27(a, gpa, io, o, problem));
+    if (open_o.myelin_day0) return day0_metal.tryOpenExplicit(a, gpa, io, open_o, problem);
+    if (route == .lfm3) return openOrDay0(a, gpa, io, open_o, problem, try @import("lfm3.zig").open(a, gpa, io, open_o, problem));
+    if (dense) return openOrDay0(a, gpa, io, open_o, problem, try openQwen27(a, gpa, io, open_o, problem));
     if (route) |r| switch (r) {
-        .flashnext => return openOrDay0(a, gpa, io, o, problem, try openFlashNext(a, gpa, io, o, problem)),
-        .glm => return openOrDay0(a, gpa, io, o, problem, try openGlm(a, gpa, io, o, problem)),
-        .gemma4 => return openOrDay0(a, gpa, io, o, problem, try @import("gemma4.zig").open(a, gpa, io, o, problem)),
-        .uocr => return @import("uocr.zig").open(a, gpa, io, o, problem),
+        .flashnext => return openOrDay0(a, gpa, io, open_o, problem, try openFlashNext(a, gpa, io, open_o, problem)),
+        .glm => return openOrDay0(a, gpa, io, open_o, problem, try openGlm(a, gpa, io, open_o, problem)),
+        .gemma4 => return openOrDay0(a, gpa, io, open_o, problem, try @import("gemma4.zig").open(a, gpa, io, open_o, problem)),
+        .uocr => return @import("uocr.zig").open(a, gpa, io, open_o, problem),
         else => {},
     };
-    if (o.vision != null and !metal_families.supportsVision(o.model_type)) {
-        problem.* = try std.fmt.allocPrint(a, "--vision: the native engine reads images for GLM-5.3-Flash, Qwen3.8-27B, Qwen3.8 Flash Next, Gemma 4, Step-5, MiniMax-M3.1-Flash, Inkling 2 Mini and Unlimited-OCR-2 only, not {s} checkpoints", .{o.model_type});
+    if (open_o.vision != null and !metal_families.supportsVision(open_o.model_type) and !std.mem.eql(u8, open_o.model_type, "inkling2")) {
+        problem.* = try std.fmt.allocPrint(a, "--vision: the native engine reads images for GLM-5.3-Flash, Qwen3.8-27B, Qwen3.8 Flash Next, Gemma 4, Step-5, MiniMax-M3.1-Flash, Inkling 2 Mini and Unlimited-OCR-2 only, not {s} checkpoints", .{open_o.model_type});
         return null;
     }
     if (route) |r| switch (r) {
-        .glm_dsa => return openOrDay0(a, gpa, io, o, problem, try openGlmDsa(a, gpa, io, o, problem)),
-        .qwen35 => return openOrDay0(a, gpa, io, o, problem, try @import("qwen35.zig").open(a, gpa, io, o, problem)),
-        .step5 => return openOrDay0(a, gpa, io, o, problem, try @import("step5.zig").open(a, gpa, io, o, problem)),
-        .spark25 => return openOrDay0(a, gpa, io, o, problem, try @import("spark25.zig").open(a, gpa, io, o, problem)),
-        .inkling2_loop => return openOrDay0(a, gpa, io, o, problem, try @import("tensorfold").inkling2_native.open(a, gpa, io, o, problem)),
-        .inkling2_small => return openOrDay0(a, gpa, io, o, problem, try @import("tensorfold").inkling2_small_native.open(a, gpa, io, o, problem)),
-        .minimax_m3 => return openOrDay0(a, gpa, io, o, problem, try @import("minimax_m3.zig").open(a, gpa, io, o, problem)),
-        .llama => return openOrDay0(a, gpa, io, o, problem, try @import("llama.zig").open(a, gpa, io, o, problem)),
-        .flint => return openOrDay0(a, gpa, io, o, problem, try @import("flint.zig").open(a, gpa, io, o, problem)),
-        .ricursive => return openOrDay0(a, gpa, io, o, problem, try @import("ricursive.zig").open(a, gpa, io, o, problem)),
-        .dory => return openOrDay0(a, gpa, io, o, problem, try @import("dory_metal.zig").open(a, gpa, io, o, problem)),
-        .lfm2_moe => return openOrDay0(a, gpa, io, o, problem, try @import("lfm2_moe.zig").open(a, gpa, io, o, problem)),
+        .glm_dsa => {
+            if (tf.glm_dsa.sioq_v098.hasV098Container(io, open_o.dir)) return openOrDay0(a, gpa, io, open_o, problem, try openGlmDsa(a, gpa, io, open_o, problem));
+            if (tf.glm_ax.config.isMlx(io, open_o.dir)) return openOrDay0(a, gpa, io, open_o, problem, try @import("glm_ax.zig").open(a, gpa, io, open_o, problem));
+            return openOrDay0(a, gpa, io, open_o, problem, try openGlmDsa(a, gpa, io, open_o, problem));
+        },
+        .ergo => return openOrDay0(a, gpa, io, open_o, problem, try @import("ergo_metal.zig").open(a, gpa, io, open_o, problem)),
+        .qwen35 => return openOrDay0(a, gpa, io, open_o, problem, try @import("qwen35.zig").open(a, gpa, io, open_o, problem)),
+        .step5 => return openOrDay0(a, gpa, io, open_o, problem, try @import("step5.zig").open(a, gpa, io, open_o, problem)),
+        .spark25 => return openOrDay0(a, gpa, io, open_o, problem, try @import("spark25.zig").open(a, gpa, io, open_o, problem)),
+        .inkling2_loop => return openOrDay0(a, gpa, io, open_o, problem, try @import("tensorfold").inkling2_native.open(a, gpa, io, open_o, problem)),
+        .inkling2_small => return openOrDay0(a, gpa, io, open_o, problem, try @import("tensorfold").inkling2_small_native.open(a, gpa, io, open_o, problem)),
+        .minimax_m3 => return openOrDay0(a, gpa, io, open_o, problem, try @import("minimax_m3.zig").open(a, gpa, io, open_o, problem)),
+        .llama => return openOrDay0(a, gpa, io, open_o, problem, try @import("llama.zig").open(a, gpa, io, open_o, problem)),
+        .flint => return openOrDay0(a, gpa, io, open_o, problem, try @import("flint.zig").open(a, gpa, io, open_o, problem)),
+        .ricursive => return openOrDay0(a, gpa, io, open_o, problem, try @import("ricursive.zig").open(a, gpa, io, open_o, problem)),
+        .dory => return openOrDay0(a, gpa, io, open_o, problem, try @import("dory_metal.zig").open(a, gpa, io, open_o, problem)),
+        .lfm2_moe => return openOrDay0(a, gpa, io, open_o, problem, try @import("lfm2_moe.zig").open(a, gpa, io, open_o, problem)),
         .nemotron => {},
         else => {},
     };
@@ -257,21 +275,21 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.cache = null;
     var why: []const u8 = "";
     const later = @as(u64, served) * if (paged) |p| p.layout.fixed_bytes else per_stream; // paged: the pages are taken
-    const plan = cache_fit.budgetBeside(o.prompt_cache_gib, o.prompt_cache_over_cap, h.m.device.maxWorkingSet() -| h.m.device.allocated() -| (8 << 30), later, a, &why, "") catch |e| {
+    const cache_plan = cache_fit.budgetBeside(o.prompt_cache_gib, o.prompt_cache_over_cap, h.m.device.maxWorkingSet() -| h.m.device.allocated() -| (8 << 30), later, a, &why, "") catch |e| {
         if (e == error.CacheOverCap) problem.* = why;
         return e;
     };
-    h.host.info_.prompt_cache_plan = plan;
+    h.host.info_.prompt_cache_plan = cache_plan;
     const share = paged != null and try tf.kv_prompts.sharing() > 0; // TF_KV_SHARE: prompts kept as pool pages
     h.prompts = null;
-    if (share and plan.budget_bytes > 0) {
+    if (share and cache_plan.budget_bytes > 0) {
         h.prompts = try prompt_pages.Adapter.openOnGrid(nemotron.snapshot.Shared, gpa, h.metal, @intCast(paged.?.layout.page_tokens), @intCast(h.metal.o.chunk));
         h.host.disk.shared = &h.prompts.?.store; // flushes, imprint asks and moved weights reach its states
         h.host.info_.prompt_cache = true;
-    } else if (plan.budget_bytes > 0) {
+    } else if (cache_plan.budget_bytes > 0) {
         const S = nemotron.snapshot.Cached;
         const L = nemotron.learned_prompts;
-        h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h.metal, .vtable = &.{ .bytes = S.snapBytes, .save = S.snapSave, .restore = S.snapRestore, .drop = S.snapDrop, .write = L.snapWrite, .read = L.snapRead, .forget = L.snapForget, .forget_checked = api.prompt_cache.singleForgetChecked, .reclaim = api.prompt_cache.singleReclaim, .rows = &@import("nemotron_disk.zig").image } }, .{ .lookahead = 1, .planned = true }, plan.budget_bytes);
+        h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h.metal, .vtable = &.{ .bytes = S.snapBytes, .save = S.snapSave, .restore = S.snapRestore, .drop = S.snapDrop, .write = L.snapWrite, .read = L.snapRead, .forget = L.snapForget, .forget_checked = api.prompt_cache.singleForgetChecked, .reclaim = api.prompt_cache.singleReclaim, .rows = &@import("nemotron_disk.zig").image } }, .{ .lookahead = 1, .planned = true }, cache_plan.budget_bytes);
         if (o.confidential_keep_seconds > 0) h.cache.?.confide(); // also wipes any removal record
         h.metal.wipe_kept = o.confidential_keep_seconds > 0;
         h.host.info_.confidential_keep = true;
@@ -389,7 +407,7 @@ fn openQwen27(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
 pub const openFlashNext = @import("flashnext_open.zig").openFlashNext;
 
 test {
-    _ = .{ @import("kimi_metal.zig"), @import("nemochonk_metal.zig"), @import("muse_glimmer_metal.zig"), @import("lfm3.zig"), metal_slide, @import("metal_slide_test.zig"), @import("draft_sources_metal_test.zig"), @import("dory_metal.zig"), day0_metal, @import("metal_test.zig"), metal_families };
+    _ = .{ @import("kimi_metal.zig"), @import("ergo_metal.zig"), @import("nemochonk_metal.zig"), @import("muse_glimmer_metal.zig"), @import("lfm3.zig"), metal_slide, @import("metal_slide_test.zig"), @import("draft_sources_metal_test.zig"), @import("dory_metal.zig"), day0_metal, @import("metal_test.zig"), metal_families };
     _ = .{ flashnext, glm, glm_dsa, qwen27, @import("cache_fit.zig"), metal_admit, @import("resident.zig"), @import("metal_identity.zig"), @import("qwen27_landing.zig"), spill, @import("metal_link.zig"), metal_shared, @import("uocr.zig") };
 }
 
@@ -420,11 +438,14 @@ fn openGlm(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]co
     };
     return .{ .engine = h.engine(), .close = glm.close, .ctx = h };
 }
-/// GLM-5.3 (EXLR8) serves on one Mac that fits it, or splits over the pair --speed-up names (rank 0 serves).
+/// GLM-5.3 (EXLR8 or SiOQ v0.9.8) serves on one Mac that fits it, or splits over the pair --speed-up names (rank 0 serves).
 fn openGlmDsa(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+    const is_sioq_v098 = tf.glm_dsa.sioq_v098.hasV098Container(io, o.dir);
+    const max_ctx: i64 = if (is_sioq_v098) 1_048_576 else 262144;
+    const label: []const u8 = if (is_sioq_v098) "GLM-5.3 (SiOQ v0.9.8)" else "GLM-5.3 (EXLR8)";
     const window: i64 = o.context orelse 16384;
-    if (window <= 0 or window > 262144) {
-        problem.* = try std.fmt.allocPrint(a, "--context {d} is outside 1 to 262,144 tokens for GLM-5.3 (EXLR8)", .{window});
+    if (window <= 0 or window > max_ctx) {
+        problem.* = try std.fmt.allocPrint(a, "--context {d} is outside 1 to {d} tokens for {s}", .{ window, max_ctx, label });
         return null;
     }
     var ram: u64 = 0;
@@ -442,7 +463,7 @@ fn openGlmDsa(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
         break :blk l.bytes;
     };
     const h = glm_dsa.open(gpa, io, o.dir, @intCast(window), o.speed_up, @max(1, @min(o.lanes, 16)), limit, o.prompt_cache_gib, o.decode_share) catch |e| {
-        problem.* = if (linkProblem(e)) |link| try std.fmt.allocPrint(a, "the native GLM-5.3 (EXLR8) engine cannot load {s}: {s}", .{ o.dir, link }) else try std.fmt.allocPrint(a, "the native GLM-5.3 (EXLR8) engine cannot load {s} ({s})", .{ o.dir, @errorName(e) });
+        problem.* = if (linkProblem(e)) |link| try std.fmt.allocPrint(a, "the native {s} engine cannot load {s}: {s}", .{ label, o.dir, link }) else try std.fmt.allocPrint(a, "the native {s} engine cannot load {s} ({s})", .{ label, o.dir, @errorName(e) });
         return null;
     };
     return .{ .engine = h.engine(), .close = glm_dsa.close, .ctx = h };

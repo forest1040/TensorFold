@@ -5,3 +5,4 @@ pub const experts = guard.normalize(@embedFile("experts.metal") ++ "\n" ++ @embe
 pub const experts_mma = guard.normalize(experts ++ @embedFile("experts_mma.metal"));
 /// Tensor-unit products use the current packed-weight decoders and the same grouped table layout.
 pub const experts_units = guard.normalize(@embedFile("../nax.h") ++ experts ++ @embedFile("units.metal") ++ @embedFile("experts_units.metal"));
+pub const experts_nax = guard.normalize(@embedFile("experts_nax.metal"));

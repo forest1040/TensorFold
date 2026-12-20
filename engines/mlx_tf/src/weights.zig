@@ -11,6 +11,9 @@ const cfg_mod = @import("config.zig");
 const pcache = @import("pack_cache.zig");
 const tfq3_mod = @import("tfq3.zig");
 const tfq5_mod = @import("tfq5.zig");
+const sioq_mod = @import("sioq_store.zig");
+const sioq7_mod = @import("sioq7_store.zig");
+const ergo_dyn_mod = @import("ergo_sioq_dynamoe.zig");
 const ergo_mod = @import("ergo.zig");
 const weights_pack = @import("weights_pack.zig");
 pub const copyRawAsBf16 = weights_pack.copyRawAsBf16;
@@ -55,6 +58,33 @@ pub const qk_nt: usize = 32;
 pub const qk_gs: usize = 64;
 pub const qk_codes_per_block: usize = qk_nt * qk_gs / 2; // 1024 bytes
 pub const qk_block_bytes: usize = qk_codes_per_block + qk_nt * 4; // 1152 bytes (codes + interleaved scale/bias)
+
+pub const q8_nt: usize = 32;
+pub const q8_gs: usize = 64;
+pub const q8_codes_per_block: usize = q8_nt * q8_gs; // 2048 bytes
+pub const q8_block_bytes: usize = q8_codes_per_block + q8_nt * 2; // 2112 bytes (int8 codes + bf16 scales)
+
+pub const q6_nt: usize = 32;
+pub const q6_gs: usize = 64;
+pub const q6_lo_bytes: usize = q6_nt * (q6_gs / 2); // 1024 bytes
+pub const q6_hi_bytes: usize = q6_nt * (q6_gs / 4); // 512 bytes
+pub const q6_codes_per_block: usize = q6_lo_bytes + q6_hi_bytes; // 1536 bytes
+pub const q6_block_bytes: usize = q6_codes_per_block + q6_nt * 2; // 1600 bytes (lo4 + hi2 + bf16 scales)
+
+pub const ErgoDenseMode = enum { bf16, q8, q8all, q8q4, q4, q6, q6q4 };
+
+pub fn ergoDenseMode() ErgoDenseMode {
+    const raw = getenv("MLX_TF_ERGO_DENSE") orelse return .bf16;
+    const s = std.mem.span(raw);
+    if (std.mem.eql(u8, s, "q6q4")) return .q6q4;
+    if (std.mem.eql(u8, s, "q6") or std.mem.eql(u8, s, "q6all")) return .q6;
+    if (std.mem.eql(u8, s, "q4") or std.mem.eql(u8, s, "qk4")) return .q4;
+    if (std.mem.eql(u8, s, "q8q4") or std.mem.eql(u8, s, "mixed")) return .q8q4;
+    if (std.mem.eql(u8, s, "q8all") or std.mem.eql(u8, s, "q8_all")) return .q8all;
+    if (std.mem.eql(u8, s, "q8") or std.mem.eql(u8, s, "1")) return .q8;
+    return .bf16;
+}
+
 pub const SbDType = enum(u32) {
     bf16 = 0,
     f16 = 1,
@@ -106,6 +136,54 @@ pub const Bf16Matrix = struct {
     k: u32,
     lbf11: ?@import("lbf11.zig").PackedWeight = null,
 };
+
+pub const Qk8Matrix = struct {
+    ref: BufferRef, // [n/32, k/64] tiles of 2112 B (32x64 int8 + 32 bf16 scales)
+    n: u32,
+    k: u32,
+
+    pub fn groups(self: Qk8Matrix) u32 {
+        return self.k / @as(u32, q8_gs);
+    }
+
+    pub fn tiles(self: Qk8Matrix) u32 {
+        return self.n / @as(u32, q8_nt);
+    }
+
+    pub fn byteSize(n: usize, k: usize) usize {
+        std.debug.assert(n % q8_nt == 0);
+        std.debug.assert(k % q8_gs == 0);
+        return (n / q8_nt) * (k / q8_gs) * q8_block_bytes;
+    }
+};
+
+pub const Qk6Matrix = struct {
+    ref: BufferRef, // [n/32, k/64] tiles of 1600 B (lo4 + hi2 + 32 bf16 scales)
+    n: u32,
+    k: u32,
+
+    pub fn groups(self: Qk6Matrix) u32 {
+        return self.k / @as(u32, q6_gs);
+    }
+
+    pub fn tiles(self: Qk6Matrix) u32 {
+        return self.n / @as(u32, q6_nt);
+    }
+
+    pub fn byteSize(n: usize, k: usize) usize {
+        std.debug.assert(n % q6_nt == 0);
+        std.debug.assert(k % q6_gs == 0);
+        return (n / q6_nt) * (k / q6_gs) * q6_block_bytes;
+    }
+};
+
+pub const SparseQ8NmMatrix = struct {
+    weights: BufferRef, // int8_t [k, n] neuron-major
+    scales: BufferRef, // bf16 [k, n / 64] group-64 scales along n
+    n: u32,
+    k: u32,
+};
+
 pub const Tfq3Matrix = struct {
     words: BufferRef, // U32 packed TFQ3 stream
     scales: BufferRef, // F16 [n/128, k/128]
@@ -151,6 +229,9 @@ pub const ConcatLinear = struct {
 
 pub const LinearWeight = union(enum) {
     qk4: QkMatrix,
+    q8: Qk8Matrix,
+    q6: Qk6Matrix,
+    sparse_q8_nm: SparseQ8NmMatrix,
     affine: AffineMatrix,
     bf16: Bf16Matrix,
     tfq3: Tfq3Matrix,
@@ -164,6 +245,9 @@ pub const LinearWeight = union(enum) {
     pub fn rowsOut(self: LinearWeight) u32 {
         return switch (self) {
             .qk4 => |m| m.n,
+            .q8 => |m| m.n,
+            .q6 => |m| m.n,
+            .sparse_q8_nm => |m| m.n,
             .affine => |m| m.n,
             .bf16 => |m| m.n,
             .tfq3 => |m| m.n,
@@ -175,6 +259,9 @@ pub const LinearWeight = union(enum) {
     pub fn colsIn(self: LinearWeight) u32 {
         return switch (self) {
             .qk4 => |m| m.k,
+            .q8 => |m| m.k,
+            .q6 => |m| m.k,
+            .sparse_q8_nm => |m| m.k,
             .affine => |m| m.k,
             .bf16 => |m| m.k,
             .tfq3 => |m| m.k,
@@ -315,6 +402,7 @@ pub const ErgoLayerWeights = struct {
     shared_down: LinearWeight = undefined, // BF16 [hidden, shared_inter] (transposed from [S, H] on load)
     shared_output_norm: BufferRef = undefined, // F32 [hidden]
     tfq5_moe: ?*const tfq5_mod.MoeLayer = null,
+    sioq7_moe: ?*const sioq7_mod.MoeLayer = null,
 };
 
 pub const LayerWeights = struct {
@@ -349,9 +437,12 @@ pub const ModelWeights = struct {
     mmap_backing: ?[]u8 = null,
     tfq3_store: ?tfq3_mod.Store = null,
     tfq5_store: ?tfq5_mod.Store = null,
+    sioq_store: ?sioq_mod.Store = null,
+    sioq7_store: ?sioq7_mod.Store = null,
+    ergo_dynamoe_store: ?*ergo_dyn_mod.Store = null,
 
     pub fn isPureQk4(self: *const ModelWeights, c: ModelConfig) bool {
-        if (self.tfq3_store != null or self.tfq5_store != null or c.arch == .ergo) return false;
+        if (self.tfq3_store != null or self.tfq5_store != null or self.sioq_store != null or self.sioq7_store != null or self.ergo_dynamoe_store != null or c.arch == .ergo) return false;
         if (c.moe_style == .swiglu_softmax or c.is_gemma or c.use_mla or c.has_post_norms or c.is_lfm) return false;
         if (!self.embed.isFastQk4() or !self.lm_head.isQk4()) return false;
         for (self.layers) |lw| {
@@ -377,6 +468,9 @@ pub const ModelWeights = struct {
         if (self.mmap_backing) |mb| pcache.unmap(mb);
         if (self.tfq3_store) |*ts| ts.deinit();
         if (self.tfq5_store) |*t5| t5.deinit();
+        if (self.sioq_store) |*sq| sq.deinit();
+        if (self.sioq7_store) |*s7| s7.deinit();
+        if (self.ergo_dynamoe_store) |dm| dm.deinit();
     }
 
     pub const load = @import("weights_load.zig").load;

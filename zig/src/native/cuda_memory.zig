@@ -14,11 +14,14 @@ pub fn weightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !u64 {
     };
 }
 
-/// The files model.safetensors.index.json's weight map names, each once.
+/// The files model.sioq.index.json / model.safetensors.index.json's weight map names, each once.
 fn mapped(gpa: std.mem.Allocator, io: std.Io, d: std.Io.Dir) !u64 {
-    const text = d.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(1 << 26)) catch |err| {
-        if (err == error.FileNotFound) return error.NoIndex;
-        return err;
+    const text = d.readFileAlloc(io, "model.sioq.index.json", gpa, .limited(1 << 26)) catch |err| switch (err) {
+        error.FileNotFound => d.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(1 << 26)) catch |err2| {
+            if (err2 == error.FileNotFound) return error.NoIndex;
+            return err2;
+        },
+        else => return err,
     };
     defer gpa.free(text);
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
@@ -40,17 +43,26 @@ fn mapped(gpa: std.mem.Allocator, io: std.Io, d: std.Io.Dir) !u64 {
     return total;
 }
 
-/// The folder's own *.safetensors, for a checkpoint without an index.
+/// The folder's own *.safetensors (or *.sioq), for a checkpoint without an index.
 fn listed(io: std.Io, d: std.Io.Dir) !u64 {
-    var total: u64 = 0;
+    var sf_total: u64 = 0;
+    var sf_seen = false;
+    var sioq_total: u64 = 0;
     var it = d.iterate();
     while (try it.next(io)) |e| {
-        if (!std.mem.endsWith(u8, e.name, ".safetensors")) continue;
+        const is_sf = std.mem.endsWith(u8, e.name, ".safetensors");
+        const is_sioq = !is_sf and std.mem.endsWith(u8, e.name, ".sioq");
+        if (!is_sf and !is_sioq) continue;
         const st = try d.statFile(io, e.name, .{});
         if (st.kind != .file) return error.InvalidWeightFile;
-        total = std.math.add(u64, total, st.size) catch return error.WeightSizeOverflow;
+        if (is_sf) {
+            sf_seen = true;
+            sf_total = std.math.add(u64, sf_total, st.size) catch return error.WeightSizeOverflow;
+        } else {
+            sioq_total = std.math.add(u64, sioq_total, st.size) catch return error.WeightSizeOverflow;
+        }
     }
-    return total;
+    return if (sf_seen) sf_total else sioq_total;
 }
 
 /// What /proc/meminfo says: MemTotal and MemAvailable in bytes (the page cache counts as available).

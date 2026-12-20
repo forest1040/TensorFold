@@ -13,6 +13,197 @@ pub const Error = error{ LibraryLoad, NoFunction, PipelineBuild };
 
 var timeline_on: std.atomic.Value(u8) = .init(2);
 
+extern "c" fn mkdir(path: [*:0]const u8, mode: c_uint) c_int;
+extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
+extern "c" fn getpid() c_int;
+extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
+
+/// Process-global MTLBinaryArchive disk cache for compiled Metal compute PSOs (TF_METAL_PSO_CACHE=0 disables).
+///
+/// Uses immutable read-only segment files plus a write-once fresh in-memory delta archive to avoid a
+/// macOS 27 / Metal 4.1 SIGSEGV in `-[_MTLBinaryArchive airntSerializeToURL:options:error:]` when
+/// re-serializing a reopened archive (`MTLMetalScriptBuilderImpl::initFromData` -> `_platform_memmove`).
+const PsoArchive = struct {
+    const max_segments: usize = 64;
+    const flush_threshold: u32 = 64;
+    const fail_on_miss_option: usize = 4; // MTLPipelineOptionFailOnBinaryArchiveMiss
+
+    var lock_state: std.atomic.Value(u32) = .init(0);
+    var initialized: bool = false;
+    var enabled: bool = false;
+    var atexit_registered: bool = false;
+    var read_archives: ?Id = null; // immutable NSArray<id<MTLBinaryArchive>> loaded read-only at init
+    var write_arch: ?Id = null; // fresh empty MTLBinaryArchive (url=nil), serialized at most once
+    var dir_buf: [512]u8 = undefined;
+    var dir_len: usize = 0;
+    var segment_count: usize = 0;
+    var next_seq: u32 = 0;
+    var pending_adds: u32 = 0;
+
+    fn lock() void {
+        while (lock_state.swap(1, .acquire) != 0) std.atomic.spinLoopHint();
+    }
+    fn unlock() void {
+        lock_state.store(0, .release);
+    }
+
+    fn cacheEnabled() bool {
+        const raw = std.c.getenv("TF_METAL_PSO_CACHE") orelse return true;
+        const s = std.mem.span(raw);
+        return !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false"));
+    }
+
+    fn ensureInitLocked(device: Device) bool {
+        if (initialized) return enabled;
+        initialized = true;
+        enabled = cacheEnabled();
+        if (!enabled) return false;
+        const home_c = std.c.getenv("HOME") orelse {
+            enabled = false;
+            return false;
+        };
+        const home = std.mem.span(home_c);
+        var dir1: [512]u8 = undefined;
+        const d1 = std.fmt.bufPrint(dir1[0 .. dir1.len - 1], "{s}/.cache", .{home}) catch {
+            enabled = false;
+            return false;
+        };
+        dir1[d1.len] = 0;
+        _ = mkdir(@ptrCast(&dir1), 0o755);
+        var dir2: [512]u8 = undefined;
+        const d2 = std.fmt.bufPrint(dir2[0 .. dir2.len - 1], "{s}/.cache/tensorfold", .{home}) catch {
+            enabled = false;
+            return false;
+        };
+        dir2[d2.len] = 0;
+        _ = mkdir(@ptrCast(&dir2), 0o755);
+        const os = objc.osVersion();
+        const gen = device.generation();
+        // v2 directory isolates immutable segments from legacy mutable v1 archives.
+        const full = std.fmt.bufPrint(dir_buf[0 .. dir_buf.len - 1], "{s}/.cache/tensorfold/pso_v2_g{d}_os{d}_{d}", .{ home, gen, os.major, os.minor }) catch {
+            enabled = false;
+            return false;
+        };
+        dir_buf[full.len] = 0;
+        dir_len = full.len;
+        _ = mkdir(@ptrCast(&dir_buf), 0o755);
+
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        var loaded: [max_segments]Id = undefined;
+        var loaded_n: usize = 0;
+        if (std.c.opendir(@ptrCast(&dir_buf))) |d| {
+            defer _ = std.c.closedir(d);
+            const bdesc = objc.msg(Id, objc.msg(Id, objc.class("MTLBinaryArchiveDescriptor"), "alloc", .{}), "init", .{});
+            defer objc.release(bdesc);
+            while (std.c.readdir(d)) |ent| {
+                if (loaded_n >= max_segments) break;
+                const name_ptr: [*:0]const u8 = @ptrCast(&ent.name);
+                const name = std.mem.span(name_ptr);
+                if (!std.mem.endsWith(u8, name, ".metallib")) continue;
+                var seg_buf: [768]u8 = undefined;
+                const seg = std.fmt.bufPrint(seg_buf[0 .. seg_buf.len - 1], "{s}/{s}", .{ dir_buf[0..dir_len], name }) catch continue;
+                seg_buf[seg.len] = 0;
+                const pstr = objc.string(seg);
+                defer objc.release(pstr);
+                const url = objc.msg(Id, objc.class("NSURL"), "fileURLWithPath:", .{pstr});
+                objc.msg(void, bdesc, "setUrl:", .{url});
+                var err: ?Id = null;
+                if (objc.msg(?Id, device.id, "newBinaryArchiveWithDescriptor:error:", .{ bdesc, &err })) |arch| {
+                    loaded[loaded_n] = arch;
+                    loaded_n += 1;
+                }
+            }
+        }
+        segment_count = loaded_n;
+        if (loaded_n > 0) {
+            // Immutable NSArray retains every loaded read-only archive for the process lifetime.
+            read_archives = objc.msg(Id, objc.msg(Id, objc.class("NSArray"), "alloc", .{}), "initWithObjects:count:", .{ &loaded, loaded_n });
+            for (loaded[0..loaded_n]) |arch| objc.release(arch);
+        }
+        if (!atexit_registered) {
+            atexit_registered = true;
+            _ = atexit(&flushAtExit);
+        }
+        return true;
+    }
+
+    fn flushLocked() void {
+        const arch = write_arch orelse {
+            pending_adds = 0;
+            return;
+        };
+        const adds = pending_adds;
+        write_arch = null;
+        pending_adds = 0;
+        defer objc.release(arch); // never serialize the same MTLBinaryArchive twice
+        if (adds == 0 or dir_len == 0 or segment_count >= max_segments) return;
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        const seq = next_seq;
+        next_seq +%= 1;
+        const pid = getpid();
+        var tmp_buf: [640]u8 = undefined;
+        var dst_buf: [640]u8 = undefined;
+        const tmp = std.fmt.bufPrint(tmp_buf[0 .. tmp_buf.len - 1], "{s}/seg_{d}_{d}.tmp", .{ dir_buf[0..dir_len], pid, seq }) catch return;
+        tmp_buf[tmp.len] = 0;
+        const dst = std.fmt.bufPrint(dst_buf[0 .. dst_buf.len - 1], "{s}/seg_{d}_{d}.metallib", .{ dir_buf[0..dir_len], pid, seq }) catch return;
+        dst_buf[dst.len] = 0;
+        const tstr = objc.string(tmp);
+        defer objc.release(tstr);
+        const url = objc.msg(Id, objc.class("NSURL"), "fileURLWithPath:", .{tstr});
+        var err: ?Id = null;
+        if (objc.msg(bool, arch, "serializeToURL:error:", .{ url, &err })) {
+            if (rename(@ptrCast(&tmp_buf), @ptrCast(&dst_buf)) == 0) {
+                segment_count += 1;
+            } else {
+                _ = std.c.unlink(@ptrCast(&tmp_buf));
+            }
+        } else {
+            _ = std.c.unlink(@ptrCast(&tmp_buf));
+        }
+    }
+
+    fn flushAtExit() callconv(.c) void {
+        lock();
+        defer unlock();
+        flushLocked();
+    }
+
+    fn tryLookup(device: Device, pipe_desc: Id) ?Id {
+        lock();
+        const ok = ensureInitLocked(device);
+        const ro = if (ok) read_archives else null;
+        unlock();
+        const arr = ro orelse return null;
+        objc.msg(void, pipe_desc, "setBinaryArchives:", .{arr});
+        defer objc.msg(void, pipe_desc, "setBinaryArchives:", .{@as(?Id, null)});
+        var err: ?Id = null;
+        return objc.msg(?Id, device.id, "newComputePipelineStateWithDescriptor:options:reflection:error:", .{ pipe_desc, fail_on_miss_option, @as(?*anyopaque, null), &err });
+    }
+
+    fn record(device: Device, pipe_desc: Id) void {
+        lock();
+        defer unlock();
+        if (!ensureInitLocked(device) or segment_count >= max_segments) return;
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        if (write_arch == null) {
+            const bdesc = objc.msg(Id, objc.msg(Id, objc.class("MTLBinaryArchiveDescriptor"), "alloc", .{}), "init", .{});
+            defer objc.release(bdesc);
+            var err: ?Id = null;
+            write_arch = objc.msg(?Id, device.id, "newBinaryArchiveWithDescriptor:error:", .{ bdesc, &err });
+            pending_adds = 0;
+        }
+        const arch = write_arch orelse return;
+        var err: ?Id = null;
+        if (objc.msg(bool, arch, "addComputePipelineFunctionsWithDescriptor:error:", .{ pipe_desc, &err })) {
+            pending_adds += 1;
+            if (pending_adds >= flush_threshold) flushLocked();
+        }
+    }
+};
+
 /// TF_METAL4_TIMELINE set above 0, read once.
 fn timelineOn() bool {
     const v = timeline_on.load(.monotonic);
@@ -188,16 +379,21 @@ pub const Pipeline = struct {
             defer objc.release(label);
             objc.msg(void, desc, "setLabel:", .{label});
         }
-        const id = objc.msg(?Id, device.id, "newComputePipelineStateWithDescriptor:options:reflection:error:", .{ desc, @as(usize, 0), @as(?*anyopaque, null), &err });
-        const resolved = id orelse {
-            if (capture) {
-                copyErrText(err_buf, err_len, err);
-            } else if (optional) {
-                std.log.info("pipeline {s}: {s}", .{ name, objc.errorText(err) });
-            } else {
-                std.log.err("pipeline {s}: {s}", .{ name, objc.errorText(err) });
-            }
-            return error.PipelineBuild;
+        // Look up in immutable read-only PSO segments first; on miss, compile and record into write-once delta.
+        const resolved = PsoArchive.tryLookup(device, desc) orelse blk: {
+            const id = objc.msg(?Id, device.id, "newComputePipelineStateWithDescriptor:options:reflection:error:", .{ desc, @as(usize, 0), @as(?*anyopaque, null), &err });
+            const built_id = id orelse {
+                if (capture) {
+                    copyErrText(err_buf, err_len, err);
+                } else if (optional) {
+                    std.log.info("pipeline {s}: {s}", .{ name, objc.errorText(err) });
+                } else {
+                    std.log.err("pipeline {s}: {s}", .{ name, objc.errorText(err) });
+                }
+                return error.PipelineBuild;
+            };
+            PsoArchive.record(device, desc);
+            break :blk built_id;
         };
         built.reportPipeline(name, indirect);
         return .{ .id = resolved };

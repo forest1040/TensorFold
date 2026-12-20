@@ -107,4 +107,5 @@ extern "C" __global__ void __launch_bounds__(512) tp_mailbox(MailArgs a) {
 #include "mailbox_moe_wb.cuh"
 #include "mailbox_ce.cuh"
 #include "roce_device.cuh"
+#include "roce_direct_mr.cuh"
 #include "mailbox_n.cuh"

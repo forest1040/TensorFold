@@ -139,8 +139,8 @@ __device__ __forceinline__ void topk_warp_fused_v2(const float* row, int NE, int
                     bk = tail_k;
                     bi = tail_id;
                 }
-                const unsigned most = __reduce_max_sync(0xffffffffu, bk);
-                const int wi = static_cast<int>(__reduce_min_sync(0xffffffffu, bk == most ? static_cast<unsigned>(bi) : 0xffffffffu));
+                const unsigned most = warp_reduce_max_u32(bk);
+                const int wi = static_cast<int>(warp_reduce_min_u32(bk == most ? static_cast<unsigned>(bi) : 0xffffffffu));
                 const float bv = __uint_as_float((most & 0x80000000u) ? (most & 0x7fffffffu) : ~most);
                 if (k == 0) top = bv;
 #pragma unroll

@@ -18,7 +18,7 @@ pub fn cut(r: pc.Rules, len: usize, from: u32, end: u32, user: u32, starts: []co
 fn boundary(r: pc.Rules, len: usize, from: u32, user: u32, starts: []const u32, spans: []const modes.Span, marks: []const u32, limit: u32) u32 {
     var at: u32 = 0;
     if (r.planned) {
-        at = if (starts.len == 0 and r.grid > 0) limit - limit % r.grid else cuts.floorStart(starts, limit);
+        at = if ((r.grid_only or starts.len == 0) and r.grid > 0) limit - limit % r.grid else cuts.floorStart(starts, limit);
     } else if (!r.chunk_marks) {
         // A tap bank can keep marks without splitting. Request starts end chunks in both bank and fallback paths.
         at = if (r.chunk_starts) cuts.floorStart(starts, limit) else 0;

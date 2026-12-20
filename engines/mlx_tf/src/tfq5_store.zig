@@ -12,6 +12,7 @@ const BufferRef = tfq5.BufferRef;
 const DenseEntry = tfq5.DenseEntry;
 const DenseShard = tfq5.DenseShard;
 const ExpertDesc = tfq5.ExpertDesc;
+const MAP_SHARED = tfq5.MAP_SHARED;
 const MAP_PRIVATE = tfq5.MAP_PRIVATE;
 const O_RDONLY = tfq5.O_RDONLY;
 const PROT_READ = tfq5.PROT_READ;
@@ -19,7 +20,10 @@ const PROT_WRITE = tfq5.PROT_WRITE;
 const SEEK_END = tfq5.SEEK_END;
 const Tfp5TensorMeta = tfq5.Tfp5TensorMeta;
 const align16K = tfq5.align16K;
-const align16KChecked = tfq5.align16KChecked;
+fn align16KChecked(n: usize) !usize {
+    if (n > std.math.maxInt(usize) - (page_size - 1)) return error.Tfq5BadBounds;
+    return align16K(n);
+}
 const allocOrCopySlice = tfq5.allocOrCopySlice;
 const canonicalModule = tfq5.canonicalModule;
 const flag_has_su = tfq5.flag_has_su;
@@ -77,7 +81,7 @@ pub const MappedFile = struct {
             return error.Tfq5Truncated;
         }
         const len: usize = @intCast(sz_i64);
-        const raw = mmap(null, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        const raw = mmap(null, len, PROT_READ, MAP_SHARED, fd, 0);
         _ = close(fd);
         if (raw == null or @intFromPtr(raw) == std.math.maxInt(usize)) return error.Tfq5MapFailed;
         const ptr: [*]u8 = @ptrCast(raw.?);

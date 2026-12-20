@@ -92,6 +92,8 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
         .{ "TF_DSV41_GM_GU2", "1" },
         .{ "TF_DSV41_PF_4K", "1" },
         .{ "TF_DSV41_PF_4K_MEMORY_OK", "1" },
+        .{ "TF_DSV41_PF_8K", "1" },
+        .{ "TF_DSV41_PF_8K_MEMORY_OK", "1" },
         .{ "TF_DSV41_PF_OVERLAP_SITE", "1" },
         .{ "TF_DSV41_PF_TBO", "1" },
         .{ "TF_DSV41_INDEX_BOUND", "1" },

@@ -17,13 +17,14 @@ const sample = @import("sample.zig");
 const be = lanes.backend;
 const decode_steps = @import("backend_decode.zig");
 const prof = @import("profile.zig");
+const siokv_mod = @import("siokv_store.zig");
 
 pub const DrafterHandle = drafter_snap.Drafter;
 pub const SavedSnap = drafter_snap.Saved;
 
 pub const Options = policy.Options;
 pub const validateTaps = policy.validateTaps;
-const shared_widths = [_]usize{ 24, 32, 48, 64 };
+const shared_widths = [_]usize{ 4, 8, 12, 16, 20, 24, 28, 32, 48, 64 };
 
 /// The prompt cache gets the bytes left by live streams and never evicts the state being restored.
 pub const Room = struct { ctx: *anyopaque, fit: *const fn (ctx: *anyopaque, bytes: u64, restoring: ?*anyopaque, prompt: []const u32) void };
@@ -51,8 +52,10 @@ pub const Metal = struct {
     shared_timed: usize = 0,
     tap_gen: u64 = 0,
     drafter: ?DrafterHandle = null,
+    siokv: ?*siokv_mod.Store = null,
     verify_gen: u64 = 0,
     profile: ?prof.Profiler = null,
+    profile_prefill: bool = false,
     pub var fail_first_draw_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
     fn profilingEnabled() !bool {
@@ -63,6 +66,7 @@ pub const Metal = struct {
         const prefill_chunks = try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_CHUNKS", false);
         const prefill_rows = st.prefill_rows.step(try @import("sys").environment.read(bool, st.prefill_rows.env, false));
         const profiling = try profilingEnabled();
+        const profile_prefill = std.c.getenv("TF_INK2_PROF_PREFILL") != null;
         const out = try gpa.create(Metal);
         errdefer gpa.destroy(out);
         var scratch = try st.Scratch.init(model.device, st.batch_rows);
@@ -72,11 +76,16 @@ pub const Metal = struct {
         var ring_state = try flight.Ring.init(gpa, model.device);
         errdefer ring_state.deinit();
         const values = try gpa.alloc(f32, model.config.text.unpadded_vocab);
-        out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = scratch, .prompt = prompt, .ring = ring_state, .values = values, .profile = if (profiling) .{ .queue = model.queue } else null, .prefill_chunks = prefill_chunks, .prefill_rows = prefill_rows };
+        out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = scratch, .prompt = prompt, .ring = ring_state, .values = values, .profile = if (profiling or profile_prefill) .{ .queue = model.queue } else null, .profile_prefill = profile_prefill, .prefill_chunks = prefill_chunks, .prefill_rows = prefill_rows };
         return out;
     }
 
     pub fn deinit(self: *Metal) void {
+        if (self.siokv) |store| {
+            store.flushPending();
+            store.deinit();
+            self.siokv = null;
+        }
         if (self.profile) |*p| p.reportRest();
         self.ring.deinit();
         var it = self.caches.valueIterator();
@@ -99,7 +108,7 @@ pub const Metal = struct {
     }
 
     pub fn facts(self: *const Metal) lanes.Model {
-        return .{ .exact_width = st.window_rows, .gpu_tokens = policy.target(self.options.gpu_tokens, self.prepared, self.drafter != null), .hidden_rows = true, .batch_rows = st.batch_rows, .mtp = false, .speculate = false, .speculate_early = false, .copy_drafts = self.options.copy_drafts, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true, .window_costs = self.costs[0..self.timed], .shared_costs = self.shared[0..self.shared_timed] };
+        return .{ .exact_width = st.window_rows, .gpu_tokens = policy.target(self.options.gpu_tokens, self.prepared, self.drafter != null), .hidden_rows = true, .batch_rows = st.batch_rows, .mtp = false, .speculate = false, .speculate_early = false, .copy_drafts = self.options.copy_drafts, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true, .window_costs = self.costs[0..self.timed], .window_costs_lone = self.shared_timed > 0, .shared_costs = self.shared[0..self.shared_timed] };
     }
 
     fn prepareFn(ptr: *anyopaque, taps: []const u32) !void {
@@ -214,13 +223,17 @@ pub const Metal = struct {
         warm_draws[2] = .{ .how = .{ .sampled = .{ .sampling = .{ .seed = 2, .temperature = 1.0, .top_k = 20, .top_p = 0.95 }, .position = 2 } }, .out = .{ .buf = self.scratch.picks, .off = 8 } };
         warm_draws[3] = .{ .how = .{ .sampled = .{ .sampling = .{ .seed = 3, .temperature = 1.0, .top_k = 100, .top_p = 0.95 }, .position = 3 } }, .out = .{ .buf = self.scratch.picks, .off = 12 } };
         try fwd.run(self.model, &self.scratch, &cache, ids[0..st.window_rows], .{ .all = true, .draws = if (self.options.gpu_tokens) &warm_draws else &.{} });
-        // A window of each width after that prompt, the second of two runs timed.
+        // A window of each width after that prompt: min of 3 timed runs after 1 warmup with monotonic floor for accurate T_verify(M).
         for (1..st.window_rows + 1) |rows| {
-            var ms: f64 = 0;
-            for (0..2) |attempt| {
+            var ms: f64 = std.math.inf(f64);
+            for (0..4) |attempt| {
                 const t0 = prof.now();
                 try fwd.run(self.model, &self.scratch, &cache, ids[0..rows], .{ .all = true });
-                if (attempt == 1) ms = prof.now() - t0;
+                const dt = prof.now() - t0;
+                if (attempt > 0 and dt < ms) ms = dt;
+            }
+            if (rows > 1 and ms < self.costs[rows - 2].ms) {
+                ms = self.costs[rows - 2].ms + 0.15;
             }
             self.costs[rows - 1] = .{ .width = @intCast(rows), .ms = ms };
         }
@@ -231,7 +244,9 @@ pub const Metal = struct {
     pub fn measure(self: *Metal) !void {
         try self.ring.drain();
         var ids: [st.batch_rows]u32 = undefined;
-        for (&ids, 0..) |*x, i| x.* = @intCast(1000 + i * 7919 % 50000);
+        // Uniform 4-token repeating pattern so expert locality stays consistent across widths 4..32 without artificial dips.
+        const sample_ids = [_]u32{ 312, 415, 298, 512 };
+        for (&ids, 0..) |*x, i| x.* = sample_ids[i % sample_ids.len];
         const cap: usize = if (self.options.streams > 1) 4 else 1;
         var caches: [4]st.Cache = undefined;
         var made: usize = 0;
@@ -264,12 +279,16 @@ pub const Metal = struct {
                     .{ .cache = &caches[2], .rows = seg_rows },
                     .{ .cache = &caches[3], .rows = seg_rows },
                 };
-                var ms: f64 = 0;
-                for (0..2) |attempt| {
+                var ms: f64 = std.math.inf(f64);
+                for (0..4) |attempt| {
                     for (caches[0..4]) |*c| c.len = 0;
                     const t0 = prof.now();
                     try fwd.runShared(self.model, &self.scratch, &segs, ids[0..rows], .{ .all = true });
-                    if (attempt == 1) ms = prof.now() - t0;
+                    const dt = prof.now() - t0;
+                    if (attempt > 0 and dt < ms) ms = dt;
+                }
+                if (self.shared_timed > 0 and ms < self.shared[self.shared_timed - 1].ms) {
+                    ms = self.shared[self.shared_timed - 1].ms + 0.25 * @as(f64, @floatFromInt(rows - self.shared[self.shared_timed - 1].width));
                 }
                 self.shared[self.shared_timed] = .{ .width = @intCast(rows), .ms = ms };
                 self.shared_timed += 1;
@@ -454,6 +473,11 @@ pub const Metal = struct {
                 at <= cache.fill_tap.start + cache.fill_tap.rows;
             const tap_for_snap = if (fill_fresh) cache.fill_tap else cache.tap;
             snap.drafter = try d.saveSnap(stream, at, tap_for_snap, self.tap_gen);
+        }
+        if (self.siokv) |store| {
+            if (stream.images.len == 0 and at <= stream.prompt().len) {
+                store.enqueueSave(self.model.device, self.model.queue, &cache.globals, stream.prompt()[0..at], snap);
+            }
         }
         return snap;
     }

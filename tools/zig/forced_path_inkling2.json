@@ -983,6 +983,96 @@
       "name": "TF_INK_TAIL_HASH",
       "kind": "environment",
       "reason": "Logs prefill tail hidden hash for diagnostics."
+    },
+    {
+      "name": "TF_INK2_DF2_BETA",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 DFlash2 inverse temperature tuning for sampled drafts; verified target acceptance preserves exact distribution."
+    },
+    {
+      "name": "TF_INK2_DF2_GUMBEL",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 keyed Gumbel coupling toggle for DFlash2 drafting; target acceptance preserves exact distribution."
+    },
+    {
+      "name": "TF_INK2_DF2_SOFTCAP",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 DFlash2 selector softcap override; target acceptance preserves exact distribution."
+    },
+    {
+      "name": "TF_INK2_DF2_SOFTCAP_MODE",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 DFlash2 selector softcap placement override; target acceptance preserves exact distribution."
+    },
+    {
+      "name": "TF_INK2_DF2_VOCAB_BUCKETS",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 script-range dynamic draft vocabulary bucket toggle for DFlash2; target acceptance preserves exact distribution."
+    },
+    {
+      "name": "TF_INK2_EXPERTS_LEGACY",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 Metal 4.1 NAX routed expert fallback toggle for Inkling 2 Mini."
+    },
+    {
+      "name": "TF_INK2_KV_Q8",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 Q8_g32 Global-8 KV cache toggle for Inkling 2 Mini."
+    },
+    {
+      "name": "TF_INK2_LOOP_LEGACY",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 Metal 4.1 NAX loop kernel fallback toggle for Inkling 2 Mini."
+    },
+    {
+      "name": "TF_INK2_PROF_PREFILL",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 prefill stage timing logger; logs only, never changes kernel arithmetic."
+    },
+    {
+      "name": "TF_INK2_ROUTER_LEGACY",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 Metal 4.1 NAX router fallback toggle for Inkling 2 Mini."
+    },
+    {
+      "name": "TF_INK2_SIOQ_KV_ABI_SALT",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 ABI key salt for .sioq-kv prefix cache invalidation."
+    },
+    {
+      "name": "TF_INK2_SIOQ_KV_DIR",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 directory path for decoupled .sioq-kv NVMe prefix cache storage."
+    },
+    {
+      "name": "TF_INK2_SIOQ_KV_MAX_GIB",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 disk budget cap in GiB for .sioq-kv prefix cache storage."
+    },
+    {
+      "name": "TF_INK2_SIOQ_KV_SKIP_CRC",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 optional stripe CRC skip flag on .sioq-kv reload."
+    },
+    {
+      "name": "TF_INK2_SLIDE_LEGACY",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 Metal 4.1 NAX sliding prompt attention fallback toggle for Inkling 2 Mini."
+    },
+    {
+      "name": "TF_INK2_SMALL_DUMP_LOGITS",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 diagnostic logits dump path for Inkling 2 Small."
+    },
+    {
+      "name": "TF_INK2_SMALL_PROF",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 forward stage timing logger for Inkling 2 Small; logs only."
+    },
+    {
+      "name": "TF_INKLING2_SIOQ_TRUNK",
+      "kind": "environment",
+      "reason": "SiOQ v0.8 zero-copy mmap weight trunk file path for Inkling 2."
     }
   ]
 }

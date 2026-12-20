@@ -76,8 +76,9 @@ pub fn fit(eng: *const ge.Engine, want: u32, fixed: bool, pool_tokens: ?u32) !u3
     return n;
 }
 
-/// Marks sit on planned chunk starts that every pass cuts anyway, so a prompt under 4,096 tokens keeps them too.
-const cache_rules: api.prompt_cache.Rules = .{ .lookahead = 1, .planned = true, .min_prompt = 0 };
+/// Marks sit on planned chunk starts (including aligned suffix cuts), so single-turn prompts,
+/// raw prompts, and prompts under 4,096 tokens all keep reusable prefix states.
+const cache_rules: api.prompt_cache.Rules = .{ .lookahead = 1, .planned = true, .grid = 128, .min_prompt = 0, .tail = true };
 
 /// Kept prompt states' room: --prompt-cache-gib, else 16 GiB, inside what the load limit read at load leaves.
 pub fn cacheBudget(eng: *const ge.Engine, gib: ?f64) u64 {
@@ -123,13 +124,23 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: 
     const limits: ?glm.vision.Limits = if (vision) |v| .{ .image_tokens = v.image_tokens + v.video_tokens, .max_images = v.max_images + v.max_videos * ((v.max_frames + 1) / 2) } else null;
     const pool_tokens = try glm.pool_size.fromEnv();
     try glm.pool_size.needsPool(pool_tokens, speed_up != null);
+    const was_hot_open = ge.isHotSwitchOpen();
     const eng = try ge.Engine.loadWith(gpa, io, dir, glm.pool_size.cacheTokens(window, pool_tokens), speed_up, learn != null, limits, true, pool_tokens, drafter != null);
     errdefer eng.deinit();
     if (drafter) |d| try glm.metal_dflash_load.load(gpa, io, eng, d, drafter_bits); // freed with the engine
-    var toks: [96]u32 = undefined;
-    for (&toks, 0..) |*t, i| t.* = @intCast(1000 + i);
-    var dummy: u8 = 0;
-    _ = try eng.generate(&toks, 16, &.{}, DEPTH, .{ .ctx = &dummy, .prefilled = ge.Quiet.prefilled, .tokens = ge.Quiet.tokens, .cancelled = ge.Quiet.cancelled });
+    const skip_hot_warm = was_hot_open and blk: {
+        const raw = platform.c.getenv("TF_SIOQ_SKIP_HOT_WARMUP") orelse break :blk true;
+        const s = std.mem.span(raw);
+        break :blk !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false"));
+    };
+    if (!skip_hot_warm and platform.c.getenv("GLM_NO_WARMUP") == null) {
+        const t_hw0 = platform.c.mach_absolute_time();
+        var toks: [96]u32 = undefined;
+        for (&toks, 0..) |*t, i| t.* = @intCast(1000 + i);
+        var dummy: u8 = 0;
+        _ = try eng.generate(&toks, 16, &.{}, DEPTH, .{ .ctx = &dummy, .prefilled = ge.Quiet.prefilled, .tokens = ge.Quiet.tokens, .cancelled = ge.Quiet.cancelled });
+        platform.switch_timers.addWarmMs((platform.c.mach_absolute_time() - t_hw0) / 24_000);
+    }
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
     h.gpa = gpa;
@@ -138,8 +149,10 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: 
     h.learned = null;
     h.slots = try glm.slots.Slots.init(gpa, eng, try fit(eng, streams, fixed, pool_tokens));
     errdefer h.slots.deinit(gpa);
+    const t_hr0 = platform.c.mach_absolute_time();
     glm.residency.wire(eng, io);
     try glm.metal_dflash_load.joinResidency(gpa, eng);
+    platform.switch_timers.addResidencyMs((platform.c.mach_absolute_time() - t_hr0) / 24_000);
     const n: u32 = @intCast(h.slots.slots.len);
     h.back = .{ .gpa = gpa, .sl = &h.slots };
     errdefer h.back.deinit();
@@ -187,13 +200,23 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: 
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = &h.back, .vtable = &.{ .bytes = B.snapBytes, .save = B.snapSave, .restore = B.snapRestore, .drop = B.snapDrop, .charged = B.snapCharged, .write = B.snapWrite, .read = B.snapRead, .forget = B.snapForget, .forget_checked = B.snapForgetChecked, .reclaim = B.snapReclaim, .peer_other_used = B.peerOtherUsed, .peer_other_next = B.peerOtherNext, .peer_other_bytes = B.peerOtherBytes, .peer_other_remove = B.peerOtherRemove, .peer_need = B.peerNeed, .peer_reclaim = B.peerReclaim, .peer_reserve = B.peerReserve, .peer_finish = B.peerFinish, .rows = &glm_disk.image } }, cache_rules, budget);
         h.host.cache = &h.cache.?;
         h.host.info_.prompt_cache = true;
+        h.host.info_.prefill_anchor = eng.vision == null;
         h.slots.grow = .{ .ctx = h, .f = growSnap }; // a resident state made whole before its slot writes below it
         h.slots.expire = .{ .ctx = h, .f = expireSnap }; // invalidate now, reclaim after restore borrowers release
         h.slots.borrowed = .{ .ctx = h, .f = borrowedState }; // an outstanding lookup spares its state's rows
     }
     @import("planned_warm.zig").enable(&h.host);
     errdefer if (h.cache) |*store| store.deinit();
-    if (learn) |l| if (l.conversations) {
+    var sioq_learn_opt: ?Learn = learn;
+    if (sioq_learn_opt == null) if (std.c.getenv("TF_SIOQ_KV_DIR")) |dir_z| {
+        const kv_dir = std.mem.span(dir_z);
+        if (kv_dir.len > 0) {
+            var cap_gib: u64 = 8;
+            if (std.c.getenv("TF_SIOQ_KV_MAX_GIB")) |g_z| cap_gib = std.fmt.parseInt(u64, std.mem.span(g_z), 10) catch 8;
+            sioq_learn_opt = .{ .root = kv_dir, .cap = cap_gib * (1 << 30), .floor = 2 << 30, .daily = 1024 << 30, .conversations = false };
+        }
+    };
+    if (sioq_learn_opt) |l| if (l.conversations) {
         if (eng.ep != null) return error.LearnConversationsOnPair;
         if (h.cache) |*store| {
             const id = try glm_disk.identity(gpa, io, dir, eng, &h.slots);
@@ -220,7 +243,8 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: 
         std.log.info("glm: startup residency probe {d:.2} ms", .{probe_ms});
         if (eng.dflash == null and eng.hasMtp()) {
             const mtp_at = std.Io.Clock.awake.now(io);
-            try h.slots.warmServedMtp(toks[0..2]);
+            const warm_toks: [2]u32 = .{ 1000, 1001 };
+            try h.slots.warmServedMtp(&warm_toks);
             const mtp_ms = @as(f64, @floatFromInt(mtp_at.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
             std.log.info("glm: startup served MTP warm-up {d:.2} ms", .{mtp_ms});
         }
@@ -333,6 +357,41 @@ test "a 3.5k-token prompt keeps its shared system cut, a planned chunk start" {
     // a 3,523-token system prompt: the server cuts at 3,522 and names 1,475, 3,011 and 3,523 as shared cuts
     const marks = try store.marks(arena.allocator(), prompt, 0, 3540, &.{ 1475, 3011, 3523 }, &.{3522}, &.{});
     try std.testing.expectEqualSlices(u32, &.{3522}, marks);
+}
+
+test "single-turn 5.2k-token prompt keeps its aligned suffix cut and serves a new suffix" {
+    const Stub = struct {
+        var next_id: usize = 1;
+        fn bytes(_: *anyopaque, _: u32) u64 {
+            return 1024;
+        }
+        fn save(_: *anyopaque, _: ?*anyopaque, _: u32) anyerror!api.prompt_cache.Saved {
+            const id = next_id;
+            next_id += 1;
+            return @ptrFromInt(id);
+        }
+        fn restore(_: *anyopaque, _: ?*anyopaque, _: api.prompt_cache.Saved) anyerror!void {}
+        fn drop(_: *anyopaque, _: api.prompt_cache.Saved) void {}
+    };
+    var unused: u8 = 0;
+    var store = api.prompt_cache.Store.init(std.testing.allocator, .{ .ptr = &unused, .vtable = &.{ .bytes = Stub.bytes, .save = Stub.save, .restore = Stub.restore, .drop = Stub.drop } }, cache_rules, 1 << 30);
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cold = try a.alloc(u32, 5266);
+    for (cold, 0..) |*t, i| t.* = @intCast(i + 1);
+    const warm = try a.dupe(u32, cold);
+    for (warm[5254..]) |*t| t.* += 10000;
+    // Aligned suffix cut at 5120 (tile=128, margin=64): cold saves at 5120, warm resumes at 5120.
+    const plan = try store.begin(a, cold, 5264, &.{}, &.{5120}, null, &.{});
+    try std.testing.expectEqualSlices(u32, &.{5120}, plan.marks);
+    try std.testing.expect(store.keep(cold, 5120, null, &.{5120}, &.{}));
+    const hit = try store.begin(a, warm, 5264, &.{}, &.{5120}, null, &.{});
+    try std.testing.expectEqual(@as(u32, 5120), hit.from);
+    // Raw completion prompt (history_len=0, no request chunk starts) uses grid=128 + tail=true.
+    const raw_marks = try store.marks(a, cold, 0, 0, &.{}, &.{}, &.{});
+    try std.testing.expectEqualSlices(u32, &.{5248}, raw_marks);
 }
 
 test "GLM startup warm-up: unset and blank stay off, exact one opts in, malformed values refuse" {

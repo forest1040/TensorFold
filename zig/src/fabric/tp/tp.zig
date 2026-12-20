@@ -20,6 +20,7 @@ pub const group = @import("group.zig");
 pub const mailbox = @import("mailbox.zig");
 pub const hybrid = @import("hybrid.zig");
 pub const roce = @import("roce.zig");
+pub const roce_direct_mr = @import("roce_direct_mr.zig");
 pub const roce_multi = @import("roce_multi.zig");
 pub const roce_suite_policy = @import("roce_suite_policy.zig");
 pub const RoceLink = @import("roce_link.zig").Link;
@@ -42,6 +43,7 @@ pub const Session = struct {
     nccl: nccl.Nccl,
     mail: ?mailbox.Mailbox = null,
     roce: ?*roce.Roce = null,
+    direct_mr: ?*roce_direct_mr.DirectMrRing = null,
     roce_multi: ?*roce_multi.Roce = null,
     route: hybrid.Hybrid = undefined,
     /// The round plan's link (rank 0 sends, the others receive), on its own TCP connection.
@@ -69,6 +71,7 @@ pub const Session = struct {
         errdefer s.nccl.deinit();
         errdefer if (s.mail) |*m| m.deinit();
         errdefer if (s.roce) |rr| rr.deinit();
+        errdefer if (s.direct_mr) |dm| dm.deinit();
         errdefer if (s.roce_multi) |rr| rr.deinit();
         const roce_cpu: ?u32 = if (cfg.backend == .roce) cfg.resolvedRoceCpu() else null;
         switch (cfg.backend) {
@@ -109,6 +112,7 @@ pub const Session = struct {
         if (cfg.roce_chunked_bytes > 0 and !r.chunk_abi) {
             log.warn("TF_TP_ROCE_CHUNKED_KB={d}: the RoCE kernel image has no chunked ABI (tp_roce_chunk_abi); refusing to start", .{cfg.roce_chunked_bytes / 1024});
             r.deinit();
+            @import("sys").cpu_affinity.clearPinned(.roce);
             s.roce = null;
             return error.ChunkAbiMissing;
         }
@@ -120,9 +124,26 @@ pub const Session = struct {
         const all = try b.allGather(&.{@intFromBool(good)}, &buf, &blobs);
         for (all) |x| if (x[0] != 1) {
             r.deinit();
+            @import("sys").cpu_affinity.clearPinned(.roce);
             s.roce = null;
             return s.roceFallback(error.ProbeMismatch);
         };
+        if (cfg.roce_direct_mr and cfg.world == 2) {
+            const dmr_opts: roce_direct_mr.Options = .{
+                .wire = if (cfg.roce_wire == .shm) .shm else .verbs,
+                .hcas = specs[0..n_specs],
+                .traffic_class = cfg.roce_tc,
+                .device = @intCast(cfg.device),
+                .slot_bytes = cfg.roce_direct_mr_slot_bytes,
+                .watchdog_ns = cfg.roce_watchdog_ns,
+            };
+            if (roce_direct_mr.DirectMrRing.init(d, b, image, dmr_opts)) |dm| {
+                s.direct_mr = dm;
+                s.route.direct_mr = dm;
+            } else |e| {
+                if (cfg.rank == 0) log.warn("[tensorfold] tp roce direct-mr: unavailable ({t}); large AllGathers remain on NCCL", .{e});
+            }
+        }
     }
 
     /// `Collective.varAgreed`: whether every rank's transport moves device lengths, agreed once a session.
@@ -206,10 +227,18 @@ pub const Session = struct {
         // a failed transport: every rank goes down (the peers stop posting) before this one lets go of anything
         if (s.roce_multi) |r| if (r.failed()) if (s.fate) |*f| f.fatal("transport", error.BackendFailed);
         if (s.roce) |r| if (r.failed()) if (s.fate) |*f| f.fatal("transport", error.BackendFailed);
+        if (s.direct_mr) |dm| if (dm.failed()) if (s.fate) |*f| f.fatal("transport", error.BackendFailed);
         if (s.fate) |*f| f.close();
         s.plan.close();
-        if (s.roce) |r| r.deinit();
-        if (s.roce_multi) |r| r.deinit();
+        if (s.direct_mr) |dm| dm.deinit();
+        if (s.roce) |r| {
+            r.deinit();
+            @import("sys").cpu_affinity.clearPinned(.roce);
+        }
+        if (s.roce_multi) |r| {
+            r.deinit();
+            @import("sys").cpu_affinity.clearPinned(.roce);
+        }
         if (s.mail) |*m| m.deinit();
         s.nccl.deinit();
         s.lib.close();
@@ -225,6 +254,7 @@ test {
     _ = bootstrap;
     _ = mailbox;
     _ = roce_verbs;
+    _ = roce_direct_mr;
     _ = roce_pick;
     _ = planlink;
     _ = @import("roce_guard.zig");

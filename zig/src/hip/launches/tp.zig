@@ -52,6 +52,21 @@ pub fn tf_moe_foreign_items(l: *const Launcher, items: I, count: c_int, skip: c_
     try l.go(l.op.moe_foreign_items, dim(blocks(count, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
+/// Splits plan items into disjoint cold vs hot (GTT pool) items while accumulating atomic DynaMoE telemetry.
+pub fn tf_hip_dynamoe_split_items(l: *const Launcher, items: CI, items_cold: I, items_hot: I, slot_map: CI, hist: P, hit_tot: P, count: c_int, routed_experts: c_int, s: S) Error!void {
+    if (count == 0) return;
+    var a: Args = .{};
+    try a.add(ad(items));
+    try a.add(ad(items_cold));
+    try a.add(ad(items_hot));
+    try a.add(ad(slot_map));
+    try a.add(ad(hist));
+    try a.add(ad(hit_tot));
+    try a.add(count);
+    try a.add(routed_experts);
+    try l.go(l.op.moe_dynamoe_split, dim(blocks(count, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
 /// Zeroes the rows of `y` (pairs, d) fp32 whose pick is `skip`.
 pub fn tf_moe_zero_foreign(l: *const Launcher, y: F, picks: CI, skip: c_int, pairs: c_longlong, d: c_int, s: S) Error!void {
     if (pairs == 0) return;

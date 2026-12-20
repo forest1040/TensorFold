@@ -38,7 +38,7 @@ struct MlxDecoder {
         return static_cast<Idx>(a.k) * BITS / 32;
     }
 
-    // A chunk is BITS words: 16-byte loads when BITS % 4 == 0 and WIDE, 8-byte when even, else by word.
+    // A chunk is BITS words: 16-byte loads when BITS % 4 == 0 and WIDE, 12-byte uint3 for BITS == 6, 8-byte when even, else by word.
     template <bool WIDE>
     __device__ static void load(const uint32_t* src, uint32_t (&w)[BITS]) {
         if constexpr (WIDE && BITS % 4 == 0) {
@@ -50,6 +50,15 @@ struct MlxDecoder {
                 w[4 * i + 2] = v.z;
                 w[4 * i + 3] = v.w;
             }
+        } else if constexpr (WIDE && BITS == 6) {
+            const uint3 v0 = reinterpret_cast<const uint3*>(src)[0];
+            const uint3 v1 = reinterpret_cast<const uint3*>(src)[1];
+            w[0] = v0.x;
+            w[1] = v0.y;
+            w[2] = v0.z;
+            w[3] = v1.x;
+            w[4] = v1.y;
+            w[5] = v1.z;
         } else if constexpr (WIDE && BITS % 2 == 0) {
 #pragma unroll
             for (int i = 0; i < BITS / 2; ++i) {
@@ -92,6 +101,99 @@ struct MlxDecoder {
     template <typename T>
     __device__ static typename T::pair pair(const uint32_t (&w)[BITS], int t) {
         return pair_of<T>(piece_bits<BITS>(w, t), piece_bits<BITS>(w, t + 1));
+    }
+
+    // Fast hardware v_cvt_f32_ubyteN + v_perm_b32 decode of 16 contiguous codes (half S in {0, 1})
+    // directly into 8 BF16x2 words (two u32x4 vectors): 0-ULP bit-exact with pair<T>(w, S*16 + 2*i).
+    template <typename T, int S>
+    __device__ static void decode_half_bf16(const uint32_t (&w)[BITS], u32x4* dst) {
+        if constexpr ((BITS == 4 || BITS == 6 || BITS == 8) && !std::is_same_v<typename T::elem, __half>) {
+            auto f = [](uint32_t v, int b) {
+                uint32_t r;
+                switch (b) {
+                    case 0: asm("v_cvt_f32_ubyte0 %0, %1" : "=v"(r) : "v"(v)); break;
+                    case 1: asm("v_cvt_f32_ubyte1 %0, %1" : "=v"(r) : "v"(v)); break;
+                    case 2: asm("v_cvt_f32_ubyte2 %0, %1" : "=v"(r) : "v"(v)); break;
+                    default: asm("v_cvt_f32_ubyte3 %0, %1" : "=v"(r) : "v"(v)); break;
+                }
+                return r;
+            };
+            auto pack = [](uint32_t lo, uint32_t hi) -> uint32_t {
+                return __builtin_amdgcn_perm(hi, lo, 0x07060302u);
+            };
+            if constexpr (BITS == 4) {
+                const uint32_t u0 = w[S * 2 + 0];
+                const uint32_t u1 = w[S * 2 + 1];
+                const uint32_t e0 = u0 & 0x0F0F0F0Fu;
+                const uint32_t o0 = (u0 >> 4) & 0x0F0F0F0Fu;
+                const uint32_t e1 = u1 & 0x0F0F0F0Fu;
+                const uint32_t o1 = (u1 >> 4) & 0x0F0F0F0Fu;
+                dst[0] = u32x4{
+                    pack(f(e0, 0), f(o0, 0)),
+                    pack(f(e0, 1), f(o0, 1)),
+                    pack(f(e0, 2), f(o0, 2)),
+                    pack(f(e0, 3), f(o0, 3)),
+                };
+                dst[1] = u32x4{
+                    pack(f(e1, 0), f(o1, 0)),
+                    pack(f(e1, 1), f(o1, 1)),
+                    pack(f(e1, 2), f(o1, 2)),
+                    pack(f(e1, 3), f(o1, 3)),
+                };
+            } else if constexpr (BITS == 6) {
+                auto pack4 = [](uint32_t v24) -> uint32_t {
+                    return (v24 & 0x0000003Fu) | ((v24 << 2) & 0x00003F00u) |
+                           ((v24 << 4) & 0x003F0000u) | ((v24 << 6) & 0x3F000000u);
+                };
+                const uint32_t u0 = w[S * 3 + 0];
+                const uint32_t u1 = w[S * 3 + 1];
+                const uint32_t u2 = w[S * 3 + 2];
+                const uint32_t p0 = pack4(u0);
+                const uint32_t p1 = pack4((u0 >> 24) | (u1 << 8));
+                const uint32_t p2 = pack4((u1 >> 16) | (u2 << 16));
+                const uint32_t p3 = pack4(u2 >> 8);
+                dst[0] = u32x4{
+                    pack(f(p0, 0), f(p0, 1)),
+                    pack(f(p0, 2), f(p0, 3)),
+                    pack(f(p1, 0), f(p1, 1)),
+                    pack(f(p1, 2), f(p1, 3)),
+                };
+                dst[1] = u32x4{
+                    pack(f(p2, 0), f(p2, 1)),
+                    pack(f(p2, 2), f(p2, 3)),
+                    pack(f(p3, 0), f(p3, 1)),
+                    pack(f(p3, 2), f(p3, 3)),
+                };
+            } else {  // BITS == 8
+                const uint32_t u0 = w[S * 4 + 0];
+                const uint32_t u1 = w[S * 4 + 1];
+                const uint32_t u2 = w[S * 4 + 2];
+                const uint32_t u3 = w[S * 4 + 3];
+                dst[0] = u32x4{
+                    pack(f(u0, 0), f(u0, 1)),
+                    pack(f(u0, 2), f(u0, 3)),
+                    pack(f(u1, 0), f(u1, 1)),
+                    pack(f(u1, 2), f(u1, 3)),
+                };
+                dst[1] = u32x4{
+                    pack(f(u2, 0), f(u2, 1)),
+                    pack(f(u2, 2), f(u2, 3)),
+                    pack(f(u3, 0), f(u3, 1)),
+                    pack(f(u3, 2), f(u3, 3)),
+                };
+            }
+        } else {
+#pragma unroll
+            for (int v = 0; v < 2; ++v) {
+                uint32_t d[4];
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const int t = S * 16 + v * 8 + h * 2;
+                    d[h] = __builtin_bit_cast(uint32_t, pair<T>(w, t));
+                }
+                dst[v] = u32x4{d[0], d[1], d[2], d[3]};
+            }
+        }
     }
 
     // ---- the group terms: a scale and a bias a group of a column ----
@@ -153,8 +255,8 @@ struct MlxDecoder {
 
     // ---- the decode stream tile: a lane owns a 32-code chunk, its pairs are made with a few bit operations ----
 
-    // Bytes the chunk's loads are aligned to when they are wide (16 for 4-word multiples, 8 for even, else by word).
-    static constexpr int kWideBytes = BITS % 4 == 0 ? 16 : BITS % 2 == 0 ? 8 : 4;
+    // Bytes the chunk's loads are aligned to when they are wide (16 for 4-word multiples, 4 for 6-bit uint3, 8 for even, else 4).
+    static constexpr int kWideBytes = BITS % 4 == 0 ? 16 : BITS == 6 ? 4 : BITS % 2 == 0 ? 8 : 4;
 
     // Whether every chunk of the words is wide-aligned: the words and the row stride are.
     __device__ static bool wide_aligned(const Args& a) {

@@ -58,6 +58,59 @@ test "Metal capabilities: fish_omni retains FP8 and includes its native NVFP4 ex
     try std.testing.expect(fp8 and nvfp4);
 }
 
+test "Metal capabilities: kimi_k3, kimi_k31, glm_moe_dsa, and ergo advertise sioq-v098" {
+    const want = [_][]const u8{ "kimi_k3", "kimi_k31", "glm_moe_dsa", "ergo" };
+    for (want) |mt| {
+        var found = false;
+        var has_v098 = false;
+        for (families) |family| if (std.mem.eql(u8, family.model_type, mt)) {
+            found = true;
+            for (family.formats) |format| {
+                if (std.mem.eql(u8, format, "sioq-v098")) has_v098 = true;
+            }
+        };
+        try std.testing.expect(found and has_v098);
+    }
+}
+
+test "glm_moe_dsa routing: SIOQ0001 v0.9.8 routes to glm_dsa, while v0.9.3 stays on glm_ax" {
+    const t = std.testing;
+    const sioq = tf.glm_dsa.sioq_v098;
+    const sioq_hdr = @import("tensorfold").sioq_loader;
+    var tmp_v98 = t.tmpDir(.{});
+    defer tmp_v98.cleanup();
+    const dir_v98 = try tmp_v98.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir_v98);
+
+    var hdr = std.mem.zeroes(sioq_hdr.FileHeader);
+    hdr.magic = sioq_hdr.MAGIC_V9;
+    hdr.version_major = sioq_hdr.VERSION_MAJOR_V9;
+    hdr.version_minor = 8;
+    hdr.header_bytes = @sizeOf(sioq_hdr.FileHeader);
+    hdr.shard_index = 0;
+    hdr.shard_count = 1;
+    hdr.payload_offset = 16384;
+    hdr.layout_abi = sioq.layout_abi_nax;
+    hdr.payload_align_bytes = 16384;
+    hdr.header_crc32 = sioq_hdr.crc32c(std.mem.asBytes(&hdr), 0);
+    try tmp_v98.dir.writeFile(t.io, .{ .sub_path = "model-00000.sioq", .data = std.mem.asBytes(&hdr) });
+
+    try t.expect(sioq.hasV098Container(t.io, dir_v98));
+    try t.expect(!tf.glm_ax.config.isMlx(t.io, dir_v98));
+
+    var tmp_v93 = t.tmpDir(.{});
+    defer tmp_v93.cleanup();
+    const dir_v93 = try tmp_v93.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir_v93);
+    hdr.version_minor = 3;
+    hdr.header_crc32 = 0;
+    hdr.header_crc32 = sioq_hdr.crc32c(std.mem.asBytes(&hdr), 0);
+    try tmp_v93.dir.writeFile(t.io, .{ .sub_path = "model-00000.sioq", .data = std.mem.asBytes(&hdr) });
+
+    try t.expect(!sioq.hasV098Container(t.io, dir_v93));
+    try t.expect(tf.glm_ax.config.isMlx(t.io, dir_v93));
+}
+
 test "plain sharing: Nemotron without a head shares streams without widening its window" {
     var b: nemotron.backend.Metal = undefined;
     b.o = .{ .capacity = 4096, .streams = 4, .batch_rows = 32, .drafts = false };

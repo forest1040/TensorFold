@@ -78,6 +78,33 @@ kernel void tf_ink2_keep_kv(
   }
 }
 
+// Q8_g32-aware keep_kv: global slots have 136-byte rows (34 uints), SWA slots have 256-byte rows (64 uints).
+[[max_total_threads_per_threadgroup(128)]]
+kernel void tf_ink2_keep_kv_q8(
+    device uchar* kv [[buffer(0)]], constant InkKeepKvArgs& a [[buffer(1)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+  const uint slot = tg.x, kvh = tg.y;
+  if (slot >= 48 || kvh >= 8 || a.path_len == 0 || a.path_len > 16) return;
+  const uint ring = a.rings[slot];
+  const ulong slot_span = a.value_at[slot] - a.key_at[slot];
+  const uint row_words = (slot_span == ulong(ring) * 8ul * 136ul) ? 34u : 64u;
+  if (d >= row_words) return;
+  const ulong head_words = ulong(kvh) * ulong(ring) * ulong(row_words);
+  device uint* k_base = (device uint*)(kv + a.key_at[slot]) + head_words;
+  device uint* v_base = (device uint*)(kv + a.value_at[slot]) + head_words;
+  uint ks[16], vs[16];
+  for (uint j = 0; j < a.path_len; ++j) {
+    const ulong src = ulong((a.start + a.path[j]) % ring) * ulong(row_words) + d;
+    ks[j] = k_base[src];
+    vs[j] = v_base[src];
+  }
+  for (uint j = 0; j < a.path_len; ++j) {
+    const ulong dst = ulong((a.start + j) % ring) * ulong(row_words) + d;
+    k_base[dst] = ks[j];
+    v_base[dst] = vs[j];
+  }
+}
+
 [[max_total_threads_per_threadgroup(256)]]
 kernel void tf_ink2_keep_conv(
     const device bfloat* taps [[buffer(0)]], device bfloat* conv [[buffer(1)]],

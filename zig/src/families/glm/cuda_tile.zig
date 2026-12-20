@@ -38,7 +38,7 @@ fn add(l: *std.ArrayList(Lin), gpa: std.mem.Allocator, field: *u64, n: usize, k:
 fn addProj(l: *std.ArrayList(Lin), gpa: std.mem.Allocator, p: *projection.Proj, n: usize, k: usize) !void {
     switch (p.*) {
         .bf16 => |*w| try add(l, gpa, w, n, k),
-        .exl3, .exl3_pair, .fp8g, .mxfp8, .tfq3, .tfq3_pair, .tfq5, .tfq5_pair => {},
+        .exl3, .exl3_pair, .fp8g, .mxfp8, .tfq3, .tfq3_pair, .tfq5, .tfq5_pair, .sioq, .sioq_pair, .sioq_bf16 => {},
     }
 }
 
@@ -54,6 +54,7 @@ fn layerLinears(gpa: std.mem.Allocator, l: *Layer, list: *std.ArrayList(Lin)) !v
                     .split => |*sp| try add(list, gpa, &sp.rest, x.matWidth() - 3 * n, x.dims),
                     .tfq3_split => |*sp| try add(list, gpa, &sp.rest, x.matWidth() - 3 * n, x.dims),
                     .tfq5_split => |*sp| try add(list, gpa, &sp.rest, x.matWidth() - 3 * n, x.dims),
+                    .sioq_split => {},
                 }
                 try add(list, gpa, &x.fb, n, kd);
                 try add(list, gpa, &x.gb, n, kd);
@@ -74,7 +75,7 @@ fn layerLinears(gpa: std.mem.Allocator, l: *Layer, list: *std.ArrayList(Lin)) !v
                 try add(list, gpa, &b.gu, 2 * x.width, x.dims);
                 try add(list, gpa, &b.down, x.dims, x.width);
             },
-            .exl3, .nvfp4, .mxfp8, .tfq3, .tfq5 => {},
+            .exl3, .nvfp4, .mxfp8, .tfq3, .tfq5, .sioq => {},
         },
         .moe => |*x| {
             try addProj(list, gpa, &x.shared_gu, 2 * x.shared, x.routed.dims);
@@ -108,6 +109,7 @@ fn padOneKdaInput(w: *Weights, d: *const cuda.Driver, s: cuda.Stream, x: *@impor
         .split => |sp| sp.rest,
         .tfq3_split => |sp| sp.rest,
         .tfq5_split => |sp| sp.rest,
+        .sioq_split => return,
     };
     const n = x.width() - fa;
     const m = np - fa;
@@ -123,6 +125,7 @@ fn padOneKdaInput(w: *Weights, d: *const cuda.Driver, s: cuda.Stream, x: *@impor
         .split => |*sp| sp.rest = buf.ptr,
         .tfq3_split => |*sp| sp.rest = buf.ptr,
         .tfq5_split => |*sp| sp.rest = buf.ptr,
+        .sioq_split => unreachable,
     }
     if (bufferAt(w, src)) |at| replace(w, at, buf) else try w.buffers.append(w.gpa, buf); // the loader's rows go
 }

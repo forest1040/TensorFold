@@ -45,6 +45,7 @@ pub const Args = struct {
     ssd_experts_gib: ?f64 = null,
     moe_top_k: ?i64 = null,
     ple_on_ssd: bool = false,
+    ple_dir: ?[]const u8 = null,
     fsr_trace: ?[]const u8 = null,
     // Reply share x: prompt owes 1 - x; null uses environment time share only.
     decode_share: ?f64 = null,
@@ -102,6 +103,7 @@ pub const Args = struct {
     record: ?[]const u8 = null, // drafter training rows written under this folder
     record_lens: ?[]const u8 = null, // Jacobian lens safetensors selecting --record tap layers
     kv_cache: []const u8 = "bf16", // fp8: e4m3 attention caches with a scale a row, about twice the context
+    indexer_kv_dtype: api.IndexerKvDtype = .bf16, // --indexer-kv-dtype: opt-in QSA/DSA sparse indexer KV cache quantization
     prompt_precision: []const u8 = "bf16", // int8: prompt matmuls quantize their inputs to int8 a 64-input group
     slide_forget: bool = false,
     slide: bool = false, // Sliding Weights learns what /v1/slide/learn is told into the served weights, live

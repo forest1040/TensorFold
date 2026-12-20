@@ -38,6 +38,9 @@ const switches = [_]Name{
     .{ .name = "TF_GLM_MTP_CHAIN" },
     .{ .name = "TF_GLM_DSA_COLUMNS" },
     .{ .name = "TF_GLM_TFQ3_GROUPED_MOE" },
+    .{ .name = "TF_GLM_DFLASH_HEAD_Q4" },
+    .{ .name = "TF_GLM_DRAFT_SCRIPT_VOCAB" },
+    .{ .name = "TF_GLM_NAX_A8" },
 };
 const counts = [_][:0]const u8{ "TF_GLM_DFLASH2_LOG", "TF_GLM_DFLASH_MAX_CTX", "TF_GLM_OVN_MLA_FUSEMERGE" };
 const reals = [_][:0]const u8{"TF_GLM_DRAFT_CONFIDENCE"};

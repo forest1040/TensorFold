@@ -28,7 +28,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "shaders", .module = shaders_mod },
         },
     });
+    const ane_flags: []const []const u8 = &.{ "-O3", "-fobjc-arc" };
+    exe_mod.addCSourceFile(.{ .file = b.path("src/ergo_ane_dspark.m"), .flags = ane_flags });
     linkApple(exe_mod);
+    exe_mod.linkFramework("CoreML", .{});
+    exe_mod.linkFramework("IOSurface", .{});
 
     const exe = b.addExecutable(.{
         .name = "mlx_tf",
@@ -45,7 +49,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "shaders", .module = shaders_mod },
         },
     });
+    lib_mod.addCSourceFile(.{ .file = b.path("src/ergo_ane_dspark.m"), .flags = ane_flags });
     linkApple(lib_mod);
+    lib_mod.linkFramework("CoreML", .{});
+    lib_mod.linkFramework("IOSurface", .{});
 
     const lib = b.addLibrary(.{
         .name = "mlxtf",
@@ -205,7 +212,6 @@ pub fn build(b: *std.Build) void {
     const prefill_gpu = b.addRunArtifact(b.addExecutable(.{ .name = "prefill_exact_gpu", .root_module = prefill_gpu_module }));
     if (b.option([]const u8, "prefill-model", "Local model directory for exact prefill GPU qualification")) |dir| prefill_gpu.addArg(dir);
     b.step("prefill-exact-gpu", "Compare full logit/token traces against default prefill on an M5 with local model weights").dependOn(&prefill_gpu.step);
-
     const test_step = b.step("test", "Run unit tests");
     const sampler_topk = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/sampler_topk_test.zig"),
@@ -396,7 +402,7 @@ pub fn build(b: *std.Build) void {
         shard_admission.dependOn(&run.step);
     }
     test_step.dependOn(shard_admission);
-    b.step("test-safetensors-host", "Safetensors header and packed-embedding checks, without Metal").dependOn(&st_ref.step);
+    b.step("test-safetensors-host", "Safetensors header, packed-embedding, and non_moe.sioq checks, without Metal").dependOn(&st_ref.step);
     const st_dtype = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/safetensors_dtype_test.zig"),
         .target = b.graph.host,
@@ -457,7 +463,6 @@ pub fn build(b: *std.Build) void {
     }) });
     const model_check_step = b.step("check-model-macos", "Compile Metal 4 encoder, model forwards for macOS arm64");
     model_check_step.dependOn(&model_check.step);
-
     const affine_exact = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/affine_fast_exact_test.zig"),
         .target = b.graph.host,
@@ -485,7 +490,6 @@ pub fn build(b: *std.Build) void {
     const pipes_ledger_run = b.addRunArtifact(pipes_ledger);
     test_step.dependOn(&pipes_ledger_run.step);
     b.step("test-pipelines-host", "Check pipeline compile cleanup without Metal").dependOn(&pipes_ledger_run.step);
-
     const host_config = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/ergo_config_test.zig"),
         .target = b.graph.host,
@@ -568,7 +572,11 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "shaders", .module = shaders_mod }},
     });
     test_ergo_mod.addImport("mla_published_fixture", mla_fixture);
+    test_ergo_mod.addCSourceFile(.{ .file = b.path("src/ergo_ane_dspark.m"), .flags = ane_flags });
     linkMetal(test_ergo_mod);
+    test_ergo_mod.linkFramework("CoreML", .{});
+    test_ergo_mod.linkFramework("CoreFoundation", .{});
+    test_ergo_mod.linkFramework("IOSurface", .{});
     const test_ergo = b.addTest(.{ .root_module = test_ergo_mod });
     test_step.dependOn(&b.addRunArtifact(test_ergo).step);
 
@@ -583,6 +591,102 @@ pub fn build(b: *std.Build) void {
     const test_nax = b.addTest(.{ .root_module = test_nax_mod });
     test_step.dependOn(&b.addRunArtifact(test_nax).step);
     @import("build_turbo.zig").addSteps(b, target, optimize, shaders_mod, test_step);
+
+    const test_sioq_mod = b.createModule(.{
+        .root_source_file = b.path("src/sioq_store.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+        },
+    });
+    linkMetal(test_sioq_mod);
+    const test_sioq = b.addTest(.{ .root_module = test_sioq_mod });
+    test_step.dependOn(&b.addRunArtifact(test_sioq).step);
+
+    const test_ergo_dyn_mod = b.createModule(.{
+        .root_source_file = b.path("src/ergo_sioq_dynamoe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+        },
+    });
+    linkMetal(test_ergo_dyn_mod);
+    const test_ergo_dyn = b.addTest(.{ .root_module = test_ergo_dyn_mod });
+    const run_ergo_dyn = b.addRunArtifact(test_ergo_dyn);
+    test_step.dependOn(&run_ergo_dyn.step);
+    b.step("test-ergo-dynamoe", "Run Ergo SiOQ v0.9.2 POP25 + HI4 DynaMoE Metal GPU parity test").dependOn(&run_ergo_dyn.step);
+
+    const test_qk8_mod = b.createModule(.{
+        .root_source_file = b.path("src/qk8_gpu_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+        },
+    });
+    linkMetal(test_qk8_mod);
+    const test_qk8 = b.addTest(.{ .root_module = test_qk8_mod });
+    test_step.dependOn(&b.addRunArtifact(test_qk8).step);
+
+    const test_sioq7_mod = b.createModule(.{
+        .root_source_file = b.path("src/sioq7_gpu_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+        },
+    });
+    linkMetal(test_sioq7_mod);
+    const test_sioq7 = b.addTest(.{ .root_module = test_sioq7_mod });
+    test_step.dependOn(&b.addRunArtifact(test_sioq7).step);
+
+    const test_ane_mod = b.createModule(.{
+        .root_source_file = b.path("src/ane.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    linkMetal(test_ane_mod);
+    test_ane_mod.linkFramework("CoreFoundation", .{});
+    test_ane_mod.linkFramework("IOSurface", .{});
+    const test_ane_run = b.addRunArtifact(b.addTest(.{ .root_module = test_ane_mod }));
+    test_step.dependOn(&test_ane_run.step);
+    b.step("test-ane", "Run Apple Neural Engine IOSurface + Ergo ReLU^2 tests").dependOn(&test_ane_run.step);
+
+    const test_v08_kv_mod = b.createModule(.{
+        .root_source_file = b.path("src/ergo_kv_disk_cache.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+        },
+    });
+    test_v08_kv_mod.addCSourceFile(.{ .file = b.path("src/ergo_ane_dspark.m"), .flags = ane_flags });
+    linkMetal(test_v08_kv_mod);
+    test_v08_kv_mod.linkFramework("CoreML", .{});
+    test_v08_kv_mod.linkFramework("CoreFoundation", .{});
+    test_v08_kv_mod.linkFramework("IOSurface", .{});
+    const test_v08_kv_run = b.addRunArtifact(b.addTest(.{ .root_module = test_v08_kv_mod }));
+    test_step.dependOn(&test_v08_kv_run.step);
+
+    const test_sam_run = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/sam_lookup.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseFast,
+    }) }));
+    test_step.dependOn(&test_sam_run.step);
+    const v08_step = b.step("test-v08", "Run SiOQ v0.8 GPU & KV/SAM tests");
+    v08_step.dependOn(&b.addRunArtifact(test_qk8).step);
+    v08_step.dependOn(&b.addRunArtifact(test_sioq7).step);
+    v08_step.dependOn(&test_v08_kv_run.step);
+    v08_step.dependOn(&test_sam_run.step);
 }
 
 fn linkMetal(mod: *std.Build.Module) void {

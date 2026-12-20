@@ -9,6 +9,7 @@ const kn = @import("kernels.zig");
 const gpu = @import("gpu.zig");
 const ly = @import("layer.zig");
 const wt = @import("weights.zig");
+const sioq_v098 = @import("sioq_v098.zig");
 const st = ex.safetensors;
 const pack = ex.pack;
 const Ref = kn.Ref;
@@ -36,6 +37,7 @@ pub const Model = struct {
     layers: []ly.Layer,
     mtp: ?ly.Layer,
     vocab: Vocab,
+    sioq: ?sioq_v098.Runtime = null,
     pair: *pr.Pair,
     /// This Mac's logits for a window, and the MTP head's buffers.
     logits: mtl.Buffer,
@@ -48,7 +50,24 @@ pub const Model = struct {
     /// This rank's share of `dir`'s first `layers` layers (and the MTP layer), refused before passing `limit` bytes.
     pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8, c: cfg.Config, layers: u32, mtp: bool, context: u32, slots: u32, pair: *pr.Pair, limit: u64) !Model {
         if (layers == 0 or layers > c.layers) return error.BadGlmLayers;
-        var m: Model = .{ .gpa = gpa, .c = c, .K = try ly.Kernels.load(gpa, device, &c), .layers = try gpa.alloc(ly.Layer, layers), .mtp = null, .vocab = undefined, .pair = pair, .logits = undefined, .head = undefined, .limit = limit, .device = device };
+        if (sioq_v098.hasV098Container(io, dir)) {
+            var rt = try sioq_v098.Runtime.load(gpa, device, dir, &c, layers, mtp, context, slots, limit);
+            errdefer rt.deinit();
+            var m: Model = .{ .gpa = gpa, .c = c, .K = try ly.Kernels.load(gpa, device, &c), .layers = &.{}, .mtp = null, .vocab = undefined, .sioq = rt, .pair = pair, .logits = undefined, .head = undefined, .limit = limit, .device = device };
+            errdefer m.K.deinit();
+            const R = gpu.max_rows;
+            const n = c.vocab;
+            m.logits = try device.buffer(R * @as(usize, n) * 4, mtl.ResourceOptions.shared);
+            errdefer m.logits.deinit();
+            const P = gpu.prompt_rows;
+            m.head = .{
+                .cat = try device.buffer(P * 2 * @as(usize, c.hidden) * 4, mtl.ResourceOptions.shared),
+                .prev = try device.buffer(P * @as(usize, c.hidden) * 4, mtl.ResourceOptions.shared),
+            };
+            m.bytes = rt.totalBytes() + m.logits.length();
+            return m;
+        }
+        var m: Model = .{ .gpa = gpa, .c = c, .K = try ly.Kernels.load(gpa, device, &c), .layers = try gpa.alloc(ly.Layer, layers), .mtp = null, .vocab = undefined, .sioq = null, .pair = pair, .logits = undefined, .head = undefined, .limit = limit, .device = device };
         var manifest = try ex.manifest.Manifest.loadHome(gpa, io, dir, @as(usize, c.layers) + @as(usize, if (mtp and c.mtp > 0) 1 else 0));
         defer manifest.deinit();
         for (m.layers, 0..) |*l, n| l.* = try m.loadLayer(io, device, dir, &manifest, @intCast(n), context, slots);
@@ -116,8 +135,82 @@ pub const Model = struct {
         e.barrier();
     }
 
+    fn layerSioq(
+        m: *Model,
+        rt: *sioq_v098.Runtime,
+        lr: *const sioq_v098.LayerRefs,
+        lc: *const sioq_v098.LayerCaches,
+        s: *const gpu.Scratch,
+        e: mtl.ComputeEncoder,
+        rows: u32,
+        last_pos: u32,
+        next: Ref,
+    ) !void {
+        const p = m.pair;
+        const hid = m.c.hidden;
+        try ly.attentionSioq(rt, &m.K, lr, lc, s, e, &m.c, rows, last_pos, .{ .buf = s.x }, p.part());
+        e.barrier();
+        p.addRms(e, .{ .buf = s.h }, try ly.tensorRefSioq(rt, lr.post_norm), .{ .buf = s.x }, rows, hid, m.c.eps);
+        e.barrier();
+        const o = p.part();
+        if (lr.router != null) {
+            try ly.moeSioq(rt, &m.K, lr, s, e, &m.c, .{ .buf = s.x }, s.logits, s.route[0], s.route[1], s.gu, s.act, s.z, o, rows);
+        } else {
+            try ly.denseMlpSioq(rt, &m.K, lr, e, &m.c, .{ .buf = s.x }, s.gu, s.act, o, rows);
+        }
+        e.barrier();
+        p.addRms(e, .{ .buf = s.h }, next, .{ .buf = s.x }, rows, hid, m.c.eps);
+        e.barrier();
+    }
+
+    fn layerSioqPrompt(
+        m: *Model,
+        rt: *sioq_v098.Runtime,
+        lr: *const sioq_v098.LayerRefs,
+        lc: *const sioq_v098.LayerCaches,
+        s: *const gpu.Scratch,
+        q: *const gpu.Prompt,
+        e: mtl.ComputeEncoder,
+        rows: u32,
+        pos0: u32,
+        table: mtl.Buffer,
+        next: Ref,
+    ) !void {
+        const p = m.pair;
+        const hid = m.c.hidden;
+        try ly.attentionSioqPrompt(rt, &m.K, lr, lc, s, q, e, &m.c, rows, pos0, table, .{ .buf = q.x }, p.part());
+        e.barrier();
+        p.addRms(e, .{ .buf = q.h }, try ly.tensorRefSioq(rt, lr.post_norm), .{ .buf = q.x }, rows, hid, m.c.eps);
+        e.barrier();
+        const o = p.part();
+        if (lr.router != null) {
+            try ly.moeSioq(rt, &m.K, lr, s, e, &m.c, .{ .buf = q.x }, q.logits, q.pick, q.wts8, q.gu, q.act, q.z, o, rows);
+        } else {
+            try ly.denseMlpSioq(rt, &m.K, lr, e, &m.c, .{ .buf = q.x }, q.gu, q.act, o, rows);
+        }
+        e.barrier();
+        p.addRms(e, .{ .buf = q.h }, next, .{ .buf = q.x }, rows, hid, m.c.eps);
+        e.barrier();
+    }
+
     /// The window's rows through every backbone layer: s.h the last hidden state, s.x it after the final norm.
     pub fn backbone(m: *Model, s: *const gpu.Scratch, e: mtl.ComputeEncoder, rows: u32, last_pos: u32, ids: Ref) !void {
+        if (m.sioq) |*rt| {
+            const hid = m.c.hidden;
+            try rt.encodeEmbed(e, ids.buf, s.h, rows, hid);
+            e.barrier();
+            const lr0 = &rt.layers[0];
+            kn.addRms(&m.K.k, e, .{ .buf = s.h }, .{ .buf = s.y }, try ly.tensorRefSioq(rt, lr0.in_norm), m.glue(hid, hid), .{ .buf = s.x }, rows);
+            e.barrier();
+            for (rt.layers, rt.layer_caches, 0..) |*lr, *lc, i| {
+                const next = if (i + 1 < rt.layers.len)
+                    try ly.tensorRefSioq(rt, rt.layers[i + 1].in_norm)
+                else
+                    try ly.tensorRefSioq(rt, rt.vocab.norm);
+                try m.layerSioq(rt, lr, lc, s, e, rows, last_pos, next);
+            }
+            return;
+        }
         const hid = m.c.hidden;
         const v = &m.vocab;
         kn.embed(&m.K.k, e, ids, v.k.at(v.embed_fp8), v.k.at(v.embed_scale), m.glue(hid, hid), .{ .buf = s.h }, rows);
@@ -131,8 +224,34 @@ pub const Model = struct {
         }
     }
 
+    /// Prompt window forward under `SIOQ0001 v0.9.8` (`rows <= 512`): `q.h` hidden states, `q.x` final-normed.
+    pub fn backboneSioqPrompt(m: *Model, s: *const gpu.Scratch, q: *const gpu.Prompt, e: mtl.ComputeEncoder, rows: u32, pos0: u32) !void {
+        const rt = &(m.sioq orelse return error.MissingGlmSioqTensor);
+        const hid = m.c.hidden;
+        try rt.encodeEmbed(e, q.ids, q.h, rows, hid);
+        e.barrier();
+        const lr0 = &rt.layers[0];
+        kn.addRms(&m.K.k, e, .{ .buf = q.h }, .{ .buf = q.h }, try ly.tensorRefSioq(rt, lr0.in_norm), m.glue(hid, hid), .{ .buf = q.x }, rows);
+        e.barrier();
+        for (rt.layers, rt.layer_caches, 0..) |*lr, *lc, i| {
+            const next = if (i + 1 < rt.layers.len)
+                try ly.tensorRefSioq(rt, rt.layers[i + 1].in_norm)
+            else
+                try ly.tensorRefSioq(rt, rt.vocab.norm);
+            try m.layerSioqPrompt(rt, lr, lc, s, q, e, rows, pos0, q.rows, next);
+        }
+    }
+
     /// Each row's next token over the vocabulary from normed rows `x` (1-16; pair halves or one Mac) into `picks`.
     pub fn pick(m: *Model, e: mtl.ComputeEncoder, x: Ref, rows: u32, picks: Ref) !void {
+        if (m.sioq) |*rt| {
+            const n = m.c.vocab;
+            try rt.encodeLinear(e, x.buf, x.off, m.c.hidden, false, rt.vocab.lm_head, m.logits, 0, 0, 0, rows, 0);
+            e.barrier();
+            m.pair.argmax(e, .{ .buf = m.logits }, n, 0, n, rows, picks);
+            e.barrier();
+            return;
+        }
         const v = &m.vocab;
         const n = v.part[1] - v.part[0];
         try dg.encodeProject(&m.K.dg, e, x, v.k.dense(v.groups[0]), .{ .buf = m.logits }, rows, m.c.hidden, n, true);
@@ -143,6 +262,26 @@ pub const Model = struct {
 
     /// The MTP layer on token ids[r] and row r of `hidden`: s.h its output (the next draft's), s.x that normed.
     pub fn draft(m: *Model, s: *const gpu.Scratch, e: mtl.ComputeEncoder, rows: u32, last_pos: u32, ids: Ref, hidden: Ref) !void {
+        if (m.sioq) |*rt| {
+            const lr = &(rt.mtp orelse return error.NoMtpHead);
+            const lc = &(rt.mtp_cache orelse return error.NoMtpHead);
+            const enorm = lr.mtp_enorm orelse return error.MissingGlmSioqTensor;
+            const hnorm = lr.mtp_hnorm orelse return error.MissingGlmSioqTensor;
+            const eh = lr.mtp_eh_proj orelse return error.MissingGlmSioqTensor;
+            const head_norm = lr.mtp_head_norm orelse return error.MissingGlmSioqTensor;
+            const hid = m.c.hidden;
+            try rt.encodeEmbed(e, ids.buf, s.h, rows, hid);
+            e.barrier();
+            kn.addRms(&m.K.k, e, .{ .buf = s.h }, .{ .buf = s.y }, try ly.tensorRefSioq(rt, enorm), m.glue(hid, 2 * hid), .{ .buf = m.head.cat }, rows);
+            kn.addRms(&m.K.k, e, hidden, .{ .buf = s.y }, try ly.tensorRefSioq(rt, hnorm), m.glue(hid, 2 * hid), .{ .buf = m.head.cat, .off = hid * 4 }, rows);
+            e.barrier();
+            try rt.encodeLinear(e, m.head.cat, 0, 2 * hid, false, eh, s.h, 0, hid, 0, rows, 0);
+            e.barrier();
+            kn.addRms(&m.K.k, e, .{ .buf = s.h }, .{ .buf = s.y }, try ly.tensorRefSioq(rt, lr.in_norm), m.glue(hid, hid), .{ .buf = s.x }, rows);
+            e.barrier();
+            try m.layerSioq(rt, lr, lc, s, e, rows, last_pos, try ly.tensorRefSioq(rt, head_norm));
+            return;
+        }
         const L = &(m.mtp orelse return error.NoMtpHead);
         const t = L.w.mtp.?;
         const hid = m.c.hidden;
@@ -159,10 +298,36 @@ pub const Model = struct {
         try m.layer(L, s, e, rows, last_pos, L.k.at(t.head_norm));
     }
 
+    /// Prompt window MTP forward under `SIOQ0001 v0.9.8` (`rows <= 512`).
+    pub fn draftSioqPrompt(m: *Model, s: *const gpu.Scratch, q: *const gpu.Prompt, e: mtl.ComputeEncoder, rows: u32, pos0: u32) !void {
+        const rt = &(m.sioq orelse return error.MissingGlmSioqTensor);
+        const lr = &(rt.mtp orelse return error.NoMtpHead);
+        const lc = &(rt.mtp_cache orelse return error.NoMtpHead);
+        const enorm = lr.mtp_enorm orelse return error.MissingGlmSioqTensor;
+        const hnorm = lr.mtp_hnorm orelse return error.MissingGlmSioqTensor;
+        const eh = lr.mtp_eh_proj orelse return error.MissingGlmSioqTensor;
+        const head_norm = lr.mtp_head_norm orelse return error.MissingGlmSioqTensor;
+        const hid = m.c.hidden;
+        try rt.encodeEmbed(e, q.ids_mtp, q.h, rows, hid);
+        e.barrier();
+        kn.addRms(&m.K.k, e, .{ .buf = q.h }, .{ .buf = q.h }, try ly.tensorRefSioq(rt, enorm), m.glue(hid, 2 * hid), .{ .buf = m.head.cat }, rows);
+        kn.addRms(&m.K.k, e, .{ .buf = m.head.prev }, .{ .buf = q.h }, try ly.tensorRefSioq(rt, hnorm), m.glue(hid, 2 * hid), .{ .buf = m.head.cat, .off = hid * 4 }, rows);
+        e.barrier();
+        try rt.encodeLinear(e, m.head.cat, 0, 2 * hid, false, eh, q.h, 0, hid, 0, rows, 0);
+        e.barrier();
+        kn.addRms(&m.K.k, e, .{ .buf = q.h }, .{ .buf = q.h }, try ly.tensorRefSioq(rt, lr.in_norm), m.glue(hid, hid), .{ .buf = q.x }, rows);
+        e.barrier();
+        try m.layerSioqPrompt(rt, lr, lc, s, q, e, rows, pos0, q.rows_mtp, try ly.tensorRefSioq(rt, head_norm));
+    }
+
     pub fn deinit(m: *Model) void {
-        for (m.layers) |*l| l.deinit(m.gpa);
-        if (m.mtp) |*l| l.deinit(m.gpa);
-        m.vocab.k.deinit(m.gpa);
+        if (m.sioq) |*rt| {
+            rt.deinit();
+        } else {
+            for (m.layers) |*l| l.deinit(m.gpa);
+            if (m.mtp) |*l| l.deinit(m.gpa);
+            m.vocab.k.deinit(m.gpa);
+        }
         m.logits.deinit();
         m.head.cat.deinit();
         m.head.prev.deinit();

@@ -34,14 +34,10 @@ __device__ __forceinline__ void gemm_kp_wave(typename Dec::Args& a, int colw, in
     const int gi = lane & (gp - 1);
     const int col0 = colw + (lane / gp) * CB;  // this lane's columns
     const long long words_row = Dec::template row_words<long long>(a);
-    const uint32_t* wsrc[CB];
-    long long tb[CB];
-#pragma unroll
-    for (int c = 0; c < CB; ++c) {
-        const int col = col0 + c < a.n ? col0 + c : a.n - 1;
-        wsrc[c] = Dec::words(a) + col * words_row;
-        tb[c] = static_cast<long long>(col) * groups;
-    }
+    // Compute column weight/table offsets inline to avoid pinning 2*CB 64-bit VGPR arrays across the K-loop.
+    auto col_of = [&](int c) { return col0 + c < a.n ? col0 + c : a.n - 1; };
+    constexpr bool kPrefetch = (R * CB < 16) && (CB * Dec::kWords < 32);
+
     auto pass = [&](int row0) {
         const typename Act::elem* xr[R];
 #pragma unroll
@@ -50,22 +46,17 @@ __device__ __forceinline__ void gemm_kp_wave(typename Dec::Args& a, int colw, in
 #pragma unroll
         for (int t = 0; t < OPL; ++t) acc[t] = 0.f;
 
-        // Stage s of group g's code words for every column, plus its scale and bias (groups past the last repeat it).
+        // Stage s of group g's code words for every column (groups past the last repeat it).
         uint32_t w[CB][Dec::kWords];
-        uint32_t wn[CB][Dec::kWords];
-        typename Dec::Term term[CB];
         auto fetch = [&](uint32_t (&dst)[CB][Dec::kWords], int g, int s) {
             const int gl = g < groups ? g : groups - 1;
+            const long long off = (static_cast<long long>(gl) * per + s) * Dec::kWords;
 #pragma unroll
-            for (int c = 0; c < CB; ++c) Dec::template load<true>(wsrc[c] + (static_cast<long long>(gl) * per + s) * Dec::kWords, dst[c]);
+            for (int c = 0; c < CB; ++c) {
+                Dec::template load<true>(Dec::words(a) + static_cast<long long>(col_of(c)) * words_row + off, dst[c]);
+            }
         };
-        auto tables = [&](int g) {
-            const int gl = g < groups ? g : groups - 1;
-#pragma unroll
-            for (int c = 0; c < CB; ++c) term[c] = Dec::term(a, tb[c] + gl);
-        };
-        fetch(w, gi, 0);
-        tables(gi);
+        if constexpr (kPrefetch) fetch(w, gi, 0);
         for (int round = 0; round < rounds; ++round) {
             const int g = round * gp + gi;
             const int gl = g < groups ? g : groups - 1;
@@ -78,51 +69,83 @@ __device__ __forceinline__ void gemm_kp_wave(typename Dec::Args& a, int colw, in
                 for (int c = 0; c < CB; ++c) d[r][c] = 0.f;
             }
             for (int s = 0; s < per; ++s) {
-                // the next stage's loads (the next round's first) go out before this stage's dots
-                if (s + 1 < per) fetch(wn, g, s + 1);
-                else if (round + 1 < rounds) fetch(wn, g + gp, 0);
-                typename T::pair wd[CB][16];
-#pragma unroll
-                for (int c = 0; c < CB; ++c) {
-#pragma unroll
-                    for (int i = 0; i < 16; ++i) {
-                        wd[c][i] = Dec::template pair<T>(w[c], 2 * i);
-                    }
+                uint32_t wn[kPrefetch ? CB : 1][kPrefetch ? Dec::kWords : 1];
+                if constexpr (kPrefetch) {
+                    // the next stage's loads (the next round's first) go out before this stage's dots
+                    if (s + 1 < per) fetch(wn, g, s + 1);
+                    else if (round + 1 < rounds) fetch(wn, g + gp, 0);
+                } else {
+                    fetch(w, g, s);
                 }
+                const long long x_stage = static_cast<long long>(gl) * a.group + s * 32;
+                // Sub-chunk 4 pairs at a time (v = 0..3) in exact i = 0..15 order to eliminate wd[CB][16] VGPR spills.
 #pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    const u32x4* src = reinterpret_cast<const u32x4*>(xr[r] + static_cast<long long>(gl) * a.group + s * 32);
-                    uint32_t xn[16];
+                for (int v = 0; v < 4; ++v) {
+                    if constexpr (R == 1) {
+                        const u32x4 u = reinterpret_cast<const u32x4*>(xr[0] + x_stage)[v];
+                        const uint32_t xn[4] = {u.x, u.y, u.z, u.w};
+                        float run = sx[0];
 #pragma unroll
-                    for (int v = 0; v < 4; ++v) {
-                        const u32x4 u = src[v];
-                        xn[4 * v] = u.x;
-                        xn[4 * v + 1] = u.y;
-                        xn[4 * v + 2] = u.z;
-                        xn[4 * v + 3] = u.w;
+                        for (int i = 0; i < 4; ++i) {
+                            const typename T::pair xp = __builtin_bit_cast(typename T::pair, xn[i]);
+                            run += T::lo(xp);
+                            run += T::hi(xp);
+                        }
+                        sx[0] = run;
+#pragma unroll
+                        for (int c = 0; c < CB; ++c) {
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const typename T::pair xp = __builtin_bit_cast(typename T::pair, xn[i]);
+                                d[0][c] = T::dot(xp, Dec::template pair<T>(w[c], 8 * v + 2 * i), d[0][c]);
+                            }
+                        }
+                    } else {
+                        typename T::pair wd_sub[CB][4];
+#pragma unroll
+                        for (int c = 0; c < CB; ++c) {
+#pragma unroll
+                            for (int u = 0; u < 4; ++u) {
+                                wd_sub[c][u] = Dec::template pair<T>(w[c], 8 * v + 2 * u);
+                            }
+                        }
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            const u32x4 u = reinterpret_cast<const u32x4*>(xr[r] + x_stage)[v];
+                            const uint32_t xn[4] = {u.x, u.y, u.z, u.w};
+                            float run = sx[r];
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const typename T::pair xp = __builtin_bit_cast(typename T::pair, xn[i]);
+                                run += T::lo(xp);
+                                run += T::hi(xp);
+                            }
+                            sx[r] = run;
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const typename T::pair xp = __builtin_bit_cast(typename T::pair, xn[i]);
+#pragma unroll
+                                for (int c = 0; c < CB; ++c) d[r][c] = T::dot(xp, wd_sub[c][i], d[r][c]);
+                            }
+                            if constexpr (R * CB >= 16) __builtin_amdgcn_sched_barrier(0);
+                        }
                     }
-                    float run = sx[r];
-#pragma unroll
-                    for (int i = 0; i < 16; ++i) {
-                        const typename T::pair xp = __builtin_bit_cast(typename T::pair, xn[i]);
-                        run += T::lo(xp);
-                        run += T::hi(xp);
-                    }
-                    sx[r] = run;
-#pragma unroll
-                    for (int i = 0; i < 16; ++i) {
-                        const typename T::pair xp = __builtin_bit_cast(typename T::pair, xn[i]);
-#pragma unroll
-                        for (int c = 0; c < CB; ++c) d[r][c] = T::dot(xp, wd[c][i], d[r][c]);
-                    }
+                    __builtin_amdgcn_sched_barrier(0);
                 }
+                if constexpr (kPrefetch) {
 #pragma unroll
-                for (int c = 0; c < CB; ++c) {
+                    for (int c = 0; c < CB; ++c) {
 #pragma unroll
-                    for (int i = 0; i < Dec::kWords; ++i) w[c][i] = wn[c][i];
+                        for (int i = 0; i < Dec::kWords; ++i) w[c][i] = wn[c][i];
+                    }
                 }
             }
-            // this group's results to LDS, then the round's groups in order
+            // this group's results and scale/bias terms to LDS, then fold the round's groups in order
+            typename Dec::Term term[CB];
+#pragma unroll
+            for (int c = 0; c < CB; ++c) {
+                term[c] = Dec::term(a, static_cast<long long>(col_of(c)) * groups + gl);
+            }
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 lds(lane).spart[r] = sx[r];
@@ -134,7 +157,6 @@ __device__ __forceinline__ void gemm_kp_wave(typename Dec::Args& a, int colw, in
                 lds(lane).scl[c] = Dec::scale_value(a, term[c]);
                 lds(lane).bil[c] = Dec::bias_value(a, term[c]);
             }
-            if (round + 1 < rounds) tables(g + gp);
             __syncwarp();
             const int count = groups - round * gp < gp ? groups - round * gp : gp;
 #pragma unroll

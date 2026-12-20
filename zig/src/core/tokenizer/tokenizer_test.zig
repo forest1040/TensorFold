@@ -347,6 +347,7 @@ test "raw token bytes conservatively refuse context-sensitive decoder kinds" {
 
 test {
     _ = @import("memo.zig");
+    _ = @import("piece_memo_test.zig");
 }
 
 test {

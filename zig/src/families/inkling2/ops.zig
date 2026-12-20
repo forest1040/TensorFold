@@ -47,6 +47,7 @@ pub const ConvArgs = extern struct {
 pub const Kernels = struct {
     mod: cuda.Module,
     rows_mod: cuda.Module,
+    sm70_cublas: ?*cuda.qmmf.Sm70Cublas = null,
     rowdot_tiles: cuda.Function,
     rowdot_tiles_bf16: cuda.Function,
     rowdot_tiles_bf16_reference: cuda.Function,
@@ -199,9 +200,14 @@ fn tiled(rows: usize, j: usize, c: usize, x: u64, w: u64, out_bf16: bool) bool {
     return rows >= 129 and j >= 32;
 }
 
-/// Weights of 8 MiB and up (attention gate, wo, the head) stream 512-byte row copies; the choice reads no row count.
-fn streamed(j: usize, c: usize, x: u64, w: u64) bool {
-    return j * c * 2 >= 8 << 20 and c % 8 == 0 and x % 16 == 0 and w % 16 == 0;
+/// Weights of 8 MiB and up (attention gate, wo, the head) stream 512-byte row copies;
+/// on Volta sm_70, tf_ink2_rowdot_stream runs uint4 HMMA.884 8x32 for all rows>=2 & c%16==0!
+fn streamed(rows: usize, j: usize, c: usize, x: u64, w: u64) bool {
+    const floor: usize = if (cuda.kernels.built_sm == 70)
+        (if (rows >= 2 and c % 16 == 0) 0 else 1 << 20)
+    else
+        8 << 20;
+    return j * c * 2 >= floor and c % 8 == 0 and x % 16 == 0 and w % 16 == 0;
 }
 
 /// Past a stream block's 8 rows the 16-row tile reads each weight row once; StreamDot would read it twice.
@@ -216,6 +222,11 @@ fn small(rows: usize, j: usize, c: usize, x: u64, w: u64) bool {
 
 /// out[row, j] = x[row] . w[j] over `c` (bf16 in), `j` outputs a row, bf16 or fp32 out, sigmoid when `sigmoid`.
 pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
+    if (k.sm70_cublas) |sc| {
+        if (rows >= 17 and j >= 256 and !sigmoid) {
+            if (try sc.tryMatmulRowMajorBf16(s, x, rows, w, j, c, out, out_bf16)) return;
+        }
+    }
     var a: cuda.Args = .{};
     for ([_]u64{ x, w, out }) |v| a.add(v);
     if (tiled(rows, j, c, x, w, out_bf16)) { // 32 x 16 tiles, the same sums in the same order
@@ -230,9 +241,12 @@ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows:
         const f = if (out_bf16) k.rowdot_rows16_bf16 else k.rowdot_rows16;
         return go(f, s, .{ .x = @intCast((rows + 15) / 16), .y = @intCast((j + 15) / 16) }, 256, &a);
     }
-    if (streamed(j, c, x, w)) { // ops.cu's StreamDot: 8 rows x 8 outputs a block, the same sums in the same order
+    if (streamed(rows, j, c, x, w)) { // ops.cu's StreamDot: 8x32 WPT_K=4/8 HMMA on sm_70 (rows>=2, c%16==0), else 8x8
         for ([_]i32{ int(rows), int(j), int(c), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);
-        return go(k.rowdot_stream, s, .{ .x = @intCast((rows + 7) / 8), .y = @intCast((j + 7) / 8) }, 128, &a);
+        const sm70_wide = (cuda.kernels.built_sm == 70 and rows >= 2 and c % 16 == 0);
+        const gy: u32 = if (sm70_wide) @intCast((j + 31) / 32) else @intCast((j + 7) / 8);
+        const blk: u32 = if (sm70_wide) 256 else 128;
+        return go(k.rowdot_stream, s, .{ .x = @intCast((rows + 7) / 8), .y = gy }, blk, &a);
     }
     for ([_]i32{ int(j), int(c), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);
     if (small(rows, j, c, x, w)) // ops.cu's dotOut on staged rows: the same sums in the same order

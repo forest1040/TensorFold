@@ -68,7 +68,8 @@ pub const Policy = struct {
 
     /// The defaults of a GPU serving alone (`ranks` 1): the RDNA 3.5 iGPUs fill prompts in larger chunks.
     pub fn forCaps(caps: Caps, ranks: u32) Policy {
-        return .{ .prefill_step = if (caps.generation == .rdna3_5 and ranks == 1) 4096 else 1024 };
+        const rdna35_solo = caps.generation == .rdna3_5 and ranks == 1;
+        return .{ .prefill_step = if (rdna35_solo) 8192 else 1024, .idx_wmma = rdna35_solo };
     }
 
     /// Whether the decode stream tile is on.

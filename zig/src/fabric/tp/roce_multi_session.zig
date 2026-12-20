@@ -26,6 +26,7 @@ pub fn open(s: anytype, d: *const cuda.Driver, b: *Bootstrap, image: []const u8,
     s.roce_multi = r;
     if (cfg.roce_chunked_bytes > 0 and !r.chunk_abi) {
         r.deinit();
+        @import("sys").cpu_affinity.clearPinned(.roce);
         s.roce_multi = null;
         return error.ChunkAbiMissing;
     }
@@ -40,6 +41,7 @@ fn keepIfAll(s: anytype, b: *Bootstrap, r: *roce.Roce, good: bool) !void {
     var buf: [bootstrap.max_ranks]u8 = undefined;
     if (!allProbeMatches(try b.allGather(&.{@intFromBool(good)}, &buf, &blobs))) {
         r.deinit();
+        @import("sys").cpu_affinity.clearPinned(.roce);
         s.roce_multi = null;
         return fallback(s, error.ProbeMismatch);
     }

@@ -32,7 +32,7 @@ test "unit sums: the tensor-unit kernels load only on an M5-class GPU with the s
 test "unit sums: the default reduction kernels are main's bytes" {
     try pin(@embedFile("kernels/metal/inkling2/experts.metal"), "79bb9b60f587ff6efbc9caca266987b1bee27f8535783c467f37d98364bcd5ec");
     try pin(@embedFile("kernels/metal/inkling2/experts_grouped.metal"), "fa1f563bcc8c79a384184d014544c7177f876748b0ffe65f6ce916e106707b50");
-    try pin(@embedFile("kernels/metal/inkling2/experts_mma.metal"), "308c81cecd104d24f544a2f4d9386794b922e57f88aac894491f76b976c10f97");
+    try pin(@embedFile("kernels/metal/inkling2/experts_mma.metal"), "0c009c0fec7f9d9311c3e54487e723c5c227324a8d3cb0e35c69658268ff289a");
     try pin(@embedFile("kernels/metal/inkling2/dense_mma.metal"), "6d0b015dd66035efbd110ae4d8dd690ca677ed9c500a83837aee7269161b334a");
     try pin(@embedFile("kernels/metal/inkling2/dense_tiled.metal"), "cdddebd86d265d9a79fd93b80894266750ca267e7ffeb76c481e6e73ab03c3ee");
     try pin(@embedFile("kernels/metal/inkling2/glue_dense.metal"), "3b1538341e469d3fc1779a962205a32b69308f160c8b29d610f929fc2b46953d");

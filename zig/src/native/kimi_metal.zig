@@ -13,8 +13,13 @@ const Host = struct {
     a: A,
     gpu: ?Gpu = null,
     shards: ?family.shards.Shards = null,
+    sioq_shards: ?family.sioq_dynamoe.SioqShards = null,
+    sioq_v098_shards: ?family.sioq_v098.SioqV098Shards = null,
+    dyn: ?*family.sioq_dynamoe.Controller = null,
     graph: ?family.graph.Graph = null,
     metal: ?*M = null,
+    dspark: ?*family.dspark.Drafter = null,
+    drafted: ?lanes.drafted.Drafted = null,
     cache: ?api.prompt_cache.Store = null,
     config: ?lanes.Config = null,
     clock: lanes.backend.WallClock = undefined,
@@ -28,8 +33,13 @@ const Host = struct {
         if (h.cache) |*store| store.deinit();
         if (h.core) |*core| core.deinit();
         if (h.config) |*config| config.deinit(h.a);
+        if (h.drafted) |*drf| drf.deinit();
+        if (h.dspark) |ds| ds.deinit();
         if (h.metal) |m| m.deinit();
+        if (h.dyn) |d| d.deinit();
         if (h.graph) |*graph| graph.deinit();
+        if (h.sioq_v098_shards) |*ss| ss.deinit();
+        if (h.sioq_shards) |*ss| ss.deinit();
         if (h.shards) |*shards| shards.deinit();
         if (h.gpu) |*gpu| gpu.deinit();
         h.a.destroy(h);
@@ -76,7 +86,7 @@ pub fn refusal(o: api.Open) ?[]const u8 {
     if (o.vision != null) return "Kimi: image input is not supported by this text adapter";
     if (o.kv8 or o.prompt_int8) return "Kimi: this adapter retains bf16 activations and the exact latent cache";
     if (o.precision) |p| if (p != .full) return "Kimi: --precision checkpoint is unsupported; use full";
-    if (o.drafter != null or o.mtp_drafts != null or o.mtp_confidence != null) return "Kimi: external draft heads are not implemented; exact context-copy drafts remain available";
+    if (o.mtp_drafts != null or o.mtp_confidence != null) return "Kimi: --mtp-drafts/--mtp-confidence are unsupported; pass --drafter for DSpark";
     if (o.slide or o.learn != null or o.learn_conversations or o.recall or o.record != null or o.spill != .off) return "Kimi: learned states and on-disk prompt states are not implemented";
     if (o.loops != null) return "Kimi: --loops is for a looped model, not this fixed-layer graph";
     if (o.speed_up != null or o.policy.len != 0) return "Kimi: --speed-up and --policy are unsupported";
@@ -113,19 +123,24 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     defer a.free(bytes);
     const c = try family.config.parse(gpa, bytes);
     try family.graph.nativeShape(c);
-    const capacity: i64 = o.context orelse if (c.dsa != null) 2047 else 4096;
-    if (capacity < 1 or capacity > 65536 or (c.dsa != null and capacity > 2047)) {
+    const dsa_lim: i64 = family.config.dsa_config.prefix_limit;
+    const capacity: i64 = o.context orelse if (c.dsa != null) dsa_lim else 4096;
+    if (capacity < 1 or capacity > 65536 or (c.dsa != null and capacity > dsa_lim)) {
         problem.* = if (c.dsa != null) family.config.dsa_config.limit_message else "Kimi: --context must be 1 through 65536";
         return error.KimiContextLimit;
     }
     const streams = requestedLanes(o);
     const cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * GiB) else GiB;
-    const weight = try family.graph.weightBytes(gpa, c);
+    const is_sioq_v098 = family.sioq_v098.isCanonicalSioqDir(io, o.dir, a);
+    const is_sioq = is_sioq_v098 or family.sioq_dynamoe.isSioqDir(io, o.dir, a);
     const ram = mtl.ResidencySet.totalRam() orelse return error.KimiUnknownMemoryBudget;
     const limit = ram / 100 * mtl.ResidencySet.share_percent;
     // This conservative scratch allowance is checked against the actual allocations before the server starts.
     const fixed = 4 * GiB + family.snapshot.bound(&c, @intCast(capacity), family.backend.window) * streams;
-    try budget(a, weight.source + weight.prepared + fixed + cache, limit, problem);
+    if (!is_sioq) {
+        const weight = try family.graph.weightBytes(gpa, c);
+        try budget(a, weight.source + weight.prepared + fixed + cache, limit, problem);
+    }
     const h = try gpa.create(Host);
     h.* = .{ .a = gpa };
     errdefer Host.close(h);
@@ -133,16 +148,50 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     defer pool.pop();
     h.gpu = try Gpu.init();
     const gpu = &h.gpu.?;
-    h.shards = try family.shards.Shards.open(gpa, io, gpu.device, o.dir);
-    var physical: u64 = 0;
-    for (h.shards.?.files.items) |file| physical += (try std.Io.Dir.cwd().statFile(io, file.path, .{})).size;
-    const working_limit = @min(limit, gpu.device.maxWorkingSet());
-    try budget(a, @max(weight.source, physical) + weight.prepared + fixed + cache, working_limit, problem);
-    h.graph = try family.graph.Graph.load(gpa, gpu.device, gpu.queue, &gpu.k, c, h.shards.?.source());
     var buffers: std.ArrayList(mtl.Buffer) = .empty;
     defer buffers.deinit(gpa);
-    try h.shards.?.buffers(&buffers, gpa);
+    if (is_sioq_v098) {
+        h.sioq_v098_shards = try family.sioq_v098.SioqV098Shards.open(gpa, io, gpu.device, o.dir, c);
+        h.graph = try family.graph.Graph.load(gpa, gpu.device, gpu.queue, &gpu.k, c, h.sioq_v098_shards.?.source());
+        h.dyn = try family.sioq_dynamoe.Controller.init(gpa, gpu.device, o.dir, &c, h.graph.?.layers);
+        const hot_bytes: u64 = if (h.dyn.?.hot_pool) |b| b.length() else 0;
+        const need_sioq = h.sioq_v098_shards.?.total_cold_bytes + hot_bytes + fixed + cache;
+        const ws_limit = gpu.device.maxWorkingSet();
+        if (need_sioq > ws_limit) {
+            std.log.warn("SiOQ v0.9.8: need {d:.2} GiB vs maxWorkingSet {d:.2} GiB (proceeding with wired_limit_mb)", .{
+                @as(f64, @floatFromInt(need_sioq)) / GiB,
+                @as(f64, @floatFromInt(ws_limit)) / GiB,
+            });
+        }
+        try h.sioq_v098_shards.?.buffers(&buffers, gpa);
+        try h.dyn.?.buffers(&buffers, gpa);
+    } else if (is_sioq) {
+        h.sioq_shards = try family.sioq_dynamoe.SioqShards.open(gpa, io, gpu.device, o.dir, c);
+        h.graph = try family.graph.Graph.load(gpa, gpu.device, gpu.queue, &gpu.k, c, h.sioq_shards.?.source());
+        h.dyn = try family.sioq_dynamoe.Controller.init(gpa, gpu.device, o.dir, &c, h.graph.?.layers);
+        const hot_bytes: u64 = if (h.dyn.?.hot_pool) |b| b.length() else 0;
+        const need_sioq = h.sioq_shards.?.total_cold_bytes + hot_bytes + fixed + cache;
+        const ws_limit = gpu.device.maxWorkingSet();
+        if (need_sioq > ws_limit) {
+            std.log.warn("SiOQ-DynaMoE: need {d:.2} GiB vs maxWorkingSet {d:.2} GiB (proceeding with wired_limit_mb)", .{
+                @as(f64, @floatFromInt(need_sioq)) / GiB,
+                @as(f64, @floatFromInt(ws_limit)) / GiB,
+            });
+        }
+        try h.sioq_shards.?.buffers(&buffers, gpa);
+        try h.dyn.?.buffers(&buffers, gpa);
+    } else {
+        const weight = try family.graph.weightBytes(gpa, c);
+        h.shards = try family.shards.Shards.open(gpa, io, gpu.device, o.dir);
+        var physical: u64 = 0;
+        for (h.shards.?.files.items) |file| physical += (try std.Io.Dir.cwd().statFile(io, file.path, .{})).size;
+        const working_limit = @min(limit, gpu.device.maxWorkingSet());
+        try budget(a, @max(weight.source, physical) + weight.prepared + fixed + cache, working_limit, problem);
+        h.graph = try family.graph.Graph.load(gpa, gpu.device, gpu.queue, &gpu.k, c, h.shards.?.source());
+        try h.shards.?.buffers(&buffers, gpa);
+    }
     h.metal = try M.init(gpa, &h.graph.?, gpu.device, gpu.queue, &gpu.k, streams, @intCast(capacity), buffers.items);
+    h.metal.?.dyn = h.dyn;
     const m = h.metal.?;
     var actual: u64 = m.last.length();
     inline for (@typeInfo(family.round.Scratch).@"struct".field_names, @typeInfo(family.round.Scratch).@"struct".field_types) |f, T| {
@@ -154,9 +203,16 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     if (actual > fixed) return error.KimiScratchBound;
     var facts = m.facts();
     facts.copy_drafts = o.drafts;
+    var active_be = m.backend();
+    if (o.drafter) |draft_dir| {
+        h.dspark = try family.dspark.Drafter.init(gpa, io, gpu.device, gpu.queue, &gpu.k, &h.graph.?, draft_dir);
+        h.drafted = try lanes.drafted.Drafted.init(gpa, active_be, h.dspark.?.drafter());
+        facts = h.drafted.?.facts(facts);
+        active_be = h.drafted.?.backend();
+    }
     h.config = try lanes.Config.init(gpa, facts, family.backend.window, family.backend.window - 1);
     h.clock = .{ .io = io };
-    h.core = lanes.Engine.init(gpa, &h.config.?, m.backend(), h.clock.clock());
+    h.core = lanes.Engine.init(gpa, &h.config.?, active_be, h.clock.clock());
     h.host = nativeHost(gpa, io, &h.core.?, .{ .name = if (c.dsa != null) "kimi_k31" else "kimi_k3", .lanes = streams, .context_window = @intCast(capacity), .prefill_step = 256, .structures = false, .thinking_budget = false, .reasoning = true, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .policy = "Kimi resident Metal bring-up; synthetic qualification only, no real-checkpoint reference" });
     h.host.?.health = .{ .ctx = h, .read = Host.healthy };
     if (cache > 0) {

@@ -61,20 +61,9 @@ fn wholeUtf8Len(text: []const u8) usize {
 
 pub const Methods = struct {
     pub fn handleCompletion(self: *ServerEngine, fd: c_int, body: []const u8, is_chat: bool) !void {
-        const parsed = std.json.parseFromSlice(std.json.Value, self.a, body, .{}) catch {
-            sendError(fd, 400, "invalid_request_error", "invalid JSON body");
-            return;
-        };
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.a, body, .{});
         defer parsed.deinit();
-        if (parsed.value != .object) {
-            sendError(fd, 400, "invalid_request_error", "JSON body must be an object");
-            return;
-        }
         const obj = parsed.value.object;
-        if (shape.checkCompletion(obj, is_chat)) |msg| {
-            sendError(fd, 400, "invalid_request_error", msg);
-            return;
-        }
         if (self.qwen4) |q| {
             if (qwen4.check(obj, self.model_name, is_chat)) |refusal|
                 return sendError(fd, refusal.status, if (refusal.status == 404) "model_not_found" else "invalid_request_error", refusal.message);
@@ -254,7 +243,34 @@ pub const Methods = struct {
         const avail_tokens: usize = @as(usize, self.maxContext()) - prompt_ids.len;
         const max_tokens_clamped: usize = @min(max_tokens, avail_tokens);
 
-        var sse_ctx = SseCtx{ .a = self.a, .fd = fd, .tok = self.tok, .model_name = self.model_name, .is_chat = is_chat, .stops = stop_matcher };
+        const SseWrap = struct {
+            inner: SseCtx,
+            model: ?*const @import("model.zig").Model,
+
+            fn deinit(s: *@This()) void {
+                s.inner.deinit();
+            }
+
+            fn emit(raw: ?*anyopaque, tok_id: u32) void {
+                const ptr = raw orelse return;
+                const s: *@This() = @ptrCast(@alignCast(ptr));
+                if (s.inner.hit_stop) return;
+                if (server.isSuppressedEosToken(s.inner.tok, s.model, tok_id)) {
+                    s.inner.hit_stop = true;
+                    return;
+                }
+                SseCtx.emit(&s.inner, tok_id);
+            }
+
+            fn flushRemainder(s: *@This()) void {
+                s.inner.flushRemainder();
+            }
+        };
+
+        var sse_ctx = SseWrap{
+            .inner = .{ .a = self.a, .fd = fd, .tok = self.tok, .model_name = self.model_name, .is_chat = is_chat, .stops = stop_matcher },
+            .model = self.model,
+        };
         defer sse_ctx.deinit();
         if (stream) {
             var stream_head: [origin.head_max]u8 = undefined;
@@ -263,19 +279,23 @@ pub const Methods = struct {
 
         var out_ids: std.ArrayList(u32) = .empty;
         defer out_ids.deinit(self.a);
-        const cb: ?*const fn (?*anyopaque, u32) void = if (stream) SseCtx.emit else null;
+        const cb: ?*const fn (?*anyopaque, u32) void = if (stream) SseWrap.emit else null;
 
         var stats = spec_mod.SpecStats{};
         var cached_tokens: usize = 0;
         var hit_stop_seq = false;
 
-        // Use direct decoding for opt-in loop guard, images, stops, penalties, or recurrent models.
+        // Use direct decoding for opt-in loop guard, images, stops, penalties, Nemotron-H, undrafted Ergo, or sampling without a compatible drafter.
         const loop_mode = loop_guard.mode();
-        const use_direct_loop = self.qwen4 == null and (loop_mode != .off or has_images or (self.model.?.c.arch == .nemotron_h) or (self.model.?.c.arch == .ergo) or has_penalties or (stop_matcher.count > 0) or
-            (sampling.temperature > 1e-6 and self.cross_dec == null));
+        const allow_draft = getJsonBool(obj, "draft", true);
+        const allow_cache = getJsonBool(obj, "cache", true);
+        const has_ergo_dspark = (self.ergo_dspark_dec != null) and allow_draft;
+        const use_direct_loop = self.qwen4 == null and (loop_mode != .off or has_images or !allow_draft or (self.model.?.c.arch == .nemotron_h) or (self.model.?.c.arch == .ergo and !has_ergo_dspark) or has_penalties or (stop_matcher.count > 0) or
+            (sampling.temperature > 1e-6 and self.cross_dec == null and !has_ergo_dspark));
+        var prefill_ms: f64 = 0;
 
         if (self.qwen4) |q| {
-            var at_stop: Qwen4Stop(Tokenizer, SseCtx) = .{ .a = self.a, .tok = self.tok, .stops = stop_matcher, .sse = if (stream) &sse_ctx else null };
+            var at_stop: Qwen4Stop(Tokenizer, SseCtx) = .{ .a = self.a, .tok = self.tok, .stops = stop_matcher, .sse = if (stream) &sse_ctx.inner else null };
             defer at_stop.text.deinit(self.a);
             var sink: qwen4.Sink = .{ .a = self.a, .out = &out_ids, .emit = cb, .ctx = &sse_ctx };
             if (stop_matcher.count > 0) sink.stop = @TypeOf(at_stop).reached;
@@ -284,6 +304,13 @@ pub const Methods = struct {
             hit_stop_seq = at_stop.hit;
             // The backend does not count the id its sink refused, which the direct loop counts as generated.
             if (hit_stop_seq) stats.tokens_generated = out_ids.items.len;
+        } else if (!use_direct_loop and self.ergo_dspark_dec != null) {
+            if (self.prefix_cache) |*pc| pc.invalidate();
+            if (sampling.temperature <= 1e-6) {
+                stats = try self.ergo_dspark_dec.?.generate(prompt_ids, max_tokens_clamped, true, &out_ids, self.a, cb, &sse_ctx);
+            } else {
+                stats = try self.ergo_dspark_dec.?.generateSampled(prompt_ids, max_tokens_clamped, true, sampling, &out_ids, self.a, cb, &sse_ctx);
+            }
         } else if (!use_direct_loop and sampling.temperature <= 1e-6) {
             if (self.dflash_dec) |dd| {
                 if (self.prefix_cache) |*pc| pc.invalidate();
@@ -317,21 +344,24 @@ pub const Methods = struct {
             }
 
             var next_tok: u32 = 0;
+            const tp0 = nowMs();
             if (has_images) {
                 if (self.prefix_cache) |*pc| pc.invalidate();
                 try self.model.?.resetChecked();
                 next_tok = try self.model.?.prefillWithEmbeddings(prompt_ids, all_vis_embs.items, self.vision.?.c.image_token_id, 128);
-            } else if (self.prefix_cache) |*pc| {
-                const pr = try pc.prefillCached(prompt_ids, 128, need_logits);
+            } else if (allow_cache and self.prefix_cache != null) {
+                const pr = try self.prefix_cache.?.prefillCached(prompt_ids, 128, need_logits);
                 cached_tokens = pr.cached_tokens;
                 next_tok = pr.next_tok;
             } else {
+                if (self.prefix_cache) |*pc| pc.invalidate();
                 try self.model.?.resetChecked();
                 next_tok = try self.model.?.prefill(prompt_ids, if (self.model.?.c.arch == .nemotron_h or self.model.?.c.arch == .ergo) 64 else 128);
             }
             if (need_logits) {
                 next_tok = try self.model.?.sampleRowWithPenalties(0, sampling, &rng, if (has_penalties) &counts else null);
             }
+            prefill_ms = nowMs() - tp0;
 
             const think_open_a = self.tok.specialId("<think>");
             const think_close_a = self.tok.specialId("</think>");
@@ -342,7 +372,7 @@ pub const Methods = struct {
             defer running_text.deinit(self.a);
             const td0 = nowMs();
             while (stats.tokens_generated < max_tokens_clamped) {
-                if (self.model.?.c.isEos(next_tok)) break;
+                if (server.isSuppressedEosToken(self.tok, self.model, next_tok)) break;
                 if ((think_open_a != null and next_tok == think_open_a.?) or (think_open_b != null and next_tok == think_open_b.?)) in_think = true;
                 if ((think_close_a != null and next_tok == think_close_a.?) or (think_close_b != null and next_tok == think_close_b.?)) in_think = false;
                 if (has_penalties) {
@@ -353,7 +383,7 @@ pub const Methods = struct {
                 if (cb) |f| f(&sse_ctx, next_tok);
                 stats.tokens_generated += 1;
                 stats.rounds += 1;
-                if (sse_ctx.hit_stop) {
+                if (sse_ctx.inner.hit_stop) {
                     hit_stop_seq = true;
                     break;
                 }
@@ -410,18 +440,20 @@ pub const Methods = struct {
             return;
         }
 
-        // Assemble full response text (and trim at first stop sequence if triggered)
-        var text_buf: std.ArrayList(u8) = .empty;
-        defer text_buf.deinit(self.a);
-        for (out_ids.items) |tid| try text_buf.appendSlice(self.a, self.tok.decodeToken(tid));
-        var final_text: []const u8 = text_buf.items;
+        // Assemble full response text (suppressing any EOS/EOT markers and trimming at first stop sequence)
+        const eos_slice: []const u32 = if (self.model) |m| m.c.eos_ids[0..m.c.eos_count] else &.{};
+        const text_owned = try self.tok.decodeResponseText(self.a, out_ids.items, eos_slice);
+        defer self.a.free(text_owned);
+        var final_text: []const u8 = text_owned;
         if (stop_matcher.count > 0) {
             if (stop_matcher.findEarliest(final_text)) |pos| final_text = final_text[0..pos];
         }
         // A reply cut inside a character ends in U+FFFD, as the streamed reply's final flush does.
+        var text_buf: std.ArrayList(u8) = .empty;
+        defer text_buf.deinit(self.a);
         const whole = wholeUtf8Len(final_text);
         if (whole < final_text.len) {
-            text_buf.shrinkRetainingCapacity(whole);
+            try text_buf.appendSlice(self.a, final_text[0..whole]);
             try text_buf.appendSlice(self.a, "\xEF\xBF\xBD");
             final_text = text_buf.items;
         }
@@ -453,8 +485,8 @@ pub const Methods = struct {
             try json_buf.appendSlice(self.a, finish_reason);
             try json_buf.appendSlice(self.a, "\"}]");
         }
-        const usage = try std.fmt.allocPrint(self.a, ",\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"tok_per_sec\":{d:.1},\"tok_per_round\":{d:.2}}}}}", .{
-            prompt_ids.len, stats.tokens_generated, prompt_ids.len + stats.tokens_generated, cached_tokens, stats.tokPerSec(), stats.avgTokensPerRound(),
+        const usage = try std.fmt.allocPrint(self.a, ",\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"tok_per_sec\":{d:.1},\"tok_per_round\":{d:.2},\"prefill_ms\":{d:.2},\"decode_ms\":{d:.2},\"rounds\":{d},\"drafts_proposed\":{d},\"drafts_accepted\":{d}}}}}", .{
+            prompt_ids.len, stats.tokens_generated, prompt_ids.len + stats.tokens_generated, cached_tokens, stats.tokPerSec(), stats.avgTokensPerRound(), prefill_ms, stats.decode_ms, stats.rounds, stats.drafts_proposed, stats.drafts_accepted,
         });
         defer self.a.free(usage);
         try json_buf.appendSlice(self.a, usage);

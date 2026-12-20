@@ -21,3 +21,4 @@ test {
 }
 
 pub const residency = @import("residency.zig");
+pub const sioq_v098 = @import("sioq_v098.zig");

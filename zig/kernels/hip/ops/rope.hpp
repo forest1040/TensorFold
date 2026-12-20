@@ -83,4 +83,66 @@ extern "C" __global__ void __launch_bounds__(256) tf_qk_rope(const void* src, in
     for (int i = rotary + lane; i < width; i += 32) put(i, row_v[wave][i]);
 }
 
+// Q8_g32 variant of tf_qk_rope: same RMS norm + RoPE (rounded to kind), then per-group-32 symmetric int8 quantization
+// (int8_t codes in cache_q8 + f16 scale per 32 dims in cache_s). Halves QSA key cache bandwidth and GTT footprint.
+extern "C" __global__ void __launch_bounds__(256) tf_qk_rope_q8(const void* src, int kind, long long s_row, int s_head,
+                                                                const float* weight, float eps, int rows, int heads,
+                                                                int width, int rotary, float theta, const int* pos,
+                                                                int8_t* cache_q8, uint16_t* cache_s, int total) {
+    constexpr int kMost = 512 / 32;
+    __shared__ float row_v[8][512];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int g = blockIdx.x * 8 + wave;
+    const bool live = g < rows * heads;
+    const int r = live ? g / heads : 0, h = live ? g % heads : 0;
+    const long long at = r * s_row + static_cast<long long>(h) * s_head;
+    float v[kMost];
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < kMost; ++j) {
+        const int i = lane + 32 * j;
+        v[j] = live && i < width ? load(src, kind, at + i) : 0.f;
+        if (i < width) sum += v[j] * v[j];
+    }
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) sum += __shfl_xor(sum, mask, 32);
+    const float inv = rsqrtf(__shfl(sum, 0, 32) / static_cast<float>(width) + eps);
+#pragma unroll
+    for (int j = 0; j < kMost; ++j) {
+        const int i = lane + 32 * j;
+        if (i < width) row_v[wave][i] = rounded(v[j] * inv * weight[i], kind);
+    }
+    __syncthreads();
+    if (!live) return;
+    const int p = pos[r];
+    const int half = rotary >> 1;
+    for (int i = lane; i < half; i += 32) {
+        const float freq = 1.f / powf(theta, static_cast<float>(i) / static_cast<float>(half));
+        const float ang = static_cast<float>(p) * freq;
+        const float c = cosf(ang);
+        const float sn = sinf(ang);
+        const float x1 = row_v[wave][i];
+        const float x2 = row_v[wave][half + i];
+        row_v[wave][i] = rounded(x1 * c - x2 * sn, kind);
+        row_v[wave][half + i] = rounded(x1 * sn + x2 * c, kind);
+    }
+    for (int i = rotary + lane; i < width; i += 32) row_v[wave][i] = rounded(row_v[wave][i], kind);
+    __syncwarp();
+    const int groups = width >> 5;
+    const long long slot = (static_cast<long long>(h) * total + p) * width;
+    const long long s_slot = (static_cast<long long>(h) * total + p) * groups;
+    for (int grp = 0; grp < groups; ++grp) {
+        const float val = row_v[wave][grp * 32 + lane];
+        float amax = fabsf(val);
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) amax = fmaxf(amax, __shfl_xor(amax, mask, 32));
+        const float sc = amax * (1.0f / 127.0f);
+        const float inv_sc = amax > 1e-12f ? (127.0f / amax) : 0.f;
+        int iv = __float2int_rn(val * inv_sc);
+        iv = iv < -127 ? -127 : (iv > 127 ? 127 : iv);
+        cache_q8[slot + grp * 32 + lane] = static_cast<int8_t>(iv);
+        if (lane == 0) cache_s[s_slot + grp] = __half_as_ushort(__float2half_rn(sc));
+    }
+}
+
 }  // namespace

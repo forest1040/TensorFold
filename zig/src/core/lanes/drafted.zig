@@ -95,6 +95,8 @@ pub const Drafted = struct {
             .features = if (tv.features != null) features else null,
             .reports_fill = steps,
             .release = release,
+            .mount_adapter = mountAdapter,
+            .unmount_adapter = unmountAdapter,
         };
         return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft or x.drafter.lazy, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = &x.table };
     }
@@ -111,6 +113,16 @@ pub const Drafted = struct {
 
     fn features(ptr: *anyopaque, s: *Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
         return self(ptr).target.features(s, taps, start, count);
+    }
+
+    fn mountAdapter(ptr: *anyopaque, slot_id: u8, bytes: []const u8) anyerror!void {
+        const target = self(ptr).target;
+        if (target.vtable.mount_adapter) |f| try f(target.ptr, slot_id, bytes);
+    }
+
+    fn unmountAdapter(ptr: *anyopaque, slot_id: u8) void {
+        const target = self(ptr).target;
+        if (target.vtable.unmount_adapter) |f| f(target.ptr, slot_id);
     }
 
     /// The target's facts with the drafter's depth, step cost, prior, guard, batching and copy match; chains late.
@@ -257,6 +269,10 @@ pub const Drafted = struct {
         errdefer if (!s.drafts) x.uncount(s);
         const step = x.target.vtable.prefill_step.?;
         if (!s.drafts) return step(x.target.ptr, s, max_rows);
+        if (s.images.len > 0 and x.target.vtable.prefill_features != null) {
+            try prefill(ptr, s);
+            return true;
+        }
         errdefer x.dropStream(s);
         const done = try step(x.target.ptr, s, max_rows);
         if (!x.lanes.contains(s)) { // the target's lane is open now: the drafter that keeps its stream's rows finds it

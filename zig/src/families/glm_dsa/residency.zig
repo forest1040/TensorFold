@@ -12,9 +12,13 @@ pub fn hold(e: anytype, io: std.Io, limit: ?u64) !void {
     try mtl.resident.fields.append(e.gpa, &list, &e.m);
     try mtl.resident.fields.append(e.gpa, &list, &e.m.K);
     try mtl.resident.fields.append(e.gpa, &list, &e.m.head);
-    try mtl.resident.fields.append(e.gpa, &list, &e.m.vocab.k);
-    for (e.m.layers) |*l| try layer(e.gpa, &list, l);
-    if (e.m.mtp) |*l| try layer(e.gpa, &list, l);
+    if (e.m.sioq) |*rt| {
+        try rt.appendBuffers(&list, e.gpa);
+    } else {
+        try mtl.resident.fields.append(e.gpa, &list, &e.m.vocab.k);
+        for (e.m.layers) |*l| try layer(e.gpa, &list, l);
+        if (e.m.mtp) |*l| try layer(e.gpa, &list, l);
+    }
     try mtl.resident.fields.append(e.gpa, &list, &e.s);
     try mtl.resident.fields.append(e.gpa, &list, &e.q);
     for (&e.pass) |*p| try mtl.resident.fields.append(e.gpa, &list, p);

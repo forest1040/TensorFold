@@ -12,6 +12,7 @@ const qwen3 = @import("qwen3");
 const dots = @import("dots_mocr");
 const parse = @import("nemotron_parse");
 const lighton = @import("lighton_ocr");
+const muse_glimmer = @import("muse_glimmer");
 const fam = @import("hip_families.zig");
 const hip_drafter = @import("hip_drafter.zig");
 const Allocator = std.mem.Allocator;
@@ -19,9 +20,12 @@ const admission = hip.admission;
 const modelContext = admission.modelContext;
 
 /// The HIP families: namespaces with `model_type`, `formats`, `default_context`, `prefill_step`, `open` and `follow`.
-const registry = .{ qwen35.native, qwen35.native_moe, flashnext.native, nemotron.native, glm_ocr.native, qwen3.native, dots.native, parse, lighton.native };
+const registry = .{ qwen35.native, qwen35.native_moe, flashnext.native, nemotron.native, glm_ocr.native, qwen3.native, dots.native, parse, lighton.native, muse_glimmer.native };
 
 pub const backends: []const []const u8 = &.{"hip"};
+const hip_switch_plan = @import("hip_switch_plan.zig");
+pub const plan = hip_switch_plan.plan;
+pub const owned = hip_switch_plan.owned;
 /// No per-thread alternate signal stack: its thread-local leaves RCCL's and HIP's threads too little stack to start.
 pub const std_options: std.Options = .{ .signal_stack_size = null };
 /// The serve flags past the common ones this backend takes (server/cli.zig lists and parses them).
@@ -233,6 +237,10 @@ const Host = struct {
     fn close(p: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(p));
         h.host.stop();
+        if (h.host.cache) |store| if (store.disk) |d| {
+            d.deinit();
+            store.disk = null;
+        };
         h.core.deinit();
         hip_drafter.release(h.gpa, h.drafted);
         h.cfg.deinit(h.gpa);
@@ -242,6 +250,51 @@ const Host = struct {
         h.gpa.destroy(h);
     }
 };
+
+/// Deterministic per-checkpoint, per-policy disk KV-park identity for single-rank HIP.
+fn hipDiskIdentity(gpa: Allocator, io: std.Io, o: api.Open, policy_line: []const u8) u64 {
+    var h = std.hash.Wyhash.init(0x4849504B); // "HIPK"
+    h.update("sioq-hip-kv-v1");
+    h.update(o.model_type);
+    h.update(hip.kernels.arch);
+    h.update(policy_line);
+    const d_flag: u8 = @intFromBool(o.drafts);
+    h.update(&.{d_flag});
+    if (o.drafter) |df| h.update(df);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (std.Io.Dir.cwd().openDir(io, o.dir, .{ .iterate = true })) |dir_val| {
+        var dir = dir_val;
+        defer dir.close(io);
+        if (dir.readFileAlloc(io, "config.json", a, .limited(1 << 22))) |cfg_bytes| {
+            h.update("config.json");
+            h.update(cfg_bytes);
+        } else |_| {}
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = dir.iterate();
+        while (it.next(io) catch null) |e| {
+            if (std.mem.endsWith(u8, e.name, ".sioq") or std.mem.endsWith(u8, e.name, ".safetensors") or std.mem.endsWith(u8, e.name, ".tffp6")) {
+                names.append(a, a.dupe(u8, e.name) catch continue) catch continue;
+            }
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lt);
+        for (names.items) |name| {
+            h.update(name);
+            if (dir.statFile(io, name, .{})) |st| {
+                const stamp = [2]i128{ st.size, st.mtime.nanoseconds };
+                h.update(std.mem.sliceAsBytes(&stamp));
+            } else |_| {}
+        }
+    } else |_| {
+        h.update(o.dir);
+    }
+    return h.final();
+}
 
 /// The device bytes this process holds and their peak, as the runtime counts them.
 fn readMemory(_: ?*anyopaque, reset_peak: bool) ?api.Memory {
@@ -347,6 +400,46 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     h.host.frame_key = offer.frame_key;
     h.host.on_thread = offer.on_thread;
     h.host.memory = .{ .read = readMemory };
+    // Attach lossless disk conversation KV-park store when requested (e.g. TF_SIOQ_KV_DIR on SLOTS=1).
+    if (o.tp == 1 and o.learn != null and o.learn_conversations) {
+        if (h.host.cache) |store| if (store.family.vtable.rows != null) {
+            const root = o.learn.?;
+            const id = hipDiskIdentity(gpa, io, o, r.policy_line);
+            const cap_b: u64 = @intFromFloat(@max(o.learn_gib, 1.0) * (1 << 30));
+            const floor_b: u64 = @intFromFloat(@max(o.learn_min_free_gib, 0.0) * (1 << 30));
+            const daily_b: u64 = @intFromFloat(@max(o.learn_daily_gib, 1.0) * (1 << 30));
+            const longest: u32 = @intCast(offer.window orelse r.options.window);
+            if (api.prompt_cache.rows.attach(gpa, store, .{
+                .root = root,
+                .identity = id,
+                .cap = cap_b,
+                .floor = floor_b,
+                .daily = daily_b,
+                .max_age_s = o.learn_max_age_s,
+                .reclaim_others = o.learn_reclaim_others,
+                .lookahead = store.rules.lookahead,
+                .planned = store.rules.planned,
+                .grid = store.rules.grid,
+                .spill = o.spill,
+                .slots = @import("disk_spill.zig").slots(o),
+                .longest = longest,
+            })) |attached| {
+                attached.prefill_rate = 1500.0;
+                std.log.info("{s} hip: conversation states on disk in {s} ({d} states, cap {d} MiB)", .{
+                    o.model_type,
+                    attached.dir,
+                    attached.states.items.len,
+                    cap_b >> 20,
+                });
+            } else |err| {
+                std.log.warn("{s} hip: disk KV-park attach skipped ({s})", .{ o.model_type, @errorName(err) });
+            }
+        };
+    }
+    errdefer if (h.host.cache) |store| if (store.disk) |d| {
+        d.deinit();
+        store.disk = null;
+    };
     try h.host.start();
     served = true;
     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
@@ -406,18 +499,22 @@ test "text-only Nemotron has no offer; Flash Next, GLM-OCR, Qwen3, Qwen3.5, dots
 }
 
 test "every registered family is listed for capabilities" {
-    try std.testing.expectEqual(@as(usize, registry.len + 1), families.len);
+    try std.testing.expectEqual(@as(usize, registry.len + 4), families.len);
     try std.testing.expectEqualStrings("qwen3_5", families[0].model_type);
     try std.testing.expectEqualStrings("qwen3_5_moe", families[1].model_type);
     try std.testing.expectEqualStrings("qwen4_exp", families[2].model_type);
-    try std.testing.expectEqualStrings("nemotron_h", families[3].model_type);
-    try std.testing.expectEqualStrings("glm_ocr", families[4].model_type);
-    try std.testing.expectEqualStrings("qwen3", families[5].model_type);
-    try std.testing.expectEqualStrings("dots_ocr", families[6].model_type);
-    try std.testing.expectEqualStrings("nemotron_parse", families[7].model_type);
-    try std.testing.expect(!families[7].raw_text);
-    try std.testing.expectEqualStrings("mistral3", families[8].model_type);
-    try std.testing.expectEqualStrings("lighton_ocr", families[9].model_type);
+    try std.testing.expectEqualStrings("qwen4_moe", families[3].model_type);
+    try std.testing.expectEqualStrings("qwen4_moe_text", families[4].model_type);
+    try std.testing.expectEqualStrings("nemotron_h", families[5].model_type);
+    try std.testing.expectEqualStrings("glm_ocr", families[6].model_type);
+    try std.testing.expectEqualStrings("qwen3", families[7].model_type);
+    try std.testing.expectEqualStrings("dots_ocr", families[8].model_type);
+    try std.testing.expectEqualStrings("nemotron_parse", families[9].model_type);
+    try std.testing.expect(!families[9].raw_text);
+    try std.testing.expectEqualStrings("mistral3", families[10].model_type);
+    try std.testing.expectEqualStrings("lighton_ocr", families[11].model_type);
+    try std.testing.expectEqualStrings(muse_glimmer.native.model_type, families[12].model_type);
+    try std.testing.expectEqualStrings(muse_glimmer.native.also_model_types[0], families[13].model_type);
     try std.testing.expect(fam.reads(lighton.native, "lighton_ocr") and !fam.reads(lighton.native, "mistral"));
     try std.testing.expect(!reasoning(lighton.native)); // LightOnOCR-3 1B replies carry no reasoning block
     try std.testing.expect(reasoning(qwen35.native)); // the 0.8B and 4B share Qwen3.5, which can reason

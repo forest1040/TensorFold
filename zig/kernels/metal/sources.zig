@@ -126,6 +126,15 @@ pub const glm_dsa_mla = @embedFile("glm_dsa/mla.metal");
 pub const glm_dsa_index = @embedFile("glm_dsa/index.metal");
 pub const glm_dsa_glue = @embedFile("glm_dsa/glue.metal");
 pub const glm_dsa_moe_jobs = @embedFile("glm_dsa/moe_jobs.metal");
+pub const glm_dsa_sioq_v098 = @embedFile("glm_dsa/sioq_v098.metal");
+/// GLM-5.3 (glm_moe_dsa) native Metal MLX-4bit + SiOQ v0.9 (glm_ax) kernels.
+pub const glm_ax = @embedFile("glm_ax/glm_ax.metal");
+pub const glm_ax_sparse = @embedFile("glm_ax/glm_ax_sparse.metal");
+pub const glm_ax_dflash2 = @embedFile("glm_ax/glm_ax_dflash2.metal");
+pub const glm_ax_split_k = @embedFile("glm_ax/glm_ax_split_k.metal");
+pub const glm_ax_moe = @embedFile("glm_ax/glm_ax_moe.metal");
+pub const glm_ax_sioq = @embedFile("glm_ax/glm_ax_sioq.metal");
+pub const glm_ax_prompt_output = @embedFile("glm_ax/prompt_output.metal");
 pub const core_grammar_mask = @embedFile("core/grammar_mask.metal");
 pub const counter_probe = @embedFile("core/counter_probe.metal");
 
@@ -228,6 +237,10 @@ pub const glm32_hc = @embedFile("glm32_hc.metal");
 pub const glm32_kda = @embedFile("glm32_kda.metal");
 pub const glm32_mla = @embedFile("glm32_mla.metal");
 pub const glm32_draw = @embedFile("glm32_draw.metal");
+/// Intact 8-bit/64 kv_b decode/verify absorb and unabsorb kernels (glm/forward.zig).
+pub const glm_kvb_q8 = @embedFile("glm_kvb_q8.metal");
+pub const glm_hint = @embedFile("glm_hint.metal");
+pub const glm_kda_hint8 = @embedFile("glm_kda_hint8.metal");
 /// Its products at the widths the generated kernels do not read, after core_row_projection (glm/wide.zig).
 pub const glm_rows = @embedFile("glm_rows.metal");
 pub const glm_gather = @embedFile("glm_gather.metal");
@@ -362,6 +375,10 @@ pub const minimax_m3_dflash2 = df_norm ++ @embedFile("minimax_m3/dflash2.metal")
 pub const minimax_m3_index_nax = @embedFile("minimax_m3/index_nax.metal");
 /// Flint's glue at the reference's rounding points: embed, norms, q/k rotation, SwiGLU, residual and MoE adds.
 pub const flint_glue = @embedFile("flint/glue.metal");
+/// Flint's SiOQ v0.9.8 0-ULP Metal kernels (HSQ4-G16, HI6_LUT64, uniform HI6, BF16, mixed-rotation safe).
+pub const flint_sioq_v098 = @embedFile("flint/sioq_v098.metal");
+/// Flint's SiOQ v0.9.8 Metal 4.1 NAX (`matmul2d`) prefill kernels.
+pub const flint_sioq_v098_nax = @embedFile("flint/sioq_v098_nax.metal");
 /// Flint's attention on the tensor units: prompt tiles, decode partials and their merge, with sinks.
 pub const flint_attention_nax = "#define TF_PROMPT_ATTENTION fl_prompt_attention\n#define TF_SINKS 1\n" ++ prompt_attention_nax;
 /// Step-5's sparse indexer (summaries, scores, top-k) and its sliding, sparse and dense attention.
@@ -497,3 +514,13 @@ pub const core_wsp_readout = @embedFile("core/wsp_readout.metal");
 
 pub const core_fitq_dequant = @embedFile("core/fitq_dequant.metal");
 pub const core_fitq_rot_gemv = core_fitq_dequant ++ @embedFile("core/fitq_rot_gemv.metal");
+
+const mg_common_hdr = blk: {
+    const raw = @embedFile("muse_glimmer/mg_common.h");
+    const pragma = "#pragma once\n";
+    break :blk if (std.mem.indexOf(u8, raw, pragma)) |at| raw[0..at] ++ raw[at + pragma.len ..] else raw;
+};
+pub const muse_glimmer_exl3_fuse = inlined(@embedFile("muse_glimmer/mg_exl3_fuse.metal"), "mg_common.h", mg_common_hdr);
+pub const muse_glimmer_ops = inlined(@embedFile("muse_glimmer/mg_ops.metal"), "mg_common.h", mg_common_hdr);
+pub const muse_glimmer_dflash2 = inlined(@embedFile("muse_glimmer/mg_dflash2.metal"), "mg_common.h", mg_common_hdr);
+pub const muse_glimmer_dflash2_q8 = inlined(@embedFile("muse_glimmer/mg_dflash2_q8.metal"), "mg_common.h", mg_common_hdr);

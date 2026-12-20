@@ -9,6 +9,7 @@ const cfg = @import("config.zig");
 const kn = @import("kernels.zig");
 const gpu = @import("gpu.zig");
 const wt = @import("weights.zig");
+const sioq_v098 = @import("sioq_v098.zig");
 const pack = ex.pack;
 const Ref = kn.Ref;
 
@@ -237,4 +238,315 @@ pub fn expertsGpu(K: *const Kernels, L: *const Layer, s: *const gpu.Scratch, e: 
     try op.encodeProjectIndirect(&K.op, e, ref(s.arot), td, ref(s.z), rows, loc, hid, true, ref(s.members), .{ .buf = s.dispatch, .off = 16 });
     e.barrier();
     try op.encodeCombine(&K.op, e, ref(s.z), ref(s.wts), ref(s.sv), L.k.halves, L.k.signs, out, .{ .rows = rows, .slots = gpu.slots, .z_stride = gpu.slots * hid, .y_stride = hid, .y_f32 = 1, .sign = m.signs + hid, .z_slot = hid, .per_row = 1 }, hid / 128);
+}
+
+pub fn tensorRefSioq(rt: *const sioq_v098.Runtime, entry: *const sioq_v098.TensorEntry) !Ref {
+    return .{ .buf = try rt.shardBuf(entry), .off = @intCast(entry.data_offset) };
+}
+
+/// Dispatch a `SIOQ0001 v0.9.8` linear (`HI6_LUT64`, `HI6`, `HSQ4-G16`, or `BF16`) for `M >= 1`.
+pub fn encodeLinearSioq(
+    rt: *sioq_v098.Runtime,
+    e: mtl.ComputeEncoder,
+    entry: *const sioq_v098.TensorEntry,
+    x: Ref,
+    x_stride: u32,
+    x_is_bf16: bool,
+    out: Ref,
+    y_stride: u32,
+    col_off: u32,
+    rows: u32,
+    expert_id: u32,
+) !void {
+    return rt.encodeLinear(e, x.buf, x.off, x_stride, x_is_bf16, entry, out.buf, out.off, y_stride, col_off, rows, expert_id);
+}
+
+/// Absorb `SIOQ0001 v0.9.8` HI6 G128 `W_uk` and apply RoPE for a slice of rows.
+pub fn encodeKvbAbsorbSioq(
+    rt: *sioq_v098.Runtime,
+    K: *const Kernels,
+    entry: *const sioq_v098.TensorEntry,
+    c: *const cfg.Config,
+    e: mtl.ComputeEncoder,
+    q: Ref,
+    rows_ref: Ref,
+    qlat: Ref,
+    qrope: Ref,
+    rows: u32,
+) !void {
+    const nh = c.localHeads();
+    const args: sioq_v098.KvbArgs = .{
+        .rows = rows,
+        .heads = nh,
+        .head0 = c.head0(),
+        .q_stride = nh * c.qHead(),
+        .rot_mode = if (entry.rotation == sioq_v098.rot_h128) sioq_v098.rot_h128 else sioq_v098.rot_none,
+    };
+    return rt.encodeKvbAbsorb(e, entry, q.buf, q.off, rows_ref.buf, rows_ref.off, K.inv, args, qlat.buf, qlat.off, qrope.buf, qrope.off);
+}
+
+/// Project latent attention output through `SIOQ0001 v0.9.8` HI6 G128 `W_uv`.
+pub fn encodeKvbUvSioq(
+    rt: *sioq_v098.Runtime,
+    entry: *const sioq_v098.TensorEntry,
+    c: *const cfg.Config,
+    e: mtl.ComputeEncoder,
+    olat: Ref,
+    out_o: Ref,
+    rows: u32,
+) !void {
+    const nh = c.localHeads();
+    const args: sioq_v098.KvbArgs = .{
+        .rows = rows,
+        .heads = nh,
+        .head0 = c.head0(),
+        .q_stride = nh * c.qHead(),
+        .rot_mode = if (entry.rotation == sioq_v098.rot_h128) sioq_v098.rot_h128 else sioq_v098.rot_none,
+    };
+    return rt.encodeKvbUv(e, entry, olat.buf, olat.off, args, out_o.buf, out_o.off);
+}
+
+/// Full `SIOQ0001 v0.9.8` MLA attention for decode windows (`rows <= 16`).
+pub fn attentionSioq(
+    rt: *sioq_v098.Runtime,
+    K: *const Kernels,
+    lr: *const sioq_v098.LayerRefs,
+    lc: *const sioq_v098.LayerCaches,
+    s: *const gpu.Scratch,
+    e: mtl.ComputeEncoder,
+    c: *const cfg.Config,
+    rows: u32,
+    last_pos: u32,
+    x: Ref,
+    out: Ref,
+) !void {
+    const nh = c.localHeads();
+    const hid = c.hidden;
+    const is_full = lc.index_cache != null;
+    try encodeLinearSioq(rt, e, lr.q_a_proj, x, hid, false, ref(s.proj), wt.proj_width, 0, rows, 0);
+    try encodeLinearSioq(rt, e, lr.kv_a_proj, x, hid, false, ref(s.proj), wt.proj_width, wt.kv_col, rows, 0);
+    if (is_full) {
+        const wk = lr.idx_wk orelse return error.MissingGlmSioqTensor;
+        const wp = lr.idx_weights_proj orelse return error.MissingGlmSioqTensor;
+        try encodeLinearSioq(rt, e, wk, x, hid, false, ref(s.proj), wt.proj_width, wt.wk_col, rows, 0);
+        try encodeLinearSioq(rt, e, wp, x, hid, false, ref(s.proj), wt.proj_width, wt.wp_col, rows, 0);
+    }
+    e.barrier();
+    const ma: kn.MlaArgs = .{ .rows = rows, .heads = nh, .slot_keys = s.context, .proj_stride = wt.proj_width, .q_stride = nh * c.qHead(), .kvb = 0, .kvb_scale = 0 };
+    var mp = ma;
+    mp.q_stride = c.q_lora;
+    kn.prep(&K.k, e, ref(s.proj), try tensorRefSioq(rt, lr.q_a_norm), try tensorRefSioq(rt, lr.kv_a_norm), ref(K.inv), rowsOf(s), mp, ref(s.q_resid), ref(lc.cache));
+    const ia: kn.IndexArgs = .{
+        .rows = rows,
+        .slot_keys = s.context,
+        .proj_stride = wt.proj_width,
+        .k_col = wt.wk_col,
+        .w_col = wt.wp_col,
+        .q_stride = c.i_heads * c.i_dim,
+        .score_stride = s.context,
+        .key_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.i_dim))),
+        .head_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.i_heads))),
+    };
+    if (is_full) {
+        const k_norm = lr.idx_k_norm orelse return error.MissingGlmSioqTensor;
+        const k_bias = lr.idx_k_bias orelse return error.MissingGlmSioqTensor;
+        kn.indexKey(&K.k, e, ref(s.proj), try tensorRefSioq(rt, k_norm), try tensorRefSioq(rt, k_bias), ref(K.inv), rowsOf(s), ia, ref(lc.index_cache.?));
+    }
+    e.barrier();
+    try encodeLinearSioq(rt, e, lr.q_b_proj, ref(s.q_resid), c.q_lora, false, ref(s.q), nh * c.qHead(), 0, rows, 0);
+    if (is_full) {
+        const wq_b = lr.idx_wq_b orelse return error.MissingGlmSioqTensor;
+        try encodeLinearSioq(rt, e, wq_b, ref(s.q_resid), c.q_lora, false, ref(s.qidx), c.i_heads * c.i_dim, 0, rows, 0);
+    }
+    e.barrier();
+    if (is_full) kn.indexTopk(&K.k, e, ref(s.qidx), ref(s.proj), ref(lc.index_cache.?), rowsOf(s), ia, ref(s.score), ref(K.inv), ref(s.keys), last_pos);
+    try encodeKvbAbsorbSioq(rt, K, lr.kv_b_proj, c, e, ref(s.q), rowsOf(s), ref(s.qlat), ref(s.qrope), rows);
+    e.barrier();
+    kn.attend(&K.k, e, ref(s.qlat), ref(s.qrope), rowsOf(s), ref(s.keys), ref(lc.cache), ma, ref(s.partial), ref(s.olat));
+    e.barrier();
+    try encodeKvbUvSioq(rt, lr.kv_b_proj, c, e, ref(s.olat), ref(s.o), rows);
+    e.barrier();
+    try encodeLinearSioq(rt, e, lr.o_proj, ref(s.o), nh * c.v_dim, false, out, hid, 0, rows, 0);
+}
+
+/// Full `SIOQ0001 v0.9.8` MLA attention for prompt windows (`rows <= 512`).
+pub fn attentionSioqPrompt(
+    rt: *sioq_v098.Runtime,
+    K: *const Kernels,
+    lr: *const sioq_v098.LayerRefs,
+    lc: *const sioq_v098.LayerCaches,
+    s: *const gpu.Scratch,
+    q: *const gpu.Prompt,
+    e: mtl.ComputeEncoder,
+    c: *const cfg.Config,
+    rows: u32,
+    pos0: u32,
+    table: mtl.Buffer,
+    x: Ref,
+    out: Ref,
+) !void {
+    const nh = c.localHeads();
+    const hid = c.hidden;
+    const is_full = lc.index_cache != null;
+    const t = ref(table);
+    try encodeLinearSioq(rt, e, lr.q_a_proj, x, hid, false, ref(q.proj), wt.proj_width, 0, rows, 0);
+    try encodeLinearSioq(rt, e, lr.kv_a_proj, x, hid, false, ref(q.proj), wt.proj_width, wt.kv_col, rows, 0);
+    if (is_full) {
+        const wk = lr.idx_wk orelse return error.MissingGlmSioqTensor;
+        const wp = lr.idx_weights_proj orelse return error.MissingGlmSioqTensor;
+        try encodeLinearSioq(rt, e, wk, x, hid, false, ref(q.proj), wt.proj_width, wt.wk_col, rows, 0);
+        try encodeLinearSioq(rt, e, wp, x, hid, false, ref(q.proj), wt.proj_width, wt.wp_col, rows, 0);
+    }
+    e.barrier();
+    const ma: kn.MlaArgs = .{ .rows = rows, .heads = nh, .slot_keys = s.context, .proj_stride = wt.proj_width, .q_stride = nh * c.qHead(), .kvb = 0, .kvb_scale = 0 };
+    var mp = ma;
+    mp.q_stride = c.q_lora;
+    kn.prep(&K.k, e, ref(q.proj), try tensorRefSioq(rt, lr.q_a_norm), try tensorRefSioq(rt, lr.kv_a_norm), ref(K.inv), t, mp, ref(q.q_resid), ref(lc.cache));
+    const ia: kn.IndexArgs = .{
+        .rows = rows,
+        .slot_keys = s.context,
+        .proj_stride = wt.proj_width,
+        .k_col = wt.wk_col,
+        .w_col = wt.wp_col,
+        .q_stride = c.i_heads * c.i_dim,
+        .score_stride = s.context,
+        .key_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.i_dim))),
+        .head_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.i_heads))),
+    };
+    if (is_full) {
+        const k_norm = lr.idx_k_norm orelse return error.MissingGlmSioqTensor;
+        const k_bias = lr.idx_k_bias orelse return error.MissingGlmSioqTensor;
+        kn.indexKey(&K.k, e, ref(q.proj), try tensorRefSioq(rt, k_norm), try tensorRefSioq(rt, k_bias), ref(K.inv), t, ia, ref(lc.index_cache.?));
+    }
+    e.barrier();
+    try encodeLinearSioq(rt, e, lr.q_b_proj, ref(q.q_resid), c.q_lora, false, ref(q.qq), nh * c.qHead(), 0, rows, 0);
+    if (is_full) {
+        const wq_b = lr.idx_wq_b orelse return error.MissingGlmSioqTensor;
+        try encodeLinearSioq(rt, e, wq_b, ref(q.q_resid), c.q_lora, false, ref(q.qidx), c.i_heads * c.i_dim, 0, rows, 0);
+    }
+    e.barrier();
+    if (is_full) {
+        kn.indexTopk(&K.k, e, ref(q.qidx), ref(q.proj), ref(lc.index_cache.?), t, ia, ref(q.score), ref(K.inv), ref(q.keys), pos0 + rows - 1);
+        e.barrier();
+    }
+    var k: u32 = 0;
+    while (k < rows) : (k += gpu.max_rows) {
+        const r_slice = @min(gpu.max_rows, rows - k);
+        var mk = ma;
+        mk.rows = r_slice;
+        const tk: Ref = .{ .buf = table, .off = @as(usize, k) * @sizeOf(kn.Row) };
+        const q_slice: Ref = .{ .buf = q.qq, .off = @as(usize, k) * @as(usize, nh * c.qHead()) * 4 };
+        const olat_slice: Ref = .{ .buf = q.olat, .off = @as(usize, k) * @as(usize, nh * c.kv_lora) * 4 };
+        try encodeKvbAbsorbSioq(rt, K, lr.kv_b_proj, c, e, q_slice, tk, ref(s.qlat), ref(s.qrope), r_slice);
+        e.barrier();
+        kn.attend(&K.k, e, ref(s.qlat), ref(s.qrope), tk, ref(q.keys), ref(lc.cache), mk, ref(s.partial), olat_slice);
+        e.barrier();
+    }
+    try encodeKvbUvSioq(rt, lr.kv_b_proj, c, e, ref(q.olat), ref(q.o), rows);
+    e.barrier();
+    try encodeLinearSioq(rt, e, lr.o_proj, ref(q.o), nh * c.v_dim, false, out, hid, 0, rows, 0);
+}
+
+/// Dense MLP (`L0..L2`) under `SIOQ0001 v0.9.8`.
+pub fn denseMlpSioq(
+    rt: *sioq_v098.Runtime,
+    K: *const Kernels,
+    lr: *const sioq_v098.LayerRefs,
+    e: mtl.ComputeEncoder,
+    c: *const cfg.Config,
+    x: Ref,
+    gu: mtl.Buffer,
+    act: mtl.Buffer,
+    out: Ref,
+    rows: u32,
+) !void {
+    const g = lr.dense_gate orelse return error.MissingGlmSioqTensor;
+    const u = lr.dense_up orelse return error.MissingGlmSioqTensor;
+    const d = lr.dense_down orelse return error.MissingGlmSioqTensor;
+    const n = c.dense_inter;
+    try encodeLinearSioq(rt, e, g, x, c.hidden, false, ref(gu), 2 * n, 0, rows, 0);
+    e.barrier();
+    try encodeLinearSioq(rt, e, u, x, c.hidden, false, ref(gu), 2 * n, n, rows, 0);
+    e.barrier();
+    kn.siluMul(&K.k, e, ref(gu), .{ .width = n, .x_stride = 2 * n, .y_stride = n }, ref(act), rows);
+    e.barrier();
+    try encodeLinearSioq(rt, e, d, ref(act), n, false, out, c.hidden, 0, rows, 0);
+}
+
+/// Route + stacked 3D `HSQ4-G16` routed experts + `HI6` shared expert + FP32 combine.
+pub fn moeSioq(
+    rt: *sioq_v098.Runtime,
+    K: *const Kernels,
+    lr: *const sioq_v098.LayerRefs,
+    s: *const gpu.Scratch,
+    e: mtl.ComputeEncoder,
+    c: *const cfg.Config,
+    x: Ref,
+    logits_buf: mtl.Buffer,
+    pick_buf: mtl.Buffer,
+    wts_buf: mtl.Buffer,
+    gu_buf: mtl.Buffer,
+    act_buf: mtl.Buffer,
+    z_buf: mtl.Buffer,
+    out: Ref,
+    rows: u32,
+) !void {
+    const router = lr.router orelse return error.MissingGlmSioqTensor;
+    const bias = lr.router_bias orelse return error.MissingGlmSioqTensor;
+    if (bias.tier != sioq_v098.tier_fp32) return error.UnsupportedSioqTier;
+    const sg = lr.shared_gate orelse return error.MissingGlmSioqTensor;
+    const su = lr.shared_up orelse return error.MissingGlmSioqTensor;
+    const sd = lr.shared_down orelse return error.MissingGlmSioqTensor;
+    const hid = c.hidden;
+    const mi = c.moe_inter;
+    const slots = gpu.slots;
+
+    // 1. Router BF16 matvec + top-k sigmoid+bias selection (in <=16-row batches)
+    try encodeLinearSioq(rt, e, router, x, hid, false, ref(logits_buf), c.experts, 0, rows, 0);
+    e.barrier();
+    const r = s.route;
+    const bias_ref = try tensorRefSioq(rt, bias);
+    var k: u32 = 0;
+    while (k < rows) : (k += gpu.max_rows) {
+        const rs = @min(gpu.max_rows, rows - k);
+        kn.route_select(e, K.k.select, .{ .buf = logits_buf, .off = @as(usize, k) * @as(usize, c.experts) * 4 }, bias_ref, c.routed_scale, rs, .{ 0, c.experts }, kn.RouteOutputs(Ref){
+            .pick = .{ .buf = pick_buf, .off = @as(usize, k) * @as(usize, c.topk) * 4 },
+            .wts = .{ .buf = wts_buf, .off = @as(usize, k) * @as(usize, c.topk) * 4 },
+            .ids = ref(r[2]),
+            .members = ref(r[3]),
+            .count = ref(r[4]),
+            .mine = ref(r[5]),
+            .theirs = ref(r[6]),
+            .counts = ref(r[7]),
+            .word = ref(r[8]),
+        });
+        e.barrier();
+    }
+
+    // 2. Routed experts (stacked 3D HSQ4-G16)
+    try rt.encodeMoeGateUp(e, lr, x.buf, x.off, hid, pick_buf, 0, gu_buf, rows, c.topk, slots, mi);
+    e.barrier();
+    kn.siluMul(&K.k, e, ref(gu_buf), .{ .width = mi, .x_stride = 2 * mi, .y_stride = mi }, ref(act_buf), rows * slots);
+    e.barrier();
+    try rt.encodeMoeDown(e, lr, act_buf, pick_buf, 0, z_buf, rows, c.topk, slots, hid);
+    e.barrier();
+
+    // 3. Shared expert (HI6 G128, reusing gu_buf & act_buf after routed down completes)
+    try encodeLinearSioq(rt, e, sg, x, hid, false, ref(gu_buf), 2 * mi, 0, rows, 0);
+    e.barrier();
+    try encodeLinearSioq(rt, e, su, x, hid, false, ref(gu_buf), 2 * mi, mi, rows, 0);
+    e.barrier();
+    kn.siluMul(&K.k, e, ref(gu_buf), .{ .width = mi, .x_stride = 2 * mi, .y_stride = mi }, ref(act_buf), rows);
+    e.barrier();
+    try encodeLinearSioq(rt, e, sd, ref(act_buf), mi, false, ref(rt.shared_out), hid, 0, rows, 0);
+    e.barrier();
+
+    // 4. Weighted routed combine + shared expert residual
+    sioq_v098.encodeMoeCombine(&rt.pipes, e, z_buf, 0, wts_buf, 0, rt.shared_out, 0, out.buf, out.off, .{
+        .rows = rows,
+        .width = hid,
+        .topk = c.topk,
+        .slots = slots,
+        .y_stride = hid,
+    });
 }

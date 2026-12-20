@@ -14,6 +14,7 @@ pub const Dropped = struct { deficit: u64, cached: u64 = 0, dropped: u64 = 0 };
 
 /// Only free memory's shortfall for the load plus the paced reads' floor is dropped, shard by shard; the rest stays.
 pub fn dropForLoad(gpa: std.mem.Allocator, dir: []const u8, load_bytes: u64) !Dropped {
+    if (@import("sioq_hint.zig").hasContainer(dir)) return .{ .deficit = 0 };
     const need = load_bytes + paced_read.floor();
     const free = paced_read.freeBytes();
     var d: Dropped = .{ .deficit = if (need > free) need - free else 0 };
@@ -26,7 +27,8 @@ pub fn dropCached(gpa: std.mem.Allocator, dir: []const u8, want: u64, d: *Droppe
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const index = try mtl.MappedFile.open(try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors.index.json", .{dir}, 0));
+    const sioq_index = try std.fmt.allocPrintSentinel(a, "{s}/model.sioq.index.json", .{dir}, 0);
+    const index = mtl.MappedFile.open(sioq_index) catch try mtl.MappedFile.open(try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors.index.json", .{dir}, 0));
     defer index.deinit();
     if (index.size > index_format.max_bytes) return error.BadIndex;
     const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, index.bytes[0..index.size], .{ .allocate = .alloc_always });

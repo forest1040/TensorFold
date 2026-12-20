@@ -83,6 +83,12 @@ pub const Config = struct {
     roce_relay: bool = false,
     /// TF_TP_ROCE_RELAY_MAX_KB: gathers above this per-rank size stay on NCCL, without shrinking the slots.
     roce_relay_max_bytes: usize = 64 * 1024,
+    /// TF_TP_ROCE_DIRECT_MR: opt-in zero-SM dual-rail CX-7 Direct-MR RoCEv2 ring for 2-rank prefill AllGather (default off).
+    roce_direct_mr: bool = false,
+    /// TF_TP_ROCE_DIRECT_MR_SLOT_KB: per-slot ring staging size (64..4096 KiB, default 2048 KiB = 1 MiB/rail on dual CX-7).
+    roce_direct_mr_slot_bytes: usize = 2 * 1024 * 1024,
+    /// TF_TP_ROCE_WATCHDOG_S: %globaltimer GPU spin watchdog timeout for Direct-MR completion waits (default 30s, warpgrid #146).
+    roce_watchdog_ns: u64 = 30 * std.time.ns_per_s,
     /// TF_TP_PLAN_LINK=rdma: the follower polls the plan socket this long before blocking (TF_TP_PLAN_SPIN_US).
     plan_spin_ns: u64 = 0,
     plan_pin: ?PlanPin = null,
@@ -160,6 +166,9 @@ pub const Config = struct {
             return error.BadSetting;
         }
         c.roce_relay_max_bytes = 1024 * try int(usize, get, "TF_TP_ROCE_RELAY_MAX_KB", 64, 4, max_rdma_write / 1024);
+        c.roce_direct_mr = try int(u8, get, "TF_TP_ROCE_DIRECT_MR", 0, 0, 1) == 1;
+        c.roce_direct_mr_slot_bytes = 1024 * try int(usize, get, "TF_TP_ROCE_DIRECT_MR_SLOT_KB", 2048, 64, 4096);
+        c.roce_watchdog_ns = try seconds(get, "TF_TP_ROCE_WATCHDOG_S", 30.0, 0.001, 3600.0);
         c.roce_blocks = try int(u32, get, "TF_TP_ROCE_BLOCKS", 16, 1, 16);
         if (c.roce_blocks & (c.roce_blocks - 1) != 0) {
             log.warn("TF_TP_ROCE_BLOCKS={d}: expected a power of two", .{c.roce_blocks});
@@ -235,6 +244,10 @@ pub const Config = struct {
             h.update("family-settings");
             h.update(std.mem.asBytes(&c.family_settings.len));
             h.update(c.family_settings);
+        }
+        if (c.roce_direct_mr) {
+            h.update("roce-direct-mr");
+            h.update(std.mem.asBytes(&c.roce_direct_mr_slot_bytes));
         }
         if (c.graph_cache) |g| h.update(&g.effective(c.graph_cache_env).digest());
         var out: [32]u8 = undefined;
@@ -572,5 +585,28 @@ test "rank secret settings: validate control bytes before reading an existing ke
     const path = try tmp.dir.realPathFileAlloc(io, "rank\nkey", a);
     Fake.pairs = &.{.{ "TF_RANK_SECRET_FILE", path }};
     defer Fake.pairs = &.{};
+    try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
+}
+
+test "Direct-MR RoCE settings: opt-in default off, 30s watchdog default, digest agreed when enabled" {
+    defer Fake.pairs = &.{};
+    Fake.pairs = &.{};
+    const def = try Config.parse(&Fake.get);
+    try std.testing.expect(!def.roce_direct_mr);
+    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), def.roce_direct_mr_slot_bytes);
+    try std.testing.expectEqual(@as(u64, 30 * std.time.ns_per_s), def.roce_watchdog_ns);
+
+    Fake.pairs = &.{ .{ "TF_TP_ROCE_DIRECT_MR", "1" }, .{ "TF_TP_ROCE_DIRECT_MR_SLOT_KB", "1024" }, .{ "TF_TP_ROCE_WATCHDOG_S", "45" } };
+    const on = try Config.parse(&Fake.get);
+    try std.testing.expect(on.roce_direct_mr);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), on.roce_direct_mr_slot_bytes);
+    try std.testing.expectEqual(@as(u64, 45 * std.time.ns_per_s), on.roce_watchdog_ns);
+    try std.testing.expect(!std.mem.eql(u8, &def.digest(), &on.digest()));
+
+    Fake.pairs = &.{.{ "TF_TP_ROCE_DIRECT_MR", "2" }};
+    try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
+    Fake.pairs = &.{.{ "TF_TP_ROCE_DIRECT_MR_SLOT_KB", "32" }};
+    try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
+    Fake.pairs = &.{.{ "TF_TP_ROCE_WATCHDOG_S", "0" }};
     try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
 }

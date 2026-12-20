@@ -28,6 +28,17 @@ __device__ inline void load_piece(const uint32_t* src, uint32_t (&w)[BITS]) {
             return;
         }
     }
+    if constexpr (BITS == 6) {
+        const uint3 v0 = reinterpret_cast<const uint3*>(src)[0];
+        const uint3 v1 = reinterpret_cast<const uint3*>(src)[1];
+        w[0] = v0.x;
+        w[1] = v0.y;
+        w[2] = v0.z;
+        w[3] = v1.x;
+        w[4] = v1.y;
+        w[5] = v1.z;
+        return;
+    }
     if constexpr (BITS % 2 == 0) {
         if ((at & 7u) == 0) {
 #pragma unroll

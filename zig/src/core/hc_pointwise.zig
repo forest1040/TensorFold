@@ -5,7 +5,7 @@ pub const Op = enum(c_int) { branch, output_gate };
 pub const Rounding = enum(c_int) { native, hf };
 pub const Params = extern struct { rows: c_int, hidden: c_int, streams: c_int, op: Op, round_mid: Rounding = .native, gate_stride: c_int = 0, gate_dim: c_int = 0, repeat: c_int = 0 };
 pub fn sizes(p: Params) ![4]usize {
-    if (p.rows < 1 or p.rows > 128 or p.hidden < 1 or p.streams < 1 or p.streams > 8 or (p.op == .branch and p.streams < 2) or (p.op == .output_gate and p.streams != 1)) return error.HcPointwiseShape;
+    if (p.rows < 1 or p.rows > 8192 or p.hidden < 1 or p.streams < 1 or p.streams > 8 or (p.op == .branch and p.streams < 2) or (p.op == .output_gate and p.streams != 1)) return error.HcPointwiseShape;
     const n = try std.math.mul(usize, @intCast(p.rows), @intCast(p.hidden));
     const streams: usize = @intCast(p.streams);
     if (p.hidden > @divTrunc(std.math.maxInt(c_int), p.streams)) return error.HcPointwiseShape;

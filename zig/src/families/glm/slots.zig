@@ -243,6 +243,11 @@ pub const Slots = struct {
         slot.rows = 0;
         slot.prompt_len = @intCast(prompt.len);
         slot.prompt_tokens = tokens;
+        if (sl.e.k.wide) |*w| {
+            if (w.sioq_hint) |*sh| {
+                if (sh.dynamoe) |dm| dm.onPrePrefill(prompt);
+            }
+        }
     }
 
     /// The rows the prompt chunk at `at` takes up to `end` (a planned start or the prompt's end): generate's split.

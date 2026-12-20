@@ -59,6 +59,8 @@ pub fn supported(device: mtl.Device, d: limits.MetalLaunch) bool {
         return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (std.mem.startsWith(u8, d.name, "core exl3 nax tf_exl3_nax_"))
         return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
+    if (std.mem.startsWith(u8, d.name, "muse_glimmer exl3 df_q4 nax "))
+        return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (std.mem.startsWith(u8, d.name, "lane projection ") and std.mem.indexOf(u8, d.name, " reg ") != null)
         return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (std.mem.startsWith(u8, d.name, "qwen27 bytes ")) return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
@@ -78,6 +80,20 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
     if (std.mem.startsWith(u8, d.name, "core exl3 dequant ")) {
         if (!assemble) return undefined;
         return .{ .decl = d, .function = fun, .here = sources.core_exl3_dequant, .pre_m5 = sources.core_exl3_dequant };
+    }
+    if (std.mem.startsWith(u8, d.name, "muse_glimmer exl3 ")) {
+        if (!assemble) return undefined;
+        const src = if (std.mem.startsWith(u8, d.name, "muse_glimmer exl3 fuse "))
+            sources.muse_glimmer_exl3_fuse
+        else if (std.mem.startsWith(u8, d.name, "muse_glimmer exl3 ops "))
+            sources.muse_glimmer_ops
+        else if (std.mem.startsWith(u8, d.name, "muse_glimmer exl3 df "))
+            sources.muse_glimmer_dflash2
+        else if (std.mem.startsWith(u8, d.name, "muse_glimmer exl3 df_q4 "))
+            sources.muse_glimmer_dflash2_q8
+        else
+            return error.UnknownLaunch;
+        return .{ .decl = d, .function = fun, .here = src, .pre_m5 = if (d.offline) src else "" };
     }
     if (std.mem.startsWith(u8, d.name, "w4a8 prefill ")) {
         if (!assemble) return undefined;
@@ -390,6 +406,9 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
     } else if (std.mem.startsWith(u8, d.name, "glm mtp ")) {
         if (!assemble) return undefined;
         text = sources.glm_mtp_opt;
+    } else if (std.mem.startsWith(u8, d.name, "glm kvb8 ")) {
+        if (!assemble) return undefined;
+        text = sources.glm_kvb_q8;
     } else if (std.mem.startsWith(u8, d.name, "glm gather ") or std.mem.startsWith(u8, d.name, "glm rows ") or std.mem.startsWith(u8, d.name, "glm moe rows ")) {
         if (!assemble) return undefined;
         text = tf.glm.wide.gather_source;

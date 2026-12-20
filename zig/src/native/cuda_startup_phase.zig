@@ -16,6 +16,11 @@ fn note(h: anytype, phase: cuda.startup_watch.Phase) void {
     if (h.startup_phase) |callback| callback(h.family, phase);
 }
 
+fn releaseThread(_: *anyopaque) void {
+    cuda.download_stage.drop();
+    cuda.download_stage.forget();
+}
+
 pub fn serve(h: anytype, io: std.Io, facts: lanes.Model, rows: u32, info: api.Info, explain: ?api.Explain, warm_quiet: u64, callbacks: anytype) !void {
     note(h, .calibration);
     errdefer note(h, .failed);
@@ -33,6 +38,7 @@ pub fn serve(h: anytype, io: std.Io, facts: lanes.Model, rows: u32, info: api.In
     errdefer h.core.deinit();
     h.host = api.LaneHost.init(h.gpa, io, &h.core, info);
     h.host.on_thread = .{ .ctx = h, .run = callbacks.initThread };
+    h.host.on_thread_exit = .{ .ctx = h, .run = releaseThread };
     h.host.memory = if (h.gpu != null) .{ .read = family_memory.read } else null;
     h.host.explain = explain;
     h.host.health = @import("cuda_readiness.zig").source(h);

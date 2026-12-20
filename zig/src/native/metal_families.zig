@@ -46,6 +46,7 @@ pub const Route = enum {
     uocr,
     // Post-vision engines
     glm_dsa,
+    ergo,
     qwen35,
     qwen27_only,
     step5,
@@ -104,12 +105,12 @@ const spark_formats: []const []const u8 = &.{
 };
 
 pub const entries = [_]Entry{
-    .{ .model_type = "kimi_k3", .route = .kimi, .formats = &.{"mxfp4"} },
-    .{ .model_type = "kimi_k31", .route = .kimi, .formats = &.{"mxfp4"} },
-    .{ .model_type = "mistral_large5", .route = .nemochonk, .formats = &.{ "mxfp4", "mxfp8", "bf16", "tfq6" } },
-    .{ .model_type = "nemochonk", .route = .nemochonk, .formats = &.{ "mxfp4", "mxfp8", "bf16", "tfq6" } },
-    .{ .model_type = "muse_glimmer", .route = .muse_glimmer, .formats = &.{ "bf16", "exl3" }, .vision = true, .drafter = true },
-    .{ .model_type = "muse_glimmer_text", .route = .muse_glimmer, .formats = &.{ "bf16", "exl3" }, .vision = true, .drafter = true },
+    .{ .model_type = "kimi_k3", .route = .kimi, .formats = &.{ "mxfp4", "sioq-v098" } },
+    .{ .model_type = "kimi_k31", .route = .kimi, .formats = &.{ "mxfp4", "sioq-v098" } },
+    .{ .model_type = "mistral_large5", .route = .nemochonk, .formats = &.{ "mxfp4", "mxfp8", "bf16", "tfq6", "sioq" } },
+    .{ .model_type = "nemochonk", .route = .nemochonk, .formats = &.{ "mxfp4", "mxfp8", "bf16", "tfq6", "sioq" } },
+    .{ .model_type = "muse_glimmer", .route = .muse_glimmer, .formats = &.{ "bf16", "exl3", "sioq" }, .vision = true, .drafter = true },
+    .{ .model_type = "muse_glimmer_text", .route = .muse_glimmer, .formats = &.{ "bf16", "exl3", "sioq" }, .vision = true, .drafter = true },
     .{ .model_type = "qwen4", .route = .qwen4, .formats = @import("qwen4").family.native_host.formats, .vision = true },
     .{ .model_type = "qwen4_text", .route = .qwen4, .formats = @import("qwen4").family.native_host.formats, .vision = true },
     .{ .model_type = "qwen4_moe", .route = .qwen4, .formats = @import("qwen4").family.native_host.formats, .vision = true },
@@ -146,7 +147,8 @@ pub const entries = [_]Entry{
     .{ .model_type = "lfm3", .route = .lfm3, .formats = lfm3_formats, .vision = true },
     .{ .model_type = "lfm3_vl", .route = .lfm3, .formats = lfm3_formats, .vision = true },
     .{ .model_type = "lfm2_moe", .route = .lfm2_moe, .formats = &.{ "mlx-q4g64", "mlx-q6g64", "mlx-q8g64" }, .name = "LFM2.5-24B-A2B", .one_mac = true, .refuses_learn = true },
-    .{ .model_type = "glm_moe_dsa", .route = .glm_dsa, .formats = &.{"exlr8"}, .name = "GLM-5.3 (EXLR8)", .refuses_learn = true },
+    .{ .model_type = "glm_moe_dsa", .route = .glm_dsa, .formats = &.{ "exlr8", "mlx-q4g64", "sioq-v098" }, .name = "GLM-5.3 (EXLR8)", .refuses_learn = true },
+    .{ .model_type = "ergo", .route = .ergo, .formats = &.{ "sioq-v098", "tfq5", "bf16" }, .name = "Ergo", .one_mac = true, .refuses_learn = true },
     .{ .model_type = "gemma4", .route = .gemma4, .formats = gemma4_formats, .name = "Gemma 4", .one_mac = true, .refuses_learn = true, .drafter = true, .vision = true, .variant = true },
     .{ .model_type = "gemma4_unified", .route = .gemma4, .formats = gemma4_widths, .name = "Gemma 4", .one_mac = true, .refuses_learn = true, .drafter = true, .vision = true, .variant = true },
     .{ .model_type = "step5_vl", .route = .step5, .formats = &.{"mlx-q2g128"}, .name = "Step-5", .one_mac = true, .refuses_learn = true, .vision = true },

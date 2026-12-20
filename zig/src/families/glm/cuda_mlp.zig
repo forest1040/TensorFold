@@ -8,8 +8,9 @@ const glue = @import("cuda_glue.zig");
 const b16 = @import("cuda_b16.zig");
 const trace = @import("cuda_prefill_trace.zig");
 const projection = @import("cuda_proj.zig");
+const sioq = @import("cuda_sioq.zig");
 
-/// A dense layer's stored weights: NVFP4, BF16, MXFP8, TFQ, or three independent mul1 matrices.
+/// A dense layer's stored weights: NVFP4, BF16, MXFP8, TFQ, SiOQ v0.9.8 HI6, or three independent mul1 matrices.
 pub const Weights = union(enum) {
     exl3: struct { gu: [2]cuda.exl3.Weight, down: cuda.exl3.Weight },
     nvfp4: struct { gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, down: cuda.qmmf.Weight },
@@ -17,6 +18,7 @@ pub const Weights = union(enum) {
     mxfp8: struct { gu: cuda.qmmf.Weight, down: cuda.qmmf.Weight }, // the same two, packed for the lane
     tfq3: struct { gate: cuda.tfq3.DenseWeight, up: cuda.tfq3.DenseWeight, down: cuda.tfq3.DenseWeight },
     tfq5: struct { gate: cuda.tfq5.DenseWeight, up: cuda.tfq5.DenseWeight, down: cuda.tfq5.DenseWeight },
+    sioq: struct { gate: sioq.Weight, up: sioq.Weight, down: sioq.Weight },
 };
 
 /// How a dense layer stored as `stored` is held: bf16 (EXL3's, or any left unquantized), e4m3 as MXFP8, else NVFP4.
@@ -71,6 +73,7 @@ pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi
         .mxfp8 => |w| try projection.matmul(k.set, stream, .{ .mxfp8 = w.down }, s.act + lo * l.width * 2, l.width, out, s.mm_part, hi - lo, l.dims, l.width, true),
         .tfq3 => |w| try projection.matmul(k.set, stream, .{ .tfq3 = w.down }, s.act + lo * l.width * 2, l.width, out, s.mm_part, hi - lo, l.dims, l.width, true),
         .tfq5 => |w| try projection.matmul(k.set, stream, .{ .tfq5 = w.down }, s.act + lo * l.width * 2, l.width, out, s.mm_part, hi - lo, l.dims, l.width, true),
+        .sioq => |w| try projection.matmul(k.set, stream, .{ .sioq = w.down }, s.act + lo * l.width * 2, l.width, out, s.mm_part, hi - lo, l.dims, l.width, true),
     }
 }
 
@@ -123,6 +126,12 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
             const tk = k.set.tfq5 orelse return error.FormatNotLoaded;
             try tk.dense(stream, t.gate, x, x_stride, s.gu, 2 * w, rows, false, false, k.set.tfq5_prefill);
             try tk.dense(stream, t.up, x, x_stride, s.gu + w * 2, 2 * w, rows, false, false, k.set.tfq5_prefill);
+            return glue.swiglu(k.set, stream, s.gu, s.act, s.xs_act, l.limit, rows, w);
+        },
+        .sioq => |t| {
+            const sr = k.set.sioq orelse return error.FormatNotLoaded;
+            try sr.projectTo(stream, t.gate, x, x_stride, s.gu, 2 * w, rows, false);
+            try sr.projectTo(stream, t.up, x, x_stride, s.gu + w * 2, 2 * w, rows, false);
             return glue.swiglu(k.set, stream, s.gu, s.act, s.xs_act, l.limit, rows, w);
         },
     };

@@ -8,6 +8,7 @@ const kn = @import("kernels.zig");
 const gpu = @import("gpu.zig");
 const md = @import("model.zig");
 const snap = @import("snap.zig");
+const sioq_v098 = @import("sioq_v098.zig");
 const pw = @import("prompt.zig");
 const Ref = kn.Ref;
 
@@ -69,7 +70,8 @@ pub const Engine = struct {
         e.io = io;
         e.device = try mtl.Device.init();
         e.queue = try e.device.queue();
-        try frags.check(e.device, e.queue, gpa); // the fragment layout nax.h gives the EXLR8 prompt kernels
+        const is_sioq_v098 = sioq_v098.hasV098Container(io, dir);
+        if (!is_sioq_v098) try frags.check(e.device, e.queue, gpa); // the fragment layout nax.h gives the EXLR8 prompt kernels
         e.pair = if (settings) |path| try pr.Pair.init(gpa, io, e.device, path, gpu.prompt_rows * 6144 * 4) else try pr.Pair.initSolo(gpa, e.device, gpu.prompt_rows * 6144 * 4);
         const text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(gpa, "{s}/config.json", .{dir}), gpa, .limited(1 << 20));
         var c = try cfg.parse(gpa, text);
@@ -114,6 +116,7 @@ pub const Engine = struct {
         return e.pair.rank;
     }
     pub fn hasMtp(e: *const Engine) bool {
+        if (e.m.sioq) |*rt| return rt.mtp != null;
         return e.m.mtp != null;
     }
 
@@ -172,7 +175,11 @@ pub const Engine = struct {
         const cb = e.queue.commandBuffer();
         const enc = cb.compute(.serial);
         const s0 = e.scratch(0);
-        try pw.backbone(&e.m, &s0, q, enc, n, at);
+        if (e.m.sioq != null) {
+            try e.m.backboneSioqPrompt(&s0, q, enc, n, at);
+        } else {
+            try pw.backbone(&e.m, &s0, q, enc, n, at);
+        }
         var k: u32 = if (every) 0 else n - 1;
         while (k < n and (last or every)) : (k += R) {
             const rows = @min(R, n - k);
@@ -194,7 +201,13 @@ pub const Engine = struct {
             u32s(e.pass[3].idx, 1)[0] = n - 1;
             kn.gather(&e.m.K.k, enc, .{ .buf = q.x }, .{ .buf = e.pass[3].idx }, hid, hid, hid, .{ .buf = e.xs, .off = (2 * R + @as(usize, i)) * hid * 4 }, 1);
             enc.barrier();
-            if (mr > 0) try pw.draft(&e.m, &s0, q, enc, mr, at - carry);
+            if (mr > 0) {
+                if (e.m.sioq != null) {
+                    try e.m.draftSioqPrompt(&s0, q, enc, mr, at - carry);
+                } else {
+                    try pw.draft(&e.m, &s0, q, enc, mr, at - carry);
+                }
+            }
         }
         enc.end();
         try e.finish(cb);

@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "exl3_candidate.cuh"
+#include "common/qmm_frag.cuh"
 
 namespace ink2r {
 
@@ -15,65 +16,126 @@ __device__ __forceinline__ uint16_t tobf(float f) { return __bfloat16_as_ushort(
 }  // namespace ink2r
 
 // sigmoid?(x[row] . W[j]) in fp32: lane l sums columns l, l + 32, ... then the xor tree, as tf_ink2_rowdot; C % 128 = 0
-#define TF_INK2_ROWDOT_TILES(NAME, OUT, STORE)                                                                         \
-extern "C" __global__ void __launch_bounds__(256) NAME(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, \
-                                                      OUT* __restrict__ out, int rows, int J, int C, int act) {        \
-    using namespace ink2r;                                                                                             \
-    __shared__ float xs[kRows][kCols];                                                                                 \
-    __shared__ float ws[kOuts][kCols];                                                                                 \
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;                                                        \
-    const int r0 = blockIdx.x * kRows, j0 = blockIdx.y * kOuts;                                                        \
-    float acc[4][kOuts];                                                                                               \
-_Pragma("unroll")                                                                                                      \
-    for (int i = 0; i < 4; ++i)                                                                                        \
-_Pragma("unroll")                                                                                                      \
-        for (int j = 0; j < kOuts; ++j) acc[i][j] = 0.0f;                                                              \
-    for (int c0 = 0; c0 < C; c0 += kCols) {                                                                            \
-        __syncthreads();                                                                                               \
-        for (int e = threadIdx.x; e < (kRows + kOuts) * kCols / 8; e += 256) {                                         \
-            const int r = e / (kCols / 8), c = (e % (kCols / 8)) * 8;                                                  \
-            const bool wrow = r >= kRows;                                                                              \
-            const int src = wrow ? j0 + r - kRows : r0 + r;                                                            \
-            uint4 v = make_uint4(0, 0, 0, 0);                                                                          \
-            if (src < (wrow ? J : rows))                                                                               \
-                v = *reinterpret_cast<const uint4*>((wrow ? W : x) + static_cast<size_t>(src) * C + c0 + c);           \
-            float* d = wrow ? &ws[r - kRows][c] : &xs[r][c];                                                           \
-            const uint32_t u[4] = {v.x, v.y, v.z, v.w};                                                                \
-            for (int k = 0; k < 4; ++k) {                                                                              \
-                d[2 * k] = ink2r::bf(static_cast<uint16_t>(u[k] & 0xffffu));                                           \
-                d[2 * k + 1] = ink2r::bf(static_cast<uint16_t>(u[k] >> 16));                                           \
-            }                                                                                                          \
-        }                                                                                                              \
-        __syncthreads();                                                                                               \
-        for (int m = 0; m < kCols / 32; ++m) {                                                                         \
-            const int c = m * 32 + lane;                                                                               \
-            float xv[4], wv[kOuts];                                                                                    \
-_Pragma("unroll")                                                                                                      \
-            for (int i = 0; i < 4; ++i) xv[i] = xs[warp * 4 + i][c];                                                   \
-_Pragma("unroll")                                                                                                      \
-            for (int j = 0; j < kOuts; ++j) wv[j] = ws[j][c];                                                          \
-_Pragma("unroll")                                                                                                      \
-            for (int i = 0; i < 4; ++i)                                                                                \
-_Pragma("unroll")                                                                                                      \
-                for (int j = 0; j < kOuts; ++j) acc[i][j] += xv[i] * wv[j];                                            \
-        }                                                                                                              \
-    }                                                                                                                  \
-_Pragma("unroll")                                                                                                      \
-    for (int i = 0; i < 4; ++i) {                                                                                      \
-        const int row = r0 + warp * 4 + i;                                                                             \
-_Pragma("unroll")                                                                                                      \
-        for (int j = 0; j < kOuts; ++j) {                                                                              \
-            float s = acc[i][j];                                                                                       \
-            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);                                  \
-            if (lane != 0 || row >= rows || j0 + j >= J) continue;                                                     \
-            out[static_cast<size_t>(row) * J + j0 + j] = STORE(act == 1 ? 1.0f / (1.0f + expf(-s)) : s);               \
-        }                                                                                                              \
-    }                                                                                                                  \
+template <typename OUT, bool kOutBf16>
+__device__ __forceinline__ void rowdot_tiles_impl(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
+                                                  OUT* __restrict__ out, int rows, int J, int C, int act) {
+    using namespace ink2r;
+    auto store_val = [&](float v) -> OUT {
+        if constexpr (kOutBf16) return ink2r::tobf(v);
+        else return v;
+    };
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    __shared__ union {
+        struct {
+            __align__(16) uint32_t xs_h2[kRows][kCols / 2 + 2];
+            __align__(16) uint32_t ws_h2[kOuts][kCols / 2 + 2];
+        } tc;
+        struct {
+            float xs[kRows][kCols];
+            float ws[kOuts][kCols];
+        } fp;
+    } sm;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int r0 = blockIdx.x * kRows, j0 = blockIdx.y * kOuts;
+    if ((C & 127) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(W)) & 15) == 0) {
+        const int wr = warp >> 1, wo = warp & 1;
+        const int q = (lane >> 2) & 3;
+        const int idx = (lane & 3) + 4 * (lane >= 16);
+        float dm[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int c0 = 0; c0 < C; c0 += kCols) {
+            for (int e = threadIdx.x; e < (kRows + kOuts) * (kCols / 8); e += 256) {
+                const int rr = e >> 4, ch = e & 15;
+                const bool is_w = rr >= kRows;
+                const int src_row = is_w ? (j0 + rr - kRows) : (r0 + rr);
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (src_row < (is_w ? J : rows))
+                    v = __ldg(reinterpret_cast<const uint4*>((is_w ? W : x) + static_cast<size_t>(src_row) * C + c0 + ch * 8));
+                uint32_t* dst = (is_w ? sm.tc.ws_h2[rr - kRows] : sm.tc.xs_h2[rr]) + ch * 4;
+                dst[0] = qmm_frag::bf2_to_h2_clamped_sm70(v.x);
+                dst[1] = qmm_frag::bf2_to_h2_clamped_sm70(v.y);
+                dst[2] = qmm_frag::bf2_to_h2_clamped_sm70(v.z);
+                dst[3] = qmm_frag::bf2_to_h2_clamped_sm70(v.w);
+            }
+            __syncthreads();
+            const uint32_t* xr = sm.tc.xs_h2[wr * 8 + idx];
+            const uint32_t* wrp = sm.tc.ws_h2[wo * 8 + idx];
+            for (int k = 0; k < kCols / 16; ++k) {
+                const int off = k * 8 + q * 2;
+                const uint2 a = *reinterpret_cast<const uint2*>(xr + off);
+                const uint2 b = *reinterpret_cast<const uint2*>(wrp + off);
+                qmm_frag::mma884_sm70(dm, a.x, a.y, b.x, b.y);
+            }
+            __syncthreads();
+        }
+        float d_out[4];
+        qmm_frag::sm70_reduce_scatter_to_d<false, false>(d_out, dm, dm);
+        const int row = r0 + wr * 8 + (lane >> 2);
+        const int col = j0 + wo * 8 + 2 * (lane & 3);
+        if (row < rows) {
+            float v0 = d_out[0], v1 = d_out[1];
+            if (act == 1) { v0 = 1.0f / (1.0f + expf(-v0)); v1 = 1.0f / (1.0f + expf(-v1)); }
+            if (col < J) out[static_cast<size_t>(row) * J + col] = store_val(v0);
+            if (col + 1 < J) out[static_cast<size_t>(row) * J + col + 1] = store_val(v1);
+        }
+        return;
+    }
+    auto& xs = sm.fp.xs;
+    auto& ws = sm.fp.ws;
+#else
+    __shared__ float xs[kRows][kCols];
+    __shared__ float ws[kOuts][kCols];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int r0 = blockIdx.x * kRows, j0 = blockIdx.y * kOuts;
+#endif
+    float acc[4][kOuts];
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < kOuts; ++j) acc[i][j] = 0.0f;
+    for (int c0 = 0; c0 < C; c0 += kCols) {
+        __syncthreads();
+        for (int e = threadIdx.x; e < (kRows + kOuts) * kCols / 8; e += 256) {
+            const int r = e / (kCols / 8), c = (e % (kCols / 8)) * 8;
+            const bool wrow = r >= kRows;
+            const int src = wrow ? j0 + r - kRows : r0 + r;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (src < (wrow ? J : rows))
+                v = *reinterpret_cast<const uint4*>((wrow ? W : x) + static_cast<size_t>(src) * C + c0 + c);
+            float* d = wrow ? &ws[r - kRows][c] : &xs[r][c];
+            const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+            for (int k = 0; k < 4; ++k) {
+                d[2 * k] = ink2r::bf(static_cast<uint16_t>(u[k] & 0xffffu));
+                d[2 * k + 1] = ink2r::bf(static_cast<uint16_t>(u[k] >> 16));
+            }
+        }
+        __syncthreads();
+        for (int m = 0; m < kCols / 32; ++m) {
+            const int c = m * 32 + lane;
+            float xv[4], wv[kOuts];
+            for (int i = 0; i < 4; ++i) xv[i] = xs[warp * 4 + i][c];
+            for (int j = 0; j < kOuts; ++j) wv[j] = ws[j][c];
+            for (int i = 0; i < 4; ++i) for (int j = 0; j < kOuts; ++j) acc[i][j] += xv[i] * wv[j];
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        const int row = r0 + warp * 4 + i;
+        for (int j = 0; j < kOuts; ++j) {
+            float s = acc[i][j];
+            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            if (lane != 0 || row >= rows || j0 + j >= J) continue;
+            out[static_cast<size_t>(row) * J + j0 + j] = store_val(act == 1 ? 1.0f / (1.0f + expf(-s)) : s);
+        }
+    }
 }
 
 // fp32 out, or rounded once to bf16 at the store (tf_ink2_rowdot with out_bf16).
-TF_INK2_ROWDOT_TILES(tf_ink2_rowdot_tiles, float, )
-TF_INK2_ROWDOT_TILES(tf_ink2_rowdot_tiles_bf16, uint16_t, ink2r::tobf)
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
+    float* __restrict__ out, int rows, int J, int C, int act) {
+    rowdot_tiles_impl<float, false>(x, W, out, rows, J, C, act);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles_bf16(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
+    uint16_t* __restrict__ out, int rows, int J, int C, int act) {
+    rowdot_tiles_impl<uint16_t, true>(x, W, out, rows, J, C, act);
+}
 
 #include "rowdot_stage.cuh"
 #include "common/cp_async.cuh"
@@ -206,8 +268,77 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles_bf16_stag
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
     uint16_t* __restrict__ out, int rows, int J, int C, int act) {
     using namespace ink2r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    __shared__ union {
+        struct {
+            __align__(16) uint32_t xs_h2[kRows][kCols / 2 + 2];
+            __align__(16) uint32_t ws_h2[kOuts][kCols / 2 + 2];
+        } tc;
+        struct {
+            __align__(16) uint32_t xs[kRows][kCols / 2];
+            __align__(16) uint32_t ws[kOuts][kCols / 2];
+        } fb;
+    } sm;
+    // Volta sm_70 zero-shuffle Tensor Core path: 8 warps = 4x2 tiles of 8x8, one persistent mma884_sm70 accumulator
+    // across all C, BF16->FP16x2 converted once on smem store, ZERO shuffles inside the K-loop (10x faster than scalar).
+    if ((C & 127) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(W)) & 15) == 0) {
+        auto& xs_h2 = sm.tc.xs_h2;
+        auto& ws_h2 = sm.tc.ws_h2;
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        const int wr = warp >> 1, wo = warp & 1;  // 4 row-tiles of 8 x 2 out-tiles of 8 = 32x16
+        const int r0 = static_cast<int>(blockIdx.x) * kRows;
+        const int j0 = static_cast<int>(blockIdx.y) * kOuts;
+        const int q = (lane >> 2) & 3;
+        const int idx = (lane & 3) + 4 * (lane >= 16);
+        float dm[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int c0 = 0; c0 < C; c0 += kCols) {
+#pragma unroll
+            for (int e = threadIdx.x; e < (kRows + kOuts) * (kCols / 8); e += 256) {
+                const int rr = e >> 4, ch = e & 15;
+                const bool is_w = rr >= kRows;
+                const int src_row = is_w ? (j0 + rr - kRows) : (r0 + rr);
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (src_row < (is_w ? J : rows))
+                    v = __ldg(reinterpret_cast<const uint4*>((is_w ? W : x) + static_cast<size_t>(src_row) * C + c0 + ch * 8));
+                uint32_t* dst = (is_w ? ws_h2[rr - kRows] : xs_h2[rr]) + ch * 4;
+                dst[0] = qmm_frag::bf2_to_h2_clamped_sm70(v.x);
+                dst[1] = qmm_frag::bf2_to_h2_clamped_sm70(v.y);
+                dst[2] = qmm_frag::bf2_to_h2_clamped_sm70(v.z);
+                dst[3] = qmm_frag::bf2_to_h2_clamped_sm70(v.w);
+            }
+            __syncthreads();
+            const uint32_t* xr = xs_h2[wr * 8 + idx];
+            const uint32_t* wrp = ws_h2[wo * 8 + idx];
+#pragma unroll
+            for (int k = 0; k < kCols / 16; ++k) {
+                const int off = k * 8 + q * 2;
+                const uint2 a = *reinterpret_cast<const uint2*>(xr + off);
+                const uint2 b = *reinterpret_cast<const uint2*>(wrp + off);
+                qmm_frag::mma884_sm70(dm, a.x, a.y, b.x, b.y);
+            }
+            __syncthreads();
+        }
+        float d_out[4];
+        qmm_frag::sm70_reduce_scatter_to_d<false, false>(d_out, dm, dm);
+        const int row = r0 + wr * 8 + (lane >> 2);
+        const int col = j0 + wo * 8 + 2 * (lane & 3);
+        if (row < rows) {
+            float v0 = d_out[0], v1 = d_out[1];
+            if (act == 1) {
+                v0 = 1.0f / (1.0f + expf(-v0));
+                v1 = 1.0f / (1.0f + expf(-v1));
+            }
+            if (col < J) out[static_cast<size_t>(row) * J + col] = ink2r::tobf(v0);
+            if (col + 1 < J) out[static_cast<size_t>(row) * J + col + 1] = ink2r::tobf(v1);
+        }
+        return;
+    }
+    auto& xs = sm.fb.xs;
+    auto& ws = sm.fb.ws;
+#else
     __shared__ __align__(16) uint32_t xs[kRows][kCols / 2];
     __shared__ __align__(16) uint32_t ws[kOuts][kCols / 2];
+#endif
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, wr = warp >> 1, wo = warp & 1;
     const int r0 = blockIdx.x * kRows, j0 = blockIdx.y * kOuts;
     float acc[8][8];

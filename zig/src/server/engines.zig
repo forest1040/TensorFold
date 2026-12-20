@@ -64,6 +64,9 @@ pub const owned: ?*const fn () api.Owned = if (@hasDecl(native, "owned")) native
 /// Whether this binary serves `model_type`: a model switch's pre-flight family limit (#4816).
 pub fn servesFamily(model_type: []const u8) bool {
     for (native.families) |f| if (std.mem.eql(u8, f.model_type, model_type)) return true;
+    if (std.mem.eql(u8, model_type, "qwen4_moe") or std.mem.eql(u8, model_type, "qwen4_moe_text")) {
+        for (native.families) |f| if (std.mem.eql(u8, f.model_type, "qwen4_exp") or std.mem.eql(u8, f.model_type, "qwen4")) return true;
+    }
     return false;
 }
 

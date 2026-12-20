@@ -135,9 +135,10 @@ pub const Engine = struct {
         const a = arena.allocator();
         const cfg_path = try std.fs.path.join(a, &.{ checkpoint, "config.json" });
         const text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(1 << 24));
-        const is_tfq3 = @import("cuda_tfq3.zig").isTfq3(gpa, io, checkpoint);
+        const is_sioq = @import("cuda_sioq.zig").hasPureSioq(io, checkpoint);
+        const is_tfq3 = !is_sioq and @import("cuda_tfq3.zig").isTfq3(gpa, io, checkpoint);
         var why: modelopt.Why = .{};
-        @import("cuda_admit.zig").admit(gpa, text, is_tfq3, &why) catch |err| {
+        @import("cuda_admit.zig").admit(gpa, text, is_tfq3 or is_sioq, &why) catch |err| {
             std.log.err("{s}: {s}", .{ cfg_path, why.text() });
             return err;
         };
@@ -147,7 +148,10 @@ pub const Engine = struct {
         errdefer stream.deinit();
         const config_hash = try ranks.hashFile(a, io, cfg_path);
         const program_hash = try ranks.hashFile(a, io, "/proc/self/exe");
-        const checkpoint_digest = try @import("cuda_checkpoint_identity.zig").of(a, io, checkpoint, world, is_tfq3);
+        const checkpoint_digest = if (is_sioq)
+            try @import("cuda_sioq.zig").checkpointIdentity(io, checkpoint)
+        else
+            try @import("cuda_checkpoint_identity.zig").of(a, io, checkpoint, world, is_tfq3);
         var fp = ranks.Fingerprint.of(
             world,
             rank,
@@ -165,7 +169,7 @@ pub const Engine = struct {
         const place = mesh_mod.Mesh.init(.{ .tensor = std.math.cast(u32, world) orelse 0 }, std.math.cast(u32, rank) orelse std.math.maxInt(u32)) catch return error.BadRank;
         const tg = place.group(.tensor);
         const held = try held_shares.held(&c, tg.rank, tg.world);
-        var share = try shard.withDsaColumns(&c, held.first, held.total, tg.world, o.settings.dsa_columns, o.settings.tiled, is_tfq3);
+        var share = try shard.withDsaColumns(&c, held.first, held.total, tg.world, o.settings.dsa_columns, o.settings.tiled, is_tfq3 or is_sioq);
         const backend = try gpa.create(tp.group.Backend);
         errdefer gpa.destroy(backend);
         backend.* = .{ .d = d, .lib = lib, .comm = comm, .rank = tg.rank, .world = tg.world, .owner = o.owner };
@@ -175,7 +179,7 @@ pub const Engine = struct {
         const spans = try gpa.alloc(shard.Span, held.total); // every share's vocabulary rows
         errdefer gpa.free(spans);
         for (spans, 0..) |*sp, q| sp.* = (try shard.Share.of(&c, q, held.total)).vocab;
-        const block32 = if (is_tfq3 or exl3.isExl3(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
+        const block32 = if (is_sioq or is_tfq3 or exl3.isExl3(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
         var m = try fw.Modules.load(d, ctx, block32, c.rope != 0, is_tfq3);
         errdefer m.deinit();
         if (c.exl3_mul1) m.mul1 = try @import("cuda_mul1.zig").Runtime.init(d);
@@ -198,7 +202,11 @@ pub const Engine = struct {
         if (has_packs and !o.settings.tiled) return error.PackedNeedsGlmMm;
         if (held.count > 1) try held_shares.refused(&o, o.drafter, o.vision != null or has_packs);
         const tiler: tile.Tiler = .{ .gpa = gpa, .mk = &e.m.mm, .s = stream, .d = d, .enabled = o.settings.tiled, .dense = o.settings.dense_bits, .head = o.settings.head_bits, .packs = &e.packs };
-        e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, o.mtp), tiler, tile.Tiler.apply);
+        const loaded_w = if (is_sioq)
+            try @import("cuda_sioq.zig").loadWeights(gpa, io, d, stream, e.m.copy_rows, checkpoint, c, share, layers, o.mtp)
+        else
+            try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, o.mtp);
+        e.w = try @import("cuda_load_owner.zig").finish(loaded_w, tiler, tile.Tiler.apply);
         errdefer e.w.deinit();
         errdefer {
             gpa.free(e.packs.ptrs);
@@ -236,7 +244,7 @@ pub const Engine = struct {
         errdefer e.smp.deinit();
         errdefer e.freeProfs();
         try @import("cuda_engine_prof.zig").setup(e, layers.len);
-        if (o.settings.shared_expert) e.shared_side = try @import("cuda_shared_side.zig").Side.init(d, &e.m);
+        if (o.settings.shared_expert and e.w.sioq == null) e.shared_side = try @import("cuda_shared_side.zig").Side.init(d, &e.m);
         errdefer if (e.shared_side) |*side| side.deinit();
         e.prompt_out = try prompt_lp.Output.init(d);
         errdefer e.prompt_out.free();

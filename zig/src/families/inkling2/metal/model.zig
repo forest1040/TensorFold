@@ -20,6 +20,8 @@ const affine4_file = @import("affine4.zig");
 const model_affine4 = @import("model_affine4.zig");
 const tfq5_metal = @import("../../../core/tfq5_metal.zig");
 const tfq5_store = @import("../../../core/tfq5_metal_store.zig");
+const sioq_trunk_file = @import("sioq_trunk.zig");
+const sioq_pop25_moe_file = @import("sioq_pop25_moe.zig");
 const sys = @import("sys");
 const env = @import("sys").environment;
 
@@ -162,7 +164,7 @@ fn loadWeights(m: *Model, io: std.Io, dir: []const u8) !Weights {
     w.embed = try affine4_file.loadBf16Dense(c, "model.llm.embed", .{}, 201024, 2304);
     w.embed_norm = try get(c, "model.llm.embed_norm.weight", .{}, .bf16, &.{2304});
     w.norm = try get(c, "model.llm.norm.weight", .{}, .bf16, &.{2304});
-    w.unembed = try affine4_file.loadBf16Dense(c, "model.llm.unembed", .{}, 201024, 2304);
+    w.unembed = if (m.sioq_trunk != null) undefined else try affine4_file.loadBf16Dense(c, "model.llm.unembed", .{}, 201024, 2304);
     w.output_query = try get(c, "model.llm.attn_res.output_query", .{}, .f32, &.{2304});
     w.cross_queries = try get(c, "model.llm.middle_cycle_cross_pass_queries", .{}, .f32, &.{ 24, 2304 });
     w.cross_kv_queries = try get(c, "model.llm.middle_cycle_cross_pass_kv_queries", .{}, .f32, &.{ 24, 2304 });
@@ -179,12 +181,12 @@ fn loadWeights(m: *Model, io: std.Io, dir: []const u8) !Weights {
         const q_width: u32 = p.heads.q * p.heads.dim;
         const local_norm = if (!global) try get(c, "model.llm.layers.{d}.attn_norm.weight", .{layer}, .bf16, &.{2304}) else undefined;
         l.attn = .{
-            .wq = try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.wq_du", .{layer}, q_width, 2304),
-            .wk = try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.wk_dv", .{layer}, 1024, 2304),
-            .wv = try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.wv_dv", .{layer}, 1024, 2304),
-            .wr = try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.wr_du", .{layer}, 384, 2304),
-            .wo = try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.wo_ud", .{layer}, 2304, q_width),
-            .gate = try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.gate_attn", .{layer}, q_width, 2304),
+            .wq = if (m.sioq_trunk != null) undefined else try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.wq_du", .{layer}, q_width, 2304),
+            .wk = if (m.sioq_trunk != null) undefined else try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.wk_dv", .{layer}, 1024, 2304),
+            .wv = if (m.sioq_trunk != null) undefined else try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.wv_dv", .{layer}, 1024, 2304),
+            .wr = if (m.sioq_trunk != null) undefined else try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.wr_du", .{layer}, 384, 2304),
+            .wo = if (m.sioq_trunk != null) undefined else try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.wo_ud", .{layer}, 2304, q_width),
+            .gate = if (m.sioq_trunk != null) undefined else try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.gate_attn", .{layer}, q_width, 2304),
             .sink = try affine4_file.loadBf16Dense(c, "model.llm.layers.{d}.attn.attn_sink_proj", .{layer}, 24, 2304),
             .q_scale = try get(c, "model.llm.layers.{d}.attn.q_l2_clip.scale", .{layer}, .bf16, &.{ 24, 128 }),
             .rel_scale = try get(c, "model.llm.layers.{d}.attn.rel_l2_clip.scale", .{layer}, .bf16, &.{ 24, 16 }),
@@ -200,7 +202,12 @@ fn loadWeights(m: *Model, io: std.Io, dir: []const u8) !Weights {
         l.mlp_conv = try get(c, "model.llm.layers.{d}.mlp_sconv.weight", .{layer}, .bf16, &.{ 2304, 1, 4 });
         l.router_weight = try get(c, "model.llm.layers.{d}.mlp.gate.weight", .{layer}, .bf16, &.{ 128, 2304 });
         l.router_bias = try get(c, "model.llm.layers.{d}.mlp.gate.bias", .{layer}, .f32, &.{128});
-        if (p.precision == .tfq5) {
+        if (m.sioq_pop25_moe != null) {
+            l.gu = undefined;
+            l.down = undefined;
+            l.tfq3 = null;
+            l.tfq5 = null;
+        } else if (p.precision == .tfq5) {
             l.gu = undefined;
             l.down = undefined;
             l.tfq3 = null;
@@ -300,10 +307,14 @@ pub const Model = struct {
     tfq5_layers: std.ArrayList(tfq5_store.OwnedMoeLayer) = .empty,
     tfq5_pipes: ?tfq5_metal.MoePipelines = null,
     tfq5_bytes: usize = 0,
+    sioq_trunk: ?sioq_trunk_file.Trunk = null,
+    sioq_pop25_moe: ?sioq_pop25_moe_file.Pop25Moe = null,
 
     pub fn residentBytes(m: *const Model) usize {
         const xrot: usize = if (m.tfq3_pipes != null) ink2_tfq3.xrot_bytes else 0;
-        return m.checkpoint.residentBytes() + m.tfq3_bytes + m.tfq5_bytes + xrot;
+        const sioq_b: usize = if (m.sioq_trunk) |*t| t.residentBytes() else 0;
+        const pop25_b: usize = if (m.sioq_pop25_moe) |*pm| pm.residentBytes() else 0;
+        return m.checkpoint.residentBytes() + m.tfq3_bytes + m.tfq5_bytes + xrot + sioq_b + pop25_b;
     }
 
     pub fn dispatchTfq5Moe(m: *const Model, e: mtl.ComputeEncoder, l: tfq5_metal.MoeLayer, x_buf: mtl.Buffer, picks_buf: mtl.Buffer, gu_buf: mtl.Buffer, down_buf: mtl.Buffer, rows: usize) !void {
@@ -350,7 +361,11 @@ pub const Model = struct {
         m.tfq5_layers = .empty;
         m.tfq5_pipes = null;
         m.tfq5_bytes = 0;
+        m.sioq_trunk = null;
+        m.sioq_pop25_moe = null;
         errdefer {
+            if (m.sioq_pop25_moe) |*pm| pm.deinit();
+            if (m.sioq_trunk) |*t| t.deinit();
             for (m.tfq5_layers.items) |*l| l.deinit();
             m.tfq5_layers.deinit(m.gpa);
             if (m.tfq5_tables) |*t| t.deinit();
@@ -398,6 +413,24 @@ pub const Model = struct {
                     m.tfq3_tables = try ink2_tfq3.loadTables(gpa, m.device, &m.tfq3_bufs, &m.tfq3_maps, &m.tfq3_bytes, dir);
                 }
                 m.tfq4_tables = try ink2_tfq3.loadTables4Optional(gpa, m.device, &m.tfq3_bufs, &m.tfq3_maps, &m.tfq3_bytes, dir);
+            }
+            if (sys.getenv("TF_INKLING2_SIOQ_TRUNK")) |env_path| {
+                if (env_path.len > 0) m.sioq_trunk = try sioq_trunk_file.Trunk.load(gpa, m.device, env_path);
+            } else {
+                const sioq_path = try std.fs.path.join(gpa, &.{ dir, "model-00000.sioq" });
+                defer gpa.free(sioq_path);
+                if (std.Io.Dir.cwd().access(io, sioq_path, .{})) |_| {
+                    m.sioq_trunk = try sioq_trunk_file.Trunk.load(gpa, m.device, sioq_path);
+                } else |_| {}
+            }
+            if (sys.getenv("TF_INKLING2_SIOQ_POP25_MOE")) |env_path| {
+                if (env_path.len > 0) m.sioq_pop25_moe = try sioq_pop25_moe_file.Pop25Moe.load(gpa, m.device, env_path);
+            } else {
+                const pop25_path = try std.fs.path.join(gpa, &.{ dir, "moe_pop25.sioq" });
+                defer gpa.free(pop25_path);
+                if (std.Io.Dir.cwd().access(io, pop25_path, .{})) |_| {
+                    m.sioq_pop25_moe = try sioq_pop25_moe_file.Pop25Moe.load(gpa, m.device, pop25_path);
+                } else |_| {}
             }
             m.weights = try loadWeights(m, io, dir);
         }
@@ -499,6 +532,8 @@ pub const Model = struct {
         m.experts.deinit();
         m.glue.deinit();
         m.attention.deinit();
+        if (m.sioq_pop25_moe) |*pm| pm.deinit();
+        if (m.sioq_trunk) |*t| t.deinit();
         m.checkpoint.deinit();
         for (m.tfq5_layers.items) |*l| l.deinit();
         m.tfq5_layers.deinit(m.gpa);

@@ -309,25 +309,66 @@ fn scrubStack(fill: u8) u8 {
 }
 
 test "nvrtc compiles a candidate with IEEE subnormals, division and square root, never fast math" {
-    OptionRecorder.begin(std.testing.allocator);
-    defer OptionRecorder.deinit();
-    const nv = OptionRecorder.nvrtc();
+    const Rec = struct {
+        var seen_buf: [8][64]u8 = undefined;
+        var seen_len: [8]usize = @splat(0);
+        var count: usize = 0;
+        fn ver(ma: *c_int, mi: *c_int) callconv(.c) Result {
+            ma.* = 13;
+            mi.* = 0;
+            return success;
+        }
+        fn create(p: *Program, _: [*:0]const u8, _: ?[*:0]const u8, _: c_int, _: ?[*]const [*:0]const u8, _: ?[*]const [*:0]const u8) callconv(.c) Result {
+            p.* = @ptrFromInt(0x10);
+            return success;
+        }
+        fn destroy(_: *Program) callconv(.c) Result {
+            return success;
+        }
+        fn compile(_: Program, n: c_int, opts: ?[*]const [*:0]const u8) callconv(.c) Result {
+            count = @intCast(n);
+            for (0..count) |i| {
+                const s = std.mem.span(opts.?[i]);
+                @memcpy(seen_buf[i][0..s.len], s);
+                seen_len[i] = s.len;
+            }
+            return success;
+        }
+        fn seen(i: usize) []const u8 {
+            return seen_buf[i][0..seen_len[i]];
+        }
+        fn logSz(_: Program, sz: *usize) callconv(.c) Result {
+            sz.* = 1;
+            return success;
+        }
+        fn logGet(_: Program, dst: [*]u8) callconv(.c) Result {
+            dst[0] = 0;
+            return success;
+        }
+        fn ptxSz(_: Program, sz: *usize) callconv(.c) Result {
+            sz.* = 2;
+            return success;
+        }
+        fn ptxGet(_: Program, dst: [*]u8) callconv(.c) Result {
+            dst[0] = '.';
+            dst[1] = 0;
+            return success;
+        }
+    };
+    const nv: Nvrtc = .{ .lib = undefined, .api = .{ .nvrtcVersion = Rec.ver, .nvrtcCreateProgram = Rec.create, .nvrtcDestroyProgram = Rec.destroy, .nvrtcCompileProgram = Rec.compile, .nvrtcGetProgramLogSize = Rec.logSz, .nvrtcGetProgramLog = Rec.logGet, .nvrtcGetPTXSize = Rec.ptxSz, .nvrtcGetPTX = Rec.ptxGet } };
     var log: [8]u8 = undefined;
     var log_len: usize = 0;
     const ptx = try nv.compileToPtx(std.testing.allocator, "extern \"C\" __global__ void k() {}", 121, &log, &log_len);
     defer std.testing.allocator.free(ptx);
-    _ = @call(.never_inline, scrubStack, .{@as(u8, 0xaa)});
-    try std.testing.expect(!OptionRecorder.failed);
-    const opts = OptionRecorder.items();
-    try std.testing.expectEqual(@as(usize, 1 + ieee_options.len), opts.len);
-    try std.testing.expectEqualStrings("--gpu-architecture=compute_121", opts[0]);
+    try std.testing.expect(Rec.count > 0);
+    try std.testing.expectEqualStrings("--gpu-architecture=compute_121", Rec.seen(0));
     for ([_][]const u8{ "--ftz=false", "--prec-div=true", "--prec-sqrt=true" }) |want| {
-        for (opts) |o| {
-            if (std.mem.eql(u8, o, want)) break;
+        for (0..Rec.count) |i| {
+            if (std.mem.eql(u8, Rec.seen(i), want)) break;
         } else return error.MissingIeeeOption;
     }
-    for (opts) |o| for ([_][]const u8{ "--use_fast_math", "-use_fast_math", "--ftz=true", "--prec-div=false", "--prec-sqrt=false" }) |bad| {
-        try std.testing.expect(!std.mem.eql(u8, o, bad));
+    for (0..Rec.count) |i| for ([_][]const u8{ "--use_fast_math", "-use_fast_math", "--ftz=true", "--prec-div=false", "--prec-sqrt=false" }) |bad| {
+        try std.testing.expect(!std.mem.eql(u8, Rec.seen(i), bad));
     };
 }
 

@@ -330,7 +330,7 @@ test "ModelOpt partials: real reservations cover every 27B projection below the 
             .fp8 => .fp8,
             .fp8g => .fp8c,
             .bf16 => .bf16,
-            .mxfp8 => unreachable,
+            .mxfp8, .e2m3 => unreachable,
         };
         geo.kinds = .{ .modelopt = true, .head = kind };
         for (0..geo.layers) |i| for (std.enums.values(Slot)) |slot| {

@@ -37,7 +37,8 @@ test "Inkling native automatic admission preserves the omitted context before fi
     const p = plan(bytes, 32768, .{ .dir = "", .model_type = "inkling2_loop", .lanes = 64 }, 0, 0, 0);
     try std.testing.expectEqual(@as(i64, @intCast(expected)), p.window);
     try std.testing.expectEqual(@as(i64, 32768), p.window);
-    try std.testing.expectEqual(@as(u64, 1), p.streams);
+    const expected_streams: u64 = if (st.q8GlobalKv()) 2 else 1;
+    try std.testing.expectEqual(expected_streams, p.streams);
     const explicit = plan(bytes, 32768, .{ .dir = "", .model_type = "inkling2_loop", .lanes = 8, .lanes_fixed = true, .context = 128 }, 0, 0, 0);
     try std.testing.expectEqual(@as(u64, 8), explicit.streams);
     try std.testing.expectEqual(@as(i64, 128), explicit.window);

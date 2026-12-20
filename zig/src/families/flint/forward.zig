@@ -5,6 +5,7 @@ const lanes = @import("lanes");
 const cfg = @import("config.zig");
 const st = @import("state.zig");
 const wts = @import("weights.zig");
+const sioq_v098 = @import("sioq_v098.zig");
 const rows = @import("../../core/row_projection.zig");
 const route = @import("../../core/moe_route.zig");
 const affine_mm = @import("../../core/affine_mm.zig");
@@ -73,6 +74,9 @@ fn bo(buf: mtl.Buffer, off: usize) B {
 fn t(x: wts.Tensor) B {
     return .{ .buf = x.buffer, .off = x.offset };
 }
+fn sb(sq: *const sioq_v098.Runtime, e: *const sioq_v098.TensorEntry) B {
+    return .{ .buf = sq.container.shardBuffer(e), .off = @intCast(e.data_offset) };
+}
 const A = B{ .args = true };
 
 /// A matrix as affine_mm takes it.
@@ -130,47 +134,91 @@ pub fn runShared(m: *const Model, s: *st.Scratch, segments: []const Segment, ids
     const t0 = if (out.timing != null) seconds() else 0;
     const cb = m.queue.commandBuffer();
     const x = Enc{ .e = cb.compute(.serial), .m = m, .s = s };
-    const W = m.weights;
-    embed(x, out.ids orelse b(s.ids), n);
     const normed = Args{ .rows = nr, .width = c.hidden, .eps = c.eps };
-    x.glue(.norm, normed, &.{ b(s.resid), t(W.layers[0].input_norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
-    for (W.layers[0..c.layers], 0..) |l, i| {
-        try layer(x, segments, l, i, n, if (i + 1 < c.layers) W.layers[i + 1].input_norm else null);
-        if (out.taps) if (std.mem.indexOfScalar(u32, @import("dflash").config.flint_tap_ids[0..5], @intCast(i))) |tap| {
-            var first: usize = 0;
-            for (segments) |seg| {
-                const dst = seg.cache.taps orelse return error.FlintTapsNotPrepared;
-                x.e.setPipeline(m.pipe(.tap));
-                x.e.setBuffer(s.resid, first * h * 4, 0);
-                x.e.setBuffer(dst, 0, 1);
-                x.e.setValue([4]u32{ c.hidden, @intCast(seg.rows), c.hidden * 5, @intCast(tap * h) }, 2);
-                x.e.dispatchThreads(mtl.Size.of(h, seg.rows, 1), mtl.Size.of(256, 1, 1));
-                seg.cache.tap_start = seg.cache.len;
-                seg.cache.tap_rows = @intCast(seg.rows);
-                first += seg.rows;
+    if (m.sioq) |*sq| {
+        const ids_b = out.ids orelse b(s.ids);
+        sq.encodeEmbed(x.e, ids_b.buf, ids_b.off, s.resid, n, c.hidden);
+        const SW = sq.weights;
+        x.glue(.norm, normed, &.{ b(s.resid), sb(sq, SW.layers[0].input_norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+        for (SW.layers[0..c.layers], 0..) |sl, i| {
+            try layerSioq(x, sq, segments, sl, i, n, if (i + 1 < c.layers) SW.layers[i + 1].input_norm else null);
+            if (out.taps) if (std.mem.indexOfScalar(u32, @import("dflash").config.flint_tap_ids[0..5], @intCast(i))) |tap| {
+                var first: usize = 0;
+                for (segments) |seg| {
+                    const dst = seg.cache.taps orelse return error.FlintTapsNotPrepared;
+                    x.e.setPipeline(m.pipe(.tap));
+                    x.e.setBuffer(s.resid, first * h * 4, 0);
+                    x.e.setBuffer(dst, 0, 1);
+                    x.e.setValue([4]u32{ c.hidden, @intCast(seg.rows), c.hidden * 5, @intCast(tap * h) }, 2);
+                    x.e.dispatchThreads(mtl.Size.of(h, seg.rows, 1), mtl.Size.of(256, 1, 1));
+                    seg.cache.tap_start = seg.cache.len;
+                    seg.cache.tap_rows = @intCast(seg.rows);
+                    first += seg.rows;
+                }
+            };
+        }
+        if (out.all) {
+            x.glue(.norm, normed, &.{ b(s.resid), sb(sq, SW.norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+            try sq.encodeHi6(x.e, SW.head, s.x, 0, s.logits_all, 0, n);
+            var i: usize = 0;
+            while (i < out.draws.len) : (i += 1) {
+                const d = out.draws[i] orelse continue;
+                if (d.how == .greedy) {
+                    pick(x, bo(s.logits_all, i * c.vocab * 2), d);
+                    continue;
+                }
+                var j = i + 1;
+                while (j < out.draws.len and follows(d, out.draws[j], j - i)) j += 1;
+                sampleRows(x, bo(s.logits_all, i * c.vocab * 2), out.draws[i..j]);
+                i = j - 1;
             }
-        };
-    }
-    if (out.all) {
-        x.glue(.norm, normed, &.{ b(s.resid), t(W.norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
-        try x.project(W.head, s.x, 0, s.logits_all, 0, n);
-        var i: usize = 0;
-        while (i < out.draws.len) : (i += 1) {
-            const d = out.draws[i] orelse continue;
-            if (d.how == .greedy) {
-                pick(x, bo(s.logits_all, i * c.vocab * 2), d);
-                continue;
-            }
-            // sampled rows in a run share one launch, a threadgroup a row: each row's bits are its launch alone's
-            var j = i + 1;
-            while (j < out.draws.len and follows(d, out.draws[j], j - i)) j += 1;
-            sampleRows(x, bo(s.logits_all, i * c.vocab * 2), out.draws[i..j]);
-            i = j - 1;
+        } else {
+            x.glue(.norm, normed, &.{ bo(s.resid, (n - 1) * h * 4), sb(sq, SW.norm), A, b(s.x) }, .{ 1, 1, 1 }, .{ 256, 1, 1 }, true);
+            try sq.encodeHi6(x.e, SW.head, s.x, 0, segments[0].cache.logits, 0, 1);
+            if (out.draw) |d| pick(x, b(segments[0].cache.logits), d);
         }
     } else {
-        x.glue(.norm, normed, &.{ bo(s.resid, (n - 1) * h * 4), t(W.norm), A, b(s.x) }, .{ 1, 1, 1 }, .{ 256, 1, 1 }, true);
-        try x.project(W.head, s.x, 0, segments[0].cache.logits, 0, 1);
-        if (out.draw) |d| pick(x, b(segments[0].cache.logits), d);
+        const W = m.weights;
+        embed(x, out.ids orelse b(s.ids), n);
+        x.glue(.norm, normed, &.{ b(s.resid), t(W.layers[0].input_norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+        for (W.layers[0..c.layers], 0..) |l, i| {
+            try layer(x, segments, l, i, n, if (i + 1 < c.layers) W.layers[i + 1].input_norm else null);
+            if (out.taps) if (std.mem.indexOfScalar(u32, @import("dflash").config.flint_tap_ids[0..5], @intCast(i))) |tap| {
+                var first: usize = 0;
+                for (segments) |seg| {
+                    const dst = seg.cache.taps orelse return error.FlintTapsNotPrepared;
+                    x.e.setPipeline(m.pipe(.tap));
+                    x.e.setBuffer(s.resid, first * h * 4, 0);
+                    x.e.setBuffer(dst, 0, 1);
+                    x.e.setValue([4]u32{ c.hidden, @intCast(seg.rows), c.hidden * 5, @intCast(tap * h) }, 2);
+                    x.e.dispatchThreads(mtl.Size.of(h, seg.rows, 1), mtl.Size.of(256, 1, 1));
+                    seg.cache.tap_start = seg.cache.len;
+                    seg.cache.tap_rows = @intCast(seg.rows);
+                    first += seg.rows;
+                }
+            };
+        }
+        if (out.all) {
+            x.glue(.norm, normed, &.{ b(s.resid), t(W.norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+            try x.project(W.head, s.x, 0, s.logits_all, 0, n);
+            var i: usize = 0;
+            while (i < out.draws.len) : (i += 1) {
+                const d = out.draws[i] orelse continue;
+                if (d.how == .greedy) {
+                    pick(x, bo(s.logits_all, i * c.vocab * 2), d);
+                    continue;
+                }
+                // sampled rows in a run share one launch, a threadgroup a row: each row's bits are its launch alone's
+                var j = i + 1;
+                while (j < out.draws.len and follows(d, out.draws[j], j - i)) j += 1;
+                sampleRows(x, bo(s.logits_all, i * c.vocab * 2), out.draws[i..j]);
+                i = j - 1;
+            }
+        } else {
+            x.glue(.norm, normed, &.{ bo(s.resid, (n - 1) * h * 4), t(W.norm), A, b(s.x) }, .{ 1, 1, 1 }, .{ 256, 1, 1 }, true);
+            try x.project(W.head, s.x, 0, segments[0].cache.logits, 0, 1);
+            if (out.draw) |d| pick(x, b(segments[0].cache.logits), d);
+        }
     }
     x.e.end();
     if (out.timing) |tm| tm.encode += seconds() - t0;
@@ -321,8 +369,90 @@ fn mlp(x: Enc, w: wts.Mlp, s: *st.Scratch, out: mtl.Buffer, n: usize, inter: u32
     try x.project(w.down, s.act, 0, out, 0, n);
 }
 
+/// SiOQ v0.9.8 layer forward: per-tensor rotation check prevents cross-contamination on mixed-rotation MoE layers (L18, L25, L30, L32).
+fn layerSioq(x: Enc, sq: *const sioq_v098.Runtime, segments: []const Segment, l: sioq_v098.Layer, i: usize, n: usize, next: ?*const sioq_v098.TensorEntry) !void {
+    const m = x.m;
+    const s = x.s;
+    const c = &m.config;
+    const h: usize = c.hidden;
+    const nr: u32 = @intCast(n);
+    const normed = Args{ .rows = nr, .width = c.hidden, .eps = c.eps };
+    try sq.encodeHi6(x.e, l.attn.qkv, s.x, 0, s.q, 0, n);
+    var base: usize = 0;
+    for (segments) |seg| {
+        try attentionBuf(x, s, seg.cache, sb(sq, l.attn.q_norm), sb(sq, l.attn.k_norm), sb(sq, l.attn.sinks), i, base, seg.rows);
+        base += seg.rows;
+    }
+    try sq.encodeHi6(x.e, l.attn.o, s.o, 0, s.y, 0, n);
+    x.glue(.add_norm, normed, &.{ b(s.resid), b(s.y), sb(sq, l.post_norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+    switch (l.ffn) {
+        .dense => |d| {
+            try sq.encodeHi6(x.e, d.gu, s.x, 0, s.gate, 0, n);
+            x.glue(.swiglu_gu, Args{ .rows = nr, .width = c.intermediate }, &.{ b(s.gate), A, b(s.act) }, .{ c.intermediate, n, 1 }, .{ 256, 1, 1 }, false);
+            try sq.encodeHi6(x.e, d.down, s.act, 0, s.y, 0, n);
+            if (next) |w| {
+                x.glue(.add_norm, normed, &.{ b(s.resid), b(s.y), sb(sq, w), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+            } else x.glue(.add, Args{ .rows = nr, .width = c.hidden }, &.{ b(s.resid), b(s.y), A }, .{ h, n, 1 }, .{ 256, 1, 1 }, false);
+        },
+        .moe => |moe| {
+            var r0: usize = 0;
+            while (r0 < n) : (r0 += st.window_rows) {
+                const blk: u32 = @intCast(@min(st.window_rows, n - r0));
+                const at = r0 * c.topk * 4;
+                route.logits(x.e, m.route, .{ .hidden = c.hidden, .experts = c.experts, .topk = c.topk }, bo(s.x, r0 * h * 2), b(moe.router), b(s.logits32), blk);
+                x.glue(.route_pick, Args{ .rows = blk, .width = c.experts, .heads = c.topk }, &.{ b(s.logits32), A, bo(s.pick, at), bo(s.wts, at) }, .{ blk, 1, 1 }, .{ 32, 1, 1 }, true);
+            }
+            const slots: u32 = @intCast(n * c.topk);
+            if (n > st.batch_rows) if (sq.nax) |nax| {
+                x.glue(.sort, Args{ .rows = slots, .width = c.experts }, &.{ b(s.pick), A, b(s.offsets), b(s.order) }, .{ 1, 1, 1 }, .{ 1024, 1, 1 }, true);
+                x.glue(.rows_by_order, Args{ .rows = slots, .width = c.hidden, .heads = c.topk }, &.{ b(s.x), b(s.order), A, b(s.xs) }, .{ c.hidden, slots, 1 }, .{ 256, 1, 1 }, false);
+                sq.encodeRotQuantRowI8(x.e, moe.gate, moe.gate_signs, s.xs, 0, slots);
+                sq.encodeMoeHsq4Gather(x.e, nax, moe.gate, s.offsets, s.order, s.eg, slots, false);
+                if (!sioq_v098.canShareInput(moe.gate, moe.up)) {
+                    sq.encodeRotQuantRowI8(x.e, moe.up, moe.up_signs, s.xs, 0, slots);
+                }
+                sq.encodeMoeHsq4Gather(x.e, nax, moe.up, s.offsets, s.order, s.eu, slots, false);
+                x.glue(.swiglu, Args{ .rows = slots, .width = c.moe_intermediate }, &.{ b(s.eg), b(s.eu), A, b(s.ea) }, .{ c.moe_intermediate, slots, 1 }, .{ 256, 1, 1 }, false);
+                sq.encodeRotQuantRowI8(x.e, moe.down, moe.down_signs, s.ea, 0, slots);
+                sq.encodeMoeHsq4Gather(x.e, nax, moe.down, s.offsets, s.order, s.ey, slots, true);
+            } else {
+                sq.encodeRotQuantRowI8(x.e, moe.gate, moe.gate_signs, s.x, 0, nr);
+                sq.encodeMoeHsq4Decode(x.e, moe.gate, s.pick, s.eg, slots, c.topk);
+                if (!sioq_v098.canShareInput(moe.gate, moe.up)) {
+                    sq.encodeRotQuantRowI8(x.e, moe.up, moe.up_signs, s.x, 0, nr);
+                }
+                sq.encodeMoeHsq4Decode(x.e, moe.up, s.pick, s.eu, slots, c.topk);
+                x.glue(.swiglu, Args{ .rows = slots, .width = c.moe_intermediate }, &.{ b(s.eg), b(s.eu), A, b(s.ea) }, .{ c.moe_intermediate, slots, 1 }, .{ 256, 1, 1 }, false);
+                sq.encodeRotQuantRowI8(x.e, moe.down, moe.down_signs, s.ea, 0, slots);
+                sq.encodeMoeHsq4Decode(x.e, moe.down, s.pick, s.ey, slots, 1);
+            } else {
+                sq.encodeRotQuantRowI8(x.e, moe.gate, moe.gate_signs, s.x, 0, nr);
+                sq.encodeMoeHsq4Decode(x.e, moe.gate, s.pick, s.eg, slots, c.topk);
+                if (!sioq_v098.canShareInput(moe.gate, moe.up)) {
+                    sq.encodeRotQuantRowI8(x.e, moe.up, moe.up_signs, s.x, 0, nr);
+                }
+                sq.encodeMoeHsq4Decode(x.e, moe.up, s.pick, s.eu, slots, c.topk);
+                x.glue(.swiglu, Args{ .rows = slots, .width = c.moe_intermediate }, &.{ b(s.eg), b(s.eu), A, b(s.ea) }, .{ c.moe_intermediate, slots, 1 }, .{ 256, 1, 1 }, false);
+                sq.encodeRotQuantRowI8(x.e, moe.down, moe.down_signs, s.ea, 0, slots);
+                sq.encodeMoeHsq4Decode(x.e, moe.down, s.pick, s.ey, slots, 1);
+            }
+            try sq.encodeHi6(x.e, moe.shared.gu, s.x, 0, s.gate, 0, n);
+            x.glue(.swiglu_gu, Args{ .rows = nr, .width = c.shared_intermediate }, &.{ b(s.gate), A, b(s.act) }, .{ c.shared_intermediate, n, 1 }, .{ 256, 1, 1 }, false);
+            try sq.encodeHi6(x.e, moe.shared.down, s.act, 0, s.shared, 0, n);
+            const madd = Args{ .rows = nr, .width = c.hidden, .heads = c.topk, .eps = c.eps };
+            if (next) |w| {
+                x.glue(.moe_add_norm, madd, &.{ b(s.resid), b(s.ey), b(s.wts), b(s.shared), sb(sq, w), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
+            } else x.glue(.moe_add, madd, &.{ b(s.resid), b(s.ey), b(s.wts), b(s.shared), A }, .{ h, n, 1 }, .{ 256, 1, 1 }, false);
+        },
+    }
+}
+
 /// One stream's scratch rows base..: q, k normed (and rotated), k, v into its cache (a ring), attention to s.o's rows.
 fn attention(x: Enc, s: *st.Scratch, cache: *st.Cache, w: wts.Attention, i: usize, base: usize, n: usize) !void {
+    return attentionBuf(x, s, cache, t(w.q_norm), t(w.k_norm), t(w.sinks), i, base, n);
+}
+
+fn attentionBuf(x: Enc, s: *st.Scratch, cache: *st.Cache, q_norm: B, k_norm: B, sinks: B, i: usize, base: usize, n: usize) !void {
     const c = &x.m.config;
     const lay = c.layer[i];
     const start = cache.len;
@@ -334,7 +464,7 @@ fn attention(x: Enc, s: *st.Scratch, cache: *st.Cache, w: wts.Attention, i: usiz
     const ring = cache.ring(c, i);
     // q normed and rotated into s.qn; k (normed, rotated) and v into the cache at slot (start + r) % ring, or start + r
     const pa = PArgs{ .rows = nr, .heads = c.heads, .kv_heads = c.kv_heads, .dim = c.head_dim, .pos = @intCast(start), .ring = @intCast(ring), .rope = @intFromBool(lay.rope), .stride = @intCast(xrow), .eps = c.eps, .theta = c.theta };
-    x.glue(.prep, pa, &.{ bo(s.q, base * xrow * 2), t(w.q_norm), t(w.k_norm), A, qn, bo(cache.kv, cache.keys(i)), bo(cache.kv, cache.values(c, i)) }, .{ c.heads + c.kv_heads, n, 1 }, .{ 32, 1, 1 }, true);
+    x.glue(.prep, pa, &.{ bo(s.q, base * xrow * 2), q_norm, k_norm, A, qn, bo(cache.kv, cache.keys(i)), bo(cache.kv, cache.values(c, i)) }, .{ c.heads + c.kv_heads, n, 1 }, .{ 32, 1, 1 }, true);
     const k: usize = if (lay.kind == .sliding) 0 else 1;
     const keys = bo(cache.kv, cache.keys(i));
     const values = bo(cache.kv, cache.values(c, i));
@@ -343,7 +473,7 @@ fn attention(x: Enc, s: *st.Scratch, cache: *st.Cache, w: wts.Attention, i: usiz
         e.setPipeline(x.m.prompt_attn[k]);
         for ([_]B{ qn, keys, values, o }, 0..) |r, slot| e.setBuffer(r.buf, r.off, slot);
         e.setValue([2]i32{ @intCast(n), @intCast(start) }, 4);
-        e.setBuffer(w.sinks.buffer, w.sinks.offset, 5);
+        e.setBuffer(sinks.buf, sinks.off, 5);
         e.dispatchGroups(mtl.Size.of((n + 31) / 32, c.heads, 1), mtl.Size.of(@as(usize, c.head_dim) / 64 * 32, 1, 1));
         return;
     }
@@ -361,7 +491,7 @@ fn attention(x: Enc, s: *st.Scratch, cache: *st.Cache, w: wts.Attention, i: usiz
     e.setPipeline(x.m.pipe(.merge_vec));
     for ([_]mtl.Buffer{ s.pm, s.pl, s.po }, 0..) |r, slot| e.setBuffer(r, 0, slot);
     e.setValue(va, 3);
-    e.setBuffer(w.sinks.buffer, w.sinks.offset, 4);
+    e.setBuffer(sinks.buf, sinks.off, 4);
     e.setBuffer(o.buf, o.off, 5);
     e.dispatchGroups(mtl.Size.of(c.heads, n, 1), mtl.Size.of(1024, 1, 1));
 }

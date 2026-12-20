@@ -4,8 +4,9 @@ const std = @import("std");
 const cuda = @import("cuda");
 const glue = @import("cuda_glue.zig");
 const b16 = @import("cuda_b16.zig");
+const sioq = @import("cuda_sioq.zig");
 
-/// A rank's projection as stored: BF16, FP8, TFQ or whole mul1 matrices with independent rotations.
+/// A rank's projection as stored: BF16, FP8, TFQ, SiOQ v0.9.8 HI6, or whole mul1 matrices with independent rotations.
 pub const Proj = union(enum) {
     exl3: cuda.exl3.Weight,
     exl3_pair: [2]cuda.exl3.Weight,
@@ -16,6 +17,9 @@ pub const Proj = union(enum) {
     tfq3_pair: [2]cuda.tfq3.DenseWeight,
     tfq5: cuda.tfq5.DenseWeight,
     tfq5_pair: [2]cuda.tfq5.DenseWeight,
+    sioq: sioq.Weight,
+    sioq_pair: [2]sioq.Weight,
+    sioq_bf16: struct { a: sioq.Weight, b: u64, b_n: u32 },
 };
 
 /// x [m][k] (rows `x_stride` apart) by `w` into out [m][n]: bf16, or fp32 with `wide`; `part` the bf16 path's slices.
@@ -79,6 +83,38 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
             const elem: usize = if (wide) 4 else 2;
             try tk.dense(stream, p[0], x, x_stride, out, n, m, false, wide, set.tfq5_prefill);
             return tk.dense(stream, p[1], x, x_stride, out + p[0].n * elem, n, m, false, wide, set.tfq5_prefill);
+        },
+        .sioq => |q| {
+            if (q.n != n or (q.valid_hi - q.valid_lo) != k) return error.ShapeMismatch;
+            const sr = set.sioq orelse return error.FormatNotLoaded;
+            return sr.project(stream, q, x, x_stride, out, m, wide);
+        },
+        .sioq_pair => |p| {
+            if (p[0].n + p[1].n != n or (p[0].valid_hi - p[0].valid_lo) != k or (p[1].valid_hi - p[1].valid_lo) != k) return error.ShapeMismatch;
+            const sr = set.sioq orelse return error.FormatNotLoaded;
+            const elem: usize = if (wide) 4 else 2;
+            try sr.projectTo(stream, p[0], x, x_stride, out, n, m, wide);
+            return sr.projectTo(stream, p[1], x, x_stride, out + @as(usize, p[0].n) * elem, n, m, wide);
+        },
+        .sioq_bf16 => |p| {
+            if (p.a.n + p.b_n != n or (p.a.valid_hi - p.a.valid_lo) != k) return error.ShapeMismatch;
+            const sr = set.sioq orelse return error.FormatNotLoaded;
+            const elem: usize = if (wide) 4 else 2;
+            try sr.projectTo(stream, p.a, x, x_stride, out, n, m, wide);
+            try sr.ensureScratch(stream, m, p.a.k, m * @as(usize, p.b_n) * elem);
+            const tmp = sr.tmp_out.?.ptr;
+            try b16.matmul(set, stream, x, x_stride, p.b, tmp, part, m, p.b_n, k, wide);
+            var args: cuda.Args = .{};
+            args.add(tmp);
+            args.add(@as(c_longlong, @intCast(@as(usize, p.b_n) * elem)));
+            args.add(out + @as(usize, p.a.n) * elem);
+            args.add(@as(c_longlong, @intCast(n * elem)));
+            args.add(@as(c_int, @intCast(m)));
+            args.add(@as(c_int, @intCast(@as(usize, p.b_n) * elem)));
+            return @import("cuda_pdl.zig").launch(sr.copy_rows, .{
+                .grid = .{ .x = @intCast((m * @as(usize, p.b_n) * elem + 255) / 256) },
+                .block = .{ .x = 256 },
+            }, stream, &args);
         },
     }
 }

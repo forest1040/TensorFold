@@ -53,6 +53,7 @@ pub const qmmf_group = @import("qmmf_group.zig");
 pub const qmmf_half = @import("qmmf_half.zig");
 pub const fp8 = @import("fp8.zig");
 pub const mxfp8 = @import("mxfp8.zig");
+pub const e2m3 = @import("e2m3.zig");
 pub const exlr8 = @import("exlr8.zig");
 pub const experts_tile = @import("experts_tile.zig");
 pub const nvfp4 = @import("nvfp4.zig");
@@ -61,6 +62,9 @@ pub const segments = @import("segments.zig");
 pub const grouped = @import("grouped.zig");
 pub const qlinear = @import("qlinear.zig");
 pub const volta_affine = @import("volta_affine.zig");
+pub const sioq_hi6_lut64 = @import("sioq_hi6_lut64.zig");
+pub const sioq_hsq4_g16 = @import("sioq_hsq4_g16.zig");
+pub const sioq_sm70_hi6 = @import("sioq_sm70_hi6.zig");
 pub const w4a8 = @import("w4a8.zig");
 pub const norms = @import("norms.zig");
 pub const embed_rows = @import("embed_rows.zig");
@@ -188,6 +192,7 @@ test {
     _ = @import("qmmf_half.zig");
     _ = @import("fp8.zig");
     _ = @import("mxfp8.zig");
+    _ = @import("e2m3.zig");
     _ = carveout;
     _ = @import("nvfp4.zig");
     _ = @import("experts_tile.zig");
@@ -274,10 +279,15 @@ test {
 test {
     _ = @import("prefill_attribution_test.zig");
     _ = volta_affine;
+    _ = sioq_hi6_lut64;
+    _ = sioq_hsq4_g16;
+    _ = sioq_sm70_hi6;
 }
 
 pub const myelin = @import("myelin/root.zig");
+pub const nvfp4_shared = @import("nvfp4_moe_shared.zig");
 
 test {
     _ = myelin;
+    _ = nvfp4_shared;
 }

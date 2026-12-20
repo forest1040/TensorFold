@@ -30,6 +30,11 @@ pub fn schemaPrompt(value: ?[]const u8) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_SCHEMA_PROMPT", value, true);
 }
 
+/// ``TF_DSV41_TOKEN_CACHE``: 0 (default) or 1; caches post-normalized segments between added tokens (64 MiB LRU).
+pub fn tokenCache(value: ?[]const u8) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_TOKEN_CACHE", value, false);
+}
+
 /// Shared model/generation EOS plus the tokenizer's declared chat end, the tokens a reply stops on.
 pub fn eosIdsFor(a: Allocator, tok: *const tokenizer.Tokenizer, model: std.json.Value, generation: std.json.Value, config: std.json.Value, vocab: usize) ![]const u32 {
     const bound = try tokenizer.eos.vocabulary(model, vocab);
@@ -113,6 +118,8 @@ pub const HfText = struct {
         errdefer t.tok.deinit();
         // each request renders its chat up to three times, and a chat's earlier messages come back every turn
         t.tok.memo = try tokenizer.Memo.create(std.heap.smp_allocator, 64 << 20);
+        if (try tokenCache(@import("sys").environment.rawText("TF_DSV41_TOKEN_CACHE")))
+            t.tok.piece_memo = try tokenizer.Memo.create(std.heap.smp_allocator, 64 << 20);
         const config = readJson(io, a, dir, "tokenizer_config.json");
         // a Clef checkpoint's tokenizer splits words with the regex this field publishes, not tokenizer.json's
         const clef = if (std.fs.path.join(a, &.{ dir, "joint_head_config.json" })) |head| if (std.Io.Dir.cwd().access(io, head, .{})) |_| true else |_| false else |_| false;
@@ -587,6 +594,7 @@ test {
     _ = @import("hf_hidden_tools_test.zig");
     _ = @import("hf_eos_test.zig");
     _ = @import("hf_text_regex_test.zig");
+    _ = @import("hf_text_token_cache_test.zig");
     _ = @import("hf_post_processor_test.zig");
     _ = @import("dory_chat_test.zig");
     _ = @import("deepseek_chat_test.zig");

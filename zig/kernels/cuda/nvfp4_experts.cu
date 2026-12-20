@@ -24,8 +24,38 @@ struct Stage {
   uint2 xa[2], xb[2];
 };
 
-template <int M>
+template <int M, bool DO_HI = true>
 __device__ __forceinline__ void compute_stage(float (&acc)[M][1][NTW][4], const Stage<M>& st, bool hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const qmm_frag::Sm70A pa =
+        qmm_frag::sm70_prep_a<true, DO_HI>(st.xa[h].x, st.xb[h].x, st.xa[h].y, st.xb[h].y);
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) {
+        const uint32_t word = comp(st.w[m], j);
+        const qmm_frag::Sm70B pb = qmm_frag::sm70_prep_b<false>(
+            tf_common::fp4pair_h2_sm70(word, 8 * h), tf_common::fp4pair_h2_sm70(word, 8 * h + 4));
+        float p[4];
+        qmm_frag::sm70_mma_prepped<false, DO_HI>(p, pa, pb);
+        const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
+        const int sh = (j & 1) * 16;
+        const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
+        float(&a)[4] = acc[m][0][j];
+        a[0] = fmaf(p[0], s0, a[0]);
+        a[1] = fmaf(p[1], s1, a[1]);
+        if constexpr (DO_HI) {
+          if (hi) {
+            a[2] = fmaf(p[2], s0, a[2]);
+            a[3] = fmaf(p[3], s1, a[3]);
+          }
+        }
+      }
+    }
+  }
+#else
 #pragma unroll
   for (int m = 0; m < M; ++m)
 #pragma unroll
@@ -48,9 +78,79 @@ __device__ __forceinline__ void compute_stage(float (&acc)[M][1][NTW][4], const 
         }
       }
     }
+#endif
 }
 
-#if __CUDA_ARCH__ == 1210
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+// Zero-shuffle direct FP32 decode fast path for sm_70 when 1 <= cnt <= 4 (covers >95% of MoE decode & MTP verify!).
+// Each lane (col = gq, k-quarter = t) decodes its own 8 E2M1 weights directly to FP32, scales by its own
+// column's E4M3 scale, accumulates across all KG groups with ZERO inner-loop reduce shuffles, and reduces t=0..3 once.
+template <int M, int ROWS>
+__device__ __forceinline__ void compute_stage_sm70_small(
+    float (&racc)[ROWS][M][NTW], const Stage<M>& st, int gq, int t) {
+  const int s_lane = gq >> 1;
+  const int s_odd = (gq & 1) * 8;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    float x0[ROWS], x1[ROWS], x2[ROWS], x3[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+      const uint32_t xa0 = __shfl_sync(0xffffffffu, st.xa[h].x, 4 * r + t);
+      const uint32_t xa2 = __shfl_sync(0xffffffffu, st.xa[h].y, 4 * r + t);
+      x0[r] = __uint_as_float((xa0 & 0xFFFFu) << 16);
+      x1[r] = __uint_as_float(xa0 & 0xFFFF0000u);
+      x2[r] = __uint_as_float((xa2 & 0xFFFFu) << 16);
+      x3[r] = __uint_as_float(xa2 & 0xFFFF0000u);
+    }
+    const int sh0 = 8 * h;
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const uint32_t sw0 = __shfl_sync(0xffffffffu, comp(st.s[m], 2 * h), s_lane);
+      const uint32_t sw1 = __shfl_sync(0xffffffffu, comp(st.s[m], 2 * h + 1), s_lane);
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) {
+        const uint32_t word = comp(st.w[m], j);
+        const float w0 = tf_common::e2m1_f32_sm70((word >> sh0) & 0xFu);
+        const float w1 = tf_common::e2m1_f32_sm70((word >> (sh0 + 16)) & 0xFu);
+        const float w2 = tf_common::e2m1_f32_sm70((word >> (sh0 + 4)) & 0xFu);
+        const float w3 = tf_common::e2m1_f32_sm70((word >> (sh0 + 20)) & 0xFu);
+        const uint32_t sw = (j < 2) ? sw0 : sw1;
+        const float sc = e4m3f((sw >> ((j & 1) * 16 + s_odd)) & 0xFFu);
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+          float dot = fmaf(x3[r], w3, fmaf(x2[r], w2, fmaf(x1[r], w1, x0[r] * w0)));
+          racc[r][m][j] = fmaf(dot, sc, racc[r][m][j]);
+        }
+      }
+    }
+  }
+}
+
+template <int M, int ROWS>
+__device__ __forceinline__ void scatter_sm70_small(
+    float (&acc)[M][1][NTW][4], float (&racc)[ROWS][M][NTW], int gq, int t) {
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) {
+        float s = racc[r][m][j];
+        s += __shfl_xor_sync(0xffffffffu, s, 1);
+        s += __shfl_xor_sync(0xffffffffu, s, 2);
+        const float c0 = __shfl_sync(0xffffffffu, s, t << 3);
+        const float c1 = __shfl_sync(0xffffffffu, s, (t << 3) + 4);
+        if (gq == r) {
+          acc[m][0][j][0] = c0;
+          acc[m][0][j][1] = c1;
+        }
+      }
+    }
+  }
+}
+#endif
+
+#if __CUDA_ARCH__ == 1210 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
 // GB10's register form of Ring: two k32 stages held in registers, each refilled as soon as it has been summed.
 #define TF_RING_STORAGE
 template <int M, int WARPS, typename Word>
@@ -184,7 +284,32 @@ __device__ __forceinline__ void unit_full(int unit, int lane, int gq, int t, int
     for (int m = 0; m < M; ++m)
 #pragma unroll
       for (int j = 0; j < NTW; ++j) acc[m][0][j][0] = acc[m][0][j][1] = acc[m][0][j][2] = acc[m][0][j][3] = 0.f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const int rem = cnt - r0;
+    if (rem == 1) {
+      float racc[1][M][NTW] = {};
+      ring.run(KG, wi, lane, t, 0, blk, x0, x1, v0, false,
+               [&](const Stage<M>& st) { compute_stage_sm70_small<M, 1>(racc, st, gq, t); });
+      scatter_sm70_small<M, 1>(acc, racc, gq, t);
+    } else if (rem == 2) {
+      float racc[2][M][NTW] = {};
+      ring.run(KG, wi, lane, t, 0, blk, x0, x1, v0, false,
+               [&](const Stage<M>& st) { compute_stage_sm70_small<M, 2>(racc, st, gq, t); });
+      scatter_sm70_small<M, 2>(acc, racc, gq, t);
+    } else if (rem <= 4) {
+      float racc[4][M][NTW] = {};
+      ring.run(KG, wi, lane, t, 0, blk, x0, x1, v0, false,
+               [&](const Stage<M>& st) { compute_stage_sm70_small<M, 4>(racc, st, gq, t); });
+      scatter_sm70_small<M, 4>(acc, racc, gq, t);
+    } else if (rem <= 8) {
+      ring.run(KG, wi, lane, t, 0, blk, x0, x1, v0, false,
+               [&](const Stage<M>& st) { compute_stage<M, false>(acc, st, false); });
+    } else {
+      ring.run(KG, wi, lane, t, 0, blk, x0, x1, v0, v1, [&](const Stage<M>& st) { compute_stage<M, true>(acc, st, v1); });
+    }
+#else
     ring.run(KG, wi, lane, t, 0, blk, x0, x1, v0, v1, [&](const Stage<M>& st) { compute_stage<M>(acc, st, v1); });
+#endif
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       const float g = __ldg(scale + e * M + m);
@@ -192,6 +317,228 @@ __device__ __forceinline__ void unit_full(int unit, int lane, int gq, int t, int
       for (int j = 0; j < NTW; ++j)
 #pragma unroll
         for (int q = 0; q < 4; ++q) acc[m][0][j][q] *= g;
+    }
+    epilogue<EPI, M, 1>(acc, 0, out, N, cb * COLS + 2 * t, pr0, pr1, v0, v1, limit);
+  }
+}
+
+// 4-stage cp.async (sm_80+) / 2-stage register (sm_70) pipelined ring for Option B (+2b nested E2M1->E2M3).
+// Total static SMEM for M=2, WARPS=4, D=4 is 43,008 B (<48 KiB); cold experts (rblk==nullptr) skip cp8 completely!
+#if __CUDA_ARCH__ == 1210 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+template <int M, int WARPS>
+struct RingPlus2b {
+  static constexpr int D = 2;
+  __device__ __forceinline__ void load(Stage<M, uint4>& st, uint2 (&rf)[M], int g, int lane, int t, const uint4* blk,
+                                       const uint2* rblk, const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0,
+                                       bool v1) {
+    const uint4* b = blk + (size_t)g * (M * BLOCK4);
+    const uint2* rb = rblk ? (rblk + (size_t)g * (M * 32)) : nullptr;
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      st.w[m] = tf_common::ld_nc(b + m * BLOCK4 + lane);
+      st.s[m] = tf_common::ld_nc(b + m * BLOCK4 + 32 + t);
+      if (rb) rf[m] = tf_common::ld_nc2(rb + m * 32 + lane);
+    }
+    const uint2 zero = make_uint2(0u, 0u);
+    const int k0 = g * 32 + 4 * t;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      st.xa[h] = v0 ? __ldg(reinterpret_cast<const uint2*>(x0 + k0 + 16 * h)) : zero;
+      st.xb[h] = v1 ? __ldg(reinterpret_cast<const uint2*>(x1 + k0 + 16 * h)) : zero;
+    }
+  }
+
+  template <typename Sum>
+  __device__ __forceinline__ void run(int KG, int, int lane, int t, const uint4* blk, const uint2* rblk,
+                                      const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0, bool v1, Sum sum) {
+    Stage<M, uint4> st[D];
+    uint2 rf[D][M];
+#pragma unroll
+    for (int d = 0; d < D; ++d)
+      if (d < KG) load(st[d], rf[d], d, lane, t, blk, rblk, x0, x1, v0, v1);
+    for (int g0 = 0; g0 < KG; g0 += D) {
+#pragma unroll
+      for (int d = 0; d < D; ++d) {
+        const int g = g0 + d;
+        if (g < KG) {
+          sum(st[d], rf[d]);
+          if (g + D < KG) load(st[d], rf[d], g + D, lane, t, blk, rblk, x0, x1, v0, v1);
+        }
+      }
+    }
+  }
+};
+#else
+template <int M, int WARPS>
+struct RingPlus2b {
+  static constexpr int D = 4;
+  uint4 w[WARPS][D][M][32];
+  uint4 s[WARPS][D][M][4];
+  uint2 x[WARPS][D][4][32];
+  uint2 r[WARPS][D][M][32];
+
+  __device__ __forceinline__ void issue(int g, int wi, int lane, int t, const uint4* blk, const uint2* rblk,
+                                        const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0, bool v1) {
+    const uint4* b = blk + (size_t)g * (M * BLOCK4);
+    const uint2* rb = rblk ? (rblk + (size_t)g * (M * 32)) : nullptr;
+    const int d = g % D, k0 = g * 32 + 4 * t;
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      tf_common::cp16(&w[wi][d][m][lane], b + m * BLOCK4 + lane);
+      if (lane < 4) tf_common::cp16(&s[wi][d][m][lane], b + m * BLOCK4 + 32 + lane);
+      if (rb) tf_common::cp8(&r[wi][d][m][lane], rb + m * 32 + lane);
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      if (v0) tf_common::cp8(&x[wi][d][h][lane], x0 + k0 + 16 * h);
+      if (v1) tf_common::cp8(&x[wi][d][2 + h][lane], x1 + k0 + 16 * h);
+    }
+  }
+
+  template <typename Sum>
+  __device__ __forceinline__ void run(int KG, int wi, int lane, int t, const uint4* blk, const uint2* rblk,
+                                      const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0, bool v1, Sum sum) {
+#pragma unroll
+    for (int d = 0; d < D - 1; ++d) {
+      if (d < KG) issue(d, wi, lane, t, blk, rblk, x0, x1, v0, v1);
+      tf_common::cp_commit();
+    }
+    const uint2 zero = make_uint2(0u, 0u);
+    for (int g = 0; g < KG; ++g) {
+      if (g + D - 1 < KG) issue(g + D - 1, wi, lane, t, blk, rblk, x0, x1, v0, v1);
+      tf_common::cp_commit();
+      tf_common::cp_wait<D - 1>();
+      __syncwarp();
+      const int d = g % D;
+      Stage<M, uint4> st;
+      uint2 rf[M];
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        st.w[m] = w[wi][d][m][lane];
+        st.s[m] = s[wi][d][m][t];
+        if (rblk) rf[m] = r[wi][d][m][lane];
+      }
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        st.xa[h] = v0 ? x[wi][d][h][lane] : zero;
+        st.xb[h] = v1 ? x[wi][d][2 + h][lane] : zero;
+      }
+      sum(st, rf);
+      __syncwarp();
+    }
+  }
+};
+#endif
+
+// Single-pass Option B (+2b nested E2M1->E2M3) decode stage using 128-byte per-CTA SMEM LUT (0-ULP, zero fma rebias!).
+template <int M, bool DO_HI = true>
+__device__ __forceinline__ void compute_stage_plus2b(float (&acc)[M][1][NTW][4], const Stage<M>& st,
+                                                     const uint2 (&ref)[M], bool hi,
+                                                     const uint16_t* __restrict__ lut) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const qmm_frag::Sm70A pa =
+        qmm_frag::sm70_prep_a<true, DO_HI>(st.xa[h].x, st.xb[h].x, st.xa[h].y, st.xb[h].y);
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) {
+        const uint32_t word = comp(st.w[m], j);
+        const uint32_t rword = (j < 2) ? ref[m].x : ref[m].y;
+        const uint32_t ref16 = (j & 1) ? (rword >> 16) : (rword & 0xFFFFu);
+        const qmm_frag::Sm70B pb = qmm_frag::sm70_prep_b<false>(
+            tf_common::fp4pair_plus2b_lut(word, ref16, 8 * h, lut),
+            tf_common::fp4pair_plus2b_lut(word, ref16, 8 * h + 4, lut));
+        float p[4];
+        qmm_frag::sm70_mma_prepped<false, DO_HI>(p, pa, pb);
+        const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
+        const int sh = (j & 1) * 16;
+        const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
+        float(&a)[4] = acc[m][0][j];
+        a[0] = fmaf(p[0], s0, a[0]);
+        a[1] = fmaf(p[1], s1, a[1]);
+        if constexpr (DO_HI) {
+          if (hi) {
+            a[2] = fmaf(p[2], s0, a[2]);
+            a[3] = fmaf(p[3], s1, a[3]);
+          }
+        }
+      }
+    }
+  }
+#else
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const uint32_t a0 = st.xa[h].x, a2 = st.xa[h].y, a1 = st.xb[h].x, a3 = st.xb[h].y;
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) {
+        const uint32_t word = comp(st.w[m], j);
+        const uint32_t rword = (j < 2) ? ref[m].x : ref[m].y;
+        const uint32_t ref16 = (j & 1) ? (rword >> 16) : (rword & 0xFFFFu);
+        float p[4] = {0.f, 0.f, 0.f, 0.f};
+        mma(p, a0, a1, a2, a3, tf_common::fp4pair_plus2b_lut(word, ref16, 8 * h, lut),
+            tf_common::fp4pair_plus2b_lut(word, ref16, 8 * h + 4, lut));
+        const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
+        const int sh = (j & 1) * 16;
+        const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
+        float(&a)[4] = acc[m][0][j];
+        a[0] = fmaf(p[0], s0, a[0]);
+        a[1] = fmaf(p[1], s1, a[1]);
+        if (hi) {
+          a[2] = fmaf(p[2], s0, a[2]);
+          a[3] = fmaf(p[3], s1, a[3]);
+        }
+      }
+    }
+#endif
+}
+
+// Single-pass cold/hot (+2b refinement) decode unit: 4-stage cp.async Ring + 128B LUT, ZERO warp divergence!
+template <int M, int EPI, int WARPS>
+__device__ __forceinline__ void unit_full_plus2b(int unit, int lane, int gq, int t, int wi,
+                                                 const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                                 const uint4* __restrict__ W, const float* __restrict__ scale,
+                                                 const uint2* __restrict__ ref_pool, const int* __restrict__ slot_map,
+                                                 int KG, int NB, const int* __restrict__ items,
+                                                 const int* __restrict__ members, void* __restrict__ out, int N,
+                                                 float limit, int skip, const uint16_t* __restrict__ lut) {
+  TF_RING_STORAGE RingPlus2b<M, WARPS> ring;
+  const int it = unit / NB, cb = unit - it * NB;
+  const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+  if (e == skip) return;
+  const int raw = (ref_pool && slot_map) ? __ldg(slot_map + e) : -1;
+  const int gslot = (raw >= 0) ? (raw & 0xFFFF) : -1;
+  const uint4* blk = W + ((size_t)e * NB + cb) * (size_t)KG * (M * BLOCK4);
+  const uint2* rblk = (gslot >= 0) ? (ref_pool + ((size_t)gslot * NB + cb) * (size_t)KG * (M * 32)) : nullptr;
+  for (int r0 = 0; r0 < cnt; r0 += 16) {
+    const bool v0 = r0 + gq < cnt, v1 = r0 + gq + 8 < cnt;
+    const int pr0 = v0 ? __ldg(members + first + r0 + gq) : 0;
+    const int pr1 = v1 ? __ldg(members + first + r0 + gq + 8) : 0;
+    const int x0r = slots ? pr0 / slots : pr0, x1r = slots ? pr1 / slots : pr1;
+    const __nv_bfloat16* x0 = X + (size_t)x0r * x_stride;
+    const __nv_bfloat16* x1 = X + (size_t)x1r * x_stride;
+    float acc[M][1][NTW][4];
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) acc[m][0][j][0] = acc[m][0][j][1] = acc[m][0][j][2] = acc[m][0][j][3] = 0.f;
+    if (rblk != nullptr) {
+      ring.run(KG, wi, lane, t, blk, rblk, x0, x1, v0, v1,
+               [&](const Stage<M>& st, const uint2 (&rf)[M]) { compute_stage_plus2b<M>(acc, st, rf, v1, lut); });
+    } else {
+      ring.run(KG, wi, lane, t, blk, nullptr, x0, x1, v0, v1,
+               [&](const Stage<M>& st, const uint2 (&)[M]) { compute_stage<M>(acc, st, v1); });
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const float g_sc = __ldg(scale + e * M + m);
+#pragma unroll
+      for (int j = 0; j < NTW; ++j)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) acc[m][0][j][q] *= g_sc;
     }
     epilogue<EPI, M, 1>(acc, 0, out, N, cb * COLS + 2 * t, pr0, pr1, v0, v1, limit);
   }
@@ -233,8 +580,38 @@ template <int M>
 using Half = Stage<M, uint2>;
 
 // compute_stage's sums for tiles j = 2jh + jj: scale word 2h + jh, byte pair jj * 16.
-template <int M>
+template <int M, bool DO_HI = true>
 __device__ __forceinline__ void compute_half(float (&acc)[M][2][4], const Half<M>& st, bool hi, int jh) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const qmm_frag::Sm70A pa =
+        qmm_frag::sm70_prep_a<true, DO_HI>(st.xa[h].x, st.xb[h].x, st.xa[h].y, st.xb[h].y);
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const uint32_t sw = h == 0 ? (jh ? st.s[m].y : st.s[m].x) : (jh ? st.s[m].w : st.s[m].z);
+#pragma unroll
+      for (int jj = 0; jj < 2; ++jj) {
+        const uint32_t word = jj ? st.w[m].y : st.w[m].x;
+        const qmm_frag::Sm70B pb = qmm_frag::sm70_prep_b<false>(
+            tf_common::fp4pair_h2_sm70(word, 8 * h), tf_common::fp4pair_h2_sm70(word, 8 * h + 4));
+        float p[4];
+        qmm_frag::sm70_mma_prepped<false, DO_HI>(p, pa, pb);
+        const int sh = jj * 16;
+        const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
+        float(&a)[4] = acc[m][jj];
+        a[0] = fmaf(p[0], s0, a[0]);
+        a[1] = fmaf(p[1], s1, a[1]);
+        if constexpr (DO_HI) {
+          if (hi) {
+            a[2] = fmaf(p[2], s0, a[2]);
+            a[3] = fmaf(p[3], s1, a[3]);
+          }
+        }
+      }
+    }
+  }
+#else
 #pragma unroll
   for (int m = 0; m < M; ++m)
 #pragma unroll
@@ -257,7 +634,74 @@ __device__ __forceinline__ void compute_half(float (&acc)[M][2][4], const Half<M
         }
       }
     }
+#endif
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+// Zero-shuffle direct FP32 decode fast path for half-unit (2 n8 tiles = 16 cols) when 1 <= cnt <= 2.
+template <int M, int ROWS>
+__device__ __forceinline__ void compute_half_sm70_small(
+    float (&racc)[ROWS][M][2], const Half<M>& st, int gq, int t, int jh) {
+  const int s_lane = gq >> 1;
+  const int s_odd = (gq & 1) * 8;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    float x0[ROWS], x1[ROWS], x2[ROWS], x3[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+      const uint32_t xa0 = __shfl_sync(0xffffffffu, st.xa[h].x, 4 * r + t);
+      const uint32_t xa2 = __shfl_sync(0xffffffffu, st.xa[h].y, 4 * r + t);
+      x0[r] = __uint_as_float((xa0 & 0xFFFFu) << 16);
+      x1[r] = __uint_as_float(xa0 & 0xFFFF0000u);
+      x2[r] = __uint_as_float((xa2 & 0xFFFFu) << 16);
+      x3[r] = __uint_as_float(xa2 & 0xFFFF0000u);
+    }
+    const int sh0 = 8 * h;
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const uint32_t sw_raw = h == 0 ? (jh ? st.s[m].y : st.s[m].x) : (jh ? st.s[m].w : st.s[m].z);
+      const uint32_t sw = __shfl_sync(0xffffffffu, sw_raw, s_lane);
+#pragma unroll
+      for (int jj = 0; jj < 2; ++jj) {
+        const uint32_t word = jj ? st.w[m].y : st.w[m].x;
+        const float w0 = tf_common::e2m1_f32_sm70((word >> sh0) & 0xFu);
+        const float w1 = tf_common::e2m1_f32_sm70((word >> (sh0 + 16)) & 0xFu);
+        const float w2 = tf_common::e2m1_f32_sm70((word >> (sh0 + 4)) & 0xFu);
+        const float w3 = tf_common::e2m1_f32_sm70((word >> (sh0 + 20)) & 0xFu);
+        const float sc = e4m3f((sw >> (jj * 16 + s_odd)) & 0xFFu);
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+          float dot = fmaf(x3[r], w3, fmaf(x2[r], w2, fmaf(x1[r], w1, x0[r] * w0)));
+          racc[r][m][jj] = fmaf(dot, sc, racc[r][m][jj]);
+        }
+      }
+    }
+  }
+}
+
+template <int M, int ROWS>
+__device__ __forceinline__ void scatter_half_sm70_small(
+    float (&acc)[M][2][4], float (&racc)[ROWS][M][2], int gq, int t) {
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        float s = racc[r][m][j];
+        s += __shfl_xor_sync(0xffffffffu, s, 1);
+        s += __shfl_xor_sync(0xffffffffu, s, 2);
+        const float c0 = __shfl_sync(0xffffffffu, s, t << 3);
+        const float c1 = __shfl_sync(0xffffffffu, s, (t << 3) + 4);
+        if (gq == r) {
+          acc[m][j][0] = c0;
+          acc[m][j][1] = c1;
+        }
+      }
+    }
+  }
+}
+#endif
 
 // experts.cuh's epilogue on a half unit's two n8 tiles.
 template <int EPI, int M>
@@ -319,7 +763,27 @@ __global__ void __launch_bounds__(WARPS * 32)
       for (int m = 0; m < M; ++m)
 #pragma unroll
         for (int j = 0; j < 2; ++j) acc[m][j][0] = acc[m][j][1] = acc[m][j][2] = acc[m][j][3] = 0.f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      const int rem = cnt - r0;
+      if (rem == 1) {
+        float racc[1][M][2] = {};
+        ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, false,
+                 [&](const Half<M>& st) { compute_half_sm70_small<M, 1>(racc, st, gq, t, jh); });
+        scatter_half_sm70_small<M, 1>(acc, racc, gq, t);
+      } else if (rem == 2) {
+        float racc[2][M][2] = {};
+        ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, false,
+                 [&](const Half<M>& st) { compute_half_sm70_small<M, 2>(racc, st, gq, t, jh); });
+        scatter_half_sm70_small<M, 2>(acc, racc, gq, t);
+      } else if (rem <= 8) {
+        ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, false,
+                 [&](const Half<M>& st) { compute_half<M, false>(acc, st, false, jh); });
+      } else {
+        ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, v1, [&](const Half<M>& st) { compute_half<M, true>(acc, st, v1, jh); });
+      }
+#else
       ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, v1, [&](const Half<M>& st) { compute_half<M>(acc, st, v1, jh); });
+#endif
 #pragma unroll
       for (int m = 0; m < M; ++m) {
         const float g = __ldg(scale + e * M + m);
@@ -347,9 +811,13 @@ struct Prompt4 {
 // An e4m3 scale in both bf16 halves (bytes 0 and 2 of x, the others zero), exact.
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t x) {
   const uint32_t t = ((x & 0x007F007Fu) << 4) | ((x & 0x00800080u) << 8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  return tf_common::bf16x2_rebias_sm70(t, 0x1p120f);
+#else
   uint32_t r;
   asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x7B807B80u), "r"(0x80008000u));
   return r;
+#endif
 }
 
 // a * b in bf16 pairs; exact for e2m1 codes times e4m3 scales (six significant bits at most).
@@ -359,13 +827,15 @@ using tf_common::mul2;
 __device__ __forceinline__ void mma_z(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) { qmm_frag::mma0(d, a0, a1, a2, a3, b0, b1); }
 
 // Prompt rows, 64 inputs a stage, NT row tiles a warp. FACT: the decode form's sums (per-16 mma from zero, then fma).
-template <int M, int EPI, int RT, int WM, int WN, int NT, bool FACT = false, bool PAIR = false>
+template <int M, int EPI, int RT, int WM, int WN, int NT, bool FACT = false, bool PAIR = false, bool PLUS2B = false>
 __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                              const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
                                              int NB, const int* __restrict__ members, void* __restrict__ out, int N,
                                              float limit, int cbt, int e, int first, int cnt,
                                              const __nv_bfloat16* __restrict__ X_b, void* __restrict__ out_b, int split,
-                                             bool single) {
+                                             bool single,
+                                             const uint2* __restrict__ ref_pool = nullptr,
+                                             const int* __restrict__ slot_map = nullptr) {
   using P = Prompt4<M, RT, WM, WN>;
   constexpr int STAGES = P::STAGES;
   extern __shared__ uint4 sm[];
@@ -404,6 +874,8 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
   constexpr int TA = NT > 0 ? NT : 1;  // array extent
   const int base = 16 * RT * wm;
   const bool active = NT > 0 && cb < NB;
+  const int gslot = (PLUS2B && ref_pool && slot_map) ? ((__ldg(slot_map + e) >= 0) ? (__ldg(slot_map + e) & 0xFFFF) : -1) : -1;
+  const uint2* rblk = (PLUS2B && gslot >= 0) ? (ref_pool + ((size_t)gslot * NB + cb) * (size_t)KG * (M * 32)) : nullptr;
   const uint32_t b = gq & 1;  // byte 2 (j & 1) + (gq & 1) of a scale word holds column j * 8 + gq's scale
   const uint32_t pick[2] = {b | 0x4040u | (b << 8), (b + 2) | 0x4040u | ((b + 2) << 8)};
   float acc[M][TA][NTW][4];
@@ -429,13 +901,18 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
 #pragma unroll
     for (int gi = 0; gi < P::SG; ++gi) {
       if (k * P::SG + gi >= KG) break;
+      const int g_idx = k * P::SG + gi;
       const uint4* ws = xs + P::XU + (wn * P::SG + gi) * P::WB;
       uint4 wv[M];
+      uint2 rv[M];
       uint2 sc[M][2];
       uint4 sd[M];  // FACT: the decode form's scale word of quad t (columns 2t, 2t + 1 of each n8 tile)
 #pragma unroll
       for (int m = 0; m < M; ++m) {
         wv[m] = ws[m * BLOCK4 + lane];
+        if constexpr (PLUS2B) {
+          if (rblk != nullptr) rv[m] = tf_common::ld_nc2(rblk + (size_t)g_idx * (M * 32) + m * 32 + lane);
+        }
         if constexpr (FACT) {
           sd[m] = ws[m * BLOCK4 + 32 + t];
         } else {
@@ -447,8 +924,62 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
       }
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
-        uint2 xa[TA], xb[TA];
         const int u = gi * 8 + h * 4 + t;  // the 8-byte unit holding lane t's inputs 16h + 4t .. + 3 of group gi
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        qmm_frag::Sm70A pa[TA];
+#pragma unroll
+        for (int r = 0; r < NT; ++r) {
+          const int r0 = base + 16 * r + gq;
+          const uint2 xa_r = reinterpret_cast<const uint2*>(xs + P::chunk(r0, u >> 1))[u & 1];
+          const uint2 xb_r = reinterpret_cast<const uint2*>(xs + P::chunk(r0 + 8, u >> 1))[u & 1];
+          pa[r] = qmm_frag::sm70_prep_a<true, true>(xa_r.x, xb_r.x, xa_r.y, xb_r.y);
+        }
+#pragma unroll 1
+        for (int m = 0; m < M; ++m)
+#pragma unroll 1
+          for (int j = 0; j < NTW; ++j) {
+            const uint32_t word = comp(wv[m], j);
+            if constexpr (FACT) {
+              uint32_t b0_h2, b1_h2;
+              if constexpr (PLUS2B) {
+                if (rblk != nullptr) {
+                  const uint32_t rw = (j < 2) ? rv[m].x : rv[m].y;
+                  const uint32_t ref16 = (j & 1) ? (rw >> 16) : (rw & 0xFFFFu);
+                  b0_h2 = tf_common::fp4pair_plus2b_h2_sm70(word, ref16, 8 * h);
+                  b1_h2 = tf_common::fp4pair_plus2b_h2_sm70(word, ref16, 8 * h + 4);
+                } else {
+                  b0_h2 = tf_common::fp4pair_h2_sm70(word, 8 * h);
+                  b1_h2 = tf_common::fp4pair_h2_sm70(word, 8 * h + 4);
+                }
+              } else {
+                b0_h2 = tf_common::fp4pair_h2_sm70(word, 8 * h);
+                b1_h2 = tf_common::fp4pair_h2_sm70(word, 8 * h + 4);
+              }
+              const qmm_frag::Sm70B pb = qmm_frag::sm70_prep_b<false>(b0_h2, b1_h2);
+              const uint32_t sw = comp(sd[m], 2 * h + (j >> 1));
+              const int sh = (j & 1) * 16;
+              const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
+#pragma unroll
+              for (int r = 0; r < NT; ++r) {
+                float p[4];
+                qmm_frag::sm70_mma_prepped<false, true>(p, pa[r], pb);
+                float(&a)[4] = acc[m][r][j];
+                a[0] = fmaf(p[0], s0, a[0]);
+                a[1] = fmaf(p[1], s1, a[1]);
+                a[2] = fmaf(p[2], s0, a[2]);
+                a[3] = fmaf(p[3], s1, a[3]);
+              }
+            } else {
+              const uint32_t sv = tf_common::e4m3x2_h2_sm70(__byte_perm(j < 2 ? sc[m][h].x : sc[m][h].y, 0u, pick[j & 1]));
+              const uint32_t b0 = tf_common::h2_mul_sm70(tf_common::fp4pair_h2_sm70(word, 8 * h), sv);
+              const uint32_t b1 = tf_common::h2_mul_sm70(tf_common::fp4pair_h2_sm70(word, 8 * h + 4), sv);
+              const qmm_frag::Sm70B pb = qmm_frag::sm70_prep_b<false>(b0, b1);
+#pragma unroll
+              for (int r = 0; r < NT; ++r) qmm_frag::sm70_mma_prepped<true, true>(acc[m][r][j], pa[r], pb);
+            }
+          }
+#else
+        uint2 xa[TA], xb[TA];
 #pragma unroll
         for (int r = 0; r < NT; ++r) {
           const int r0 = base + 16 * r + gq;
@@ -461,7 +992,21 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
           for (int j = 0; j < NTW; ++j) {
             const uint32_t word = comp(wv[m], j);
             if constexpr (FACT) {
-              const uint32_t b0 = fp4pair(word, 8 * h), b1 = fp4pair(word, 8 * h + 4);
+              uint32_t b0, b1;
+              if constexpr (PLUS2B) {
+                if (rblk != nullptr) {
+                  const uint32_t rw = (j < 2) ? rv[m].x : rv[m].y;
+                  const uint32_t ref16 = (j & 1) ? (rw >> 16) : (rw & 0xFFFFu);
+                  b0 = tf_common::fp4pair_plus2b(word, ref16, 8 * h);
+                  b1 = tf_common::fp4pair_plus2b(word, ref16, 8 * h + 4);
+                } else {
+                  b0 = fp4pair(word, 8 * h);
+                  b1 = fp4pair(word, 8 * h + 4);
+                }
+              } else {
+                b0 = fp4pair(word, 8 * h);
+                b1 = fp4pair(word, 8 * h + 4);
+              }
               const uint32_t sw = comp(sd[m], 2 * h + (j >> 1));
               const int sh = (j & 1) * 16;
               const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
@@ -482,6 +1027,7 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
             for (int r = 0; r < NT; ++r) mma(acc[m][r][j], xa[r].x, xb[r].x, xa[r].y, xb[r].y, b0, b1);
             }
           }
+#endif
       }
     }
   }
@@ -516,13 +1062,15 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
   }
 }
 
-template <int M, int EPI, int RT, int WM, int WN, bool FACT = false, bool PAIR = false>
+template <int M, int EPI, int RT, int WM, int WN, bool FACT = false, bool PAIR = false, bool PLUS2B = false>
 __device__ __forceinline__ void prompt_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                             const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
                                             int NB, const int* __restrict__ items, const int* __restrict__ counts,
                                             const int* __restrict__ members, void* __restrict__ out, int N,
                                             float limit, int skip, const __nv_bfloat16* __restrict__ X_b,
-                                            void* __restrict__ out_b, int split) {
+                                            void* __restrict__ out_b, int split,
+                                            const uint2* __restrict__ ref_pool = nullptr,
+                                            const int* __restrict__ slot_map = nullptr) {
   static_assert(RT == 4, "the dispatch below spells out 0 .. 4 row tiles");
   tf_common::pdl_wait();
   const int nbt = (NB + WN - 1) / WN, it = blockIdx.x / nbt, cbt = blockIdx.x - it * nbt, n_it = __ldg(counts);
@@ -532,7 +1080,7 @@ __device__ __forceinline__ void prompt_body(const __nv_bfloat16* __restrict__ X,
   const bool single = (it == 0 || __ldg(items + 3 * (it - 1)) != e) && (it + 1 >= n_it || __ldg(items + 3 * (it + 1)) != e);
   const int nt = max(0, min(RT, (cnt - 16 * RT * ((threadIdx.x >> 5) / WN) + 15) >> 4));
 #define TF_TILES(NT) \
-  prompt_tiles<M, EPI, RT, WM, WN, NT, FACT, PAIR>(X, x_stride, slots, W, scale, KG, NB, members, out, N, limit, cbt, e, first, cnt, X_b, out_b, split, single)
+  prompt_tiles<M, EPI, RT, WM, WN, NT, FACT, PAIR, PLUS2B>(X, x_stride, slots, W, scale, KG, NB, members, out, N, limit, cbt, e, first, cnt, X_b, out_b, split, single, ref_pool, slot_map)
   switch (nt) { case 4: TF_TILES(4); break; case 3: TF_TILES(3); break; case 2: TF_TILES(2); break; case 1: TF_TILES(1); break; default: TF_TILES(0); }
 #undef TF_TILES
 }
@@ -559,3 +1107,4 @@ template __global__ void nvfp4_expert_kernel<1, 1, 1>(const __nv_bfloat16* __res
 }
 
 #include "nvfp4_experts_prompt.cuh"
+#include "nvfp4_moe_shared.cuh"

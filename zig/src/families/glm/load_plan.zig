@@ -13,15 +13,25 @@ const tfq3 = @import("tfq3.zig");
 pub const fit_reading = @import("fit_reading.zig");
 pub const fit_candidates = @import("fit_candidates.zig");
 
-/// The checkpoint's identity for a peer: its config and weight index, hashed.
+/// The checkpoint's identity for a peer: its config and weight index (or SIOQ shard-0 prefix), hashed.
 pub fn modelHash(gpa: std.mem.Allocator, dir: []const u8, config: []const u8) !u64 {
-    const path = try std.fmt.allocPrintSentinel(gpa, "{s}/model.safetensors.index.json", .{dir}, 0);
-    defer gpa.free(path);
-    const f = try mtl.MappedFile.open(path);
-    defer f.deinit();
     var h = std.hash.Wyhash.init(0x474c4d);
     h.update(config);
-    h.update(f.bytes[0..f.size]);
+    const sioq_path = try std.fmt.allocPrintSentinel(gpa, "{s}/model.sioq.index.json", .{dir}, 0);
+    defer gpa.free(sioq_path);
+    const sf_path = try std.fmt.allocPrintSentinel(gpa, "{s}/model.safetensors.index.json", .{dir}, 0);
+    defer gpa.free(sf_path);
+    const idx = mtl.MappedFile.open(sioq_path) catch (mtl.MappedFile.open(sf_path) catch null);
+    if (idx) |f| {
+        defer f.deinit();
+        h.update(f.bytes[0..f.size]);
+        return h.final();
+    }
+    const s0_path = try std.fmt.allocPrintSentinel(gpa, "{s}/model-00000.sioq", .{dir}, 0);
+    defer gpa.free(s0_path);
+    const s0 = try mtl.MappedFile.open(s0_path);
+    defer s0.deinit();
+    h.update(s0.bytes[0..@min(s0.size, 65536)]);
     return h.final();
 }
 

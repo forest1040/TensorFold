@@ -17,18 +17,16 @@ pub const Ahead = prefetching.Ahead;
 pub const max_readers = prefetching.max_readers;
 pub const loadReaders = prefetching.configured;
 
-/// The checkpoint's shard paths by name: model.safetensors.index.json's weight map, else every model*.safetensors.
+/// The checkpoint's shard paths by name: model.sioq.index.json / model.safetensors.index.json's weight map, else every model*.safetensors or model*.sioq.
 pub fn shardFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![][:0]u8 {
     var names: std.ArrayList([:0]u8) = .empty;
     errdefer {
         for (names.items) |n| gpa.free(n);
         names.deinit(gpa);
     }
-    const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
-    defer gpa.free(index);
-    if (Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26))) |text| {
-        defer gpa.free(text);
-        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+    if (try index_format.readIndex(gpa, io, dir)) |found| {
+        defer gpa.free(found.text);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, found.text, .{});
         defer parsed.deinit();
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         defer seen.deinit(gpa);
@@ -39,16 +37,29 @@ pub fn shardFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![][:0]u8 {
             try names.ensureUnusedCapacity(gpa, 1);
             names.appendAssumeCapacity(try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, file }, 0));
         }
-    } else |err| {
-        if (err != error.FileNotFound) return err;
+    } else {
+        var sioq_names: std.ArrayList([:0]u8) = .empty;
+        defer {
+            for (sioq_names.items) |n| gpa.free(n);
+            sioq_names.deinit(gpa);
+        }
         var d = try Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
         defer d.close(io);
         var it = d.iterate();
         while (try it.next(io)) |e| {
             if (e.kind != .file and e.kind != .sym_link) continue;
-            if (!std.mem.startsWith(u8, e.name, "model") or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
-            try names.ensureUnusedCapacity(gpa, 1);
-            names.appendAssumeCapacity(try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, e.name }, 0));
+            if (!std.mem.startsWith(u8, e.name, "model")) continue;
+            if (std.mem.endsWith(u8, e.name, ".safetensors")) {
+                try names.ensureUnusedCapacity(gpa, 1);
+                names.appendAssumeCapacity(try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, e.name }, 0));
+            } else if (std.mem.endsWith(u8, e.name, ".sioq")) {
+                try sioq_names.ensureUnusedCapacity(gpa, 1);
+                sioq_names.appendAssumeCapacity(try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, e.name }, 0));
+            }
+        }
+        if (names.items.len == 0 and sioq_names.items.len > 0) {
+            names = sioq_names;
+            sioq_names = .empty;
         }
     }
     if (names.items.len == 0) return error.NoSafetensors;

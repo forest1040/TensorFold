@@ -77,9 +77,10 @@ pub fn embedded(b: *std.Build, lib: std.Build.LazyPath, file: []const u8) *std.B
 pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, draft_ids: *std.Build.Module, build_options: *std.Build.Step.Options, test_step: *std.Build.Step, metal_lib: ?[]const u8) void {
     const metal_std = b.option([]const u8, "metal-std", "Metal language version (default: MLX's for this macOS)") orelse mlxMetalStd(b);
     // Without the offline compiler the tests embed empty metallibs; the programs that load them stop instead.
-    const shaders = hasMetalCompiler(b);
+    const offline_metallib = b.option(bool, "offline-metallib", "Compile offline Metal libraries (nemotron/drama3/kimi)") orelse true;
+    const shaders = offline_metallib and hasMetalCompiler(b);
     const no_shaders = b.addWriteFiles().add("no-shaders.metallib", "");
-    const no_compiler: ?*std.Build.Step = if (shaders) null else &b.addFail("this program embeds compiled Metal shaders: install Xcode").step;
+    const no_compiler: ?*std.Build.Step = if (shaders or !offline_metallib) null else &b.addFail("this program embeds compiled Metal shaders: install Xcode").step;
 
     // MLX's mx.fast.metal_kernel JIT: MTLCompileOptions mathMode safe, fp32 functions fast (the default), its...
     const mlx_flags = mlxFlags(b, metal_std);
@@ -155,6 +156,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         .{ .name = "tf-k3-check", .path = "zig/tests/kimi_k3/check.zig", .about = "Kimi K3 kernels and layers on synthetic weights at real shapes" },
         .{ .name = "tf-k3-serve-check", .path = "zig/tests/kimi_k3/serve.zig", .about = "Kimi native lane adapter on a cut-down synthetic Metal graph" },
         .{ .name = "tf-k3-bench", .path = "zig/tests/kimi_k3/bench.zig", .about = "Kimi K3 kernel bandwidth" },
+        .{ .name = "tf-k3-kld", .path = "zig/tests/kimi_k3/kld_eval.zig", .about = "Kimi K3.1 Pro native-stream and SiOQ/DynaMoE exact logit evaluator" },
     };
     for (kimi_programs) |p| {
         const mod = b.createModule(.{
@@ -487,6 +489,7 @@ fn attachNativeEngines(b: *std.Build, target: std.Build.ResolvedTarget, optimize
     const kimi_bytes = embedded(b, if (shaders) kimi_lib else no_shaders, "kimi.metallib");
     engines.addImport("kimi_k3", kimi);
     engines.addImport("kimi_metallib", kimi_bytes);
+    engines.addImport("ergo", ergoModule(b, target, optimize, mods.engine));
     const nc_build = @import("metal_nemochonk.zig");
     const nc_lib = nc_build.metallib(b, flags);
     if (test_step != null) b.getInstallStep().dependOn(&b.addInstallFile(nc_lib, "lib/nemochonk.metallib").step);
@@ -569,3 +572,4 @@ pub fn distMetalServer(b: *std.Build, target: std.Build.ResolvedTarget, draft_id
 }
 
 pub const kimiModule = @import("metal_kimi.zig").module;
+pub const ergoModule = @import("metal_ergo.zig").module;

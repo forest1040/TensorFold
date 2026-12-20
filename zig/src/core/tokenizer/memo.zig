@@ -39,6 +39,15 @@ pub const Memo = struct {
         m.gpa.destroy(m);
     }
 
+    /// Replaces a populated memo slot with an empty memo of the same allocator and cap (or null on OOM).
+    pub fn reset(slot: *?*Memo) void {
+        const m = slot.* orelse return;
+        const gpa = m.gpa;
+        const cap = m.cap;
+        m.destroy();
+        slot.* = create(gpa, cap) catch null;
+    }
+
     /// Appends `text`'s kept ids to `ids` and returns true, or returns false when none are kept.
     pub fn append(m: *Memo, text: []const u8, first: bool, a: Allocator, ids: *std.ArrayList(u32)) !bool {
         m.lock();

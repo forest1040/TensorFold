@@ -5,6 +5,8 @@ const ops = @import("ops/ops.zig");
 const kernels = @import("kernels.zig");
 const tuning = @import("tuning/tuning.zig");
 const tfq6 = @import("launches/tfq6.zig");
+const hip_dynamoe = @import("sioq_dynamoe.zig");
+const project = @import("ops/project.zig");
 
 const Ops = ops.Ops;
 const Tensor = ops.Tensor;
@@ -28,6 +30,20 @@ pub const Experts = struct {
     tfq6: ?tfq6.Layer = null,
     /// EXL3 stacks in place of `fused` and `down` (moe_exl3.zig), with the shared expert as a stack of one.
     exl3: ?@import("moe_exl3.zig").Stacks = null,
+    /// SiOQ v0.9.8 `HSQ4_GAUSS_G16` routed experts (`tier=18, scale_mode=8, ROT_H128`).
+    sioq_hsq4: ?SioqHsq4Layer = null,
+};
+
+pub const SioqHsq4Layer = struct {
+    gu_codes: u64,
+    gu_scales: u64,
+    gu_sign: u64,
+    dn_codes: u64,
+    dn_scales: u64,
+    dn_sign: u64,
+    num_experts: u32,
+    width: u32,
+    dims: u32,
 };
 
 /// The router's rows in fp32 (E + 1, D), the shared expert's gate last, and the experts.
@@ -275,6 +291,28 @@ fn expertParts(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize, logits: u6
     const expert_rows = expertRows(rows, r.top_k, r.count());
     // the gate and up's activation is the launch's epilogue when the tile takes the shape
     const n = live(pairs, r.rows, @min(cut, rows), count);
+    if (ex.sioq_hsq4) |sq_layer| {
+        if (x.kind != .bf16 and x.kind != .f32) return error.BadShape;
+        const dims: usize = sq_layer.dims;
+        const width: usize = sq_layer.width;
+        if (dims != ex.dims or width != ex.width) return error.BadShape;
+        const x_i8 = try o.arena.take(rows * dims);
+        const x_sc = try o.arena.take(rows * 4);
+        const act_f32 = try o.arena.take(pairs * width * 4);
+        const act_i8 = try o.arena.take(pairs * width);
+        const act_sc = try o.arena.take(pairs * 4);
+        const y = try o.arena.of(f32, pairs * dims);
+        if (o.stream == @import("launches/util.zig").counting) return .{ .y = y };
+        const sq = o.l.sioq_v098 orelse return error.HipFailed;
+        const st: @import("stream.zig").Stream = .{ .r = o.l.r, .handle = o.stream };
+        const in_kind: u32 = if (x.kind == .bf16) 2 else 0;
+        const use_wmma = (rows >= 16);
+        sq.fwht128QuantRow(st, x.ptr, sq_layer.gu_sign, x_i8, x_sc, @intCast(rows), @intCast(dims), in_kind) catch return error.HipFailed;
+        sq.hsq4MoeGuSilu(st, x_i8, x_sc, sq_layer.gu_codes, sq_layer.gu_scales, items, members, act_f32, @intCast(n), sq_layer.num_experts, @intCast(slots), @intCast(width), @intCast(dims), use_wmma) catch return error.HipFailed;
+        sq.fwht128QuantRow(st, act_f32, sq_layer.dn_sign, act_i8, act_sc, @intCast(pairs), @intCast(width), 0) catch return error.HipFailed;
+        sq.hsq4MoeDown(st, act_i8, act_sc, sq_layer.dn_codes, sq_layer.dn_scales, items, members, y, @intCast(n), sq_layer.num_experts, @intCast(dims), @intCast(width), use_wmma) catch return error.HipFailed;
+        return .{ .y = y };
+    }
     if (ex.tfq6) |layer| {
         if (kind != .bf16 or x.kind != .bf16 or ex.shared != null) return error.BadShape;
         if (layer.dims != ex.dims or layer.inter != ex.width) return error.BadShape;
@@ -298,6 +336,110 @@ fn expertParts(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize, logits: u6
         try tfq6.moeDownWith(o.l.r, tfq6.selectDownFor(o.l.tfq6, layer, rows), layer, act_buf, items, members, y, n, .{ .in_f32 = false, .out_f32 = true }, o.stream);
         return .{ .y = y };
     }
+    // SiOQ-DynaMoE on HIP (Strix Halo gfx1151): fixed hipHostMallocMapped GTT pool + O_DIRECT pread!
+    if (ex.fused.handle) |fh| if (fh == .mlx) if (ex.down.handle) |dh| if (dh == .mlx) {
+        const is_counting = (o.stream == @import("launches/util.zig").counting);
+        if (is_counting) {
+            if (std.c.getenv("TF_SIOQ_DYNAMOE_MODE") != null) {
+                const cold_f = types_affine(ex.fused, fh.mlx);
+                const cold_d = types_affine(ex.down, dh.mlx);
+                _ = try o.arena.of(i32, cap * 3);
+                _ = try o.arena.of(i32, cap * 3);
+                _ = try o.arena.of(f32, pairs * cold_f.n);
+                _ = try o.arena.take(pairs * ex.width * kind.size());
+                const y = try o.arena.of(f32, pairs * cold_d.n);
+                return .{ .y = y };
+            }
+        } else if (hip_dynamoe.HipDynaMoe.getOrInit(o.l.r)) |dm| {
+            if (dm.resolveLayer(fh.mlx.words)) |li| {
+                if (li == 0) dm.maybeAdaptOnLayer0();
+                const items_cold = try o.arena.of(i32, cap * 3);
+                const items_hot = try o.arena.of(i32, cap * 3);
+                const map_off = li * dm.n_experts * 4;
+                try o.l.tf_hip_dynamoe_split_items(
+                    @ptrFromInt(items),
+                    @ptrFromInt(items_cold),
+                    @ptrFromInt(items_hot),
+                    @ptrFromInt(dm.d_slot_map + map_off),
+                    @ptrFromInt(dm.d_hist + map_off),
+                    @ptrFromInt(dm.d_hit_tot),
+                    @intCast(count),
+                    @intCast(dm.n_experts),
+                    o.stream,
+                );
+                const cold_f = types_affine(ex.fused, fh.mlx);
+                const cold_d = types_affine(ex.down, dh.mlx);
+                const both = try o.arena.of(f32, pairs * cold_f.n);
+                try project.affineRoutedInto(o, x, cold_f, items_cold, count, members, pairs, slots, @min(tile, rows), expert_rows, n, both);
+                try project.affineRoutedInto(o, x, dm.hotFusedAffine(), items_hot, count, members, pairs, slots, @min(tile, rows), expert_rows, n, both);
+                const act = try o.arena.take(pairs * ex.width * kind.size());
+                const act_t: Tensor = .{ .ptr = act, .kind = kind };
+                try o.moeAct(both, act_t, pairs, ex.width, ex.limit);
+                const y = try o.arena.of(f32, pairs * cold_d.n);
+                try project.affineRoutedInto(o, act_t, cold_d, items_cold, count, members, pairs, 1, @min(tile, rows), expert_rows, n, y);
+                try project.affineRoutedInto(o, act_t, dm.hotDownAffine(), items_hot, count, members, pairs, 1, @min(tile, rows), expert_rows, n, y);
+                return .{ .y = y };
+            }
+        }
+    };
+    // Zero-ws K_TILE=64 fused Gate+Up+SwiGLU + Down grouped BF16 WMMA for 4-bit g64 routed MoE prefill (kills `both` + moeAct!).
+    if (o.prefill and o.fused() and o.l.affine.wmma_gu_silu_on and kind == .bf16 and x.kind == .bf16 and expert_rows > 12 and ex.fused.nvfp4 == null and ex.down.nvfp4 == null) {
+        if (ex.fused.handle) |fh| if (fh == .mlx and fh.mlx.bits == 4 and fh.mlx.group == 64 and fh.mlx.tables != .f32) {
+            if (ex.down.handle) |dh| if (dh == .mlx and dh.mlx.bits == 4 and dh.mlx.group == 64 and dh.mlx.tables != .f32) {
+                const fm = fh.mlx;
+                const dm = dh.mlx;
+                const fk: c_int = switch (fm.tables) {
+                    .bf16 => 1,
+                    .f16 => 2,
+                    .f32 => 0,
+                };
+                const dk: c_int = switch (dm.tables) {
+                    .bf16 => 1,
+                    .f16 => 2,
+                    .f32 => 0,
+                };
+                const act = try o.arena.take(pairs * ex.width * kind.size());
+                const y = try o.arena.of(f32, pairs * ex.dims);
+                const grid_z: c_int = @intCast(@min(count, @max(n, 1)));
+                const item_m: c_int = @intCast(@min(tile, rows));
+                const a_gu: @import("launches/affine.zig").Arg = .{
+                    .x = x.ptr,
+                    .words = fm.words,
+                    .scale = .{ .p = fm.scale, .kind = fk },
+                    .bias = .{ .p = fm.bias, .kind = fk },
+                    .out = 0,
+                    .m = item_m,
+                    .n = @intCast(ex.fused.n),
+                    .k = @intCast(ex.fused.k),
+                    .bits = 4,
+                    .group = 64,
+                    .fp16 = 0,
+                    .route = .{ .items = items, .members = members, .x_div = @intCast(slots) },
+                    .out16 = act,
+                };
+                const a_dn: @import("launches/affine.zig").Arg = .{
+                    .x = act,
+                    .words = dm.words,
+                    .scale = .{ .p = dm.scale, .kind = dk },
+                    .bias = .{ .p = dm.bias, .kind = dk },
+                    .out = y,
+                    .m = item_m,
+                    .n = @intCast(ex.down.n),
+                    .k = @intCast(ex.down.k),
+                    .bits = 4,
+                    .group = 64,
+                    .fp16 = 0,
+                    .route = .{ .items = items, .members = members, .x_div = 1 },
+                    .out16 = 0,
+                };
+                if (try o.l.affine.wmmaItemGuSiluGo(o.l.r, a_gu, ex.limit, grid_z, o.stream)) {
+                    if (try o.l.affine.wmmaItemDownGo(o.l.r, a_dn, grid_z, o.stream)) {
+                        return .{ .y = y };
+                    }
+                }
+            };
+        };
+    }
     const act_t: Tensor = if (try o.projectRoutedAct(x, ex.fused, items, count, members, pairs, slots, @min(tile, rows), ex.limit)) |t| t else blk: {
         const both = try o.projectRouted(x, ex.fused, items, count, members, pairs, slots, @min(tile, rows), expert_rows, n);
         const act = try o.arena.take(pairs * ex.width * kind.size());
@@ -307,6 +449,15 @@ fn expertParts(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize, logits: u6
     };
     const y = try o.projectRouted(act_t, ex.down, items, count, members, pairs, 1, @min(tile, rows), expert_rows, n);
     return .{ .y = y };
+}
+
+fn types_affine(proj: Projection, h: @import("core").quant.mlx.Matrix) ops.Affine {
+    const tables: Kind = switch (h.tables) {
+        .f32 => .f32,
+        .bf16 => .bf16,
+        .f16 => .f16,
+    };
+    return .{ .words = h.words, .scale = h.scale, .bias = h.bias, .tables = tables, .n = proj.n, .k = proj.k, .bits = h.bits, .group = h.group, .partial = proj.partial };
 }
 
 test "buffer sizes follow moe.run and max_items" {

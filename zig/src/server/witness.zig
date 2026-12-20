@@ -53,6 +53,7 @@ pub fn excludedFor(args: cli.Args, admits_drafter: bool) ?[]const u8 {
         .{ "--vision", args.vision },
         .{ "--speed-up", args.speed_up != null },
         .{ "--kv-cache", !std.mem.eql(u8, args.kv_cache, "bf16") },
+        .{ "--indexer-kv-dtype", args.indexer_kv_dtype != .bf16 },
         .{ "--prompt-precision", !std.mem.eql(u8, args.prompt_precision, "bf16") },
         .{ "--embedding-residency", args.embedding_residency != null },
         .{ "--variant", args.variant != null },

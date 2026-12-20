@@ -188,6 +188,18 @@ pub fn vtable(comptime H: type, v: be.Backend.VTable) be.Backend.VTable {
                 return x.inner.vtable.held.?(x.inner.ptr, s, out);
             }
         }.f else null,
+        .mount_adapter = if (v.mount_adapter != null) struct {
+            fn f(p: *anyopaque, slot_id: u8, bytes: []const u8) anyerror!void {
+                const x = H.bind(p);
+                return x.inner.vtable.mount_adapter.?(x.inner.ptr, slot_id, bytes);
+            }
+        }.f else null,
+        .unmount_adapter = if (v.unmount_adapter != null) struct {
+            fn f(p: *anyopaque, slot_id: u8) void {
+                const x = H.bind(p);
+                x.inner.vtable.unmount_adapter.?(x.inner.ptr, slot_id);
+            }
+        }.f else null,
         .prompt_rows = v.prompt_rows,
         .reports_fill = v.reports_fill, // the family's fill-progress reporting reaches the CUDA wrapper
         .release = struct {

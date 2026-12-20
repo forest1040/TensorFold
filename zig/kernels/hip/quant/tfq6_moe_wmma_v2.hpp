@@ -219,7 +219,7 @@ __device__ __forceinline__ void tfq6_moe_gu_a8_wmma_fused_impl(
     const uint32_t nrows = static_cast<uint32_t>(nrows_i);
     if (tid == 0u) s_em = metas[eid];
     __syncthreads();
-    if (s_em.gate_rate_x2 < 3u || s_em.gate_rate_x2 > 12u || s_em.up_rate_x2 < 3u || s_em.up_rate_x2 > 12u) {
+    if (s_em.gate_rate_x2 < 1u || s_em.gate_rate_x2 > 12u || s_em.up_rate_x2 < 1u || s_em.up_rate_x2 > 12u) {
         __builtin_trap();
     }
 
@@ -373,7 +373,7 @@ __device__ __forceinline__ void tfq6_moe_down_a8_wmma_fused_impl(
         s_pair[tid] = static_cast<uint32_t>(members[first64 + tid]);
     }
     __syncthreads();
-    if (s_em.down_rate_x2 < 3u || s_em.down_rate_x2 > 12u) __builtin_trap();
+    if (s_em.down_rate_x2 < 1u || s_em.down_rate_x2 > 12u) __builtin_trap();
 
     const uint32_t mw = warp >> 3, nw = warp & 7u, nbc = inter >> 7;
     const bool d_sv = (s_em.flags & 32u) != 0u;

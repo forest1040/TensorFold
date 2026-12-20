@@ -78,7 +78,7 @@ pub fn endpointFor(s: *const pc.Store, prompt: []const u32, from: u32, history: 
         return @import("prompt_cuts.zig").chunkEnd(s.rules.chunk, from, at, prompt.len, starts, spans);
     if (history == 0 and s.rules.tail) at = @intCast(prompt.len -| @max(1, s.rules.lookahead));
     if (!s.rules.planned) return at;
-    if (starts.len == 0 and s.rules.grid > 0) return at - at % s.rules.grid;
+    if ((s.rules.grid_only or starts.len == 0) and s.rules.grid > 0) return at - at % s.rules.grid;
     return @import("prompt_cuts.zig").floorStart(starts, at);
 }
 

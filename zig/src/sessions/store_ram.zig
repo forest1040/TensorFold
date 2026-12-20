@@ -65,6 +65,62 @@ pub fn save(s: *Store, slot: *Slot, bounded: Bounded, ids: []const i32, tag: u32
     return ins.id;
 }
 
+/// P18: Publish an imported RAM entry directly from pre-allocated physical `pages` (no active `Slot` required).
+/// Caller retains its own hold on `pages` and should `pool.drop(pages)` after this returns; `bounded` ownership transfers on success (or is released on duplicate).
+pub fn savePages(s: *Store, pages_in: []const u32, bounded: Bounded, ids: []const i32, tag: u32, kind: u32) !?u32 {
+    if (ids.len == 0) return error.EmptyEntry;
+    const need = pool_mod.pagesFor(ids.len, s.pool.page);
+    if (pages_in.len < need) return error.SlotTooShort;
+    const d = try s.digests(tag, ids);
+    const ins = try s.index.insert(tag, ids, d, false, .{ .kind = kind });
+    var published = false;
+    errdefer if (ins.new and !published) s.index.remove(ins.id);
+    const e = s.index.get(ins.id);
+    if (e.ram) {
+        bounded.vtable.release(bounded.ptr);
+        s.touch(ins.id);
+        s.stats.dups += 1;
+        return null;
+    }
+    const previous = e.extra;
+    const pages = try s.gpa.dupe(u32, pages_in[0..need]);
+    errdefer if (!published) s.gpa.free(pages);
+    try s.index.setRam(ins.id, true, ids);
+    s.pool.share(pages);
+    const x = &s.index.get(ins.id).extra;
+    x.pages = pages;
+    x.bounded = bounded;
+    x.kind = kind;
+    const nbytes = bounded.vtable.nbytes(bounded.ptr);
+    s.bounded_total += nbytes;
+    s.ram_count += 1;
+    s.link(ins.id);
+    s.touch(ins.id);
+    s.stats.saves += 1;
+    published = true;
+    errdefer {
+        const extra = &s.index.get(ins.id).extra;
+        extra.bounded = null;
+        s.bounded_total -= nbytes;
+        if (!ins.new) extra.file = true;
+        s.leaveRam(ins.id) catch unreachable;
+        if (!ins.new) {
+            var prior = previous;
+            if (s.disk) |dsk| prior.file = dsk.by_key.contains(s.index.get(ins.id).key);
+            s.index.get(ins.id).extra = prior;
+            if (previous.file and !prior.file) {
+                const gone_e = s.index.get(ins.id);
+                miss.note(s, gone_e.pos, gone_e.key, .expired);
+                s.index.remove(ins.id);
+            }
+        }
+        s.stats.saves -= 1;
+    }
+    try s.trimRam(ins.id);
+    _ = try s.enforce();
+    return ins.id;
+}
+
 /// A RAM entry into an empty slot: full pages shared, the partial last page copied; returns its bounded state.
 pub fn restoreRam(s: *Store, id: u32, slot: *Slot) !Bounded {
     const e = s.index.get(id);

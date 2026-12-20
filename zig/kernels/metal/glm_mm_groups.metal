@@ -6,7 +6,7 @@
 constant constexpr int GT_GROUP = 32; // column tiles a group
 
 // am_k_loop with each step's codes, scale and bias loaded a step ahead: the same tiles, MMAs and sums.
-template <int TM>
+template <int TM, bool PAIRS=false>
 inline void gt_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>& rows, int K, int live,
                       const device uchar* wq, const device bfloat* scales, const device bfloat* biases,
                       threadgroup bfloat* tile, threadgroup float* sb, int tn, uint t, short2 home) {
@@ -17,21 +17,22 @@ inline void gt_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
     acc[i][1] = frag<float>(0);
   }
   Codes next = am_load(wq);
-  bfloat ns = scales[0], nb = biases[0];
+  bfloat ns = scales[0], nb = PAIRS ? bfloat(0) : biases[0];
   for (int k = 0; k < K; k += 64) {
     const Codes cur = next;
     const bfloat cs = ns, cb = nb;
     if (k + 64 < K) {
       next = am_load(wq + STEP_BYTES);
       ns = scales[1];
-      nb = biases[1];
+      if constexpr (!PAIRS) nb = biases[1];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     am_codes(cur, mine);
     if (t % 2 == 0) {
-      const float s = float(cs);
+      const bfloat2 params = PAIRS ? ((const device bfloat2*)biases)[as_type<ushort>(cs)] : bfloat2(cs,cb);
+      const float s = float(params.x);
       sb[t / 2] = s;
-      sb[64 + t / 2] = float(cb) - OFF * s;
+      sb[64 + t / 2] = float(params.y) - OFF * s;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (live > 16 * (TM - 1)) {
@@ -41,13 +42,13 @@ inline void gt_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
     }
     wq += STEP_BYTES;
     scales += 1;
-    biases += 1;
+    if constexpr (!PAIRS) biases += 1;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 // am_block<BM> on gt_k_loop, outputs scattered to rows dst[i].
-template <int BM>
+template <int BM, bool PAIRS=false>
 inline void gt_block(const device bfloat* x, int ldx, const device float* xs, int ldxs, int row, int rows, int K,
                      int ldy, int col, long wrow0, const device uint32_t* w, const device bfloat* scales,
                      const device bfloat* biases, device TF_OUT_T* y, threadgroup bfloat* tile, threadgroup float* sb,
@@ -60,8 +61,8 @@ inline void gt_block(const device bfloat* x, int ldx, const device float* xs, in
   const short2 home = frag_home(ushort(lane));
   const AmRows<TM> starts = am_rows<TM>(x, ldx, xs, ldxs, row, rows, tm, home, nullptr, 1);
   frag<float> acc[TM][2];
-  gt_k_loop<TM>(acc, starts, K, live, (const device uchar*)w + wrow * (K * TF_BITS / 8) + HALF_BYTES * (t % 2),
-                scales + wrow * (K / TF_GROUP), biases + wrow * (K / TF_GROUP), tile, sb, tn, uint(t), home);
+  gt_k_loop<TM,PAIRS>(acc, starts, K, live, (const device uchar*)w + wrow * (K * TF_BITS / 8) + HALF_BYTES * (t % 2),
+                scales + wrow * (K / TF_GROUP), PAIRS ? biases : biases + wrow * (K / TF_GROUP), tile, sb, tn, uint(t), home);
   if (live > 0) am_scatter<TM>(acc, y, dst + row + tm, ldy, col + tn, live, home);
 }
 

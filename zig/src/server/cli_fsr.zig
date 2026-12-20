@@ -7,6 +7,9 @@ pub fn apply(out: anytype, name: []const u8, value: []const u8) !bool {
         out.ssd_experts_gib = g;
     } else if (std.mem.eql(u8, name, "--ple-on-ssd")) {
         out.ple_on_ssd = true;
+    } else if (std.mem.eql(u8, name, "--ple-dir")) {
+        if (value.len == 0 or std.mem.indexOfScalar(u8, value, 0) != null) return error.ExpectedLocalPleDirPath;
+        out.ple_dir = value;
     } else if (std.mem.eql(u8, name, "--fsr-route-trace")) {
         if (value.len == 0 or std.mem.indexOfScalar(u8, value, 0) != null) return error.ExpectedLocalRouteTracePath;
         out.fsr_trace = value;

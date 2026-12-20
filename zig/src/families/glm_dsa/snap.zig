@@ -13,6 +13,11 @@ const INDEX = 128 * 2;
 /// The cache bytes a token takes over every layer this Mac holds (the MTP layer's too).
 fn rowBytes(e: *const Engine) u64 {
     var n: u64 = 0;
+    if (e.m.sioq) |*rt| {
+        for (rt.layer_caches) |lc| n += LATENT + if (lc.index_cache != null) @as(u64, INDEX) else 0;
+        if (rt.mtp_cache) |mc| n += LATENT + if (mc.index_cache != null) @as(u64, INDEX) else 0;
+        return n;
+    }
     for (e.m.layers) |*l| n += LATENT + if (l.index_cache != null) @as(u64, INDEX) else 0;
     if (e.m.mtp) |*l| n += LATENT + if (l.index_cache != null) @as(u64, INDEX) else 0;
     return n;
@@ -37,13 +42,24 @@ fn copy(e: *Engine, i: u32, at: u32, buf: mtl.Buffer, out: bool) !void {
             at_.* += n * row;
         }
     }.f;
-    for (e.m.layers) |*l| {
-        one(b, l.cache, LATENT, i, at, ctx, buf, &off, out);
-        if (l.index_cache) |c| one(b, c, INDEX, i, at, ctx, buf, &off, out);
-    }
-    if (e.m.mtp) |*l| {
-        one(b, l.cache, LATENT, i, at, ctx, buf, &off, out);
-        if (l.index_cache) |c| one(b, c, INDEX, i, at, ctx, buf, &off, out);
+    if (e.m.sioq) |*rt| {
+        for (rt.layer_caches) |lc| {
+            one(b, lc.cache, LATENT, i, at, ctx, buf, &off, out);
+            if (lc.index_cache) |c| one(b, c, INDEX, i, at, ctx, buf, &off, out);
+        }
+        if (rt.mtp_cache) |mc| {
+            one(b, mc.cache, LATENT, i, at, ctx, buf, &off, out);
+            if (mc.index_cache) |c| one(b, c, INDEX, i, at, ctx, buf, &off, out);
+        }
+    } else {
+        for (e.m.layers) |*l| {
+            one(b, l.cache, LATENT, i, at, ctx, buf, &off, out);
+            if (l.index_cache) |c| one(b, c, INDEX, i, at, ctx, buf, &off, out);
+        }
+        if (e.m.mtp) |*l| {
+            one(b, l.cache, LATENT, i, at, ctx, buf, &off, out);
+            if (l.index_cache) |c| one(b, c, INDEX, i, at, ctx, buf, &off, out);
+        }
     }
     const hid: usize = e.m.c.hidden * 4;
     const tail = (2 * R + @as(usize, i)) * hid;

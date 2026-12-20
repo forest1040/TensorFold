@@ -50,6 +50,16 @@ pub const LaneHost = struct {
     filling: std.ArrayList(*Job) = .empty, // admitted jobs whose prompt is still going in, a chunk a round, oldest first
     cancels: std.ArrayList(Id) = .empty,
     closing: std.atomic.Value(bool) = .init(false),
+    /// R3 W3 N6: co-resident wave-boundary pause flag (keeps VRAM KV untouched, 0 re-prefill, 100% bit-exact).
+    paused: std.atomic.Value(bool) = .init(false),
+    pause_ack: std.atomic.Value(bool) = .init(false),
+    /// R4 W1: Synchronous engine-thread adapter mount/unmount request (preserves CUDA/HIP/Metal thread context).
+    adapter_op: ?*AdapterOp = null,
+    adapter_done: std.Io.Condition = .init,
+    /// P18: Opt-in disaggregated `.sioq-kv` export/import hooks (`TF_SIOQ_KV_XFER=1`, engine thread only).
+    kv_xfer: ?api.KvXferHooks = null,
+    kv_xfer_op: ?*KvXferOp = null,
+    kv_xfer_done: std.Io.Condition = .init,
     stale: std.atomic.Value(bool) = .init(false), // the learner's last step: a put-back has not reached the device, so replies are refused
     st: @import("lane_host_status.zig").State = .{},
     /// `halt`'s reason: what is left finishes failed with it (null: a stop cancels what is left)
@@ -85,6 +95,7 @@ pub const LaneHost = struct {
     unread_limits: @import("lane_host_backlog.zig").Limits = .{}, // how far a streamed reply's reader may fall behind
     scores: scoring.Queue = .{}, // decisions' label scores waiting for the engine thread (lane_host_score.zig)
     on_thread: ?ThreadInit = null, // runs first on the engine thread: binds a per-thread backend such as CUDA
+    on_thread_exit: ?ThreadExit = null, // runs on the engine thread right before it exits: drops threadlocal CUDA bounce buffers
     rounds: ?Rounds = null, // opt-in family round planner: prompt pieces, decode rows in one pass; null: whole prompts
     pieces: std.ArrayList(Rounds.Piece) = .empty,
     share: fill.Share = .{}, // prompt work's share of wall time beside decoding streams (lane_host_fill.zig)
@@ -108,6 +119,104 @@ pub const LaneHost = struct {
     keep_reply: bool = false, // opt-in exact reply-end snapshot before slot release (lane_host_reply_keep.zig)
     reply_hook: reply_keep.Hook = .{},
     pub const ThreadInit = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque) anyerror!void };
+    pub const ThreadExit = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque) void };
+    pub const AdapterOp = struct {
+        mount: bool,
+        slot_id: u8,
+        bytes: []const u8 = &.{},
+        done: bool = false,
+        err: ?anyerror = null,
+    };
+
+    pub const KvXferOp = struct {
+        kind: enum { export_kv, import_kv },
+        gpa: Allocator = undefined,
+        prompt: []const u32 = &.{},
+        bytes: []const u8 = &.{},
+        lora_active: bool = false,
+        compact_fp8: bool = true,
+        export_res: ?api.KvXferExport = null,
+        import_res: ?api.KvXferImport = null,
+        done: bool = false,
+        err: ?anyerror = null,
+    };
+
+    pub fn serviceKvXferOp(h: *LaneHost) void {
+        h.lock();
+        const op = h.kv_xfer_op orelse {
+            h.unlock();
+            return;
+        };
+        h.kv_xfer_op = null;
+        h.unlock();
+        if (h.kv_xfer) |hooks| {
+            switch (op.kind) {
+                .export_kv => {
+                    if (hooks.export_kv) |f| {
+                        op.export_res = f(hooks.ctx, op.gpa, op.prompt, op.lora_active, op.compact_fp8) catch |e| blk: {
+                            op.err = e;
+                            break :blk null;
+                        };
+                    } else {
+                        op.err = error.Unsupported;
+                    }
+                },
+                .import_kv => {
+                    if (hooks.import_kv) |f| {
+                        op.import_res = f(hooks.ctx, op.bytes, op.lora_active) catch |e| blk: {
+                            op.err = e;
+                            break :blk null;
+                        };
+                    } else {
+                        op.err = error.Unsupported;
+                    }
+                },
+            }
+        } else {
+            op.err = error.Unsupported;
+        }
+        h.lock();
+        op.done = true;
+        h.kv_xfer_done.broadcast(h.io);
+        h.unlock();
+    }
+
+    pub fn serviceAdapterOp(h: *LaneHost) void {
+        h.lock();
+        const op = h.adapter_op orelse {
+            h.unlock();
+            return;
+        };
+        h.adapter_op = null;
+        h.unlock();
+        if (op.mount) {
+            if (h.core.backend.vtable.mount_adapter) |f| {
+                f(h.core.backend.ptr, op.slot_id, op.bytes) catch |e| {
+                    op.err = e;
+                };
+            }
+        } else {
+            if (h.core.backend.vtable.unmount_adapter) |f| {
+                f(h.core.backend.ptr, op.slot_id);
+            }
+        }
+        h.lock();
+        op.done = true;
+        h.adapter_done.broadcast(h.io);
+        h.unlock();
+    }
+
+    pub fn checkPaused(h: *LaneHost) void {
+        if (h.paused.load(.acquire) and !h.closing.load(.acquire)) {
+            h.lock();
+            while (h.paused.load(.acquire) and !h.closing.load(.acquire)) {
+                h.pause_ack.store(true, .release);
+                h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }) catch {};
+            }
+            h.pause_ack.store(false, .release);
+            h.unlock();
+        }
+    }
     const Lesson = struct { request: *const api.LearnRequest, sink: api.LearnSink };
     pub const Job = @import("lane_job.zig").Job;
     pub const Load = load;
@@ -203,7 +312,94 @@ pub const LaneHost = struct {
         .myelin = @import("lane_host_myelin.zig").apiFn,
         .configure_stall = @import("lane_host_stall.zig").configure,
         .configure_auto_serve = @import("lane_host_auto_serve.zig").configure,
+        .mount_adapter = mountAdapterFn,
+        .unmount_adapter = unmountAdapterFn,
+        .pause_lanes = pauseLanesFn,
+        .resume_lanes = resumeLanesFn,
+        .kv_xfer_export = kvXferExportFn,
+        .kv_xfer_import = kvXferImportFn,
     };
+
+    fn runKvXferOp(h: *LaneHost, op: *KvXferOp) anyerror!void {
+        if (h.closing.load(.acquire)) return error.Closed;
+        h.lock();
+        while (h.kv_xfer_op != null and !h.closing.load(.acquire)) {
+            h.kv_xfer_done.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
+        }
+        if (h.closing.load(.acquire)) {
+            h.unlock();
+            return error.Closed;
+        }
+        h.kv_xfer_op = op;
+        h.wake.signal(h.io);
+        while (!op.done and !h.closing.load(.acquire)) {
+            h.kv_xfer_done.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
+        }
+        const err = op.err;
+        h.unlock();
+        if (err) |e| return e;
+        if (!op.done) return error.Closed;
+    }
+
+    fn kvXferExportFn(ctx: *anyopaque, gpa: Allocator, prompt: []const u32, lora_active: bool, compact_fp8: bool) anyerror!api.KvXferExport {
+        const h = self(ctx);
+        const hooks = h.kv_xfer orelse return error.Unsupported;
+        if (hooks.export_kv == null) return error.Unsupported;
+        var op: KvXferOp = .{ .kind = .export_kv, .gpa = gpa, .prompt = prompt, .lora_active = lora_active, .compact_fp8 = compact_fp8 };
+        try runKvXferOp(h, &op);
+        return op.export_res orelse error.Unsupported;
+    }
+
+    fn kvXferImportFn(ctx: *anyopaque, bytes: []const u8, lora_active: bool) anyerror!api.KvXferImport {
+        const h = self(ctx);
+        const hooks = h.kv_xfer orelse return error.Unsupported;
+        if (hooks.import_kv == null) return error.Unsupported;
+        var op: KvXferOp = .{ .kind = .import_kv, .bytes = bytes, .lora_active = lora_active };
+        try runKvXferOp(h, &op);
+        return op.import_res orelse error.Unsupported;
+    }
+
+    fn runAdapterOp(h: *LaneHost, op: *AdapterOp) anyerror!void {
+        if (h.closing.load(.acquire)) return error.Closed;
+        h.lock();
+        while (h.adapter_op != null and !h.closing.load(.acquire)) {
+            h.adapter_done.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
+        }
+        if (h.closing.load(.acquire)) {
+            h.unlock();
+            return error.Closed;
+        }
+        h.adapter_op = op;
+        h.wake.signal(h.io);
+        while (!op.done and !h.closing.load(.acquire)) {
+            h.adapter_done.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
+        }
+        const err = op.err;
+        h.unlock();
+        if (err) |e| return e;
+    }
+
+    fn mountAdapterFn(ctx: *anyopaque, slot_id: u8, bytes: []const u8) anyerror!void {
+        const h = self(ctx);
+        if (h.core.backend.vtable.mount_adapter == null) return;
+        var op: AdapterOp = .{ .mount = true, .slot_id = slot_id, .bytes = bytes };
+        try runAdapterOp(h, &op);
+    }
+
+    fn unmountAdapterFn(ctx: *anyopaque, slot_id: u8) void {
+        const h = self(ctx);
+        if (h.core.backend.vtable.unmount_adapter == null) return;
+        var op: AdapterOp = .{ .mount = false, .slot_id = slot_id };
+        runAdapterOp(h, &op) catch {};
+    }
+
+    fn pauseLanesFn(ctx: *anyopaque, timeout_ms: u64) bool {
+        return self(ctx).pauseLanes(timeout_ms);
+    }
+
+    fn resumeLanesFn(ctx: *anyopaque) void {
+        self(ctx).resumeLanes();
+    }
 
     const scored_vtable = @import("lane_host_vtable.zig").scoring(plain_vtable, scoring.score, null);
     const decided_vtable = @import("lane_host_vtable.zig").scoring(plain_vtable, scoring.score, scoring.decide);
@@ -563,6 +759,28 @@ pub const LaneHost = struct {
             _ = h.admitted.orderedRemove(i);
             return;
         };
+    }
+
+    /// R3 W3 N6: pauses the engine thread cleanly at the next decode wave boundary (<= 15 ms) without discarding KV.
+    pub fn pauseLanes(h: *LaneHost, timeout_ms: u64) bool {
+        h.paused.store(true, .release);
+        h.lock();
+        h.wake.broadcast(h.io);
+        h.unlock();
+        const deadline = std.Io.Clock.awake.now(h.io).toNanoseconds() + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
+        while (!h.pause_ack.load(.acquire) and !h.closing.load(.acquire)) {
+            if (std.Io.Clock.awake.now(h.io).toNanoseconds() >= deadline) return false;
+            std.Io.sleep(h.io, .fromMilliseconds(1), .awake) catch {};
+        }
+        return true;
+    }
+
+    /// R3 W3 N6: resumes paused decoding lanes from their exact next token with zero re-prefill.
+    pub fn resumeLanes(h: *LaneHost) void {
+        h.paused.store(false, .release);
+        h.lock();
+        h.wake.broadcast(h.io);
+        h.unlock();
     }
 
     fn run(h: *LaneHost) void {

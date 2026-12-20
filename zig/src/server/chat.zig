@@ -27,6 +27,13 @@ const Value = json.Value;
 const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
 pub const Prompt = union(enum) { text: []const u8, ids: []const u32 };
+
+/// Token-ID checkpoint captured when SiOQ-Switch cooperatively preempts a request mid-generation.
+pub const PreemptCapture = struct {
+    prompt_ids: []u32 = &.{},
+    generated_ids: []u32 = &.{},
+    preempted: bool = false,
+};
 /// What a route hands the reply: Python's chat() arguments.
 pub const Input = struct {
     usage: ?*@import("slide_usage_stream.zig").Scope = null,
@@ -58,6 +65,13 @@ pub const Input = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     /// ``logprobs: true`` with this many ``top_logprobs``; null: not asked.
     logprobs: ?u8 = null,
+    /// R3 W1: resolved multi-adapter bank slot (0 = base, 1..16 = adapter) and immutable content digest (N3 KV salt).
+    adapter_id: u8 = 0,
+    adapter_digest: [32]u8 = @splat(0),
+    /// SiOQ-DynaMoE Phase 3 domain-hint metadata parsed from X-SiOQ-Domain* HTTP headers.
+    domain_hint: []const u8 = "",
+    domain_id: u32 = 0,
+    domain_sketch: ?[64]f32 = null,
     /// ``/v1/completions``' ``prompt_logprobs``: rows for the prompt with this many alternatives; null: not asked.
     prompt_logprobs: ?u8 = null,
     /// Prompt cache salt (cache_salt.zig): hash, 0 for none; kept states serve only their own salt.
@@ -84,6 +98,18 @@ pub const Input = struct {
     execution_witness: bool = false,
     /// Continue the final assistant message (continue_final_message or a Messages prefill): prefill.zig.
     prefill: bool = false,
+    /// OpenAI `prediction` content text parts for lossless copy-drafting (0072); never enters prompt/KV.
+    prediction: []const []const u8 = &.{},
+    /// Optional token-ID checkpoint filled if cooperatively preempted by SiOQ-Switch mid-generation.
+    preempt_capture: ?*PreemptCapture = null,
+    /// Separate scheduler preemption flag (never conflated with admin /v1/requests/{id}/cancel; fixes B8).
+    preempt: ?*const std.atomic.Value(bool) = null,
+    /// Pre-preemption generated token IDs prepended into `gen.collected` before final thinking/tool parse (fixes B8).
+    resume_prefix_ids: []const u32 = &.{},
+    /// True when resuming a chat completion via raw `.ids`, preserving thinking/reasoning parsing (fixes B8).
+    resume_is_chat: bool = false,
+    /// Atomic flag cleared as soon as streaming begins (B1 immediate safety guard).
+    stream_nonpreempt_flag: ?*std.atomic.Value(bool) = null,
 
     /// The prompt rows the engine computes: ``prompt_logprobs``' alternatives, or echo's ``logprobs`` when more.
     pub fn promptRows(input: Input) ?u8 {
@@ -352,9 +378,10 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
         input.prompt = .{ .ids = pending.?.revision.manifest.prompt };
     }
     // a continued final message thinks only when the request turns thinking on: the server's default is off for it
-    const thinking = input.prompt == null and (fields_mod.flag(f, "enable_thinking") orelse (srv.config.enable_thinking and !input.prefill));
-    const instruct = input.prompt == null and !thinking and !input.own; // a client's chat with thinking off may take --instruct-sampling's set
-    const reasoning = (thinking or (srv.markers.optional and input.prompt == null)) and srv.info.capability(.reasoning) and (srv.text.vtable.format != .kimi or input.prompt == null); // the prompt renders `thinking`; the reply reads `reasoning`
+    const is_chat_prompt = input.prompt == null or input.resume_is_chat;
+    const thinking = is_chat_prompt and (fields_mod.flag(f, "enable_thinking") orelse (srv.config.enable_thinking and !input.prefill));
+    const instruct = is_chat_prompt and !thinking and !input.own; // a client's chat with thinking off may take --instruct-sampling's set
+    const reasoning = (thinking or (srv.markers.optional and is_chat_prompt)) and srv.info.capability(.reasoning) and (srv.text.vtable.format != .kimi or is_chat_prompt); // the prompt renders `thinking`; the reply reads `reasoning`
     const asked = if (f.get("reasoning_effort")) |e| (if (e == .string) e.string else null) else null;
     const effort = srv.effortFor(asked);
     cx.named_effort = if (input.prompt == null) fields_mod.namedEffort(asked, srv.effort_levels) else null; // a raw prompt has no template
@@ -435,11 +462,69 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
             request.memory_strip = @intCast(srv.empty_system_prefix.len);
         }
     }
+    // OpenAI `prediction` copy-drafting (0072): tokenize without BOS, separated by maxInt(u32) (lookup.pred_sep).
+    if (srv.info.prediction and input.prediction.len > 0 and drafts and rendered.images.len == 0 and rendered.audios.len == 0 and !background) {
+        const pred_sep: u32 = std.math.maxInt(u32);
+        const cap: usize = srv.info.prediction_max;
+        if (cap > 0) {
+            var pred_ids: std.ArrayList(u32) = .empty;
+            for (input.prediction) |part| {
+                if (part.len == 0 or pred_ids.items.len >= cap) continue;
+                const enc = srv.text.encode(a, part, false) catch continue;
+                if (enc.len == 0) continue;
+                if (pred_ids.items.len > 0) {
+                    if (pred_ids.items.len + 1 >= cap) break;
+                    pred_ids.append(a, pred_sep) catch break;
+                }
+                const take = @min(enc.len, cap - pred_ids.items.len);
+                pred_ids.appendSlice(a, enc[0..take]) catch break;
+            }
+            if (pred_ids.items.len > 0) request.prediction = pred_ids.items;
+        }
+    }
     const salt = if (input.cache_salt != 0) input.cache_salt else cx.cache_salt;
-    if (salt != 0) request.cache_key = try @import("cache_salt.zig").key(srv, cx, request.cacheKey(), salt);
-    request.salted = salt != 0;
-    request.cache_salt = salt;
+    var adapter_digest: [32]u8 = input.adapter_digest;
+    var has_adapter_digest = false;
+    if (input.adapter_id > 0) {
+        request.adapter_id = input.adapter_id;
+        request.lora_active = true;
+        has_adapter_digest = true;
+    } else {
+        for ([_][:0]const u8{ "TF_DSV41_LORA_ALIAS", "TF_FLASHNEXT_LORA_ALIAS" }) |alias_env| {
+            if (@import("sys").environment.Process.get(.{}, alias_env)) |lora_alias| {
+                const trimmed = std.mem.trim(u8, lora_alias, " \t\r\n");
+                if (trimmed.len > 0) {
+                    if (f.strField("model")) |req_model| {
+                        if (std.mem.eql(u8, req_model, trimmed)) {
+                            request.lora_active = true;
+                            request.adapter_id = 1;
+                            var h = std.crypto.hash.sha2.Sha256.init(.{});
+                            h.update("legacy-lora-alias\x00");
+                            h.update(trimmed);
+                            adapter_digest = h.finalResult();
+                            has_adapter_digest = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // R3 N3 / R2 fail-closed: an adapter request MUST have backend cache_salt or explicit LoRA cache isolation so it can never poison base KV!
+    if (request.lora_active and !srv.info.cache_salt and !srv.info.lora_cache_isolated) {
+        return cx.fail(.request, "adapter requests require backend cache_salt support to prevent cross-adapter KV poisoning", .{});
+    }
+    const effective_salt: u64 = if (request.lora_active and has_adapter_digest and srv.info.cache_salt)
+        @import("cache_salt.zig").mix(&srv.tool_ids, salt, "adapter_digest", &adapter_digest)
+    else
+        salt;
+    if (effective_salt != 0) request.cache_key = try @import("cache_salt.zig").key(srv, cx, request.cacheKey(), effective_salt);
+    request.salted = effective_salt != 0;
+    request.cache_salt = effective_salt;
     request.keep_s = input.keep_seconds;
+    request.domain_hint = input.domain_hint;
+    request.domain_id = input.domain_id;
+    request.domain_sketch = input.domain_sketch;
     var handoff_why: []const u8 = ""; // kv_transfer_params.mcdma_handoff: the state is exported, one token drawn
     request.handoff = @import("handoff_param.zig").parse(f, &handoff_why) catch return cx.refuse(handoff_why);
     if (request.handoff != null and input.max_tokens != null and input.max_tokens.? > 1)
@@ -522,10 +607,10 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     defer gate.release();
     if (gate.decision == .skip) request.chunks = try srv.chunks.starts(a, request.prompt);
     const bound = if (input.execution_witness and srv.witness != null) try witness_reply.admit(srv, a, &request, stops_opt.strings) else null;
-    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .loop_guard = @import("tool_loop_guard.zig").threshold(input.fields) != 0, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
+    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .preempt = input.preempt, .on_first_token = input.stream_nonpreempt_flag, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null or input.resume_is_chat, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .loop_guard = @import("tool_loop_guard.zig").threshold(input.fields) != 0, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = (input.prompt == null or input.resume_is_chat) and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
     defer if (gen.incremental) |*s| s.deinit();
     gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
-    if (srv.recipients and input.prompt == null) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools, prepared.reasoning);
+    if (srv.recipients and (input.prompt == null or input.resume_is_chat)) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools, prepared.reasoning);
     if (@import("stream_tool_bridge.zig").eligible(&gen)) gen.incremental = try @import("stream_tool_bridge.zig").Stream.init(&gen);
     var stop_hook: StopHook = .{ .srv = srv, .stops = .{ .strings = stops_opt.strings } };
     if (gen.incremental != null) {
@@ -547,15 +632,46 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds, if (box.stats.prefill_seconds != null) box.stats.queued_seconds else null);
     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
     const result: Failure!Reply = blk: {
-        if (sink) |s| if (s.begin) |begin| begin(s.ctx, prepared.prompt_len) catch break :blk error.Cancelled;
+        if (sink) |s| {
+            if (input.stream_nonpreempt_flag) |nf| nf.store(false, .release); // B1 guard: never preempt once SSE opens
+            if (s.begin) |begin| begin(s.ctx, prepared.prompt_len) catch break :blk error.Cancelled;
+        }
         if (gen.incremental == null and sink != null and input.tools.len > 0 and srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(srv)) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;
         gen.loop(gone) catch |e| break :blk e;
-        break :blk gen.finish(cx, prepared.prompt_len, received, prepared.thinking, prepared.reasoning, effort, prepared.sampled, prepared.drafts);
+        // Prepend pre-preemption tokens before single decode + <think>/tool split so UTF-8, <think>, and usage stay 100% exact (B8/I9)
+        const base_prompt_len = prepared.prompt_len -| input.resume_prefix_ids.len;
+        if (input.resume_prefix_ids.len > 0 and !gen.preempt_sent) {
+            const combined = a.alloc(u32, input.resume_prefix_ids.len + gen.collected.items.len) catch |e| break :blk e;
+            @memcpy(combined[0..input.resume_prefix_ids.len], input.resume_prefix_ids);
+            @memcpy(combined[input.resume_prefix_ids.len..], gen.collected.items);
+            gen.collected.clearRetainingCapacity();
+            gen.collected.appendSlice(a, combined) catch |e| break :blk e;
+        }
+        break :blk gen.finish(cx, base_prompt_len, received, prepared.thinking, prepared.reasoning, effort, prepared.sampled, prepared.drafts);
     };
     var reply = result catch |e| {
+        if (e == error.Cancelled) {
+            if (input.preempt_capture) |cap| {
+                if (gen.preempt_sent) {
+                    cap.prompt_ids = a.dupe(u32, prepared.request.prompt) catch &.{};
+                    cap.generated_ids = a.dupe(u32, gen.collected.items) catch &.{};
+                    cap.preempted = true;
+                }
+            }
+        }
         logEnded(input.id, e, cx.message, prepared.prompt_len, gen.collected.items.len, seconds(nowNs(io) - received));
         return e;
     };
+    // Cooperative preemption via scheduler preempt_flag drains cleanly (gen.preempt_sent == true) and finishes with
+    // finish_reason == "cancelled"; never hijack natural EOS/length completions (fixes B8 post-EOS token overflow)!
+    if (input.preempt_capture) |cap| {
+        if (gen.preempt_sent and std.mem.eql(u8, reply.finish_reason, "cancelled")) {
+            cap.prompt_ids = a.dupe(u32, prepared.request.prompt) catch &.{};
+            cap.generated_ids = a.dupe(u32, gen.collected.items) catch &.{};
+            cap.preempted = true;
+            return error.Cancelled;
+        }
+    }
     if (input.trace) |trace| trace.timed(reply);
     if (bound) |b| reply.execution_witness = try witness_reply.value(a, srv, b, gen.collected.items, reply.finish_reason);
     // In-flight memory: queue learnable user statements and corrections for background learning.

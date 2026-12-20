@@ -6,10 +6,29 @@ const Driver = @import("driver.zig").Driver;
 const Error = @import("driver.zig").Error;
 
 /// Bytes this process holds in DeviceBuffers and HostBuffers, and device/pinned peaks since the last reset.
-pub const Usage = struct { device: u64, host: u64, peak: u64, host_peak: u64 = 0, allocs: u64 = 0 };
+pub const Usage = struct {
+    device: u64,
+    host: u64,
+    peak: u64,
+    host_peak: u64 = 0,
+    allocs: u64 = 0,
+    /// R3 N1: bytes attributed to named process-lifetime pools (lora_bank, kv_park, drafter, persistent_pipelines).
+    pools_device: u64 = 0,
+    pools_host: u64 = 0,
+};
+
+pub const PoolKind = enum(u8) {
+    model_gen = 0,
+    lora_bank = 1,
+    kv_park = 2,
+    drafter = 3,
+    persistent_pipelines = 4,
+};
 
 var device_bytes: std.atomic.Value(u64) = .init(0);
 var host_bytes: std.atomic.Value(u64) = .init(0);
+var pool_device_bytes: [5]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0), .init(0) };
+var pool_host_bytes: [5]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0), .init(0) };
 var host_peak_bytes: std.atomic.Value(u64) = .init(0);
 var peak_bytes: std.atomic.Value(u64) = .init(0);
 var driver_allocs: std.atomic.Value(u64) = .init(0); // live DeviceBuffers from cuMemAlloc itself, not from a hook
@@ -76,7 +95,21 @@ fn sample(reset_peak: bool, hook: anytype, pre_reset: bool) Usage {
         peak_bytes.store(now, .monotonic);
         host_peak_bytes.store(host, .monotonic);
     }
-    return .{ .device = now, .host = host, .allocs = driver_allocs.load(.monotonic), .peak = if (pre_reset) peak else @max(now, peak_bytes.load(.monotonic)), .host_peak = if (pre_reset) host_peak else @max(host, host_peak_bytes.load(.monotonic)) };
+    var p_dev: u64 = 0;
+    var p_host: u64 = 0;
+    for (1..5) |i| {
+        p_dev +|= pool_device_bytes[i].load(.monotonic);
+        p_host +|= pool_host_bytes[i].load(.monotonic);
+    }
+    return .{
+        .device = now,
+        .host = host,
+        .allocs = driver_allocs.load(.monotonic),
+        .peak = if (pre_reset) peak else @max(now, peak_bytes.load(.monotonic)),
+        .host_peak = if (pre_reset) host_peak else @max(host, host_peak_bytes.load(.monotonic)),
+        .pools_device = p_dev,
+        .pools_host = p_host,
+    };
 }
 
 fn recordAllocation(counter: *std.atomic.Value(u64), n: usize) void {
@@ -571,6 +604,20 @@ pub fn releaseRetainedHost(bytes: usize) void {
 /// Counts pinned bytes the driver allocated directly (a download's bounce), so `usage` and the limit see them.
 pub fn retainHost(bytes: usize) void {
     held(&host_bytes, bytes);
+}
+
+/// R3 N1: attribute already-allocated device or pinned host bytes to a named process-lifetime pool.
+pub fn retainPool(kind: PoolKind, is_device: bool, bytes: usize) void {
+    if (kind == .model_gen or bytes == 0) return;
+    const idx = @backingInt(kind);
+    if (is_device) _ = pool_device_bytes[idx].fetchAdd(bytes, .monotonic) else _ = pool_host_bytes[idx].fetchAdd(bytes, .monotonic);
+}
+
+/// R3 N1: release bytes previously attributed to a named process-lifetime pool.
+pub fn releasePool(kind: PoolKind, is_device: bool, bytes: usize) void {
+    if (kind == .model_gen or bytes == 0) return;
+    const idx = @backingInt(kind);
+    if (is_device) _ = pool_device_bytes[idx].fetchSub(bytes, .monotonic) else _ = pool_host_bytes[idx].fetchSub(bytes, .monotonic);
 }
 
 test "Failure boundaries: a buffer keeps its allocation hook when the installed hook changes" {

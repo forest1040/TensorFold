@@ -14,6 +14,26 @@ pub fn hostTests(b: *std.Build, target: std.Build.ResolvedTarget, host_tests: *s
     const glm_config_run = b.addRunArtifact(b.addTest(.{ .root_module = glm_config }));
     b.step("test-glm-dsa-metal-config-host", "GLM-5.3 Metal checkpoint admission and rank config without weights or a GPU").dependOn(&glm_config_run.step);
     host_tests.dependOn(&glm_config_run.step);
+    {
+        const s_metal = b.createModule(.{ .root_source_file = b.path("zig/src/metal/metal.zig"), .target = target, .link_libc = true });
+        if (target.result.os.tag == .macos) {
+            s_metal.linkSystemLibrary("objc", .{});
+            s_metal.linkFramework("Foundation", .{});
+            s_metal.linkFramework("Metal", .{});
+        }
+        s_metal.addImport("gpu_memory", @import("gpu_memory.zig").module(b, target));
+        const s_sources = b.createModule(.{ .root_source_file = b.path("zig/kernels/metal/sources.zig") });
+        s_sources.addAnonymousImport("nemotron_packed_metallib", .{ .root_source_file = b.addWriteFiles().add("glm-dsa-sioq-empty.zig", "pub const bytes = \"\";\n") });
+        const glm_sioq_mod = b.createModule(.{
+            .root_source_file = b.path("zig/src/glm_dsa_sioq_v098_tests.zig"),
+            .target = target,
+            .link_libc = true,
+            .imports = &.{ .{ .name = "metal", .module = s_metal }, .{ .name = "kernel_sources", .module = s_sources } },
+        });
+        const glm_sioq_run = b.addRunArtifact(b.addTest(.{ .root_module = glm_sioq_mod }));
+        b.step("test-glm-dsa-sioq-v098-host", "GLM-5.3 SIOQ0001 v0.9.8 multi-shard loader, SplitMix64 signs, and 1M KV headroom tests").dependOn(&glm_sioq_run.step);
+        host_tests.dependOn(&glm_sioq_run.step);
+    }
     if (target.result.os.tag != .macos) {
         const metal = b.createModule(.{ .root_source_file = b.path("zig/src/metal/metal.zig"), .target = target, .link_libc = true });
         metal.addImport("gpu_memory", @import("gpu_memory.zig").module(b, target));

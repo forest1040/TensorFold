@@ -182,6 +182,20 @@ pub const Handle = union(Format) {
     bf16: bf16.Matrix,
 };
 
+/// SiOQ v0.9.8 matrix descriptor (HI6_LUT64, HI6 uniform G128, or HSQ4_GAUSS_G16) with optional H128 right sign vector.
+pub const SioqMatrix = struct {
+    pub const Mode = enum(u8) {
+        hi6_lut64 = 0,
+        hi6_unif = 1,
+        hsq4_g16 = 2,
+    };
+    codes: u64,
+    scales: u64,
+    /// Optional device `f32[k]` SplitMix64 sign vector for `ROT_H128`; `0` for unrotated tensors.
+    sign_right: u64 = 0,
+    mode: Mode,
+};
+
 /// One product (N, K): the format's handle and its shape. A stack is one expert's shape at the stack's addresses.
 pub const Projection = struct {
     n: u32,
@@ -196,6 +210,8 @@ pub const Projection = struct {
     fp8: ?fp8.Matrix = null,
     /// An EXL3 trellis matrix (mul1 or mul24), the same way.
     exl3: ?exl3.Matrix = null,
+    /// A SiOQ v0.9.8 HIP/GPU matrix (`HI6_LUT64`, `HI6_G128`, or `HSQ4_GAUSS_G16`).
+    sioq: ?SioqMatrix = null,
 
     pub fn format(p: Projection) ?Format {
         const h = p.handle orelse return null;

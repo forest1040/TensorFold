@@ -12,7 +12,7 @@ pub fn option(b: *std.Build) ?[]const u8 {
     return b.option([]const u8, "xgrammar", "An xgrammar " ++ pinned ++ " checkout with its submodules (zig build grammar, dist)");
 }
 
-pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, dir: ?[]const u8, lanes: *std.Build.Module) void {
+pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, dir: ?[]const u8, lanes: *std.Build.Module) ?*std.Build.Step.Compile {
     const step = b.step("grammar", "libtfgrammar (structured output) from an xgrammar " ++ pinned ++ " checkout: -Dxgrammar=DIR");
     const budget = b.step("test-grammar-budget", "grammar_budget's masks against brute force through a real libtfgrammar: -Dxgrammar=DIR");
     const tools = b.step("test-grammar-tools", "tool_grammar's call grammars walked through a real libtfgrammar: -Dxgrammar=DIR");
@@ -22,14 +22,14 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, dir: ?[]const u8, 
         step.dependOn(&b.addFail("zig build grammar needs -Dxgrammar=DIR: " ++ clone).step);
         budget.dependOn(&b.addFail("zig build test-grammar-budget needs -Dxgrammar=DIR: " ++ clone).step);
         tools.dependOn(&b.addFail("zig build test-grammar-tools needs -Dxgrammar=DIR: " ++ clone).step);
-        return;
+        return null;
     };
     const lib = library(b, target, root) orelse {
         const fail = b.addFail(b.fmt("-Dxgrammar={s} is not an xgrammar " ++ pinned ++ " checkout: " ++ clone, .{root}));
         step.dependOn(&fail.step);
         budget.dependOn(&fail.step);
         tools.dependOn(&fail.step);
-        return;
+        return null;
     };
     step.dependOn(&installNative(b, lib).step);
     const host = if (hostCompatible(target, b.graph.host)) lib else library(b, b.graph.host, root).?;
@@ -55,6 +55,12 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, dir: ?[]const u8, 
     const walk = @import("server.zig").plain(b, "zig/src/server/tool_grammar_xgrammar_test.zig", b.graph.host, .debug, lanes);
     walk.addOptions("grammar_library", options);
     tools.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = walk })).step);
+    return lib;
+}
+
+/// Installs `libtfgrammar` into `native-hip/lib` (the sibling lib/ searched by `lanes/grammar.zig`).
+pub fn installForDir(b: *std.Build, lib: *std.Build.Step.Compile, dest_dir: []const u8) *std.Build.Step.InstallArtifact {
+    return b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = .{ .custom = dest_dir } } });
 }
 
 fn installNative(b: *std.Build, lib: *std.Build.Step.Compile) *std.Build.Step.InstallArtifact {

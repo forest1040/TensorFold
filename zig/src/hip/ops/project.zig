@@ -32,6 +32,7 @@ fn affineOf(proj: Projection, h: mlx.Matrix) Affine {
 
 /// matmul(x, proj) for a projection of any format: fp32 when `f32_out`, else x's kind (the MLX rules of `affine`).
 pub fn project(o: Ops, x: Tensor, proj: Projection, m: usize, f32_out: bool) Error!Tensor {
+    if (proj.sioq) |h| return sioqProject(o, x, proj, h, m, f32_out);
     if (proj.nvfp4) |h| return nvfp4Project(o, x, proj, h, m, f32_out);
     if (proj.fp8) |h| return fp8Project(o, x, proj, h, m, f32_out);
     if (proj.exl3) |h| return exl3.project(o, x, proj, h, m, f32_out);
@@ -305,8 +306,19 @@ pub fn affine(o: Ops, x: Tensor, w: Affine, m: usize, f32_out: bool) Error!Tenso
             .fp16 = @intFromBool(fp16),
             .out16 = if (half) out else 0,
         };
-        const c: affine_launch.Call = .{ .r = z.r, .s = o.stream, .arg = arg };
-        if (o.prefill) try z.affine.prefillGo(tile, c) else try tile.launch(&z.affine, c);
+        var iu8_buf: u64 = 0;
+        if (o.prefill and z.affine.iu8_on and !fp16 and !half and w.group == 64 and m >= 128 and (w.bits == 4 or w.bits == 6)) {
+            const ng: usize = @as(usize, w.k) >> 6;
+            const iu8_bytes = std.mem.alignForward(usize, m * @as(usize, w.k), 16) +
+                std.mem.alignForward(usize, m * ng * 4, 16) +
+                m * ng * 4;
+            iu8_buf = try o.arena.take(iu8_bytes);
+        }
+        const c: affine_launch.Call = .{ .r = z.r, .s = o.stream, .arg = arg, .iu8_buf = iu8_buf };
+        if (o.prefill and iu8_buf != 0) {
+            if (!try z.affine.blockGoHoisted(z.r, arg, o.stream, 1, iu8_buf))
+                try z.affine.prefillGo(tile, c);
+        } else if (o.prefill) try z.affine.prefillGo(tile, c) else try tile.launch(&z.affine, c);
     }
     if (half) return .{ .ptr = out, .kind = x.kind };
     if (f32_out) return .{ .ptr = out, .kind = .f32 };
@@ -380,19 +392,24 @@ pub fn affineRoutedAct(o: Ops, x: Tensor, w: Affine, items: u64, count: usize, m
     return .{ .ptr = out, .kind = x.kind };
 }
 
-/// matmul_routed: every item (expert, first, count) in one launch over stacked weights; out (pairs, N) fp32.
-pub fn affineRouted(o: Ops, x: Tensor, w: Affine, items: u64, count: usize, members: u64, pairs: usize, x_div: usize, rows: usize, expert_rows: usize, live: usize) Error!u64 {
+/// matmul_routed: every item (expert, first, count) in one launch over stacked weights; writes into caller `out` (pairs, N) fp32.
+pub fn affineRoutedInto(o: Ops, x: Tensor, w: Affine, items: u64, count: usize, members: u64, pairs: usize, x_div: usize, rows: usize, expert_rows: usize, live: usize, out: u64) Error!void {
     try w.check();
-    const out = try o.arena.of(f32, pairs * w.n);
     if (o.prefill) {
-        // a routed prompt without its plan's average rows an expert can't choose its tile: refuse it by name
         if (expert_rows == 0) return error.BadShape;
         const z = o.l;
         const kind = w.tables.table();
         try z.affine.prefillLaunch(z.r, .{ .x = x.ptr, .words = w.words, .scale = .{ .p = w.scale, .kind = kind }, .bias = .{ .p = w.bias, .kind = kind }, .out = out, .m = int(rows), .n = int(w.n), .k = int(w.k), .bits = int(w.bits), .group = int(w.group), .fp16 = @intFromBool(x.kind == .f16), .route = .{ .items = items, .members = members, .x_div = int(x_div) } }, o.stream, int(count), int(pairs), int(expert_rows), int(live));
-        return out;
+        return;
     }
     try o.l.tf_affine_routed(p(x.ptr), p(w.words), p(w.scale), p(w.bias), w.tables.table(), p(out), i(items), int(count), i(members), int(x_div), int(rows), int(w.n), int(w.k), w.bits, w.group, @intFromBool(x.kind == .f16), o.stream);
+}
+
+/// matmul_routed: every item (expert, first, count) in one launch over stacked weights; out (pairs, N) fp32.
+pub fn affineRouted(o: Ops, x: Tensor, w: Affine, items: u64, count: usize, members: u64, pairs: usize, x_div: usize, rows: usize, expert_rows: usize, live: usize) Error!u64 {
+    try w.check();
+    const out = try o.arena.of(f32, pairs * w.n);
+    try affineRoutedInto(o, x, w, items, count, members, pairs, x_div, rows, expert_rows, live, out);
     return out;
 }
 
@@ -460,6 +477,40 @@ fn fp8Project(o: Ops, x: Tensor, proj: Projection, h: quant.fp8.Matrix, m: usize
     const narrow: Tensor = .{ .ptr = try o.arena.take(m * proj.n * x.kind.size()), .kind = x.kind };
     try o.cast(wide, narrow, m * proj.n);
     return narrow;
+}
+
+fn sioqProject(o: Ops, x: Tensor, proj: Projection, h: quant.SioqMatrix, m: usize, f32_out: bool) Error!Tensor {
+    if (m == 0 or proj.n == 0 or proj.k == 0 or (proj.k & 127) != 0) return error.BadShape;
+    if (x.kind != .bf16 and x.kind != .f32) return error.BadShape;
+    const n: usize = proj.n;
+    const k: usize = proj.k;
+    const nb: usize = k / 128;
+    const out_kind: t.Kind = if (f32_out) .f32 else x.kind;
+    const out_ptr = try o.arena.take(m * n * out_kind.size());
+    const mark = o.arena.mark();
+    defer o.arena.release(mark);
+    const act_i8 = try o.arena.take(m * k);
+    const act_sc = try o.arena.take(m * (if (h.mode == .hsq4_g16) @as(usize, 1) else nb) * 4);
+    const out_f32_ptr = if (out_kind == .f32) out_ptr else try o.arena.take(m * n * 4);
+    if (o.stream == counting) return .{ .ptr = out_ptr, .kind = out_kind };
+    const sq = o.l.sioq_v098 orelse return error.HipFailed;
+    const st: @import("../stream.zig").Stream = .{ .r = o.l.r, .handle = o.stream };
+    const in_kind: u32 = if (x.kind == .bf16) 2 else 0;
+    if (h.mode == .hsq4_g16) {
+        sq.fwht128QuantRow(st, x.ptr, h.sign_right, act_i8, act_sc, @intCast(m), @intCast(k), in_kind) catch return error.HipFailed;
+        sq.hsq4G16Gemm(st, act_i8, act_sc, h.codes, h.scales, out_f32_ptr, @intCast(m), @intCast(n), @intCast(k)) catch return error.HipFailed;
+    } else {
+        sq.fwht128QuantBlk128(st, x.ptr, h.sign_right, act_i8, act_sc, @intCast(m), @intCast(k), in_kind) catch return error.HipFailed;
+        switch (h.mode) {
+            .hi6_lut64 => sq.hi6Lut64Gemm(st, act_i8, act_sc, h.codes, h.scales, out_f32_ptr, @intCast(m), @intCast(n), @intCast(k)) catch return error.HipFailed,
+            .hi6_unif => sq.hi6UnifGemm(st, act_i8, act_sc, h.codes, h.scales, out_f32_ptr, @intCast(m), @intCast(n), @intCast(k)) catch return error.HipFailed,
+            .hsq4_g16 => unreachable,
+        }
+    }
+    if (out_kind == .bf16) {
+        sq.f32ToBf16(st, out_f32_ptr, out_ptr, @intCast(m * n)) catch return error.HipFailed;
+    }
+    return .{ .ptr = out_ptr, .kind = out_kind };
 }
 
 /// An NVFP4 product: the checkpoint's codes and group scales as stored, e2m1 decoded in flight by one kernel.

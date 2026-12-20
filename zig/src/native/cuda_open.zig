@@ -9,9 +9,14 @@ pub const Answer = union(enum) { not_mine, opened: ?api.Opened };
 
 /// Whether `dir` is a Flash Next routed-EXL3 checkpoint (EXL3 routed experts on a non-EXL3 dense backbone).
 fn isFlashNextRoutedExl3(a: Allocator, io: std.Io, dir: []const u8) bool {
-    const path = std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" }) catch return false;
-    defer a.free(path);
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26)) catch return false;
+    const text = blk: {
+        for ([_][]const u8{ "model.sioq.index.json", "model.safetensors.index.json" }) |name| {
+            const path = std.fs.path.join(a, &.{ dir, name }) catch return false;
+            defer a.free(path);
+            if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26))) |buf| break :blk buf else |_| {}
+        }
+        return false;
+    };
     defer a.free(text);
     const has = struct {
         fn any(haystack: []const u8, k0: []const u8, k1: []const u8) bool {
@@ -34,8 +39,9 @@ pub fn isQwen4(a: Allocator, io: std.Io, o: api.Open) bool {
     const flashnext = tfq5 and @import("cuda").kernels.flashnext_qwen4_moe and qwen4.moe_quant.mlxDense(a, io, o.dir);
     const sf = qwen4.safetensors_moe.dirFormat(a, io, o.dir, o.model_type);
     const safetensors = sf != .none and !(@import("cuda").kernels.flashnext_qwen4_moe and sf == .nvfp4);
+    const pure_sioq = (std.mem.eql(u8, o.model_type, "qwen4_moe") or std.mem.eql(u8, o.model_type, "qwen4_moe_text") or std.mem.eql(u8, o.model_type, "qwen4_exp")) and qwen4.sioq_reader.hasPureSioq(io, o.dir);
     return std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text") or
-        tfp6 or qwen4_exl3 or (tfq5 and !flashnext) or qwen4.exlr8_release.matches(io, o.dir, o.model_type) or safetensors;
+        tfp6 or qwen4_exl3 or (tfq5 and !flashnext) or qwen4.exlr8_release.matches(io, o.dir, o.model_type) or safetensors or pure_sioq;
 }
 
 /// Whether `special` opens `o` outside the CUDA registry table (so registry default-spill must not apply).

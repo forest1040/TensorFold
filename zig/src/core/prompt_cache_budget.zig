@@ -19,7 +19,7 @@ pub const Query = struct {
 /// Greatest existing cold cut at or before limit; no mark may introduce another chunk boundary.
 pub fn cold(r: pc.Rules, len: usize, from: u32, limit: u32, starts: []const u32, spans: []const modes.Span, marks: []const u32) u32 {
     if (limit <= from or limit >= len) return 0;
-    if (r.planned) return if (starts.len == 0 and r.grid > 0) limit - limit % r.grid else cuts.floorStart(starts, limit);
+    if (r.planned) return if ((r.grid_only or starts.len == 0) and r.grid > 0) limit - limit % r.grid else cuts.floorStart(starts, limit);
     if (!r.chunk_marks) return if (r.chunk_starts) cuts.floorStart(starts, limit) else 0;
     if (r.chunk == 0) return 0;
     var anchor = from;

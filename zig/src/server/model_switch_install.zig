@@ -72,21 +72,28 @@ fn publish(srv: *Server, sw: *model_switch.Switch, args: cli_args.Args, re: idle
     defer scratch.deinit();
     const identity = startup.identity orelse switch_text.capture(scratch.allocator(), srv.io, .{ .text = startup.text, .tokenizer = startup.text_identity, .dir = startup.dir });
     try gen.adopt(.{ .name = startup.served, .dir = startup.dir, .model_type = startup.model_type, .text = identity, .ids = srv.config.model_ids });
-    sw.startup_dir = gen.dir; // the generation owns the folder for the process's life
+    sw.startup_dir_owned = try srv.gpa.dupe(u8, gen.dir);
+    sw.startup_dir = sw.startup_dir_owned.?; // owned by sw, so retiring startup Generation never dangles startup_dir!
     gen.next = sw.gens; // the list allocates nothing: publishing a generation can never fail
     sw.gens = gen;
     sw.gen = gen;
     sw.live = gen.text;
     srv.switch_state = sw;
+    srv.switch_sched = @import("sioq_switch_sched.zig").Scheduler.create(srv, sw) catch null;
 }
 
 /// Removes the switch before the process's last readers and the idle manager's own slices go; safe to call twice.
 pub fn detach(srv: *Server) void {
+    if (srv.switch_sched) |sc| {
+        srv.switch_sched = null;
+        sc.destroy();
+    }
     const sw = srv.switch_state orelse return;
     srv.switch_state = null;
     sw.cache.deinit(); // the planner answers it kept are this switch's own
     idle_unload.stopServer(srv); // the manager may name a slice in this switch's buffers: stop it first
     if (sw.stand_in) |stub| idle_unload.destroyStandIn(srv.gpa, stub);
+    model_switch.deinitPool(srv, sw);
     // the folder holds and the config's names end with the process: every generation this process published
     var node = sw.gens;
     while (node) |g| {

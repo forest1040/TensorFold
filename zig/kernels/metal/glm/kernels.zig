@@ -28,9 +28,9 @@ fn gemvT(comptime key: []const u8, comptime name: [:0]const u8, comptime args: [
     return .{ .key = key, .functions = &.{name}, .source = source };
 }
 
-/// A gemv_scores entry: the shared gemv_scores.metal template at "<T, BM, BN, SM, SN, TM, TN>" under its host name.
+/// A gemv_scores entry: the shared gemv_rows.metal template at "<T, BM, BN, SM, SN, TM, TN>" under its host name.
 fn gemvScores(comptime key: []const u8, comptime name: [:0]const u8, comptime args: []const u8) Kernel {
-    const source = @embedFile("gemv_scores.metal") ++ "\ntemplate [[host_name(\"" ++ name ++
+    const source = @embedFile("gemv_rows.metal") ++ "\ntemplate [[host_name(\"" ++ name ++
         "\")]] [[kernel]] decltype(tf_glm5_gemv_rows" ++ args ++ ") tf_glm5_gemv_rows" ++ args ++ ";\n";
     return .{ .key = key, .functions = &.{name}, .source = source };
 }

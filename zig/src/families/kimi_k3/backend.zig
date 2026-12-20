@@ -9,7 +9,7 @@ const round = @import("round.zig");
 const Kernels = @import("kernels.zig").Kernels;
 const gpu_rows: usize = 256;
 pub const window: u32 = 16;
-pub const Slot = struct { stream: ?*lanes.Stream = null, first: usize = 0, verified: usize = 0, start: u32 = 0 };
+pub const Slot = struct { stream: ?*lanes.Stream = null, first: usize = 0, verified: usize = 0, start: u32 = 0, tap_start: u32 = 0, tap_first: usize = 0, tap_count: u32 = 0 };
 
 pub const Metal = struct {
     a: std.mem.Allocator,
@@ -26,6 +26,9 @@ pub const Metal = struct {
     answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
     next: u64 = 0,
     healthy: std.atomic.Value(bool) = .init(true),
+    dyn: ?*@import("sioq_dynamoe.zig").Controller = null,
+    tap_layers: []const u32 = &.{},
+    taps_buf: ?mtl.Buffer = null,
 
     pub fn init(a: std.mem.Allocator, graph: *Graph, device: mtl.Device, queue: mtl.Queue, k: *const Kernels, streams: u32, capacity: u32, source_buffers: []const mtl.Buffer) !*Metal {
         if (streams == 0 or streams > 8 or capacity == 0) return error.InvalidKimiCapacity;
@@ -49,6 +52,7 @@ pub const Metal = struct {
         var buffers: std.ArrayList(mtl.Buffer) = .empty;
         defer buffers.deinit(a);
         try buffers.appendSlice(a, source_buffers);
+        try k.buffers(&buffers, a);
         try graph.buffers(&buffers, a);
         try state.buffers(&buffers, a);
         inline for (@typeInfo(round.Scratch).@"struct".field_names, @typeInfo(round.Scratch).@"struct".field_types) |f, T|
@@ -66,6 +70,7 @@ pub const Metal = struct {
     pub fn deinit(m: *Metal) void {
         m.queue.removeResidencySet(m.resident);
         m.resident.deinit();
+        if (m.taps_buf) |b| b.deinit();
         m.last.deinit();
         m.state.deinit();
         m.scratch.deinit();
@@ -79,7 +84,36 @@ pub const Metal = struct {
     }
 
     pub fn backend(m: *Metal) be.Backend {
-        return .{ .ptr = m, .chunk_invariant = true, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .reports_fill = true, .first = first, .first_masked = firstMasked, .queue = queueOne, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .release = release } };
+        return .{ .ptr = m, .chunk_invariant = true, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .reports_fill = true, .first = first, .first_masked = firstMasked, .queue = queueOne, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .prepare_features = prepareFeatures, .features = features, .release = release } };
+    }
+
+    fn prepareFeatures(ptr: *anyopaque, taps: []const u32) !void {
+        const m = self(ptr);
+        if (taps.len == 0) return;
+        m.tap_layers = taps;
+        if (m.taps_buf) |old| old.deinit();
+        const bytes = gpu_rows * taps.len * m.graph.c.hidden * 2;
+        m.taps_buf = try m.device.buffer(bytes, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+    }
+
+    fn features(ptr: *anyopaque, s: *lanes.Stream, taps: []const u32, start: u64, count: u32) !be.Features {
+        const m = self(ptr);
+        const buf = m.taps_buf orelse return error.KimiNoTaps;
+        if (!std.mem.eql(u32, taps, m.tap_layers)) return error.KimiTapMismatch;
+        const slot = try m.find(s);
+        const sl = m.slots[slot];
+        if (start < sl.tap_start or start + count > @as(u64, sl.tap_start) + sl.tap_count) return error.KimiFeatureRange;
+        const row_bytes: usize = taps.len * m.graph.c.hidden * 2;
+        const row_off: usize = sl.tap_first + @as(usize, @intCast(start - sl.tap_start));
+        return .{
+            .buffer = @intFromPtr(buf.id),
+            .offset = row_off * row_bytes,
+            .rows = count,
+            .row_bytes = @intCast(row_bytes),
+            .space = .device,
+            .dtype = .bf16,
+            .ready = .none,
+        };
     }
 
     fn self(ptr: *anyopaque) *Metal {
@@ -116,16 +150,22 @@ pub const Metal = struct {
     }
 
     pub fn run(m: *Metal, segments: []const round.Segment, ids: []const u32) !void {
+        return m.runEx(segments, ids, false);
+    }
+
+    pub fn runEx(m: *Metal, segments: []const round.Segment, ids: []const u32, last_only_head: bool) !void {
         if (!m.healthy.load(.acquire)) return error.KimiEngineFailed;
         for (ids) |id| if (id >= m.graph.c.vocab) return error.KimiTokenOutOfRange;
         try m.scratch.load(&m.state, segments, ids);
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = m.queue.commandBuffer();
-        const encoder = cb.compute(.serial);
+        const use_serial = if (std.c.getenv("TF_K3_SERIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        const encoder = cb.compute(if (use_serial) .serial else .concurrent);
         var local = @import("experts.zig").Local.all(m.k, &m.graph.c);
-        const stage: @import("forward.zig").Stage = .{ .first = 0, .last = m.graph.c.layers, .layers = m.graph.layers, .head = &m.graph.head, .embed = m.graph.head.embed };
-        stage.encode(.{ .k = m.k, .c = &m.graph.c, .sc = &m.scratch, .st = &m.state, .experts = local.experts() }, encoder, null) catch |err| {
+        const stage: @import("forward.zig").Stage = .{ .first = 0, .last = m.graph.c.layers, .layers = m.graph.layers, .head = &m.graph.head, .embed = m.graph.head.embed, .last_only_head = last_only_head };
+        const taps: ?@import("forward.zig").Taps = if (m.taps_buf) |tb| .{ .layers = m.tap_layers, .out = tb, .row_major = true } else null;
+        stage.encode(.{ .k = m.k, .c = &m.graph.c, .sc = &m.scratch, .st = &m.state, .experts = local.experts(), .dyn = m.dyn }, encoder, taps) catch |err| {
             encoder.end();
             return err;
         };
@@ -136,6 +176,7 @@ pub const Metal = struct {
             m.healthy.store(false, .release);
             return error.KimiGpuFailed;
         }
+        if (m.dyn) |d| d.onRoundComplete();
     }
 
     fn storeLast(m: *Metal, slot: u32, row: usize) void {
@@ -153,6 +194,10 @@ pub const Metal = struct {
             s.keepInterruptedPrefill(pos);
             return error.Cancelled;
         }
+        if (s.yields()) {
+            s.keepInterruptedPrefill(pos);
+            return error.Yielded;
+        }
         if (pos == s.prompt_len) return true;
         var end = @min(s.prompt_len, pos + @min(gpu_rows, if (max_rows == 0) gpu_rows else max_rows));
         for (s.chunks) |cut| if (cut > pos) {
@@ -164,7 +209,10 @@ pub const Metal = struct {
             break;
         };
         const rows: u32 = @intCast(end - pos);
-        try m.run(&.{.{ .slot = slot, .rows = rows, .commit = true }}, s.prompt()[pos..end]);
+        try m.runEx(&.{.{ .slot = slot, .rows = rows, .commit = true }}, s.prompt()[pos..end], rows > 1);
+        m.slots[slot].tap_start = pos;
+        m.slots[slot].tap_first = 0;
+        m.slots[slot].tap_count = rows;
         lanes.prefill_widths.completed(m.a, s, rows);
         m.storeLast(slot, rows - 1);
         m.state.advance(slot, rows, true, rows);
@@ -240,6 +288,9 @@ pub const Metal = struct {
             m.slots[slot].start = m.state.streams[slot].pos;
             m.slots[slot].first = total;
             m.slots[slot].verified = n;
+            m.slots[slot].tap_start = m.state.streams[slot].pos;
+            m.slots[slot].tap_first = total;
+            m.slots[slot].tap_count = @intCast(n);
             total += n;
         }
         try m.run(segments[0..windows.len], ids[0..total]);

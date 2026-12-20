@@ -357,6 +357,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_ATTN_SPLIT` | tool, test | other |
 | `TF_DSV41_BATCH_SHORT` | tool, test | other |
 | `TF_DSV41_BIAS_VL` | tool, test | other |
+| `TF_DSV41_BLOCK_UNION` | tool, test | other |
 | `TF_DSV41_BOOT_GROWTH_GIB` | tool, test | other |
 | `TF_DSV41_BOOT_MEASURED` | tool, test | other |
 | `TF_DSV41_BOOT_TRACE` | tool, test | logs |
@@ -460,6 +461,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_IMAGES` | tool, test | other |
 | `TF_DSV41_INDEX_BOUND` | tool, test | other |
 | `TF_DSV41_INDEX_BUDGET_MIB` | tool, test | other |
+| `TF_DSV41_INDEX_TC` | tool, test | other |
 | `TF_DSV41_JOIN_DRAFTS` | tool, test | other |
 | `TF_DSV41_KV_CHECK_PARK` | tool | other |
 | `TF_DSV41_KV_CHECK_POOL_TOKENS` | tool | other |
@@ -534,9 +536,9 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_PREFILL_PIECES` | tool, test | other |
 | `TF_DSV41_PREFILL_ROWS` | tool, test | other |
 | `TF_DSV41_PREFILL_SHARE` | tool, test | other |
-| `TF_DSV41_PREPARED_ONLY` | tool, test | other |
-| `TF_DSV41_PREPARED_KEY` | tool, test | loads |
 | `TF_DSV41_PREPARED` | tool, test | loads |
+| `TF_DSV41_PREPARED_KEY` | tool, test | loads |
+| `TF_DSV41_PREPARED_ONLY` | tool, test | other |
 | `TF_DSV41_PREPARED_VERIFY` | tool, test | other |
 | `TF_DSV41_PREPARED_WRITE` | tool, test | writes |
 | `TF_DSV41_PROFILE` | tool, test | writes |
@@ -552,10 +554,4 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_ROUND_GRAPH_HEAD` | tool, test | other |
 | `TF_DSV41_ROUND_PROF` | tool, test | logs |
 | `TF_DSV41_ROUTER_GROUP_ROT` | tool, test | other |
-
-`TF_DSV41_PREPARED_ONLY=1` boots CUDA from verified prepared images and stored checkpoint metadata.
-It defaults to `0`. `TF_DSV41_PREPARED_KEY` selects one 64-digit hexadecimal folder key; without it exactly one
-key for this rank must exist. See [prepared-only boot](recipes/deepseek-v41-cuda.md#prepared-only-boot).
-
-The inventory continues in [runtime A](environment-names/runtime-a.md) and
-[runtime B](environment-names/runtime-b.md).
+| `TF_NEMOCHONK_ADAPTIVE_TOPK` | test | other |

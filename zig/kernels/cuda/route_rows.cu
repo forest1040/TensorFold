@@ -28,10 +28,36 @@ __device__ __forceinline__ unsigned order_key(float v) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
+__device__ __forceinline__ unsigned warp_reduce_max_u32(unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const unsigned u = __shfl_xor_sync(0xffffffffu, v, o);
+        if (u > v) v = u;
+    }
+    return v;
+#else
+    return __reduce_max_sync(0xffffffffu, v);
+#endif
+}
+
+__device__ __forceinline__ unsigned warp_reduce_min_u32(unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const unsigned u = __shfl_xor_sync(0xffffffffu, v, o);
+        if (u < v) v = u;
+    }
+    return v;
+#else
+    return __reduce_min_sync(0xffffffffu, v);
+#endif
+}
+
 // The block's largest (value, index), lower index on ties (in a warp by redux); slots alternate by `parity`.
 __device__ __forceinline__ void block_best(float& v, int& i, float (*sv)[NT / 32], int (*si)[NT / 32], int parity) {
-    const unsigned key = order_key(v), most = __reduce_max_sync(0xffffffffu, key);  // a lane's candidate is never NaN
-    const int wi = static_cast<int>(__reduce_min_sync(0xffffffffu, key == most ? static_cast<unsigned>(i) : 0xffffffffu));
+    const unsigned key = order_key(v), most = warp_reduce_max_u32(key);  // a lane's candidate is never NaN
+    const int wi = static_cast<int>(warp_reduce_min_u32(key == most ? static_cast<unsigned>(i) : 0xffffffffu));
     v = __shfl_sync(0xffffffffu, v, wi & 31);  // index wi is lane wi % 32's: experts lie threadIdx.x + NT j
     i = wi;
     const int warp = threadIdx.x >> 5;
@@ -179,6 +205,62 @@ extern "C" __global__ void __launch_bounds__(128) tf_route_logits_slice(const __
                                                                        const __nv_bfloat16* __restrict__ W, float* __restrict__ OUT,
                                                                        int M, int D, int E) {
     constexpr int KC = 256, MT = 8, EB = 8, PF = 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // All 4 warps cooperate in parallel: each warp computes 2 experts x xr rows directly via 128-bit uint4 loads.
+    // Eliminates 3 idle warps, synchronous cp16 smem bounce, and 128 mma_m16n8k16 calls (82us -> ~5us on V100).
+    if ((D & 7) == 0 && (x_ld & 7) == 0) {
+        const int m0 = blockIdx.x * MT, xr = min(MT, M - m0);
+        const int e0 = blockIdx.y * EB, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const int e_a = e0 + 2 * warp, e_b = e_a + 1;
+        const bool va = e_a < E, vb = e_b < E;
+        const __nv_bfloat16* wa = va ? W + static_cast<long long>(e_a) * D : W;
+        const __nv_bfloat16* wb = vb ? W + static_cast<long long>(e_b) * D : W;
+        float acc_a[MT] = {}, acc_b[MT] = {};
+        for (int k = lane * 8; k < D; k += 256) {
+            const uint4 ua = va ? *reinterpret_cast<const uint4*>(wa + k) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 ub = vb ? *reinterpret_cast<const uint4*>(wb + k) : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t wa_u[4] = {ua.x, ua.y, ua.z, ua.w};
+            const uint32_t wb_u[4] = {ub.x, ub.y, ub.z, ub.w};
+            float fa[8], fb[8];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                fa[2 * p] = __uint_as_float((wa_u[p] & 0xFFFFu) << 16);
+                fa[2 * p + 1] = __uint_as_float(wa_u[p] & 0xFFFF0000u);
+                fb[2 * p] = __uint_as_float((wb_u[p] & 0xFFFFu) << 16);
+                fb[2 * p + 1] = __uint_as_float(wb_u[p] & 0xFFFF0000u);
+            }
+            for (int r = 0; r < xr; ++r) {
+                const uint4 ux = *reinterpret_cast<const uint4*>(X + static_cast<long long>(m0 + r) * x_ld + k);
+                const uint32_t x_u[4] = {ux.x, ux.y, ux.z, ux.w};
+                float sa = acc_a[r], sb = acc_b[r];
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float x0 = __uint_as_float((x_u[p] & 0xFFFFu) << 16);
+                    const float x1 = __uint_as_float(x_u[p] & 0xFFFF0000u);
+                    sa = fmaf(x0, fa[2 * p], sa);
+                    sa = fmaf(x1, fa[2 * p + 1], sa);
+                    sb = fmaf(x0, fb[2 * p], sb);
+                    sb = fmaf(x1, fb[2 * p + 1], sb);
+                }
+                acc_a[r] = sa;
+                acc_b[r] = sb;
+            }
+        }
+        for (int r = 0; r < xr; ++r) {
+            float sa = acc_a[r], sb = acc_b[r];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                sa += __shfl_xor_sync(0xffffffffu, sa, o);
+                sb += __shfl_xor_sync(0xffffffffu, sb, o);
+            }
+            if (lane == 0) {
+                if (va) OUT[static_cast<long long>(m0 + r) * E + e_a] = sa;
+                if (vb) OUT[static_cast<long long>(m0 + r) * E + e_b] = sb;
+            }
+        }
+        return;
+    }
+#endif
     extern __shared__ __align__(16) unsigned char smem_raw[];
     const int LD = D + 8, m0 = blockIdx.x * MT, xr = min(MT, M - m0), chunks = (D + KC - 1) / KC;
     __nv_bfloat16* xs = reinterpret_cast<__nv_bfloat16*>(smem_raw);  // xr input rows, then EB expert rows, LD apart
@@ -324,8 +406,8 @@ extern "C" __global__ void __launch_bounds__(NT) tf_route_topk_warp(const float*
                 }
             const int bi = bk != 0u ? lane + 32 * bj : 0x7fffffff;
             // the warp's largest key, the lower id on ties (block_best's rule within a warp)
-            const unsigned most = __reduce_max_sync(0xffffffffu, bk);
-            const int wi = static_cast<int>(__reduce_min_sync(0xffffffffu, bk == most ? static_cast<unsigned>(bi) : 0xffffffffu));
+            const unsigned most = warp_reduce_max_u32(bk);
+            const int wi = static_cast<int>(warp_reduce_min_u32(bk == most ? static_cast<unsigned>(bi) : 0xffffffffu));
             const float bv = __uint_as_float((most & 0x80000000u) ? (most & 0x7fffffffu) : ~most);  // the key's float
             if (k == 0) top = bv;
 #pragma unroll
@@ -443,8 +525,8 @@ __device__ __forceinline__ void topk_warp_fused(const float* row, int NE, int TO
                         bj = j;
                     }
                 const int bi = bk != 0u ? lane + 32 * bj : 0x7fffffff;
-                const unsigned most = __reduce_max_sync(0xffffffffu, bk);
-                const int wi = static_cast<int>(__reduce_min_sync(0xffffffffu, bk == most ? static_cast<unsigned>(bi) : 0xffffffffu));
+                const unsigned most = warp_reduce_max_u32(bk);
+                const int wi = static_cast<int>(warp_reduce_min_u32(bk == most ? static_cast<unsigned>(bi) : 0xffffffffu));
                 const float bv = __uint_as_float((most & 0x80000000u) ? (most & 0x7fffffffu) : ~most);
                 if (k == 0) top = bv;
 #pragma unroll

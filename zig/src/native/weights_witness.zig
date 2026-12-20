@@ -26,22 +26,32 @@ pub fn wanted(o: api.Open) bool {
 const Stamp = struct { path: []const u8, key: ?Key };
 
 fn appendDirPaths(a: Allocator, io: std.Io, dir: []const u8, paths: *std.ArrayList([]const u8), strict_shards: bool) !void {
-    for ([_][]const u8{ "config.json", "model.safetensors.index.json" }) |name|
+    for ([_][]const u8{ "config.json", "model.sioq.index.json", "model.safetensors.index.json" }) |name|
         try paths.append(a, try std.fs.path.join(a, &.{ dir, name }));
     const shard_names = try core.checkpoint_identity.shardNames(a, io, dir);
     if (strict_shards) {
-        const idx = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-        if (std.Io.Dir.cwd().openFile(io, idx, .{})) |f| f.close(io) else |err| switch (err) {
-            error.FileNotFound => {
-                var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
-                defer d.close(io);
-                var it = d.iterate();
-                while (try it.next(io)) |e| {
-                    if (e.kind != .file and e.kind != .sym_link) continue;
-                    if (std.mem.startsWith(u8, e.name, "model") and std.mem.endsWith(u8, e.name, ".safetensors") and !std.mem.eql(u8, e.name, "model.safetensors")) return error.UnindexedExtraShards;
-                }
-            },
-            else => return err,
+        var has_index = false;
+        for ([_][]const u8{ "model.sioq.index.json", "model.safetensors.index.json" }) |idx_name| {
+            const idx = try std.fs.path.join(a, &.{ dir, idx_name });
+            if (std.Io.Dir.cwd().openFile(io, idx, .{})) |f| {
+                f.close(io);
+                has_index = true;
+                break;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+        }
+        if (!has_index) {
+            var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+            defer d.close(io);
+            var it = d.iterate();
+            while (try it.next(io)) |e| {
+                if (e.kind != .file and e.kind != .sym_link) continue;
+                const extra_sf = std.mem.startsWith(u8, e.name, "model") and std.mem.endsWith(u8, e.name, ".safetensors") and !std.mem.eql(u8, e.name, "model.safetensors");
+                const extra_sioq = std.mem.startsWith(u8, e.name, "model") and std.mem.endsWith(u8, e.name, ".sioq") and !std.mem.eql(u8, e.name, "model.sioq");
+                if (extra_sf or extra_sioq) return error.UnindexedExtraShards;
+            }
         }
     }
     for (shard_names) |name| try paths.append(a, try std.fs.path.join(a, &.{ dir, name }));

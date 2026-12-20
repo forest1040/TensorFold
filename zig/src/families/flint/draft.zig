@@ -21,6 +21,7 @@ pub const Drafter = struct {
 
     pub fn init(a: std.mem.Allocator, io: std.Io, target: *Model, dir: []const u8, bits: u8) !*Drafter {
         if (!target.device.tensorUnits()) return error.FlintDFlash2RequiresM5;
+        if (target.sioq != null) return error.FlintSioqDFlash2Unsupported;
         if (bits != 0 and bits != 4) return error.UnsupportedDraftBits;
         const d = try a.create(Drafter);
         errdefer a.destroy(d);

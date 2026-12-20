@@ -20,6 +20,7 @@ pub const Owned = struct {
 const Job = struct { k: *const kernels.Kernels, device: mtl.Device, e: mtl.ComputeEncoder, owned: *Owned };
 
 fn one(j: Job, t: *Tensor) !void {
+    if (t.pre_interleaved or t.scale_ref != null) return;
     if (t.rank != 2 or t.dtype != .bf16 or t.shape[1] % 64 != 0) return error.NotAProjection;
     const buf = try j.device.buffer(t.bytes(), mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
     try j.owned.bufs.append(j.owned.gpa, buf);

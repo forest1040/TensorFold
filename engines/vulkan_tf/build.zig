@@ -67,6 +67,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const sioq_loader_mod = b.createModule(.{
+        .root_source_file = b.path("../../zig/src/core/sioq_loader.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/vulkan_tf_entry.zig"),
@@ -75,6 +81,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     exe_mod.addImport("unicode", unicode_mod);
+    exe_mod.addImport("sioq_loader", sioq_loader_mod);
     linkPlatformLibs(exe_mod, target.result.os.tag);
 
     const exe = b.addExecutable(.{
@@ -93,6 +100,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     lib_mod.addImport("unicode", unicode_mod);
+    lib_mod.addImport("sioq_loader", sioq_loader_mod);
     linkPlatformLibs(lib_mod, target.result.os.tag);
 
     const lib = b.addLibrary(.{
@@ -178,6 +186,7 @@ pub fn build(b: *std.Build) void {
     });
     tests_mod.addImport("mla_published_fixture", mla_fixture);
     tests_mod.addImport("unicode", unicode_mod);
+    tests_mod.addImport("sioq_loader", sioq_loader_mod);
     linkPlatformLibs(tests_mod, target.result.os.tag);
     const host_compile = b.addTest(.{ .root_module = tests_mod });
     const tests = b.addRunArtifact(host_compile);

@@ -90,6 +90,18 @@ pub fn postGated(srv: *Server, conn: *Conn, a: Allocator, held: ?*request_gate.H
     }
 }
 
+/// POST /v1/responses on an already-parsed JSON body (used by SiOQ-Switch native scheduler).
+pub fn postParsed(srv: *Server, conn: *Conn, a: Allocator, body: Value, held: ?*request_gate.Held) void {
+    var cx: Cx = .{ .a = a };
+    const r = incoming.fromBody(srv, conn, a, &cx, body) orelse return;
+    if (r.t.background) return background.create(srv, conn, a, r.body, r.t, held);
+    switch (turn(srv, a, conn, &cx, r.body, r.t, @import("responses_sink.zig").sse(conn), .{})) {
+        .streamed => {},
+        .refused => |x| routes.sendValue(conn, a, x.status, x.payload),
+        .whole => |final| routes.sendValue(conn, a, 200, final),
+    }
+}
+
 /// How a turn ended, for its transport to answer.
 pub const Outcome = union(enum) {
     /// The final response object sent as events (null: the client left first, or nothing could be sent).

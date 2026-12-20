@@ -102,8 +102,34 @@ pub const Timeline = @import("metal4_stage.zig").Timeline;
 pub const Stats = struct { command_buffers: u32 = 0, dispatches: u32 = 0, barriers: u32 = 0, fences: u32 = 0 };
 pub const BackendApi = enum { metal4_device, metal4_none, metal3_serial, metal3_concurrent };
 
+pub const SharedEvent = struct {
+    id: Id,
+
+    pub fn value(self: SharedEvent) u64 {
+        return objc.send(u64, self.id, "signaledValue", .{});
+    }
+
+    pub fn set(self: SharedEvent, v: u64) void {
+        objc.send(void, self.id, "setSignaledValue:", .{v});
+    }
+
+    pub fn wait(self: SharedEvent, v: u64, timeout_ms: u64) bool {
+        return objc.send(bool, self.id, "waitUntilSignaledValue:timeoutMS:", .{ v, timeout_ms });
+    }
+
+    pub fn waitCpuC(ev_ptr: ?*anyopaque, v: u64) callconv(.c) void {
+        if (ev_ptr) |p| {
+            _ = objc.send(bool, p, "waitUntilSignaledValue:timeoutMS:", .{ v, @as(u64, 30_000) });
+        }
+    }
+
+    pub fn deinit(self: SharedEvent) void {
+        objc.release(self.id);
+    }
+};
+
 pub const Context = struct {
-    pub const max_cmd_buffers = 32;
+    pub const max_cmd_buffers = 256;
     pub const constants_ring_bytes = 2 * 1024 * 1024; // 2 MiB per constants page
 
     api: BackendApi = .metal3_serial,
@@ -308,6 +334,11 @@ pub const Context = struct {
         return .{ .id = id };
     }
 
+    pub fn createSharedEvent(self: *Context) Error!SharedEvent {
+        const id = objc.send(?Id, self.device, "newSharedEvent", .{}) orelse return error.NoMetal4Support;
+        return .{ .id = id };
+    }
+
     /// Compile universal Metal 3.1+ shader source (works on all Apple Silicon M1-M5, macOS 14+).
     pub fn compileSource(self: *const Context, source: []const u8, precision: MathPrecision) Error!Library {
         return self.compileSourceVersion(source, precision, 3, 1, true);
@@ -395,7 +426,7 @@ pub const Context = struct {
     }
 
     pub fn waitIdle(self: *Context) Error!void {
-        return self.waitIdleWithin(30_000);
+        return self.waitIdleWithin(1_800_000);
     }
 
     /// waitIdle with the caller's bound on a Metal 4 flush, in milliseconds; drains before surfacing stage errors.
@@ -446,6 +477,28 @@ pub const CommandBuffer = struct {
         objc.send(void, self.ctx.queue.?, "commit:count:", .{ @as([*]const Id, &list), @as(usize, 1) });
         const next_tick = self.ctx.life.recordCommit();
         objc.send(void, self.ctx.queue.?, "signalEvent:value:", .{ self.ctx.shared_event.?, next_tick });
+    }
+
+    pub fn commitAndSignal(self: CommandBuffer, ev: SharedEvent, val: u64) void {
+        if (!self.is_m4) {
+            objc.send(void, self.id, "encodeSignalEvent:value:", .{ ev.id, val });
+            objc.send(void, self.id, "commit", .{});
+            return;
+        }
+        objc.send(void, self.id, "endCommandBuffer", .{});
+        const list = [1]Id{self.id};
+        objc.send(void, self.ctx.queue.?, "commit:count:", .{ @as([*]const Id, &list), @as(usize, 1) });
+        objc.send(void, self.ctx.queue.?, "signalEvent:value:", .{ ev.id, val });
+        const next_tick = self.ctx.life.recordCommit();
+        objc.send(void, self.ctx.queue.?, "signalEvent:value:", .{ self.ctx.shared_event.?, next_tick });
+    }
+
+    pub fn queueWaitForEvent(self: CommandBuffer, ev: SharedEvent, val: u64) void {
+        if (!self.is_m4) {
+            objc.send(void, self.id, "encodeWaitForEvent:value:", .{ ev.id, val });
+            return;
+        }
+        objc.send(void, self.ctx.queue.?, "waitForEvent:value:", .{ ev.id, val });
     }
 };
 

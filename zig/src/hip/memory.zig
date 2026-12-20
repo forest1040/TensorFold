@@ -4,19 +4,57 @@ const runtime = @import("runtime.zig");
 const std = @import("std");
 
 /// Bytes this process holds in DeviceBuffers and HostBuffers, and the device peak since the last reset.
-pub const Usage = struct { device: u64, host: u64, peak: u64 };
+pub const Usage = struct {
+    device: u64,
+    host: u64,
+    peak: u64,
+    pools_device: u64 = 0,
+    pools_host: u64 = 0,
+};
+
+pub const PoolKind = enum(u8) {
+    model_gen = 0,
+    lora_bank = 1,
+    kv_park = 2,
+    drafter = 3,
+    persistent_pipelines = 4,
+};
 
 var counts_lock: std.atomic.Mutex = .unlocked;
 var device_bytes: u64 = 0;
 var host_bytes: u64 = 0;
 var peak_bytes: u64 = 0;
+var pool_device_bytes: [5]u64 = .{ 0, 0, 0, 0, 0 };
+var pool_host_bytes: [5]u64 = .{ 0, 0, 0, 0, 0 };
 
 /// The counts now; `reset_peak` starts a new peak at the current device bytes. Safe from any thread.
 pub fn usage(reset_peak: bool) Usage {
     lock();
     defer counts_lock.unlock();
     if (reset_peak) peak_bytes = device_bytes;
-    return .{ .device = device_bytes, .host = host_bytes, .peak = peak_bytes };
+    var p_dev: u64 = 0;
+    var p_host: u64 = 0;
+    for (1..5) |i| {
+        p_dev +|= pool_device_bytes[i];
+        p_host +|= pool_host_bytes[i];
+    }
+    return .{ .device = device_bytes, .host = host_bytes, .peak = peak_bytes, .pools_device = p_dev, .pools_host = p_host };
+}
+
+pub fn retainPool(kind: PoolKind, is_device: bool, bytes: usize) void {
+    if (kind == .model_gen or bytes == 0) return;
+    lock();
+    defer counts_lock.unlock();
+    const idx = @backingInt(kind);
+    if (is_device) pool_device_bytes[idx] +|= bytes else pool_host_bytes[idx] +|= bytes;
+}
+
+pub fn releasePool(kind: PoolKind, is_device: bool, bytes: usize) void {
+    if (kind == .model_gen or bytes == 0) return;
+    lock();
+    defer counts_lock.unlock();
+    const idx = @backingInt(kind);
+    if (is_device) pool_device_bytes[idx] -|= bytes else pool_host_bytes[idx] -|= bytes;
 }
 
 /// Device bytes held or freed outside DeviceBuffer (virtual memory's physical pages), in the same counts.

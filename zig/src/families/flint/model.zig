@@ -11,6 +11,7 @@ const affine_mm = @import("../../core/affine_mm.zig");
 const frags = @import("../../core/frags.zig");
 const st = @import("state.zig");
 const weights = @import("weights.zig");
+const sioq_v098 = @import("sioq_v098.zig");
 
 /// Nemotron's generated keyed sampler (its vocabulary compiled in; Flint's replaces it).
 fn sampler() ?ks.nemotron.Kernel {
@@ -31,6 +32,7 @@ pub const Model = struct {
     config: cfg.Config,
     checkpoint: ck.Checkpoint,
     weights: weights.Weights,
+    sioq: ?sioq_v098.Runtime = null,
     glue: [glue_names.len]mtl.Pipeline,
     rows: rows.Pipelines,
     route: mtl.Pipeline, // the router's logits (moe_route's first kernel); glue.metal's fl_route_pick takes the top-k
@@ -55,12 +57,25 @@ pub const Model = struct {
         m.queue = try m.device.queue();
         errdefer m.queue.deinit();
         m.checkpoint = ck.Checkpoint.init(gpa);
-        errdefer m.checkpoint.deinit();
-        const files = try shards.shardFiles(gpa, io, dir);
-        defer shards.freeShardFiles(gpa, files);
-        for (files) |path| try m.checkpoint.addFile(m.device, path, "");
-        m.weights = try weights.load(gpa, m.device, &m.checkpoint, &m.config);
-        errdefer m.weights.deinit(gpa);
+        m.weights = undefined;
+        m.sioq = null;
+        const is_sioq = sioq_v098.hasV098Container(io, dir);
+        if (is_sioq) {
+            m.sioq = try sioq_v098.Runtime.load(gpa, m.device, dir, &m.config);
+        } else {
+            const files = try shards.shardFiles(gpa, io, dir);
+            defer shards.freeShardFiles(gpa, files);
+            for (files) |path| try m.checkpoint.addFile(m.device, path, "");
+            m.weights = try weights.load(gpa, m.device, &m.checkpoint, &m.config);
+        }
+        errdefer {
+            if (m.sioq) |*sq| {
+                sq.deinit();
+            } else {
+                m.weights.deinit(gpa);
+                m.checkpoint.deinit();
+            }
+        }
         const c = &m.config;
         {
             const lib = try mtl.Library.fromSource(m.device, ks.flint_glue, .{ .language = mtl.CompileOptions.mlx().language, .math_functions = .precise });
@@ -73,8 +88,8 @@ pub const Model = struct {
             }
         }
         errdefer for (m.glue) |p| p.deinit();
-        m.rows = try rows.Pipelines.load(m.device);
-        errdefer m.rows.deinit();
+        m.rows = if (is_sioq) undefined else try rows.Pipelines.load(m.device);
+        errdefer if (!is_sioq) m.rows.deinit();
         {
             const text = try route.source(gpa, .{ .hidden = c.hidden, .experts = c.experts, .topk = c.topk, .round_logits = true });
             defer gpa.free(text);
@@ -122,16 +137,18 @@ pub const Model = struct {
         }
         errdefer m.sample_full.deinit();
         errdefer for (m.mm[0..m.mms]) |f| for (f.pipes) |p| p.deinit();
-        try m.addMm(m.weights.head);
-        for (m.weights.layers) |l| {
-            try m.addMm(l.attn.qkv);
-            switch (l.ffn) {
-                .dense => |d| try m.addMm(d.gu),
-                .moe => |e| {
-                    try m.addMm(e.gate.one);
-                    try m.addMm(e.down.one);
-                    try m.addMm(e.shared.gu);
-                },
+        if (!is_sioq) {
+            try m.addMm(m.weights.head);
+            for (m.weights.layers) |l| {
+                try m.addMm(l.attn.qkv);
+                switch (l.ffn) {
+                    .dense => |d| try m.addMm(d.gu),
+                    .moe => |e| {
+                        try m.addMm(e.gate.one);
+                        try m.addMm(e.down.one);
+                        try m.addMm(e.shared.gu);
+                    },
+                }
             }
         }
         return m;
@@ -166,16 +183,25 @@ pub const Model = struct {
         return m.glue[@backingInt(g)];
     }
 
+    pub fn residentBytes(m: *const Model) u64 {
+        if (m.sioq) |*sq| return sq.residentBytes();
+        return m.checkpoint.residentBytes();
+    }
+
     pub fn deinit(m: *Model) void {
         for (m.mm[0..m.mms]) |f| for (f.pipes) |p| p.deinit();
         for (m.prompt_attn) |p| p.deinit();
         m.sample.deinit();
         m.sample_full.deinit();
         m.route.deinit();
-        m.rows.deinit();
         for (m.glue) |p| p.deinit();
-        m.weights.deinit(m.gpa);
-        m.checkpoint.deinit();
+        if (m.sioq) |*sq| {
+            sq.deinit();
+        } else {
+            m.rows.deinit();
+            m.weights.deinit(m.gpa);
+            m.checkpoint.deinit();
+        }
         m.queue.deinit();
         m.device.deinit();
         m.gpa.destroy(m);

@@ -476,7 +476,7 @@ __device__ __forceinline__ void tfq6_moe_gu_impl(
         s_src[tid] = pair / x_div;
     }
     tfq6_moe_sync<A8>();
-    if (s_em.gate_rate_x2 < 3u || s_em.gate_rate_x2 > 12u || s_em.up_rate_x2 < 3u || s_em.up_rate_x2 > 12u)
+    if (s_em.gate_rate_x2 < 1u || s_em.gate_rate_x2 > 12u || s_em.up_rate_x2 < 1u || s_em.up_rate_x2 > 12u)
         __builtin_trap();
 
     const uint32_t nbc = dims >> 7, in_f32 = flags & 1u, out_f32 = (flags >> 1) & 1u;
@@ -563,7 +563,7 @@ __device__ __forceinline__ void tfq6_moe_down_impl(
     if (tid < (nrows < BM ? nrows : BM))
         s_pair[tid] = static_cast<uint32_t>(members[first + static_cast<int32_t>(tid)]);
     tfq6_moe_sync<A8>();
-    if (s_em.down_rate_x2 < 3u || s_em.down_rate_x2 > 12u) __builtin_trap();
+    if (s_em.down_rate_x2 < 1u || s_em.down_rate_x2 > 12u) __builtin_trap();
 
     const uint32_t nbc = inter >> 7;
     const bool d_su = (s_em.flags & 16u) != 0u, d_sv = SKIP_SV ? false : ((s_em.flags & 32u) != 0u);

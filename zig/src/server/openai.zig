@@ -61,6 +61,120 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator, is_chat: bool) void {
     run(srv, a, client.out(), .{ .conn = conn, .delta = is_chat and srv.config.sse_keepalive_delta }, is_chat, body);
 }
 
+pub const SwitchOutcome = enum { done, preempted, failed };
+
+/// Native Zig SiOQ-Switch execution path: supports cooperative preemption with exact token-ID continuation,
+/// separate admin-cancel vs scheduler-preempt flags (B8), single-parse thinking/UTF-8 stitching, and B1 SSE safety.
+pub fn runForSwitch(
+    srv: *Server,
+    conn: *Conn,
+    a: Allocator,
+    is_chat: bool,
+    raw: Value,
+    preempt_flag: *const std.atomic.Value(bool),
+    preemptible_flag: *std.atomic.Value(bool),
+    cap: *chat.PreemptCapture,
+    resume_ids: ?[]const u32,
+    accum_gen_ids: []const u32,
+    preempt_count: u32,
+    stable_id: ?[]const u8,
+    adapter_id: u8,
+    adapter_digest: [32]u8,
+) SwitchOutcome {
+    const startup_at = @import("core").startup_receipt.offset();
+    var client: ClientOut = .{ .conn = conn, .a = a, .startup_at = startup_at };
+    const out = client.out();
+    const field: []const u8 = if (is_chat) "messages" else "prompt";
+    const id = stable_id orelse (ids.make(a, if (is_chat) "chatcmpl-" else "cmpl-", 32) catch return .failed);
+    conn.id = id;
+    conn.nameRequest(cancel_ids.alias orelse id);
+    var cx: Cx = .{ .a = a, .request_id = id };
+
+    var p = plan(srv, &cx, is_chat, raw, null, true) catch |e| {
+        if (e == error.OutOfMemory) cx.message = "out of memory";
+        logRefused(id, cx.message);
+        const body = errorBody(a, &cx, field) catch return .failed;
+        out.vt.reply(out.ctx, cx.status(), wrapError(a, body) catch return .failed);
+        return .failed;
+    };
+    p.input.id = id;
+    applyDomainHeaders(conn, &p.input);
+    p.input.adapter_id = adapter_id;
+    p.input.adapter_digest = adapter_digest;
+    p.input.preempt_capture = cap;
+    p.input.preempt = preempt_flag;
+    p.input.stream_nonpreempt_flag = preemptible_flag;
+    // Structured JSON grammars & active tool-call streams are non-preemptible after admission (B1 / B8)
+    if (p.input.format != null or (raw == .object and raw.get("response_format") != null)) {
+        preemptible_flag.store(false, .release);
+    }
+
+    // Exact token-ID continuation when resuming after cooperative preemption (zero re-tokenization drift!)
+    if (resume_ids) |rids| {
+        p.input.prompt = .{ .ids = rids };
+        p.input.resume_prefix_ids = accum_gen_ids;
+        p.input.resume_is_chat = is_chat;
+        const used: i64 = @intCast(accum_gen_ids.len);
+        if (p.input.max_tokens) |orig_max| {
+            if (orig_max <= used) {
+                p.input.max_tokens = 1;
+            } else {
+                p.input.max_tokens = orig_max - used;
+            }
+        }
+    }
+
+    var asked: cancel_ids.Entry = .{ .owner = conn.key_digest };
+    const names = [_][]const u8{ id, cancel_ids.alias orelse "" };
+    cancel_ids.registry.add(srv.io, &names, &asked);
+    defer cancel_ids.registry.remove(srv.io, &names, &asked);
+    p.input.cancel = &asked.asked;
+
+    const gone: Gone = .{ .conn = conn, .delta = is_chat and srv.config.sse_keepalive_delta };
+    var r: Run = .{
+        .srv = srv,
+        .a = a,
+        .out = out,
+        .is_chat = is_chat,
+        .plan = p,
+        .id = id,
+        .created = std.Io.Clock.real.now(srv.io).toSeconds(),
+        .call_ids = .{ .key = &srv.tool_ids, .body = raw },
+    };
+
+    // Always stay on SSE framing for streaming requests — never fall through to JSON wholeBody (fixes B1!)
+    if (p.stream) {
+        r.stream(gone, field);
+        if (cap.preempted) return .preempted;
+        return .done;
+    }
+
+    var reply = chat.run(srv, &cx, r.plan.input, null, gone) catch |e| {
+        if (e == error.Cancelled and cap.preempted) return .preempted;
+        r.unsent(&cx, e, field);
+        return .failed;
+    };
+
+    const calls = r.attachCalls(&reply) catch return .failed;
+    @import("completion_echo.zig").project(srv, &cx, &reply, r.plan.input, calls) catch |e| {
+        r.unsent(&cx, e, field);
+        return .failed;
+    };
+    const o = json.newObject(a) catch return .failed;
+    r.wholeBody(o, &reply, calls) catch return .failed;
+    const sm = json.newObject(a) catch return .failed;
+    sm.put(a, "preempts", json.intValue(a, preempt_count) catch return .failed) catch return .failed;
+    sm.put(a, "resumed_tokens", json.intValue(a, accum_gen_ids.len) catch return .failed) catch return .failed;
+    sm.put(a, "token_id_resume", .{ .bool = accum_gen_ids.len > 0 }) catch return .failed;
+    if (accum_gen_ids.len > 0) {
+        sm.put(a, "resume", .{ .string = "approximate" }) catch return .failed;
+        o.put(a, "resume", .{ .string = "approximate" }) catch return .failed;
+    }
+    o.put(a, "sioq_switch", .{ .object = sm }) catch return .failed;
+    out.vt.reply(out.ctx, 200, .{ .object = o });
+    return .done;
+}
+
 /// Whether the client has gone, read between rounds (Python's socket_cancellation).
 pub const Gone = @import("stream_live.zig").Gone;
 
@@ -136,9 +250,11 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     };
     var input: chat.Input = .{ .fields = undefined, .format = format, .logical_messages = body.get("messages"), .execution_witness = try @import("witness_reply.zig").asked(srv, cx, body) };
     if (is_chat) {
-        input.messages = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
+        const raw_msgs = if (srv.info.vision) |v| (try @import("video_sidecar.zig").expand(cx, body.get("messages"), v.max_images)) orelse body.get("messages") else body.get("messages");
+        input.messages = try messages.normalizeWith(cx, raw_msgs, "system", srv.needs_user_after_tool, srv.media());
         input.prefill = try @import("prefill.zig").asked(cx, body, input.messages);
         input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, body.get("tools"), body.get("tool_choice")) else try tool_specs.active(cx, body.get("tools"), body.get("tool_choice"));
+        input.prediction = parsePrediction(cx.a, body.get("prediction"));
     } else if (body.get("messages")) |m| if (m == .array and m.array.len > 0) {
         input.messages = try messages.normalizeWith(cx, m, "system", srv.needs_user_after_tool, srv.media());
     };
@@ -205,6 +321,56 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     };
 }
 
+/// Parse OpenAI `prediction`: `{"type": "content", "content": "..." | [{"type": "text", "text": "..."}]}` (0072).
+/// Malformed or oversized (>4 MiB) predictions are silently ignored.
+fn parsePrediction(a: Allocator, raw: ?Value) []const []const u8 {
+    const obj = raw orelse return &.{};
+    if (obj != .object) return &.{};
+    const kind = obj.get("type") orelse return &.{};
+    if (kind != .string or !std.mem.eql(u8, kind.string, "content")) return &.{};
+    const content = obj.get("content") orelse return &.{};
+    const max_bytes: usize = 4 * 1024 * 1024;
+    switch (content) {
+        .string => |s| {
+            if (s.len == 0 or s.len > max_bytes) return &.{};
+            const one = a.alloc([]const u8, 1) catch return &.{};
+            one[0] = s;
+            return one;
+        },
+        .array => |arr| {
+            var parts: std.ArrayList([]const u8) = .empty;
+            var total: usize = 0;
+            for (arr) |item| {
+                if (item != .object) continue;
+                const itype = item.get("type") orelse continue;
+                if (itype != .string or !std.mem.eql(u8, itype.string, "text")) continue;
+                const txt = item.get("text") orelse continue;
+                if (txt != .string or txt.string.len == 0) continue;
+                if (total + txt.string.len > max_bytes) break;
+                parts.append(a, txt.string) catch break;
+                total += txt.string.len;
+            }
+            return parts.items;
+        },
+        else => return &.{},
+    }
+}
+
+/// Parses optional SiOQ-DynaMoE domain-hint headers from `cc-router` (`X-SiOQ-Domain*`).
+fn applyDomainHeaders(conn: *Conn, input: *chat.Input) void {
+    const proto = @import("core").sioq_dynamoe_proto;
+    if (conn.header("x-sioq-domain")) |v| {
+        const trimmed = std.mem.trim(u8, v, " \t\r\n");
+        if (trimmed.len > 0 and trimmed.len <= 32) input.domain_hint = trimmed;
+    }
+    if (conn.header("x-sioq-domain-id")) |v| {
+        input.domain_id = proto.parseDomainIdHeader(v);
+    }
+    if (conn.header("x-sioq-domain-sketch")) |v| {
+        input.domain_sketch = proto.decodeSketchHeader(v);
+    }
+}
+
 /// The chat or completion reply to ``raw`` (already decoded), written to ``out``.
 pub fn run(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw: Value) void {
     runNamed(srv, a, out, gone, is_chat, raw, null, true, false, true);
@@ -235,6 +401,7 @@ pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool,
     defer usage.deinit();
     if (srv.config.slide_forget and srv.info.pocket_usage) p.input.usage = &usage;
     p.input.id = id;
+    applyDomainHeaders(gone.conn, &p.input);
     p.context_http = openai_route;
     if (srv.info.folded_memory) p.input.learns = @import("auth_scope.zig").learnsFrom(gone.conn.key_scopes); // --slide
     // held until the reply is written: POST /v1/requests/{id}/cancel finds the request by each id its client gets
