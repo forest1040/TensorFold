@@ -4,6 +4,9 @@ const cuda = @import("cuda");
 const cfg_mod = @import("cuda_config.zig");
 const layout = @import("cuda_layout.zig");
 const kernels = @import("cuda_kernels.zig");
+const fwd = @import("cuda_forward.zig");
+const ref = @import("cuda_ref.zig");
+const fake = @import("cuda_fake_gpu_test.zig");
 const Config = cfg_mod.Config;
 const Dtype = cfg_mod.Dtype;
 const t = std.testing;
@@ -262,9 +265,9 @@ test "muse_glimmer cuda manifest: multimodal 627 text, standalone model.* prefix
     try t.expectEqual(@as(usize, 0), b_sum.ignored_vision_tensors);
 }
 
-test "muse_glimmer cuda kernels: fake driver loads all 8 symbols and packs exact launch grids" {
+test "muse_glimmer cuda kernels: fake driver loads all 12 symbols and packs exact launch grids" {
     const Rec = struct {
-        const Call = struct { gx: c_uint, gy: c_uint, bx: c_uint };
+        const Call = struct { gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint };
         var loaded_mods: usize = 0;
         var loaded_fns: usize = 0;
         var calls: [16]Call = undefined;
@@ -282,8 +285,8 @@ test "muse_glimmer cuda kernels: fake driver loads all 8 symbols and packs exact
             out.* = @ptrFromInt(0x2000 + loaded_fns);
             return 0;
         }
-        fn launch(_: cuda.abi.Function, gx: c_uint, gy: c_uint, _: c_uint, bx: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
-            calls[call_n] = .{ .gx = gx, .gy = gy, .bx = bx };
+        fn launch(_: cuda.abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
+            calls[call_n] = .{ .gx = gx, .gy = gy, .gz = gz, .bx = bx };
             call_n += 1;
             return 0;
         }
@@ -297,6 +300,12 @@ test "muse_glimmer cuda kernels: fake driver loads all 8 symbols and packs exact
     drv.api.cuModuleGetFunction = Rec.getFn;
     drv.api.cuLaunchKernel = Rec.launch;
     if (!kernels.available) try t.expectError(error.BuiltWithoutKernels, kernels.Ops.load(&drv));
+    try t.expectEqual(@as(usize, 12), kernels.contracts.len);
+    for (kernels.contracts) |spec| {
+        if (std.mem.eql(u8, spec.image, "muse_glimmer_attn")) {
+            try t.expectEqual(@as(u32, 70), spec.min_sm);
+        }
+    }
     const fake_img align(8) = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
     var ops = try kernels.Ops.loadImages(&drv, &fake_img, &fake_img);
     defer ops.unload();
@@ -313,8 +322,11 @@ test "muse_glimmer cuda kernels: fake driver loads all 8 symbols and packs exact
     try ops.launchLogitSoftcap(st, 0x10, 202048, 0.19611613, 20.0);
     try ops.launchArgmaxF32(st, 4, 0x10, 0x20, 0x30, 202048);
     try ops.launchGqaDecodeGated(st, 4, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 32, 2, 1_048_576, 0, 0.08838835, .bf16);
+    try ops.launchGqaDecodeSplitkPartial(st, 4, 16, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 32, 2, 1_048_576, 0, 0.08838835, .bf16);
+    try ops.launchGqaDecodeSplitkReduce(st, 4, 16, 0x40, 0x50, 0x60, 0x80, 0x90, 0x70, 32, 2, 1_048_576, 0, .bf16);
+    try ops.launchGqaPrefillGated(st, 65, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 32, 2, 1_048_576, 0, 0.08838835, .fp16);
     try ops.launchEmbed(st, 0, 0x10, 0x20, 0x30, 6656, 202048, 1e-5, .bf16);
-    try t.expectEqual(@as(usize, 10), Rec.call_n);
+    try t.expectEqual(@as(usize, 13), Rec.call_n);
     try t.expectEqual(@as(c_uint, 4), Rec.calls[0].gx);
     try t.expectEqual(@as(c_uint, 256), Rec.calls[0].bx);
     try t.expectEqual(@as(c_uint, 4), Rec.calls[8].gx);
@@ -322,4 +334,139 @@ test "muse_glimmer cuda kernels: fake driver loads all 8 symbols and packs exact
     try t.expectEqual(@as(c_uint, 8), Rec.calls[9].gx);
     try t.expectEqual(@as(c_uint, 4), Rec.calls[9].gy);
     try t.expectEqual(@as(c_uint, 128), Rec.calls[9].bx);
+    try t.expectEqual(@as(c_uint, 2), Rec.calls[10].gx);
+    try t.expectEqual(@as(c_uint, 16), Rec.calls[10].gy);
+    try t.expectEqual(@as(c_uint, 4), Rec.calls[10].gz);
+    try t.expectEqual(@as(c_uint, 256), Rec.calls[10].bx);
+    try t.expectEqual(@as(c_uint, 32), Rec.calls[11].gx);
+    try t.expectEqual(@as(c_uint, 4), Rec.calls[11].gy);
+    try t.expectEqual(@as(c_uint, 128), Rec.calls[11].bx);
+    try t.expectEqual(@as(c_uint, 33), Rec.calls[12].gx);
+    try t.expectEqual(@as(c_uint, 2), Rec.calls[12].gy);
+    try t.expectEqual(@as(c_uint, 256), Rec.calls[12].bx);
+}
+
+test "muse_glimmer cuda splitk: chooseSplits parity, bounded scratch budgets, and BF16/FP16 execution parity" {
+    try t.expectEqual(@as(u32, 1), kernels.chooseSplits(0, 2, 1024, 80));
+    try t.expectEqual(@as(u32, 1), kernels.chooseSplits(1, 0, 1024, 80));
+    try t.expectEqual(@as(u32, 1), kernels.chooseSplits(1, 2, 0, 80));
+    try t.expectEqual(@as(u32, 1), kernels.chooseSplits(1, 2, 64, 80));
+    try t.expectEqual(@as(u32, 2), kernels.chooseSplits(1, 2, 65, 80));
+    // GB10 (48 SMs), V100 (80 SMs), default (0 -> 160 target), H100 (132 SMs capped at 128)
+    try t.expectEqual(@as(u32, 48), kernels.chooseSplits(1, 2, 32768, 48));
+    try t.expectEqual(@as(u32, 80), kernels.chooseSplits(1, 2, 32768, 80));
+    try t.expectEqual(@as(u32, 80), kernels.chooseSplits(1, 2, 32768, 0));
+    try t.expectEqual(@as(u32, 128), kernels.chooseSplits(1, 2, 32768, 132));
+    try t.expectEqual(@as(u32, 2), kernels.chooseSplits(64, 2, 32768, 80));
+    try t.expectEqual(@as(u32, 1), kernels.chooseSplits(64, 2, 32768, 48));
+
+    const raw = try buildFull30bJson(t.allocator, "bfloat16");
+    defer t.allocator.free(raw);
+    const c30b = try Config.parse(t.allocator, raw, null);
+    const p_gb10 = fwd.splitkPlan(&c30b, 512, 1_048_576, 48);
+    const p_v100 = fwd.splitkPlan(&c30b, 512, 983_040, 80);
+    const p_b200 = fwd.splitkPlan(&c30b, 512, 1_048_576, 170);
+    try t.expect(p_gb10.total_bytes > 0 and p_gb10.total_bytes <= fwd.max_splitk_bytes);
+    try t.expect(p_v100.total_bytes > 0 and p_v100.total_bytes <= fwd.max_splitk_bytes);
+    try t.expect(p_b200.total_bytes > 0 and p_b200.total_bytes <= fwd.max_splitk_bytes);
+    try t.expectEqual(@as(u64, 94 * 16_640), p_gb10.total_bytes);
+    try t.expectEqual(@as(u64, 128 * 16_640), p_v100.total_bytes);
+
+    // Oversized head count stays strictly capped <= 32 MiB.
+    var c_big = c30b;
+    c_big.heads = 512;
+    const p_big = fwd.splitkPlan(&c_big, 64, 1_048_576, 170);
+    try t.expect(p_big.total_bytes <= fwd.max_splitk_bytes);
+
+    // Verify Split-K partial+reduce and prefill_gated against gqaDecodeGatedRing on FakeGpu.
+    const gpu = try fake.FakeGpu.init(t.allocator);
+    defer {
+        gpu.expectClean() catch @panic("fake gpu leaked in splitk test");
+        gpu.deinit();
+    }
+    gpu.sm_count = 48;
+    const fake_img align(8) = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var ops = try kernels.Ops.loadImages(&gpu.drv, &fake_img, &fake_img);
+    defer ops.unload();
+    var stream = try cuda.Stream.init(&gpu.drv, false);
+    defer stream.deinit();
+
+    const rows: usize = 3;
+    const qh: usize = 4;
+    const kvh: usize = 2;
+    const hd: usize = 128;
+    const kv_slots: usize = 96;
+    const ring_win: usize = 0;
+    const splits: usize = 8; // Intentionally larger than ceil(total_len/16) on early rows to test empty splits.
+    const sm_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+
+    for ([_]Dtype{ .bf16, .fp16 }) |dt| {
+        const q_elems = rows * qh * hd;
+        const kv_elems = kv_slots * kvh * hd;
+        var q_host: [q_elems]u16 = undefined;
+        var g_host: [q_elems]u16 = undefined;
+        var k_host: [kv_elems]u16 = undefined;
+        var v_host: [kv_elems]u16 = undefined;
+        var out_splitk: [q_elems]u16 = @splat(0);
+        var out_prefill: [q_elems]u16 = @splat(0);
+        var out_ref: [q_elems]u16 = @splat(0);
+        const pos_host = [rows]i64{ 5, 37, 95 };
+
+        for (&q_host, 0..) |*x, i| x.* = ref.store16(@as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.125, dt);
+        for (&g_host, 0..) |*x, i| x.* = ref.store16(@as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.1, dt);
+        for (&k_host, 0..) |*x, i| x.* = ref.store16(@as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.08, dt);
+        for (&v_host, 0..) |*x, i| x.* = ref.store16(@as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) * 0.07, dt);
+
+        var dq = try cuda.DeviceBuffer.alloc(&gpu.drv, q_elems * 2);
+        defer dq.free();
+        var dg = try cuda.DeviceBuffer.alloc(&gpu.drv, q_elems * 2);
+        defer dg.free();
+        var dk = try cuda.DeviceBuffer.alloc(&gpu.drv, kv_elems * 2);
+        defer dk.free();
+        var dv = try cuda.DeviceBuffer.alloc(&gpu.drv, kv_elems * 2);
+        defer dv.free();
+        var dout1 = try cuda.DeviceBuffer.alloc(&gpu.drv, q_elems * 2);
+        defer dout1.free();
+        var dout2 = try cuda.DeviceBuffer.alloc(&gpu.drv, q_elems * 2);
+        defer dout2.free();
+        var dpos = try cuda.DeviceBuffer.alloc(&gpu.drv, rows * @sizeOf(i64));
+        defer dpos.free();
+        var dp_acc = try cuda.DeviceBuffer.alloc(&gpu.drv, rows * splits * qh * hd * @sizeOf(f32));
+        defer dp_acc.free();
+        var dp_max = try cuda.DeviceBuffer.alloc(&gpu.drv, rows * splits * qh * @sizeOf(f32));
+        defer dp_max.free();
+        var dp_sum = try cuda.DeviceBuffer.alloc(&gpu.drv, rows * splits * qh * @sizeOf(f32));
+        defer dp_sum.free();
+
+        const up = struct {
+            fn put(d: *const cuda.Driver, dst: u64, bytes: []const u8) !void {
+                try d.check(d.api.cuMemcpyHtoD_v2(dst, bytes.ptr, bytes.len), "cuMemcpyHtoD");
+            }
+        }.put;
+        try up(&gpu.drv, dq.ptr, std.mem.sliceAsBytes(&q_host));
+        try up(&gpu.drv, dg.ptr, std.mem.sliceAsBytes(&g_host));
+        try up(&gpu.drv, dk.ptr, std.mem.sliceAsBytes(&k_host));
+        try up(&gpu.drv, dv.ptr, std.mem.sliceAsBytes(&v_host));
+        try up(&gpu.drv, dpos.ptr, std.mem.sliceAsBytes(&pos_host));
+
+        try ops.launchGqaDecodeSplitkPartial(stream, rows, splits, dq.ptr, dk.ptr, dv.ptr, dp_acc.ptr, dp_max.ptr, dp_sum.ptr, dpos.ptr, qh, kvh, kv_slots, ring_win, sm_scale, dt);
+        try ops.launchGqaDecodeSplitkReduce(stream, rows, splits, dp_acc.ptr, dp_max.ptr, dp_sum.ptr, dg.ptr, dout1.ptr, dpos.ptr, qh, kvh, kv_slots, ring_win, dt);
+        try ops.launchGqaPrefillGated(stream, rows, dq.ptr, dk.ptr, dv.ptr, dg.ptr, dout2.ptr, dpos.ptr, qh, kvh, kv_slots, ring_win, sm_scale, dt);
+
+        try cuda.memory.download(&gpu.drv, dout1.ptr, std.mem.sliceAsBytes(&out_splitk));
+        try cuda.memory.download(&gpu.drv, dout2.ptr, std.mem.sliceAsBytes(&out_prefill));
+
+        for (0..rows) |r| {
+            const qb = r * qh * hd;
+            ref.gqaDecodeGatedRing(q_host[qb..][0 .. qh * hd], &k_host, &v_host, g_host[qb..][0 .. qh * hd], out_ref[qb..][0 .. qh * hd], pos_host[r], qh, kvh, hd, kv_slots, ring_win, sm_scale, dt);
+        }
+        try t.expectEqualSlices(u16, &out_ref, &out_prefill);
+        for (out_ref, out_splitk) |want, got| {
+            const diff = @abs(ref.load16(want, dt) - ref.load16(got, dt));
+            try t.expect(diff <= if (dt == .bf16) @as(f32, 1e-2) else @as(f32, 1e-3));
+        }
+    }
+    try t.expectEqual(@as(usize, 2), gpu.splitk_partial_launches);
+    try t.expectEqual(@as(usize, 2), gpu.splitk_reduce_launches);
+    try t.expectEqual(@as(usize, 2), gpu.prefill_gated_launches);
 }

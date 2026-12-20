@@ -18,11 +18,37 @@ pub const available = options.with_kernels;
 pub const images = struct {
     pub const ops: []const u8 = if (available) &Blob("mg_fatbin_muse_glimmer_ops").bytes else &.{};
     pub const attn: []const u8 = if (available) &Blob("mg_fatbin_muse_glimmer_attn").bytes else &.{};
+    pub const vision: []const u8 = if (available) &Blob("mg_fatbin_muse_glimmer_vision").bytes else &.{};
 };
 
 pub const ops_threads: u32 = 256;
 pub const attn_threads: u32 = 128;
 pub const attn_warps_per_block: u32 = attn_threads / 32;
+pub const attn_splitk_partial_threads: u32 = 256;
+pub const attn_splitk_reduce_threads: u32 = 128;
+pub const attn_prefill_threads: u32 = 256;
+pub const attn_max_splits: u32 = 128;
+pub const vis_patch_threads: u32 = 128;
+pub const vis_norm_threads: u32 = 256;
+pub const vis_elem_bx: u32 = 32;
+pub const vis_elem_by: u32 = 8;
+pub const vis_attn_threads: u32 = 128;
+
+pub const vision_contracts = [_]KernelSpec{
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_patch_embed", .threads = vis_patch_threads },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_layer_norm", .threads = vis_norm_threads },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_rms_norm_weightless", .threads = vis_norm_threads },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_add_bias", .threads = vis_elem_bx * vis_elem_by },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_bias_gelu", .threads = vis_elem_bx * vis_elem_by },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_gelu", .threads = vis_elem_bx * vis_elem_by },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_bias_res_add", .threads = vis_elem_bx * vis_elem_by },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_permute", .threads = vis_elem_bx * vis_elem_by },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_rope2d", .threads = vis_elem_bx * vis_elem_by },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_attn", .threads = vis_attn_threads },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_video_pool", .threads = vis_elem_bx * vis_elem_by },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_vis_pixel_shuffle", .threads = vis_elem_bx * vis_elem_by },
+    .{ .image = "muse_glimmer_vision", .symbol = "tf_mg_embed_override", .threads = vis_elem_bx * vis_elem_by },
+};
 
 pub const KernelSpec = struct {
     image: []const u8,
@@ -41,8 +67,24 @@ pub const contracts = [_]KernelSpec{
     .{ .image = "muse_glimmer_ops", .symbol = "tf_mg_swiglu", .threads = ops_threads },
     .{ .image = "muse_glimmer_ops", .symbol = "tf_mg_logit_softcap", .threads = ops_threads },
     .{ .image = "muse_glimmer_ops", .symbol = "tf_mg_argmax_f32", .threads = ops_threads },
-    .{ .image = "muse_glimmer_attn", .symbol = "tf_mg_gqa_decode_gated", .threads = attn_threads },
+    .{ .image = "muse_glimmer_attn", .symbol = "tf_mg_gqa_decode_gated", .threads = attn_threads, .min_sm = 70 },
+    .{ .image = "muse_glimmer_attn", .symbol = "tf_mg_gqa_decode_splitk_partial", .threads = attn_splitk_partial_threads, .min_sm = 70 },
+    .{ .image = "muse_glimmer_attn", .symbol = "tf_mg_gqa_decode_splitk_reduce", .threads = attn_splitk_reduce_threads, .min_sm = 70 },
+    .{ .image = "muse_glimmer_attn", .symbol = "tf_mg_gqa_prefill_gated", .threads = attn_prefill_threads, .min_sm = 70 },
 };
+
+/// Exact port of `tf_mg_gqa_choose_splits` in `zig/kernels/cuda/muse_glimmer/attn.cu`.
+pub fn chooseSplits(rows: u32, kv_heads: u32, max_len: u64, sm_count: u32) u32 {
+    if (rows == 0 or kv_heads == 0 or max_len == 0) return 1;
+    const base_blocks: u64 = @as(u64, rows) * @as(u64, kv_heads);
+    const target_blocks: u64 = if (sm_count > 0) @as(u64, sm_count) * 2 else 160;
+    var splits: u64 = (target_blocks + base_blocks - 1) / base_blocks;
+    const max_by_len: u64 = @max(@as(u64, 1), (max_len + 63) / 64);
+    if (splits > max_by_len) splits = max_by_len;
+    if (splits > attn_max_splits) splits = attn_max_splits;
+    if (splits < 1) splits = 1;
+    return @intCast(splits);
+}
 
 pub const Ops = struct {
     ops_mod: cuda.Module,
@@ -56,6 +98,9 @@ pub const Ops = struct {
     logit_softcap: cuda.Function,
     argmax_f32: cuda.Function,
     gqa_decode_gated: cuda.Function,
+    gqa_decode_splitk_partial: cuda.Function,
+    gqa_decode_splitk_reduce: cuda.Function,
+    gqa_prefill_gated: cuda.Function,
 
     pub fn load(d: *const cuda.Driver) !Ops {
         if (!available) return error.BuiltWithoutKernels;
@@ -80,6 +125,9 @@ pub const Ops = struct {
             .logit_softcap = try ops_mod.function("tf_mg_logit_softcap"),
             .argmax_f32 = try ops_mod.function("tf_mg_argmax_f32"),
             .gqa_decode_gated = try attn_mod.function("tf_mg_gqa_decode_gated"),
+            .gqa_decode_splitk_partial = try attn_mod.function("tf_mg_gqa_decode_splitk_partial"),
+            .gqa_decode_splitk_reduce = try attn_mod.function("tf_mg_gqa_decode_splitk_reduce"),
+            .gqa_prefill_gated = try attn_mod.function("tf_mg_gqa_prefill_gated"),
         };
     }
 
@@ -302,5 +350,138 @@ pub const Ops = struct {
         a.add(dtype.isFp16());
         const head_blocks = (q_heads + attn_warps_per_block - 1) / attn_warps_per_block;
         try cuda.launch.launch(o.gqa_decode_gated, .{ .grid = .{ .x = head_blocks, .y = rows }, .block = .{ .x = attn_threads } }, s, &a);
+    }
+
+    /// Launch Split-K FlashDecoding partial pass (`tf_mg_gqa_decode_splitk_partial`).
+    /// Requires 16B alignment on `q`, `k_cache`, `v_cache`, `partial_acc`, `head_dim == 128`, `q_heads % kv_heads == 0`.
+    pub fn launchGqaDecodeSplitkPartial(
+        o: *const Ops,
+        s: cuda.Stream,
+        rows: u32,
+        splits: u32,
+        q: u64,
+        k_cache: u64,
+        v_cache: u64,
+        partial_acc: u64,
+        partial_max: u64,
+        partial_sum: u64,
+        positions: u64,
+        q_heads: u32,
+        kv_heads: u32,
+        kv_slots: u64,
+        ring_window: u32,
+        sm_scale: f32,
+        dtype: Dtype,
+    ) !void {
+        if (rows == 0 or splits == 0) return;
+        std.debug.assert(splits <= attn_max_splits);
+        std.debug.assert(kv_heads > 0 and (q_heads % kv_heads) == 0);
+        var a: cuda.Args = .{};
+        a.add(q);
+        a.add(k_cache);
+        a.add(v_cache);
+        a.add(partial_acc);
+        a.add(partial_max);
+        a.add(partial_sum);
+        a.add(positions);
+        a.add(@as(i32, @intCast(q_heads)));
+        a.add(@as(i32, @intCast(kv_heads)));
+        a.add(@as(i64, @intCast(kv_slots)));
+        a.add(@as(i32, @intCast(ring_window)));
+        a.add(sm_scale);
+        a.add(dtype.isFp16());
+        a.add(@as(i32, @intCast(splits)));
+        try cuda.launch.launch(
+            o.gqa_decode_splitk_partial,
+            .{ .grid = .{ .x = kv_heads, .y = splits, .z = rows }, .block = .{ .x = attn_splitk_partial_threads } },
+            s,
+            &a,
+        );
+    }
+
+    /// Launch Split-K FlashDecoding reduce + fused sigmoid output gate (`tf_mg_gqa_decode_splitk_reduce`).
+    /// Note: kernel argument order has `splits` before `is_fp16` (opposite of `splitk_partial`).
+    pub fn launchGqaDecodeSplitkReduce(
+        o: *const Ops,
+        s: cuda.Stream,
+        rows: u32,
+        splits: u32,
+        partial_acc: u64,
+        partial_max: u64,
+        partial_sum: u64,
+        gate: u64,
+        out: u64,
+        positions: u64,
+        q_heads: u32,
+        kv_heads: u32,
+        kv_slots: u64,
+        ring_window: u32,
+        dtype: Dtype,
+    ) !void {
+        if (rows == 0 or splits == 0) return;
+        std.debug.assert(splits <= attn_max_splits);
+        var a: cuda.Args = .{};
+        a.add(partial_acc);
+        a.add(partial_max);
+        a.add(partial_sum);
+        a.add(gate);
+        a.add(out);
+        a.add(positions);
+        a.add(@as(i32, @intCast(q_heads)));
+        a.add(@as(i32, @intCast(kv_heads)));
+        a.add(@as(i64, @intCast(kv_slots)));
+        a.add(@as(i32, @intCast(ring_window)));
+        a.add(@as(i32, @intCast(splits)));
+        a.add(dtype.isFp16());
+        try cuda.launch.launch(
+            o.gqa_decode_splitk_reduce,
+            .{ .grid = .{ .x = q_heads, .y = rows }, .block = .{ .x = attn_splitk_reduce_threads } },
+            s,
+            &a,
+        );
+    }
+
+    /// Launch GQA-grouped FlashAttention prefill with fused sigmoid output gate (`tf_mg_gqa_prefill_gated`).
+    /// Processes 2 query rows x 16 q_heads per block; requires 16B alignment, `head_dim == 128`, `q_heads % kv_heads == 0`.
+    pub fn launchGqaPrefillGated(
+        o: *const Ops,
+        s: cuda.Stream,
+        rows: u32,
+        q: u64,
+        k_cache: u64,
+        v_cache: u64,
+        gate: u64,
+        out: u64,
+        positions: u64,
+        q_heads: u32,
+        kv_heads: u32,
+        kv_slots: u64,
+        ring_window: u32,
+        sm_scale: f32,
+        dtype: Dtype,
+    ) !void {
+        if (rows == 0) return;
+        std.debug.assert(kv_heads > 0 and (q_heads % kv_heads) == 0);
+        var a: cuda.Args = .{};
+        a.add(q);
+        a.add(k_cache);
+        a.add(v_cache);
+        a.add(gate);
+        a.add(out);
+        a.add(positions);
+        a.add(@as(i32, @intCast(rows)));
+        a.add(@as(i32, @intCast(q_heads)));
+        a.add(@as(i32, @intCast(kv_heads)));
+        a.add(@as(i64, @intCast(kv_slots)));
+        a.add(@as(i32, @intCast(ring_window)));
+        a.add(sm_scale);
+        a.add(dtype.isFp16());
+        const row_blocks: u32 = (rows + 1) / 2;
+        try cuda.launch.launch(
+            o.gqa_prefill_gated,
+            .{ .grid = .{ .x = row_blocks, .y = kv_heads }, .block = .{ .x = attn_prefill_threads } },
+            s,
+            &a,
+        );
     }
 };

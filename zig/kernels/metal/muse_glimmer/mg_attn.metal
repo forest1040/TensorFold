@@ -1,5 +1,6 @@
 // Muse Glimmer 1.5 GQA Attention (32Q / 2KV = 16:1 GQA, head_dim=128) with Fused Sigmoid Output Gate.
 #include "mg_common.h"
+#include <metal_simdgroup_matrix>
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -246,6 +247,206 @@
         mg_sigmoid(gv.w) * av.w);
     device uint2* op = reinterpret_cast<device uint2*>(out + head_base);
     op[lane] = mg_pack_bf4(gated);
+  }
+}
+
+// 3b. Metal 3.2 simdgroup_matrix 16:1 GQA FlashAttention Prefill (16 Q-heads x 1 KV-head, D=128, BK=32, fused sigmoid gate).
+// Compiles cleanly under both -std=metal3.2 and -std=metal4.0 with 0 warnings.
+// Reuses sm_kv union (8 KiB) for online-softmax accumulator rescaling (total TG SRAM ~15.2 KiB < 16 KiB).
+// Grid: (n_kv, rows, 1), TG: (128, 1, 1).
+inline void mg_simd_load_kv32(
+    device const bfloat* cache,
+    ulong slot_base,
+    ulong kvh_off,
+    ulong step_stride,
+    uint kb,
+    uint bk,
+    bool is_sliding,
+    uint ring_mask,
+    threadgroup bfloat* sm_kv,
+    uint tid) {
+  const uint row_base = tid >> 5u;
+  const uint col = tid & 31u; // 32 uint2s = 128 bf16s
+  #pragma clang loop unroll(full)
+  for (uint step = 0u; step < 8u; ++step) {
+    const uint j = step * 4u + row_base;
+    threadgroup uint2* dst = reinterpret_cast<threadgroup uint2*>(sm_kv + j * 128u);
+    if (j < bk) {
+      const uint k_pos = kb + j;
+      const uint cpos = is_sliding ? (k_pos & ring_mask) : k_pos;
+      const ulong kv_off = slot_base + ulong(cpos) * step_stride + kvh_off;
+      device const uint2* src = reinterpret_cast<device const uint2*>(cache + kv_off);
+      dst[col] = src[col];
+    } else {
+      dst[col] = uint2(0u);
+    }
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void mg_attn_prefill_simd(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k_cache [[buffer(1)]],
+    device const bfloat* v_cache [[buffer(2)]],
+    device const RowMeta* mrows [[buffer(3)]],
+    device const bfloat* gate [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant AttnArgs& a [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint kvh = tg.x;
+  const uint r0 = tg.y;
+  if (kvh >= a.n_kv || r0 >= a.rows) return;
+
+  const RowMeta mr = mrows[r0];
+  const uint slot = mr.slot;
+  const uint q_pos = mr.pos;
+  const bool is_sliding = (a.ring_mask != 0u);
+  const uint k_min = (is_sliding && (q_pos + 1u) > a.window) ? (q_pos + 1u - a.window) : 0u;
+  const uint k_max = q_pos + 1u;
+
+  union MgAttnSm {
+    bfloat kv[32u * 128u];
+    float  o[16u * 128u];
+  };
+  threadgroup MgAttnSm sm;
+  threadgroup bfloat sm_q[16u * 128u];
+  threadgroup float  sm_s[16u * 32u];
+  threadgroup bfloat sm_p[16u * 32u];
+  threadgroup float  sm_a[16u];
+
+  const ulong q_off = (ulong(r0) * a.n_heads + ulong(kvh) * 16u) * 128u;
+  // Load Q[16, 128] once into sm_q (4 KiB): 128 threads * 16 bf16 = 2048 bf16.
+  {
+    const uint qr = tid >> 3u;           // 0..15
+    const uint qc = (tid & 7u) << 4u;    // 0, 16, ..., 112 (16 bf16 = 4 uint2)
+    device const uint2* src = reinterpret_cast<device const uint2*>(q + q_off + ulong(qr) * 128u + qc);
+    threadgroup uint2* dst = reinterpret_cast<threadgroup uint2*>(sm_q + qr * 128u + qc);
+    dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint sg_m = sg >> 1u;  // 0 (heads 0..7) or 1 (heads 8..15)
+  const uint sg_n = sg & 1u;   // 0 or 1
+  const uint hm = sg_m * 8u;
+  const uint kv_n = sg_n * 16u;
+  const uint pv_d = sg_n * 64u;
+
+  simdgroup_float8x8 o_acc[8];
+  #pragma clang loop unroll(full)
+  for (uint d = 0u; d < 8u; ++d) o_acc[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  // Each SG owns 4 Q-heads for online softmax across 32 KV lanes.
+  float m_val[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+  float l_val[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+  const ulong slot_base = ulong(slot) * a.kv_stride_slot * a.n_kv * 128u;
+  const ulong kvh_off = ulong(kvh) * 128u;
+  const ulong step_stride = ulong(a.n_kv) * 128u;
+
+  for (uint kb = k_min; kb < k_max; kb += 32u) {
+    const uint bk = min(32u, k_max - kb);
+
+    // 1. Load K tile [bk, 128] into sm.kv.
+    mg_simd_load_kv32(k_cache, slot_base, kvh_off, step_stride, kb, bk, is_sliding, a.ring_mask, sm.kv, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. S = Q[16,128] @ K[32,128]^T -> sm_s[16,32] (each SG owns 8 heads x 16 KV).
+    {
+      simdgroup_float8x8 s_acc[2];
+      s_acc[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      s_acc[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      for (uint kd = 0u; kd < 128u; kd += 8u) {
+        simdgroup_bfloat8x8 mq, mk0, mk1;
+        simdgroup_load(mq,  sm_q + hm * 128u + kd, 128u);
+        simdgroup_load(mk0, sm.kv + (kv_n + 0u) * 128u + kd, 128u, ulong2(0u), true);
+        simdgroup_load(mk1, sm.kv + (kv_n + 8u) * 128u + kd, 128u, ulong2(0u), true);
+        simdgroup_multiply_accumulate(s_acc[0], mq, mk0, s_acc[0]);
+        simdgroup_multiply_accumulate(s_acc[1], mq, mk1, s_acc[1]);
+      }
+      simdgroup_store(s_acc[0], sm_s + hm * 32u + kv_n, 32u);
+      simdgroup_store(s_acc[1], sm_s + hm * 32u + kv_n + 8u, 32u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Online softmax on sm_s -> sm_p (bfloat) and sm_a (rescale alpha).
+    const uint k_pos = kb + lane;
+    const bool ok_k = (lane < bk) && (k_pos <= q_pos) && (!is_sliding || (q_pos - k_pos) < a.window);
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint h = sg * 4u + i;
+      const float sc = ok_k ? (sm_s[h * 32u + lane] * a.sm_scale) : -INFINITY;
+      const float tm = simd_max(sc);
+      const float nm = max(m_val[i], tm);
+      const float alpha = (m_val[i] == -INFINITY) ? 0.0f : precise::exp(m_val[i] - nm);
+      const float p = (ok_k && nm > -INFINITY) ? precise::exp(sc - nm) : 0.0f;
+      l_val[i] = l_val[i] * alpha + simd_sum(p);
+      m_val[i] = nm;
+      sm_p[h * 32u + lane] = bfloat(p);
+      if (lane == 0u) sm_a[h] = alpha;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. Rescale o_acc via sm.o (reusing sm.kv before loading V).
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < 8u; ++d) {
+      simdgroup_store(o_acc[d], sm.o + hm * 128u + pv_d + d * 8u, 128u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 16u; ++i) {
+      const uint idx = tid + i * 128u;
+      const uint h = idx >> 7u;
+      sm.o[idx] *= sm_a[h];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < 8u; ++d) {
+      simdgroup_load(o_acc[d], sm.o + hm * 128u + pv_d + d * 8u, 128u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 5. Load V tile [bk, 128] into sm.kv.
+    mg_simd_load_kv32(v_cache, slot_base, kvh_off, step_stride, kb, bk, is_sliding, a.ring_mask, sm.kv, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 6. O += P[16,32] @ V[32,128].
+    for (uint kd = 0u; kd < 32u; kd += 8u) {
+      simdgroup_bfloat8x8 mp;
+      simdgroup_load(mp, sm_p + hm * 32u + kd, 32u);
+      #pragma clang loop unroll(full)
+      for (uint d = 0u; d < 8u; ++d) {
+        simdgroup_bfloat8x8 mv;
+        simdgroup_load(mv, sm.kv + kd * 128u + pv_d + d * 8u, 128u);
+        simdgroup_multiply_accumulate(o_acc[d], mp, mv, o_acc[d]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Finalize: store o_acc -> sm.o, normalize by 1/l, fuse sigmoid(gate), write out.
+  #pragma clang loop unroll(full)
+  for (uint d = 0u; d < 8u; ++d) {
+    simdgroup_store(o_acc[d], sm.o + hm * 128u + pv_d + d * 8u, 128u);
+  }
+  if (lane == 0u) {
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint h = sg * 4u + i;
+      sm_a[h] = (l_val[i] > 0.0f) ? (1.0f / l_val[i]) : 0.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device const bfloat* gp = gate + q_off;
+  device bfloat* op = out + q_off;
+  #pragma clang loop unroll(full)
+  for (uint i = 0u; i < 16u; ++i) {
+    const uint idx = tid + i * 128u;
+    const uint h = idx >> 7u;
+    const float av = float(bfloat(sm.o[idx] * sm_a[h]));
+    op[idx] = bfloat(mg_sigmoid(float(gp[idx])) * av);
   }
 }
 

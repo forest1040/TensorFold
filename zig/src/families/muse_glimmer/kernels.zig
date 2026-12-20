@@ -2,6 +2,7 @@
 const std = @import("std");
 const mtl = @import("metal");
 const store = @import("store.zig");
+const exl3_fuse_mod = @import("exl3_fuse.zig");
 
 pub const Ref = store.Ref;
 
@@ -87,6 +88,8 @@ pub const Kernels = struct {
     tree_gemv_bf16_r16: mtl.Pipeline,
     tree_gemv_f32_r8: mtl.Pipeline,
     tree_gemv_f32_r16: mtl.Pipeline,
+    bf16_simd_prefill_bf16: ?mtl.Pipeline = null,
+    bf16_simd_prefill_f32: ?mtl.Pipeline = null,
     nax_ks4_n16_bf16: ?mtl.Pipeline = null,
     nax_ks4_n16_f32: ?mtl.Pipeline = null,
     nax_ks8_n16_bf16: ?mtl.Pipeline = null,
@@ -118,7 +121,9 @@ pub const Kernels = struct {
     attn_decode_nax_split: ?mtl.Pipeline = null,
     attn_reduce: mtl.Pipeline,
     attn_prefill: mtl.Pipeline,
+    attn_prefill_simd: ?mtl.Pipeline = null,
     attn_prefill_nax: ?mtl.Pipeline = null,
+    exl3_fuse: ?exl3_fuse_mod.Pipelines = null,
 
     fn pipe(dev: mtl.Device, lib: mtl.Library, name: []const u8) !mtl.Pipeline {
         return mtl.Pipeline.init(dev, lib, name, false);
@@ -146,6 +151,8 @@ pub const Kernels = struct {
         k.tree_gemv_bf16_r16 = try pipe(dev, lib, "mg_bf16_tree_gemv_bf16_r16");
         k.tree_gemv_f32_r8 = try pipe(dev, lib, "mg_bf16_tree_gemv_f32_r8");
         k.tree_gemv_f32_r16 = try pipe(dev, lib, "mg_bf16_tree_gemv_f32_r16");
+        k.bf16_simd_prefill_bf16 = optPipe(dev, lib, "mg_bf16_simd_prefill_bf16");
+        k.bf16_simd_prefill_f32 = optPipe(dev, lib, "mg_bf16_simd_prefill_f32");
 
         const use_nax = dev.tensorUnits();
         k.nax_ks4_n16_bf16 = if (use_nax) optPipe(dev, lib, "mg_bf16_nax_ks4_n16_bf16") else null;
@@ -180,7 +187,9 @@ pub const Kernels = struct {
         k.attn_decode_nax_split = if (use_nax) optPipe(dev, lib, "mg_attn_decode_nax_split") else null;
         k.attn_reduce = try pipe(dev, lib, "mg_attn_reduce");
         k.attn_prefill = try pipe(dev, lib, "mg_attn_prefill");
+        k.attn_prefill_simd = optPipe(dev, lib, "mg_attn_prefill_simd");
         k.attn_prefill_nax = if (use_nax) optPipe(dev, lib, "mg_attn_prefill_nax") else null;
+        k.exl3_fuse = exl3_fuse_mod.Pipelines.init(dev, lib) catch null;
         return k;
     }
 
@@ -191,6 +200,8 @@ pub const Kernels = struct {
         k.tree_gemv_bf16_r16.deinit();
         k.tree_gemv_f32_r8.deinit();
         k.tree_gemv_f32_r16.deinit();
+        if (k.bf16_simd_prefill_bf16) |p| p.deinit();
+        if (k.bf16_simd_prefill_f32) |p| p.deinit();
         if (k.nax_ks4_n16_bf16) |p| p.deinit();
         if (k.nax_ks4_n16_f32) |p| p.deinit();
         if (k.nax_ks8_n16_bf16) |p| p.deinit();
@@ -222,7 +233,9 @@ pub const Kernels = struct {
         if (k.attn_decode_nax_split) |p| p.deinit();
         k.attn_reduce.deinit();
         k.attn_prefill.deinit();
+        if (k.attn_prefill_simd) |p| p.deinit();
         if (k.attn_prefill_nax) |p| p.deinit();
+        if (k.exl3_fuse) |*p| p.deinit();
     }
 
     pub fn dense(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, f32_out: bool, a: DenseArgs) void {
@@ -242,6 +255,12 @@ pub const Kernels = struct {
             if (if (f32_out) k.nax_64_f32 else k.nax_64_bf16) |p| {
                 e.setPipeline(p);
                 e.dispatchGroups(mtl.Size.of(ceilDiv(a.N, 64), ceilDiv(a.rows, 64), 1), mtl.Size.of(128, 1, 1));
+                return;
+            }
+            // Metal 3.2 simdgroup_matrix BF16 prefill GEMM when NAX is unavailable.
+            if (if (f32_out) k.bf16_simd_prefill_f32 else k.bf16_simd_prefill_bf16) |p| {
+                e.setPipeline(p);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(a.N, 64), ceilDiv(a.rows, 32), 1), mtl.Size.of(128, 1, 1));
                 return;
             }
         }
@@ -499,6 +518,13 @@ pub const Kernels = struct {
                 e.setPipeline(p);
                 e.dispatchGroups(mtl.Size.of(a.n_kv, ceilDiv(a.rows, 2), 1), mtl.Size.of(128, 1, 1));
                 return;
+            }
+            if (a.rows >= 64) {
+                if (k.attn_prefill_simd) |p| {
+                    e.setPipeline(p);
+                    e.dispatchGroups(mtl.Size.of(a.n_kv, a.rows, 1), mtl.Size.of(128, 1, 1));
+                    return;
+                }
             }
         }
         e.setPipeline(k.attn_prefill);

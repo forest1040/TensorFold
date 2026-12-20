@@ -4,6 +4,8 @@ const mtl = @import("metal");
 const weights = @import("weights.zig");
 const kernels = @import("kernels.zig");
 const exl3 = @import("exl3.zig");
+const exl3_fuse = @import("exl3_fuse.zig");
+const sioq = @import("sioq.zig");
 const State = @import("state.zig").State;
 const round = @import("round.zig");
 const dflash2 = @import("dflash2.zig");
@@ -31,6 +33,8 @@ pub const Options = struct {
     vis: ?VisOverride = null,
     /// Optional EXL3 GPU dispatcher (required whenever `m.has_exl3` is true).
     exl3_gpu: ?*const exl3.Gpu = null,
+    /// Optional SiOQ v0.9.8 GPU dispatcher (required whenever `m.has_sioq` is true).
+    sioq_gpu: ?*const sioq.Gpu = null,
 };
 
 inline fn sync(e: mtl.ComputeEncoder) void {
@@ -39,6 +43,7 @@ inline fn sync(e: mtl.ComputeEncoder) void {
 
 inline fn denseLinear(
     ex: ?*const exl3.Gpu,
+    sq: ?*const sioq.Gpu,
     k: *const kernels.Kernels,
     e: mtl.ComputeEncoder,
     x: kernels.Ref,
@@ -50,6 +55,7 @@ inline fn denseLinear(
     switch (lin) {
         .bf16 => |w| k.dense(e, x, w, y, f32_out, a),
         .exl3 => |em| ex.?.encodeExl3(e, em, x, y, f32_out, a),
+        .sioq => |sm| sq.?.encodeSioq(e, sm, x, y, f32_out, a),
     }
 }
 
@@ -100,6 +106,16 @@ pub fn encode(
         if (patched) sync(e);
     }
 
+    // 1c. Fused EXL3 Metal 4 NAX forward path (0-ULP bit-exact with unfused EXL3 path).
+    if (m.has_exl3) {
+        if (opt.exl3_gpu) |ex| if (k.exl3_fuse) |*fp| {
+            if (exl3_fuse.canUseFused(m, ex, rows)) {
+                exl3_fuse.encodeFused(m, k, fp, ex, st, sc, e, opt);
+                return;
+            }
+        };
+    }
+
     // 2. Transformer layers: layer 0 pre-norm (subsequent layers fuse post_norm_add + next pre_norm).
     k.rmsNormGemma(e, sc.ref("h"), m.layers[0].input_norm, sc.ref("x"), .{
         .D = H,
@@ -120,8 +136,16 @@ pub fn encode(
         const ring_mask: u32 = if (is_full) 0 else (st.limits.ring_size - 1);
         const window: u32 = if (is_full) 0 else c.sliding_window;
 
-        // Fused Q, K, V, Gate projections from sc.x (BF16 roofline fused kernel vs EXL3 group dispatch)
-        if (!m.has_exl3) {
+        // Fused Q, K, V, Gate projections from sc.x (BF16 roofline fused kernel, SiOQ, or EXL3 group dispatch)
+        if (m.has_sioq) {
+            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.q_proj, sc.ref("q"), false, .{ .K = H, .N = Q, .rows = rows, .x_stride = H, .y_stride = Q });
+            sync(e);
+            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.k_proj, sc.ref("k"), false, .{ .K = H, .N = KV, .rows = rows, .x_stride = H, .y_stride = KV });
+            sync(e);
+            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.v_proj, sc.ref("v"), false, .{ .K = H, .N = KV, .rows = rows, .x_stride = H, .y_stride = KV });
+            sync(e);
+            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.gate_proj, sc.ref("g"), false, .{ .K = H, .N = Q, .rows = rows, .x_stride = H, .y_stride = Q });
+        } else if (!m.has_exl3) {
             k.qkvg(e, sc.ref("x"), lay.q_proj.bf16, lay.k_proj.bf16, lay.v_proj.bf16, lay.gate_proj.bf16, sc.ref("q"), sc.ref("k"), sc.ref("v"), sc.ref("g"), .{
                 .K = H,
                 .Q = Q,
@@ -234,7 +258,7 @@ pub fn encode(
         sync(e);
 
         // O projection -> sc.o
-        denseLinear(opt.exl3_gpu, k, e, sc.ref("attn_out"), lay.o_proj, sc.ref("o"), false, .{ .K = Q, .N = H, .rows = rows, .x_stride = Q, .y_stride = H });
+        denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("attn_out"), lay.o_proj, sc.ref("o"), false, .{ .K = Q, .N = H, .rows = rows, .x_stride = Q, .y_stride = H });
         sync(e);
 
         // Fused post-attention Gemma RMSNorm + residual add into sc.h + pre-FFN Gemma RMSNorm -> sc.x
@@ -252,7 +276,13 @@ pub fn encode(
         sync(e);
 
         // MLP gate + up + SwiGLU activation -> mlp_act
-        if (lay.mlp_gate == .bf16 and lay.mlp_up == .bf16) {
+        if (m.has_sioq) {
+            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.mlp_gate, sc.ref("mlp_gate"), false, .{ .K = H, .N = I, .rows = rows, .x_stride = H, .y_stride = I });
+            sync(e);
+            denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), lay.mlp_up, sc.ref("mlp_up"), false, .{ .K = H, .N = I, .rows = rows, .x_stride = H, .y_stride = I });
+            sync(e);
+            k.swiglu(e, sc.ref("mlp_gate"), sc.ref("mlp_up"), sc.ref("mlp_act"), rows * I);
+        } else if (lay.mlp_gate == .bf16 and lay.mlp_up == .bf16) {
             k.gateUpSwiglu(e, sc.ref("x"), lay.mlp_gate.bf16, lay.mlp_up.bf16, sc.ref("mlp_act"), sc.ref("mlp_gate"), sc.ref("mlp_up"), .{
                 .K = H,
                 .N = I,
@@ -272,7 +302,7 @@ pub fn encode(
         sync(e);
 
         // MLP down projection -> sc.o
-        denseLinear(opt.exl3_gpu, k, e, sc.ref("mlp_act"), lay.mlp_down, sc.ref("o"), false, .{ .K = I, .N = H, .rows = rows, .x_stride = I, .y_stride = H });
+        denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("mlp_act"), lay.mlp_down, sc.ref("o"), false, .{ .K = I, .N = H, .rows = rows, .x_stride = I, .y_stride = H });
         sync(e);
 
         // Fused post-FFN Gemma RMSNorm + residual add + optional DFlash-2 tap + next layer input_norm
@@ -340,7 +370,7 @@ pub fn encode(
     }
     const lstride = sc.logits_stride;
     if (lrows > 0) {
-        denseLinear(opt.exl3_gpu, k, e, sc.ref("x"), m.lm_head, sc.ref("logits"), true, .{
+        denseLinear(opt.exl3_gpu, opt.sioq_gpu, k, e, sc.ref("x"), m.lm_head, sc.ref("logits"), true, .{
             .K = H,
             .N = m.lmHeadStride(),
             .rows = lrows,

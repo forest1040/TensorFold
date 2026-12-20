@@ -9,9 +9,13 @@ pub const forward = @import("cuda_forward.zig");
 pub const backend = @import("cuda_backend.zig");
 pub const native = @import("cuda_native.zig");
 pub const ref = @import("cuda_ref.zig");
+pub const sioq = @import("cuda_sioq.zig");
+pub const vision = @import("cuda_vision.zig");
 
 test {
     _ = @import("cuda_test.zig");
     _ = @import("cuda_parity_test.zig");
     _ = @import("cuda_e2e_test.zig");
+    _ = @import("cuda_vision_test.zig");
+    _ = sioq;
 }

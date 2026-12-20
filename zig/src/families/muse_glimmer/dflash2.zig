@@ -8,12 +8,14 @@ const cfg = @import("dflash2_config.zig");
 const loader = @import("dflash2_load.zig");
 const exl3_w = @import("exl3_weights.zig");
 const exl3 = @import("exl3.zig");
+const sioq = @import("sioq.zig");
 const exl3_dflash = @import("exl3_dflash.zig");
 
 const Ref = store.Ref;
 pub const topk_chunks = cfg.topk_chunks;
 pub const topk_k = cfg.topk_k;
 pub const DConfig = cfg.DConfig;
+pub const PackBits = cfg.PackBits;
 pub const Q8SetupArgs = cfg.Q8SetupArgs;
 pub const Q8Mat = cfg.Q8Mat;
 pub const DLayer = cfg.DLayer;
@@ -48,7 +50,9 @@ pub const Drafter = struct {
     layers: []DLayer,
 
     logits_stride: u32 = 0,
-    // On-the-fly Q8_g64 tile-packed drafter weights & target lm_head copy (Metal 4 NAX).
+    layer_bits: PackBits = .q8,
+    lmh_bits: PackBits = .q8,
+    // On-the-fly Q8/Q6/Q4_g64 tile-packed drafter weights & target lm_head copy (Metal 4 NAX).
     q8_wp: ?mtl.Buffer = null,
     q8_sp: ?mtl.Buffer = null,
     lmh_wp: ?mtl.Buffer = null,
@@ -72,6 +76,25 @@ pub const Drafter = struct {
         max_rows: u32,
         ring_size: u32,
     ) !*Drafter {
+        const def_bits: PackBits = if (target_lm_head == .exl3 or target_lm_head == .sioq) .q4 else .q8;
+        return initWithBits(gpa, io, device, queue, lib, target_cfg, target_lm_head, dir, slots, max_rows, ring_size, def_bits, def_bits);
+    }
+
+    pub fn initWithBits(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        device: mtl.Device,
+        queue: mtl.Queue,
+        lib: mtl.Library,
+        target_cfg: config.Config,
+        target_lm_head: exl3_w.Linear,
+        dir: []const u8,
+        slots: u32,
+        max_rows: u32,
+        ring_size: u32,
+        layer_bits: PackBits,
+        lmh_bits: PackBits,
+    ) !*Drafter {
         const dr = try gpa.create(Drafter);
         errdefer gpa.destroy(dr);
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -88,7 +111,7 @@ pub const Drafter = struct {
         var pipes = try DfPipelines.init(device, lib);
         errdefer pipes.deinit();
 
-        var packed_q8 = try loader.packQ8(device, queue, &pipes, c, &loaded, target_lm_head);
+        var packed_q8 = try loader.packQ8(device, queue, lib, &pipes, c, &loaded, target_lm_head, layer_bits, lmh_bits);
         errdefer packed_q8.deinit();
 
         const map = loaded.map;
@@ -148,6 +171,8 @@ pub const Drafter = struct {
             .succ_cb = succ_cb,
             .layers = layers,
             .logits_stride = logits_stride,
+            .layer_bits = packed_q8.layer_bits,
+            .lmh_bits = packed_q8.lmh_bits,
             .q8_wp = q8_wp,
             .q8_sp = q8_sp,
             .lmh_wp = lmh_wp,
@@ -220,14 +245,17 @@ pub const Drafter = struct {
     ) void {
         if (a.rows <= 16) {
             if (wp_buf) |wp| if (sp_buf) |sp| {
-                if (if (f32_out) dr.pipes.q8_nax_f32 else dr.pipes.q8_nax_bf16) |p| {
+                const use_ks8 = !f32_out and (a.K & 511) == 0 and a.N <= 8192;
+                const pipe = if (use_ks8) (dr.pipes.denseKs8Pipe(dr.layer_bits) orelse dr.pipes.densePipe(dr.layer_bits, false)) else dr.pipes.densePipe(dr.layer_bits, f32_out);
+                if (pipe) |p| {
+                    const tg_threads: u32 = if (use_ks8 and dr.pipes.denseKs8Pipe(dr.layer_bits) != null) 256 else 128;
                     e.setPipeline(p);
                     e.setBuffer(x.buf, x.off, 0);
                     e.setBuffer(wp, q8m.wp_off, 1);
                     e.setBuffer(sp, q8m.sp_off, 2);
                     e.setBuffer(y.buf, y.off, 3);
                     e.setValue(a, 4);
-                    e.dispatchGroups(mtl.Size.of(a.N / 16, ceilDiv(a.rows, 16), 1), mtl.Size.of(256, 1, 1));
+                    e.dispatchGroups(mtl.Size.of(a.N / dr.layer_bits.denseBn(), ceilDiv(a.rows, 16), 1), mtl.Size.of(tg_threads, 1, 1));
                     return;
                 }
             };
@@ -269,7 +297,7 @@ pub const Drafter = struct {
         a: kernels.DenseArgs,
     ) void {
         if (dr.q8_wp) |wp| if (dr.q8_sp) |sp| {
-            if (dr.pipes.q8_nax_gu_swiglu) |p| {
+            if (dr.pipes.guSwigluPipe(dr.layer_bits)) |p| {
                 e.setPipeline(p);
                 e.setBuffer(x.buf, x.off, 0);
                 e.setBuffer(wp, lay.mlp_gate_q8.wp_off, 1);
@@ -278,7 +306,7 @@ pub const Drafter = struct {
                 e.setBuffer(sp, lay.mlp_up_q8.sp_off, 4);
                 e.setBuffer(act.buf, act.off, 5);
                 e.setValue(a, 6);
-                e.dispatchGroups(mtl.Size.of(a.N / 16, ceilDiv(a.rows, 16), 1), mtl.Size.of(256, 1, 1));
+                e.dispatchGroups(mtl.Size.of(a.N / 16, ceilDiv(a.rows, 16), 1), mtl.Size.of(128, 1, 1));
                 return;
             }
         };
@@ -365,6 +393,7 @@ pub const Drafter = struct {
         dr: *const Drafter,
         k: *const kernels.Kernels,
         exl3_gpu: ?*const exl3.Gpu,
+        sioq_gpu: ?*const sioq.Gpu,
         e: mtl.ComputeEncoder,
         target_embed: Ref,
         target_lm_head: exl3_w.Linear,
@@ -549,8 +578,8 @@ pub const Drafter = struct {
         });
         sync(e);
 
-        // 4. Shared target LM head (Q4_g64 ks8 or EXL3 fallback) + CandidateSelector hidden_projection concurrently
-        exl3_dflash.encodeDraftLmHead(&dr.pipes, k, exl3_gpu, e, .{ .buf = dr.sc.h }, target_lm_head, dr.lmh_wp, dr.lmh_sp, .{ .buf = dr.sc.logits }, dr.logits_stride, B1, H, c.vocab);
+        // 4. Shared target LM head (Q8/Q6/Q4_g64 copy or fallback) + CandidateSelector hidden_projection
+        exl3_dflash.encodeDraftLmHead(&dr.pipes, k, exl3_gpu, sioq_gpu, e, .{ .buf = dr.sc.h }, target_lm_head, dr.lmh_bits, dr.lmh_wp, dr.lmh_sp, .{ .buf = dr.sc.logits }, dr.logits_stride, B1, H, c.vocab);
         dr.q8Dense(k, e, .{ .buf = dr.sc.h }, dr.sel_proj, dr.q8_wp, dr.q8_sp, dr.sel_proj_q8, .{ .buf = dr.sc.sg_h }, false, .{ .K = H, .N = c.sel_rank, .rows = B1, .x_stride = H, .y_stride = c.sel_rank });
         sync(e);
 

@@ -13,6 +13,7 @@ const vision = @import("vision.zig");
 const snapshot = @import("snapshot.zig");
 const exl3 = @import("exl3.zig");
 const exl3_dflash = @import("exl3_dflash.zig");
+const sioq = @import("sioq.zig");
 
 pub const gpu_rows: u32 = 2048;
 pub const window: u32 = 16;
@@ -39,6 +40,7 @@ pub const Metal = struct {
     queue: mtl.Queue,
     k: *const kernels.Kernels,
     exl3_gpu: ?exl3.Gpu = null,
+    sioq_gpu: ?sioq.Gpu = null,
     state: State,
     scratch: round.Scratch,
     slots: []Slot,
@@ -77,7 +79,24 @@ pub const Metal = struct {
         capacity: u32,
         source_buffers: []const mtl.Buffer,
     ) !*Metal {
-        if (streams == 0 or streams > 8 or capacity == 0) return error.InvalidMuseGlimmerCapacity;
+        return initWithQuants(a, model, drafter, vision_tower, pre_exl3, null, device, queue, k, streams, capacity, source_buffers);
+    }
+
+    pub fn initWithQuants(
+        a: std.mem.Allocator,
+        model: *weights.Model,
+        drafter: ?*dflash2.Drafter,
+        vision_tower: ?*vision.VisionTower,
+        pre_exl3: ?exl3.Gpu,
+        pre_sioq: ?sioq.Gpu,
+        device: mtl.Device,
+        queue: mtl.Queue,
+        k: *const kernels.Kernels,
+        streams: u32,
+        capacity: u32,
+        source_buffers: []const mtl.Buffer,
+    ) !*Metal {
+        if (streams == 0 or streams > 32 or capacity == 0) return error.InvalidMuseGlimmerCapacity;
         const m = try a.create(Metal);
         errdefer a.destroy(m);
         const c = model.c;
@@ -97,6 +116,9 @@ pub const Metal = struct {
             defer a.free(mats);
             exl3_gpu = try exl3.Gpu.initForModel(a, device, queue, mats);
         }
+        var sioq_gpu: ?sioq.Gpu = pre_sioq;
+        errdefer if (sioq_gpu) |*sq| sq.deinit();
+        if (model.has_sioq and sioq_gpu == null) return error.MissingSioqGpu;
         const slots = try a.alloc(Slot, streams);
         errdefer a.free(slots);
         @memset(slots, .{});
@@ -114,6 +136,7 @@ pub const Metal = struct {
         try scratch.buffers(&buffers, a);
         try buffers.append(a, last);
         if (exl3_gpu) |*ex| try ex.appendBuffers(a, &buffers);
+        if (sioq_gpu) |*sq| try sq.appendBuffers(a, &buffers);
         if (drafter) |dr| try dr.buffers(&buffers, a);
         if (vision_tower) |vt| try vt.buffers(&buffers, a);
 
@@ -135,6 +158,7 @@ pub const Metal = struct {
             .queue = queue,
             .k = k,
             .exl3_gpu = exl3_gpu,
+            .sioq_gpu = sioq_gpu,
             .state = state,
             .scratch = scratch,
             .slots = slots,
@@ -165,6 +189,7 @@ pub const Metal = struct {
             r.deinit();
         }
         if (m.exl3_gpu) |*ex| ex.deinit();
+        if (m.sioq_gpu) |*sq| sq.deinit();
         m.last.deinit();
         m.state.deinit();
         m.scratch.deinit();
@@ -175,7 +200,7 @@ pub const Metal = struct {
 
     pub fn facts(m: *const Metal) lanes.Model {
         const block: ?u32 = if (m.drafter) |dr| dr.c.block_size else null;
-        return exl3_dflash.modelFacts(block, m.model.has_exl3, @intCast(m.slots.len), window, gpu_rows);
+        return exl3_dflash.modelFacts(block, m.model.has_exl3 or m.model.has_sioq, @intCast(m.slots.len), window, round.logits_rows_max);
     }
 
     const vtable: be.Backend.VTable = .{
@@ -249,6 +274,9 @@ pub const Metal = struct {
         try m.scratch.load(&m.state, segments, ids);
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
+        const rname: []const u8 = if (m.scratch.rows == 1) "decode1" else if (m.scratch.rows <= 16) "verify16" else "prefill";
+        m.queue.roundBegin(rname);
+        defer m.queue.roundEnd();
         const cb = m.queue.commandBufferUnretained();
         const enc = cb.compute(.concurrent);
         forward.encode(m.model, m.k, &m.state, &m.scratch, enc, .{
@@ -256,6 +284,7 @@ pub const Metal = struct {
             .drafter = if (update_drafter) m.drafter else null,
             .vis = vis,
             .exl3_gpu = if (m.exl3_gpu) |*ex| ex else null,
+            .sioq_gpu = if (m.sioq_gpu) |*sq| sq else null,
         });
         enc.end();
         cb.commit();
@@ -328,11 +357,14 @@ pub const Metal = struct {
         if (anchor_tok >= m.model.c.vocab) return error.MuseGlimmerTokenOutOfRange;
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
+        m.queue.roundBegin("draft15");
+        defer m.queue.roundEnd();
         const cb = m.queue.commandBufferUnretained();
         const enc = cb.compute(.concurrent);
         dr.encodeDraft(
             m.k,
             if (m.exl3_gpu) |*ex| ex else null,
+            if (m.sioq_gpu) |*sq| sq else null,
             enc,
             m.model.embed,
             m.model.lm_head,
@@ -488,7 +520,7 @@ pub const Metal = struct {
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
         const m = fromPtr(ptr);
         if (windows.len != out.len or windows.len > m.slots.len) return error.MuseGlimmerWindow;
-        var segments: [8]round.Segment = undefined;
+        var segments: [32]round.Segment = undefined;
         var ids: [round.logits_rows_max]u32 = undefined;
         var total: usize = 0;
 

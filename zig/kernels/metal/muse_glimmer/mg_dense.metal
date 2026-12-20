@@ -1,5 +1,6 @@
 // Muse Glimmer 1.5 exact BF16 Metal 4 NAX GEMM, QKVG, and scalar fallback GEMV kernels.
 #include "mg_common.h"
+#include <metal_simdgroup_matrix>
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -111,6 +112,128 @@ template [[host_name("mg_bf16_tree_gemv_bf16_r8")]]  kernel void mg_bf16_tree_ge
 template [[host_name("mg_bf16_tree_gemv_bf16_r16")]] kernel void mg_bf16_tree_gemv<bfloat, 16>(device const bfloat*, device const bfloat*, device bfloat*, constant DenseArgs&, uint, uint, uint);
 template [[host_name("mg_bf16_tree_gemv_f32_r8")]]   kernel void mg_bf16_tree_gemv<float, 8>(device const bfloat*, device const bfloat*, device float*, constant DenseArgs&, uint, uint, uint);
 template [[host_name("mg_bf16_tree_gemv_f32_r16")]]  kernel void mg_bf16_tree_gemv<float, 16>(device const bfloat*, device const bfloat*, device float*, constant DenseArgs&, uint, uint, uint);
+
+// 1b. Metal 3.2 simdgroup_matrix BF16 Prefill GEMM (BM=32, BN=64, BK=32, 4 SGs, 14 KiB TG SRAM).
+// Used for rows >= 16 when NAX is unavailable (replaces gemv[4] fallback for vision tower & lm_head).
+// Uses simdgroup_bfloat8x8 inputs -> simdgroup_float8x8 accumulator (preserves full BF16 exponent range).
+inline void mg_bf16_load_tile_row(
+    device const bfloat* src_base,
+    uint                 stride,
+    uint                 base_r,
+    uint                 max_r,
+    uint                 K,
+    uint                 k_off,
+    uint                 loc_r,
+    uint                 loc_c,
+    uint                 count,
+    threadgroup bfloat*  dst) {
+  threadgroup bfloat* dp = dst + loc_r * 32u + loc_c;
+  const uint r = base_r + loc_r;
+  if (r >= max_r) {
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < count; ++i) dp[i] = bfloat(0.0f);
+    return;
+  }
+  device const bfloat* sp = src_base + ulong(r) * stride + k_off + loc_c;
+  const bool vec_ok = ((stride & 3u) == 0u) && ((k_off + loc_c + count) <= K) && ((ulong(sp) & 7u) == 0u);
+  if (vec_ok) {
+    device const uint2* sp2 = reinterpret_cast<device const uint2*>(sp);
+    threadgroup uint2* dp2 = reinterpret_cast<threadgroup uint2*>(dp);
+    const uint n4 = count >> 2u;
+    for (uint i = 0u; i < n4; ++i) dp2[i] = sp2[i];
+  } else {
+    for (uint i = 0u; i < count; ++i) {
+      dp[i] = (k_off + loc_c + i < K) ? sp[i] : bfloat(0.0f);
+    }
+  }
+}
+
+template <typename OutT>
+[[kernel, max_total_threads_per_threadgroup(128)]] void mg_bf16_simd_prefill(
+    device const bfloat* X [[buffer(0)]],
+    device const bfloat* W [[buffer(1)]],
+    device OutT* Y [[buffer(2)]],
+    constant DenseArgs& a [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint col0 = tg.x * 64u;
+  const uint row0 = tg.y * 32u;
+  if (row0 >= a.rows || col0 >= a.N || a.K == 0u) return;
+
+  const uint tid = sg * 32u + lane;
+  const uint tm = (sg >> 1u) * 16u;
+  const uint tn = (sg & 1u) * 32u;
+  const uint ar_loc = tid >> 2u;         // 0..31
+  const uint ac_loc = (tid & 3u) << 3u;  // 0, 8, 16, 24 (8 bf16 per thread)
+  const uint wr_loc = tid >> 1u;         // 0..63
+  const uint wc_loc = (tid & 1u) << 4u;  // 0, 16 (16 bf16 per thread)
+  const uint kt_total = (a.K + 31u) >> 5u;
+
+  threadgroup bfloat tg_a[2][32 * 32];
+  threadgroup bfloat tg_w[2][64 * 32];
+  threadgroup float  tg_s[4 * 128];
+
+  mg_bf16_load_tile_row(X, a.x_stride, row0, a.rows, a.K, 0u, ar_loc, ac_loc, 8u, tg_a[0]);
+  mg_bf16_load_tile_row(W, a.K,        col0, a.N,    a.K, 0u, wr_loc, wc_loc, 16u, tg_w[0]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  simdgroup_float8x8 acc[2][4];
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < 2u; ++r) {
+    #pragma clang loop unroll(full)
+    for (uint c = 0u; c < 4u; ++c) acc[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
+
+  for (uint kt = 0u; kt < kt_total; ++kt) {
+    const uint buf = kt & 1u;
+    if (kt + 1u < kt_total) {
+      const uint buf_n = (kt + 1u) & 1u;
+      const uint k_off_n = (kt + 1u) << 5u;
+      mg_bf16_load_tile_row(X, a.x_stride, row0, a.rows, a.K, k_off_n, ar_loc, ac_loc, 8u, tg_a[buf_n]);
+      mg_bf16_load_tile_row(W, a.K,        col0, a.N,    a.K, k_off_n, wr_loc, wc_loc, 16u, tg_w[buf_n]);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint ks8 = 0u; ks8 < 32u; ks8 += 8u) {
+      simdgroup_bfloat8x8 ma0, ma1;
+      simdgroup_load(ma0, tg_a[buf] + (tm + 0u) * 32u + ks8, 32u);
+      simdgroup_load(ma1, tg_a[buf] + (tm + 8u) * 32u + ks8, 32u);
+      #pragma clang loop unroll(full)
+      for (uint c = 0u; c < 4u; ++c) {
+        simdgroup_bfloat8x8 mb;
+        simdgroup_load(mb, tg_w[buf] + (tn + c * 8u) * 32u + ks8, 32u, ulong2(0u), true);
+        simdgroup_multiply_accumulate(acc[0][c], ma0, mb, acc[0][c]);
+        simdgroup_multiply_accumulate(acc[1][c], ma1, mb, acc[1][c]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup float* st = tg_s + sg * 128u;
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < 2u; ++r) {
+    #pragma clang loop unroll(full)
+    for (uint ch = 0u; ch < 2u; ++ch) {
+      simdgroup_store(acc[r][ch * 2u + 0u], st, 16u);
+      simdgroup_store(acc[r][ch * 2u + 1u], st + 8u, 16u);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma clang loop unroll(full)
+      for (uint i = 0u; i < 4u; ++i) {
+        const uint idx = lane + i * 32u;
+        const uint rr = row0 + tm + r * 8u + (idx >> 4u);
+        const uint cc = col0 + tn + ch * 16u + (idx & 15u);
+        if (rr < a.rows && cc < a.N) {
+          Y[ulong(rr) * a.y_stride + cc] = OutT(st[idx]);
+        }
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+template [[host_name("mg_bf16_simd_prefill_bf16")]] kernel void mg_bf16_simd_prefill<bfloat>(device const bfloat*, device const bfloat*, device bfloat*, constant DenseArgs&, uint2, uint, uint);
+template [[host_name("mg_bf16_simd_prefill_f32")]]  kernel void mg_bf16_simd_prefill<float>(device const bfloat*, device const bfloat*, device float*,  constant DenseArgs&, uint2, uint, uint);
 
 // 2. Metal 4 NAX Hardware-Pipelined Prefill GEMM + K-Split=8 Decode/Verify GEMM.
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)

@@ -4,6 +4,7 @@ const cuda = @import("cuda");
 const lanes = @import("lanes");
 const layout = @import("cuda_layout.zig");
 const fwd = @import("cuda_forward.zig");
+const vision_mod = @import("cuda_vision.zig");
 
 const be = lanes.backend;
 const Stream = lanes.Stream;
@@ -21,6 +22,9 @@ const Lane = struct {
     rows: std.ArrayList(u32) = .empty,
     last_logits: u64,
     last_pick: fwd.Pick = .{ .token = 0, .nonfinite = false },
+    vis_rows: ?cuda.DeviceBuffer = null,
+    vis_spans: []vision_mod.VisSpan = &.{},
+    vis_encoded: bool = false,
 };
 
 pub const MuseGlimmer = struct {
@@ -64,9 +68,24 @@ pub const MuseGlimmer = struct {
         };
     }
 
+    fn clearLaneVision(x: *MuseGlimmer, l: *Lane) void {
+        if (l.vis_rows) |*b| {
+            b.free();
+            l.vis_rows = null;
+        }
+        if (l.vis_spans.len > 0) {
+            x.gpa.free(l.vis_spans);
+            l.vis_spans = &.{};
+        }
+        l.vis_encoded = false;
+    }
+
     pub fn deinit(x: *MuseGlimmer) void {
         var it = x.lanes_map.valueIterator();
-        while (it.next()) |l| l.rows.deinit(x.gpa);
+        while (it.next()) |l| {
+            x.clearLaneVision(l);
+            l.rows.deinit(x.gpa);
+        }
         x.lanes_map.deinit(x.gpa);
         for (x.slot_logits) |*b| b.free();
         x.gpa.free(x.slot_logits);
@@ -123,7 +142,7 @@ pub const MuseGlimmer = struct {
     fn openLane(x: *MuseGlimmer, s: *Stream) !*Lane {
         const p = s.prompt();
         if (p.len == 0) return error.EmptyPrompt;
-        if (s.images.len > 0) return error.VisionNotEnabled;
+        if (s.images.len > 0 and x.engine.vision == null) return error.VisionNotEnabled;
         const total_need = std.math.add(u64, @intCast(p.len), @intCast(s.max_new)) catch return error.PastContext;
         const with_win = std.math.add(u64, total_need, max_window) catch return error.PastContext;
         if (with_win > @as(u64, x.engine.kv.plan.context)) return error.PastContext;
@@ -136,6 +155,7 @@ pub const MuseGlimmer = struct {
             gop.value_ptr.* = .{ .slot = slot, .last_logits = x.slot_logits[slot].ptr };
         }
         const l = gop.value_ptr;
+        x.clearLaneVision(l);
         l.fill = 0;
         l.len = 0;
         s.cached = 0;
@@ -143,18 +163,69 @@ pub const MuseGlimmer = struct {
         return l;
     }
 
+    fn encodeLaneVision(x: *MuseGlimmer, s: *Stream, l: *Lane) !void {
+        if (l.vis_encoded or s.images.len == 0) return;
+        const vt = x.engine.vision orelse return error.VisionNotEnabled;
+        const p = s.prompt();
+
+        var total_tokens: u32 = 0;
+        for (s.images) |img| {
+            if (@as(usize, img.at) + img.tokens > p.len) return error.InvalidVisionGrid;
+            total_tokens = std.math.add(u32, total_tokens, img.tokens) catch return error.InvalidVisionGrid;
+        }
+        if (total_tokens == 0) {
+            l.vis_encoded = true;
+            return;
+        }
+
+        const h: usize = x.engine.w.config.hidden;
+        var rows_buf = try cuda.DeviceBuffer.alloc(x.d, @as(usize, total_tokens) * h * 2);
+        errdefer rows_buf.free();
+        const spans = try x.gpa.alloc(vision_mod.VisSpan, s.images.len);
+        errdefer x.gpa.free(spans);
+
+        var row_cursor: u32 = 0;
+        for (s.images, 0..) |img, i| {
+            const n_patches = img.gh * img.gw;
+            const pool_factor: u32 = if (img.tokens * 4 == n_patches)
+                1
+            else if (img.tokens * 16 == n_patches)
+                2
+            else
+                return error.InvalidVisionGrid;
+            const dst_ptr = rows_buf.ptr + @as(u64, row_cursor) * @as(u64, h) * 2;
+            const got = try vt.encode(x.engine.s, x.engine.lin, img.pixels, img.gh, img.gw, pool_factor, dst_ptr);
+            if (got != img.tokens) return error.InvalidVisionGrid;
+            spans[i] = .{ .pos = img.at, .count = img.tokens, .src_row = row_cursor };
+            row_cursor += img.tokens;
+        }
+        l.vis_rows = rows_buf;
+        l.vis_spans = spans;
+        l.vis_encoded = true;
+    }
+
     fn runChunk(x: *MuseGlimmer, s: *Stream, l: *Lane, cap: u32) !bool {
         const p = s.prompt();
         const at = l.fill.?;
         if (s.isCancelled()) return error.Cancelled;
+        if (s.images.len > 0 and !l.vis_encoded) {
+            try x.encodeLaneVision(s, l);
+        }
         const limit = if (cap > 0) @min(@as(usize, cap), x.engine.max_batch_rows) else x.engine.max_batch_rows;
         const end = @min(p.len, at + limit);
         const done = end == p.len;
         const take = end - at;
-        try x.engine.forwardChains(
+        const vis_opt: ?fwd.VisOverride = if (l.vis_spans.len > 0) .{
+            .ops = &x.engine.vision.?.ops,
+            .rows_ptr = l.vis_rows.?.ptr,
+            .spans = l.vis_spans,
+            .chunk_pos = @intCast(at),
+        } else null;
+        try x.engine.forwardChainsWithVis(
             &.{.{ .slot = l.slot, .p0 = @intCast(at), .tokens = p[at..end] }},
             if (done) take - 1 else 0,
             @intFromBool(done),
+            vis_opt,
         );
         if (done) {
             const bytes = x.engine.w.config.vocab * @sizeOf(f32);
@@ -164,6 +235,7 @@ pub const MuseGlimmer = struct {
             l.last_pick = pick[0];
             l.len = @intCast(p.len);
             l.fill = null;
+            x.clearLaneVision(l);
         } else {
             l.fill = end;
         }
@@ -292,6 +364,7 @@ pub const MuseGlimmer = struct {
     fn dropLane(x: *MuseGlimmer, s: *const Stream) void {
         if (x.lanes_map.fetchRemove(s)) |entry| {
             var l = entry.value;
+            x.clearLaneVision(&l);
             x.free_slots[l.slot] = true;
             l.rows.deinit(x.gpa);
         }

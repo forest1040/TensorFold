@@ -7,9 +7,19 @@ const kernels = @import("cuda_kernels.zig");
 const linear = @import("cuda_linear.zig");
 const weights = @import("cuda_weights.zig");
 const kv_mod = @import("cuda_kv.zig");
+const sioq_mod = @import("cuda_sioq.zig");
+const vision_mod = @import("cuda_vision.zig");
 
 const Config = cfg_mod.Config;
 const DeviceBuffer = cuda.DeviceBuffer;
+
+/// Pre-encoded BF16 visual embeddings to splice into FP32 `sc.residual` right after `launchEmbed`.
+pub const VisOverride = struct {
+    ops: *const vision_mod.VisionOps,
+    rows_ptr: u64,
+    spans: []const vision_mod.VisSpan,
+    chunk_pos: u32,
+};
 
 /// One stream's contiguous token span in a forward call: KV slot, starting position, and token IDs.
 pub const Chain = struct {
@@ -23,6 +33,75 @@ pub const Pick = struct {
     token: u32,
     nonfinite: bool,
 };
+
+pub const default_sm_count: u32 = 48;
+pub const max_splitk_rows: u32 = 64;
+/// Hard cap on total Split-K scratch bytes (`partial_acc + partial_max + partial_sum`).
+pub const max_splitk_bytes: u64 = 32 << 20;
+
+pub const SplitkPlan = struct {
+    row_splits: u64 = 0,
+    acc_floats: u64 = 0,
+    ms_floats: u64 = 0,
+    total_bytes: u64 = 0,
+};
+
+/// Compute bounded Split-K scratch allocation for `cfg`, `max_batch_rows`, `max_len`, and `sm_count`.
+/// Caps total bytes across `partial_acc`, `partial_max`, and `partial_sum` at `max_splitk_bytes` (32 MiB).
+pub fn splitkPlan(cfg: *const Config, max_batch_rows: usize, max_len: u64, sm_count: u32) SplitkPlan {
+    if (max_batch_rows == 0 or cfg.head_dim != 128 or cfg.kv_heads == 0 or (cfg.heads % cfg.kv_heads) != 0) {
+        return .{};
+    }
+    const q_heads: u64 = @intCast(cfg.heads);
+    const kv_heads: u32 = @intCast(cfg.kv_heads);
+    const head_dim: u64 = @intCast(cfg.head_dim);
+    const per_rs_acc_floats: u64 = q_heads * head_dim;
+    const per_rs_ms_floats: u64 = q_heads;
+    const per_rs_total_bytes: u64 = per_rs_acc_floats * @sizeOf(f32) + per_rs_ms_floats * @sizeOf(f32) * 2;
+    const cap_rs: u64 = max_splitk_bytes / per_rs_total_bytes;
+    if (cap_rs == 0) return .{};
+
+    const sk_rows: u32 = @intCast(@min(max_batch_rows, max_splitk_rows));
+    var need_rs: u64 = 0;
+    var r: u32 = 1;
+    while (r <= sk_rows) : (r += 1) {
+        const sp = kernels.chooseSplits(r, kv_heads, max_len, sm_count);
+        if (sp > 1) {
+            const rs = @as(u64, r) * @as(u64, sp);
+            if (rs > need_rs) need_rs = rs;
+        }
+    }
+    const chosen_rs = @min(need_rs, cap_rs);
+    if (chosen_rs == 0) return .{};
+    const acc_floats = chosen_rs * per_rs_acc_floats;
+    const ms_floats = chosen_rs * per_rs_ms_floats;
+    return .{
+        .row_splits = chosen_rs,
+        .acc_floats = acc_floats,
+        .ms_floats = ms_floats,
+        .total_bytes = acc_floats * @sizeOf(f32) + ms_floats * @sizeOf(f32) * 2,
+    };
+}
+
+fn isAligned16(ptr: u64) bool {
+    return (ptr & 15) == 0;
+}
+
+fn canUseFastGqa(cfg: *const Config, q_ptr: u64, k_cache: u64, v_cache: u64, g_ptr: u64, a_ptr: u64) bool {
+    if (cfg.head_dim != 128 or cfg.kv_heads == 0 or (cfg.heads % cfg.kv_heads) != 0) return false;
+    return isAligned16(q_ptr) and isAligned16(k_cache) and isAligned16(v_cache) and
+        (g_ptr == 0 or isAligned16(g_ptr)) and isAligned16(a_ptr);
+}
+
+fn querySmCount(d: *const cuda.Driver) u32 {
+    var dev: cuda.abi.Device = 0;
+    if (d.api.cuCtxGetDevice(&dev) != cuda.abi.success) return default_sm_count;
+    var sms: c_int = 0;
+    if (d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev) != cuda.abi.success or sms <= 0) {
+        return default_sm_count;
+    }
+    return @intCast(sms);
+}
 
 pub const Scratch = struct {
     ids: u64,
@@ -41,6 +120,9 @@ pub const Scratch = struct {
     logits: u64,
     pick_tokens: u64,
     pick_nonfinite: u64,
+    partial_acc: u64 = 0,
+    partial_max: u64 = 0,
+    partial_sum: u64 = 0,
 };
 
 /// Executes exact verbatim BF16/FP16 Muse-Glimmer-1.5-30B prefill and decode on CUDA.
@@ -52,6 +134,11 @@ pub const Engine = struct {
     w: *const weights.Weights,
     kv: *kv_mod.KvCache,
     lin: *linear.LinearRunner,
+    sioq: ?*const sioq_mod.Runner = null,
+    vision: ?*vision_mod.VisionTower = null,
+    sm_count: u32 = default_sm_count,
+    splitk_max_acc_floats: u64 = 0,
+    splitk_max_ms_floats: u64 = 0,
     max_batch_rows: usize,
     max_logit_rows: usize,
     host_ids: []u32,
@@ -73,8 +160,10 @@ pub const Engine = struct {
         if (max_batch_rows == 0 or max_batch_rows > kv.max_chunk_rows) return error.UnsupportedOption;
         const cfg = &w.config;
         const elem: usize = cfg.dtype.byteSize();
-        const rows = max_batch_rows;
-        const logit_rows = @min(rows, layout.max_logit_rows);
+        const rows: usize = max_batch_rows;
+        const logit_rows: usize = @min(rows, layout.max_logit_rows);
+        const sm_count = querySmCount(d);
+        const sk = splitkPlan(cfg, rows, @intCast(kv.plan.context), sm_count);
         const h = cfg.hidden;
         const q_dim = cfg.heads * cfg.head_dim;
         const kv_dim = cfg.kv_heads * cfg.head_dim;
@@ -91,6 +180,9 @@ pub const Engine = struct {
             .w = w,
             .kv = kv,
             .lin = lin,
+            .sm_count = sm_count,
+            .splitk_max_acc_floats = sk.acc_floats,
+            .splitk_max_ms_floats = sk.ms_floats,
             .max_batch_rows = rows,
             .max_logit_rows = logit_rows,
             .host_ids = host_ids,
@@ -98,24 +190,32 @@ pub const Engine = struct {
             .sc = undefined,
         };
         errdefer e.deinit();
-        e.sc = .{
-            .ids = try e.allocBuf(rows * @sizeOf(u32)),
-            .positions = try e.allocBuf(rows * @sizeOf(i64)),
-            .residual = try e.allocBuf(rows * h * @sizeOf(f32)),
-            .normed = try e.allocBuf(rows * h * elem),
-            .sublayer = try e.allocBuf(rows * h * elem),
-            .q = try e.allocBuf(rows * q_dim * elem),
-            .k = try e.allocBuf(rows * kv_dim * elem),
-            .v = try e.allocBuf(rows * kv_dim * elem),
-            .gate = try e.allocBuf(rows * q_dim * elem),
-            .attn_out = try e.allocBuf(rows * q_dim * elem),
-            .mlp_gate = try e.allocBuf(rows * inter * elem),
-            .mlp_up = try e.allocBuf(rows * inter * elem),
-            .mlp_act = try e.allocBuf(rows * inter * elem),
-            .logits = try e.allocBuf(logit_rows * cfg.vocab * @sizeOf(f32)),
-            .pick_tokens = try e.allocBuf(logit_rows * @sizeOf(u32)),
-            .pick_nonfinite = try e.allocBuf(logit_rows * @sizeOf(u32)),
-        };
+        e.sc = std.mem.zeroes(Scratch);
+        e.sc.ids = try e.allocBuf(rows * @sizeOf(u32));
+        e.sc.positions = try e.allocBuf(rows * @sizeOf(i64));
+        e.sc.residual = try e.allocBuf(rows * h * @sizeOf(f32));
+        e.sc.normed = try e.allocBuf(rows * h * elem);
+        e.sc.sublayer = try e.allocBuf(rows * h * elem);
+        e.sc.q = try e.allocBuf(rows * q_dim * elem);
+        e.sc.k = try e.allocBuf(rows * kv_dim * elem);
+        e.sc.v = try e.allocBuf(rows * kv_dim * elem);
+        e.sc.gate = try e.allocBuf(rows * q_dim * elem);
+        e.sc.attn_out = try e.allocBuf(rows * q_dim * elem);
+        e.sc.mlp_gate = try e.allocBuf(rows * inter * elem);
+        e.sc.mlp_up = try e.allocBuf(rows * inter * elem);
+        e.sc.mlp_act = try e.allocBuf(rows * inter * elem);
+        e.sc.logits = try e.allocBuf(logit_rows * cfg.vocab * @sizeOf(f32));
+        // Explicit `usize` operand prevents Zig 0.17 from narrowing `@min(rows, 64) * 4` to `u7`.
+        const pick_bytes: usize = logit_rows * @as(usize, @sizeOf(u32));
+        e.sc.pick_tokens = try e.allocBuf(pick_bytes);
+        e.sc.pick_nonfinite = try e.allocBuf(pick_bytes);
+        if (sk.acc_floats > 0) {
+            const acc_bytes = std.math.mul(u64, sk.acc_floats, @sizeOf(f32)) catch return error.OutOfMemory;
+            const ms_bytes = std.math.mul(u64, sk.ms_floats, @sizeOf(f32)) catch return error.OutOfMemory;
+            e.sc.partial_acc = try e.allocBuf(std.math.cast(usize, acc_bytes) orelse return error.OutOfMemory);
+            e.sc.partial_max = try e.allocBuf(std.math.cast(usize, ms_bytes) orelse return error.OutOfMemory);
+            e.sc.partial_sum = try e.allocBuf(std.math.cast(usize, ms_bytes) orelse return error.OutOfMemory);
+        }
         return e;
     }
 
@@ -147,6 +247,17 @@ pub const Engine = struct {
         emit_from: usize,
         emit_count: usize,
     ) !void {
+        return e.forwardChainsWithVis(chains, emit_from, emit_count, null);
+    }
+
+    /// Execute one batched forward pass, optionally injecting pre-encoded visual spans into `sc.residual`.
+    pub fn forwardChainsWithVis(
+        e: *Engine,
+        chains: []const Chain,
+        emit_from: usize,
+        emit_count: usize,
+        vis: ?VisOverride,
+    ) !void {
         if (chains.len == 0) return error.BadChain;
         const cfg = &e.w.config;
         var total_rows: usize = 0;
@@ -173,7 +284,26 @@ pub const Engine = struct {
         }
         try e.uploadAsync(e.sc.ids, std.mem.sliceAsBytes(host_ids));
         try e.uploadAsync(e.sc.positions, std.mem.sliceAsBytes(host_pos));
-        try e.runLayers(chains, total_rows, emit_from, emit_count);
+        try e.runLayers(chains, total_rows, emit_from, emit_count, vis);
+    }
+
+    fn projectLinear(
+        e: *Engine,
+        rows: u32,
+        x: u64,
+        w: weights.Linear,
+        out: u64,
+        out_dim: u32,
+        in_dim: u32,
+        out_f32: bool,
+    ) !void {
+        switch (w) {
+            .dense => |ptr| try e.lin.project(e.s, rows, x, ptr, out, out_dim, in_dim, out_f32),
+            .sioq => |mat| {
+                const sq = e.sioq orelse return error.BuiltWithoutKernels;
+                try sq.project(e.s, mat, x, out, rows, in_dim, out_dim, e.w.config.dtype, out_f32);
+            },
+        }
     }
 
     fn runLayers(
@@ -182,6 +312,7 @@ pub const Engine = struct {
         total_rows: usize,
         emit_from: usize,
         emit_count: usize,
+        vis: ?VisOverride,
     ) !void {
         const cfg = &e.w.config;
         const dt = cfg.dtype;
@@ -201,6 +332,9 @@ pub const Engine = struct {
         const h_row_bytes: u64 = @as(u64, h) * elem;
 
         try e.ops.launchEmbed(e.s, rows_u32, e.w.embed_tokens, e.sc.ids, e.sc.residual, h, vocab, rms_eps, dt);
+        if (vis) |vo| {
+            _ = try vision_mod.injectSpans(vo.ops, e.s, vo.rows_ptr, vo.spans, vo.chunk_pos, rows_u32, h, e.sc.residual);
+        }
         try e.ops.launchCenteredRmsNorm(
             e.s,
             rows_u32,
@@ -214,10 +348,10 @@ pub const Engine = struct {
         );
 
         for (e.w.layers, 0..) |ly, li| {
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.q_proj, e.sc.q, q_dim, h, false);
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.k_proj, e.sc.k, kv_dim, h, false);
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.v_proj, e.sc.v, kv_dim, h, false);
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.gate_proj, e.sc.gate, q_dim, h, false);
+            try e.projectLinear(rows_u32, e.sc.normed, ly.q_proj, e.sc.q, q_dim, h, false);
+            try e.projectLinear(rows_u32, e.sc.normed, ly.k_proj, e.sc.k, kv_dim, h, false);
+            try e.projectLinear(rows_u32, e.sc.normed, ly.v_proj, e.sc.v, kv_dim, h, false);
+            try e.projectLinear(rows_u32, e.sc.normed, ly.gate_proj, e.sc.gate, q_dim, h, false);
 
             const kv_slots = e.kv.slotsForLayer(li);
             const ring_win = e.kv.ringWindowForLayer(li);
@@ -252,26 +386,96 @@ pub const Engine = struct {
                     rms_eps,
                     dt,
                 );
-                try e.ops.launchGqaDecodeGated(
-                    e.s,
-                    c_rows,
-                    q_ptr,
-                    k_cache,
-                    v_cache,
-                    g_ptr,
-                    a_ptr,
-                    p_ptr,
-                    @intCast(cfg.heads),
-                    @intCast(cfg.kv_heads),
-                    kv_slots,
-                    ring_win,
-                    sm_scale,
-                    dt,
-                );
+                const can_fast = canUseFastGqa(cfg, q_ptr, k_cache, v_cache, g_ptr, a_ptr);
+                if (c_rows > max_splitk_rows and can_fast) {
+                    try e.ops.launchGqaPrefillGated(
+                        e.s,
+                        c_rows,
+                        q_ptr,
+                        k_cache,
+                        v_cache,
+                        g_ptr,
+                        a_ptr,
+                        p_ptr,
+                        @intCast(cfg.heads),
+                        @intCast(cfg.kv_heads),
+                        kv_slots,
+                        ring_win,
+                        sm_scale,
+                        dt,
+                    );
+                } else {
+                    var dispatched_splitk = false;
+                    if (c_rows <= max_splitk_rows and can_fast and e.splitk_max_acc_floats > 0 and isAligned16(e.sc.partial_acc)) {
+                        const end_pos: u64 = c.p0 + @as(u64, c_rows);
+                        const cap_len: u64 = if (ring_win > 0) @min(@as(u64, ring_win), kv_slots) else kv_slots;
+                        const eff_len: u64 = @min(end_pos, cap_len);
+                        const raw_splits = kernels.chooseSplits(c_rows, @intCast(cfg.kv_heads), eff_len, e.sm_count);
+                        const denom_acc: u64 = @as(u64, c_rows) * @as(u64, cfg.heads) * @as(u64, cfg.head_dim);
+                        const denom_ms: u64 = @as(u64, c_rows) * @as(u64, cfg.heads);
+                        const max_splits_cap: u32 = @intCast(@min(e.splitk_max_acc_floats / denom_acc, e.splitk_max_ms_floats / denom_ms));
+                        const splits: u32 = @min(raw_splits, max_splits_cap);
+                        if (splits > 1) {
+                            try e.ops.launchGqaDecodeSplitkPartial(
+                                e.s,
+                                c_rows,
+                                splits,
+                                q_ptr,
+                                k_cache,
+                                v_cache,
+                                e.sc.partial_acc,
+                                e.sc.partial_max,
+                                e.sc.partial_sum,
+                                p_ptr,
+                                @intCast(cfg.heads),
+                                @intCast(cfg.kv_heads),
+                                kv_slots,
+                                ring_win,
+                                sm_scale,
+                                dt,
+                            );
+                            try e.ops.launchGqaDecodeSplitkReduce(
+                                e.s,
+                                c_rows,
+                                splits,
+                                e.sc.partial_acc,
+                                e.sc.partial_max,
+                                e.sc.partial_sum,
+                                g_ptr,
+                                a_ptr,
+                                p_ptr,
+                                @intCast(cfg.heads),
+                                @intCast(cfg.kv_heads),
+                                kv_slots,
+                                ring_win,
+                                dt,
+                            );
+                            dispatched_splitk = true;
+                        }
+                    }
+                    if (!dispatched_splitk) {
+                        try e.ops.launchGqaDecodeGated(
+                            e.s,
+                            c_rows,
+                            q_ptr,
+                            k_cache,
+                            v_cache,
+                            g_ptr,
+                            a_ptr,
+                            p_ptr,
+                            @intCast(cfg.heads),
+                            @intCast(cfg.kv_heads),
+                            kv_slots,
+                            ring_win,
+                            sm_scale,
+                            dt,
+                        );
+                    }
+                }
                 row_off += c_rows;
             }
 
-            try e.lin.project(e.s, rows_u32, e.sc.attn_out, ly.o_proj, e.sc.sublayer, h, q_dim, false);
+            try e.projectLinear(rows_u32, e.sc.attn_out, ly.o_proj, e.sc.sublayer, h, q_dim, false);
             try e.ops.launchPostNormResidual(
                 e.s,
                 rows_u32,
@@ -286,10 +490,10 @@ pub const Engine = struct {
                 true,
                 dt,
             );
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.mlp_gate_proj, e.sc.mlp_gate, inter, h, false);
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.mlp_up_proj, e.sc.mlp_up, inter, h, false);
+            try e.projectLinear(rows_u32, e.sc.normed, ly.mlp_gate_proj, e.sc.mlp_gate, inter, h, false);
+            try e.projectLinear(rows_u32, e.sc.normed, ly.mlp_up_proj, e.sc.mlp_up, inter, h, false);
             try e.ops.launchSwiglu(e.s, e.sc.mlp_gate, e.sc.mlp_up, e.sc.mlp_act, @as(u64, total_rows) * inter, dt);
-            try e.lin.project(e.s, rows_u32, e.sc.mlp_act, ly.mlp_down_proj, e.sc.sublayer, h, inter, false);
+            try e.projectLinear(rows_u32, e.sc.mlp_act, ly.mlp_down_proj, e.sc.sublayer, h, inter, false);
 
             const is_last = (li + 1 == e.w.layers.len);
             const next_w = if (is_last) e.w.final_norm else e.w.layers[li + 1].input_layernorm;
@@ -312,7 +516,7 @@ pub const Engine = struct {
         if (emit_count == 0) return;
         const emit_u32: u32 = @intCast(emit_count);
         const head_in = e.sc.normed + @as(u64, emit_from) * h_row_bytes;
-        try e.lin.project(e.s, emit_u32, head_in, e.w.lm_head, e.sc.logits, vocab, h, true);
+        try e.projectLinear(emit_u32, head_in, e.w.lm_head, e.sc.logits, vocab, h, true);
         try e.ops.launchLogitSoftcap(
             e.s,
             e.sc.logits,

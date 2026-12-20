@@ -181,7 +181,7 @@ fn defaultContext(max_pos: u32) u32 {
 }
 
 fn requestedLanes(o: api.Open) u32 {
-    return @import("automatic_lanes").bounded(o.lanes, o.lanes_fixed, 8);
+    return @import("automatic_lanes").bounded(o.lanes, o.lanes_fixed, 32);
 }
 
 pub fn refusal(o: api.Open) ?[]const u8 {
@@ -192,7 +192,7 @@ pub fn refusal(o: api.Open) ?[]const u8 {
     if (o.loops != null) return "Muse Glimmer 1.5: --loops is for a looped model, not this fixed-layer graph";
     if (o.segments) |n| if (n != 1) return "Muse Glimmer 1.5: --segments must be 1";
     const count = requestedLanes(o);
-    if (count == 0 or count > 8) return "Muse Glimmer 1.5: --parallel must be 1 through 8";
+    if (count == 0 or count > 32) return "Muse Glimmer 1.5: --parallel must be 1 through 32";
     if (o.keep) |n| if (n < 0) return "Muse Glimmer 1.5: --checkpoint-slots must be nonnegative";
     if (o.kv8) return "Muse Glimmer 1.5: --kv8 is unsupported; Metal serving uses exact BF16 KV only";
     if (o.precision != null) return "Muse Glimmer 1.5: --precision is unsupported; Metal serving uses exact BF16 only";
@@ -250,7 +250,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
             gpu.device.maxWorkingSet(),
             problem,
         );
-        h.model = try family.weights.Model.load(gpa, h.shards.?.cfg, h.shards.?.source());
+        h.model = try family.weights.Model.loadWithSioq(gpa, h.shards.?.cfg, h.shards.?.source(), h.shards.?.sioqStore());
         try checkMemoryFit(
             h.shards.?.cfg,
             h.shards.?.totalMappedBytes(),
@@ -268,7 +268,9 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         }
         if (use_drafter) {
             const ring_size = family.state.State.ringSizeFor(h.model.?.c, family.backend.gpu_rows);
-            h.drafter = try family.dflash2.Drafter.init(
+            const lay_bits: family.dflash2.PackBits = if ((h.model.?.has_exl3 or h.model.?.has_sioq) and o.drafter_bits == 4) .q4 else .q8;
+            const lmh_bits: family.dflash2.PackBits = if ((h.model.?.lm_head == .exl3 or h.model.?.lm_head == .sioq) and o.drafter_bits == 4) .q4 else .q8;
+            h.drafter = try family.dflash2.Drafter.initWithBits(
                 gpa,
                 io,
                 gpu.device,
@@ -280,6 +282,8 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
                 streams,
                 family.backend.gpu_rows,
                 ring_size,
+                lay_bits,
+                lmh_bits,
             );
         }
     }
@@ -295,16 +299,26 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         pre_exl3 = ex;
     }
 
+    var pre_sioq: ?family.sioq.Gpu = null;
+    errdefer if (pre_sioq) |*sq| sq.deinit();
+    if (h.model.?.has_sioq) {
+        const mc = h.model.?.c;
+        const max_k = @max(mc.intermediate, @max(mc.hidden, mc.qDim()));
+        const max_layer_n = @max(mc.intermediate, @max(mc.hidden, mc.qDim()));
+        pre_sioq = try family.sioq.Gpu.init(gpu.device, gpu.lib, family.backend.gpu_rows, max_k, max_layer_n, family.round.logits_rows_max, mc.vocab);
+    }
+
     var source_bufs: std.ArrayList(mtl.Buffer) = .empty;
     defer source_bufs.deinit(gpa);
     if (h.shards) |*sh| try sh.buffers(&source_bufs, gpa);
 
-    h.metal = try M.initWithExl3(
+    h.metal = try M.initWithQuants(
         gpa,
         &h.model.?,
         h.drafter,
         h.vision,
         pre_exl3,
+        pre_sioq,
         gpu.device,
         gpu.queue,
         &gpu.k,
@@ -313,6 +327,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         source_bufs.items,
     );
     pre_exl3 = null;
+    pre_sioq = null;
     const m = h.metal.?;
 
     const model_facts = m.facts();
@@ -352,7 +367,12 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     }
 
     const is_exl3 = h.model.?.has_exl3;
-    const policy = if (is_exl3) blk: {
+    const is_sioq = h.model.?.has_sioq;
+    const policy = if (is_sioq) blk: {
+        if (h.vision != null)
+            break :blk "Muse Glimmer 1.5 native Metal (SiOQ v0.9.8 zero-copy mmap HI6_LUT64/HSQ4_GAUSS_G16, exact BF16 KV, vision + video)";
+        break :blk "Muse Glimmer 1.5 native Metal (SiOQ v0.9.8 zero-copy mmap HI6_LUT64/HSQ4_GAUSS_G16, exact BF16 KV)";
+    } else if (is_exl3) blk: {
         if (h.drafter != null and h.vision != null)
             break :blk "Muse Glimmer 1.5 native Metal (EXL3 NAX/Metal-3.2 weights, exact BF16 KV, DFlash-2 drafting, vision + video)";
         if (h.drafter != null)
@@ -417,7 +437,11 @@ fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.MuseGlimmerContextLimit => "Muse Glimmer 1.5: prompt plus reply exceeds configured --context",
         error.ContextFull => "Muse Glimmer 1.5: sequence length exceeds configured --context",
-        error.UnsupportedQuantization => "Muse Glimmer 1.5: this Metal engine serves BF16 and EXL3 checkpoints only",
+        error.UnsupportedQuantization => "Muse Glimmer 1.5: this Metal engine serves BF16, EXL3, and SiOQ v0.9.8 checkpoints only",
+        error.UnsupportedSioqTier, error.UnsupportedSioqActMode, error.UnsupportedSioqRotation, error.UnsupportedSioqAbi, error.UnsupportedSioqTensor => "Muse Glimmer 1.5: unsupported SiOQ v0.9.8 tensor tier, activation mode, rotation, or layout ABI",
+        error.InvalidSioqLut, error.InvalidSioqScale, error.InvalidSioqRotSeed, error.InvalidSioqShards => "Muse Glimmer 1.5: failed SiOQ v0.9.8 fail-closed validation (LUT, FP16 scale, rotation seed, or shard metadata)",
+        error.MissingSioqWeights => "Muse Glimmer 1.5: directory has model-00000.sioq but contains no supported SiOQ quantized linear weights",
+        error.DFlash2UnsupportedSioqLmHead => "Muse Glimmer 1.5: DFlash-2 drafter is not yet enabled with a SiOQ HI6_LUT64 lm_head; serve without --drafter",
         error.UnsupportedExl3Width => "Muse Glimmer 1.5: checkpoint uses an unsupported EXL3 bit width or codebook combination",
         error.BadExl3Marker => "Muse Glimmer 1.5: checkpoint has an invalid EXL3 codebook marker",
         error.MissingExl3Weights => "Muse Glimmer 1.5: config declares EXL3 quantization but checkpoint contains no EXL3 trellis weights",
@@ -446,9 +470,15 @@ pub fn checkMemoryFit(
     }
     const kv_total: u64 = @as(u64, streams) * family.state.State.kvBytesPerStream(c, max_ctx, ring_size);
     const exl3_extra: u64 = if (c.quant == .exl3) family.exl3.scratch_bytes + (mapped_weights / 8) else 0;
-    if (max_ws > 0 and mapped_weights + exl3_extra + kv_total > max_ws) {
+    const sioq_extra: u64 = if (c.quant == .sioq) blk: {
+        const max_k = @max(c.intermediate, @max(c.hidden, c.qDim()));
+        break :blk family.sioq.scratchBytes(family.backend.gpu_rows, max_k, max_k, family.round.logits_rows_max, c.vocab);
+    } else 0;
+    if (max_ws > 0 and mapped_weights + exl3_extra + sioq_extra + kv_total > max_ws) {
         problem.* = if (c.quant == .exl3)
             "Muse Glimmer 1.5: EXL3 weights, NAX slabs/scratch, and requested --context KV exceed Metal recommendedMaxWorkingSetSize"
+        else if (c.quant == .sioq)
+            "Muse Glimmer 1.5: SiOQ weights, scratch, and requested --context KV exceed Metal recommendedMaxWorkingSetSize"
         else
             "Muse Glimmer 1.5: weights plus requested --context KV exceed Metal recommendedMaxWorkingSetSize";
         return error.MuseGlimmerMemoryLimit;
@@ -471,7 +501,11 @@ test "muse_glimmer_metal refusal rejects lossy kv8, precision, speed_up, and bad
     bad.tp = 2;
     try std.testing.expect(refusal(bad) != null);
     bad = base;
-    bad.lanes = 9;
+    bad.lanes = 32;
+    bad.lanes_fixed = true;
+    try std.testing.expect(refusal(bad) == null);
+    bad = base;
+    bad.lanes = 33;
     bad.lanes_fixed = true;
     try std.testing.expect(refusal(bad) != null);
 }

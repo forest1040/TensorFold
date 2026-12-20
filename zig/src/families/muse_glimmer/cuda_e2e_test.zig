@@ -323,3 +323,61 @@ test "muse_glimmer cuda e2e: safetensors fail-closed on missing, unexpected, wro
     try t.expectError(error.BadConfig, cfg_mod.Config.parse(t.allocator, bad_vis, null));
     try t.expectError(error.Overflow, layout.alignUpChecked(std.math.maxInt(u64) - 10, 256));
 }
+
+test "muse_glimmer cuda e2e: Engine dispatches prefill_gated, splitk_partial+reduce, and decode_gated" {
+    const io = std.testing.io;
+    const hw = fx.HostWeights.build(.bf16);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fx.writeCheckpoint(t.allocator, io, tmp.dir, &hw, .bf16, false, false);
+    const dir = try std.fmt.allocPrint(t.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer t.allocator.free(dir);
+
+    const gpu = try fake.FakeGpu.init(t.allocator);
+    defer {
+        gpu.expectClean() catch @panic("fake gpu leaked in dispatch test");
+        gpu.deinit();
+    }
+    gpu.sm_count = 48;
+    const fake_img align(8) = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var ops = try kernels.Ops.loadImages(&gpu.drv, &fake_img, &fake_img);
+    defer ops.unload();
+    var stream = try cuda.Stream.init(&gpu.drv, false);
+    defer stream.deinit();
+    var w = try weights.load(t.allocator, io, &gpu.drv, dir, false);
+    defer w.deinit();
+    w.config.max_position = 128;
+    var lin = try linear.LinearRunner.initWithLibrary(t.allocator, &gpu.drv, gpu.lt(), .bf16, 4096);
+    defer lin.deinit();
+    var kv = try kv_mod.KvCache.init(t.allocator, &gpu.drv, stream, &w.config, 128, 1, 65);
+    defer kv.deinit();
+    var eng = try fwd.Engine.init(t.allocator, &gpu.drv, stream, &ops, &w, &kv, &lin, 65);
+    defer eng.deinit();
+    try t.expectEqual(@as(u32, 48), eng.sm_count);
+    try t.expect(eng.splitk_max_acc_floats > 0 and eng.sc.partial_acc != 0);
+
+    // 1) c_rows = 65 (> 64): must dispatch tf_mg_gqa_prefill_gated on all 4 layers.
+    var p65: [65]u32 = undefined;
+    for (&p65, 0..) |*tok, i| tok.* = @intCast(i % Micro.vocab);
+    try eng.forwardChains(&.{.{ .slot = 0, .p0 = 0, .tokens = &p65 }}, 64, 1);
+    try t.expectEqual(@as(usize, Micro.layers), gpu.prefill_gated_launches);
+    try t.expectEqual(@as(usize, 0), gpu.splitk_partial_launches);
+    try t.expectEqual(@as(usize, 0), gpu.decode_gated_launches);
+
+    // 2) c_rows = 1 at p0 = 65 (full layer eff_len = 66 -> splits = 2; 3 sliding layers eff_len = 3 -> splits = 1).
+    gpu.prefill_gated_launches = 0;
+    try eng.forwardChains(&.{.{ .slot = 0, .p0 = 65, .tokens = &.{7} }}, 0, 1);
+    try t.expectEqual(@as(usize, 0), gpu.prefill_gated_launches);
+    try t.expectEqual(@as(usize, 1), gpu.splitk_partial_launches);
+    try t.expectEqual(@as(usize, 1), gpu.splitk_reduce_launches);
+    try t.expectEqual(@as(usize, Micro.layers - 1), gpu.decode_gated_launches);
+
+    // 3) c_rows = 1 at p0 = 0 (eff_len = 1 -> splits = 1 on all 4 layers).
+    gpu.splitk_partial_launches = 0;
+    gpu.splitk_reduce_launches = 0;
+    gpu.decode_gated_launches = 0;
+    try eng.forwardChains(&.{.{ .slot = 0, .p0 = 0, .tokens = &.{3} }}, 0, 1);
+    try t.expectEqual(@as(usize, 0), gpu.splitk_partial_launches);
+    try t.expectEqual(@as(usize, 0), gpu.splitk_reduce_launches);
+    try t.expectEqual(@as(usize, Micro.layers), gpu.decode_gated_launches);
+}

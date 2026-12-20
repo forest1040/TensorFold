@@ -89,7 +89,7 @@ struct DfWalkArgs {
 
 // 2. Raw block embedding: row 0 = embed[anchor_tok], rows 1..block-1 = embed[mask_tok].
 [[kernel]] void mg_df_block_embed(
-    device const bfloat* embed [[buffer(0)]],
+    device const uchar* embed [[buffer(0)]],
     device bfloat* out [[buffer(1)]],
     constant DfEmbedArgs& a [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]]) {
@@ -98,9 +98,9 @@ struct DfWalkArgs {
   const uint H4 = a.hidden >> 2;
   if (d4 >= H4 || r >= a.block) return;
   const uint tok = (r == 0u) ? a.anchor_tok : a.mask_tok;
-  device const uint2* src = reinterpret_cast<device const uint2*>(embed + ulong(tok) * a.hidden);
+  device const uchar* src = embed + ulong(tok) * a.hidden * 2u;
   device uint2* dst = reinterpret_cast<device uint2*>(out + ulong(r) * a.hidden);
-  dst[d4] = src[d4];
+  dst[d4] = mg_load_unaligned_u16x4(src + ulong(d4) * 8u);
 }
 
 // 3. Weighted per-head QK RMSNorm (plain w, no +1) + NeoX RoPE + ring KV write.
@@ -333,14 +333,19 @@ struct DfWalkArgs {
   device const float* row = logits + ulong(r) * a.vocab;
   const bool do_cap = (a.softcap > 0.0f);
   const float inv_cap = do_cap ? (1.0f / a.softcap) : 0.0f;
+  // Softcap is strictly monotone for out_mult > 0; select Top-16 on raw logits and apply tanh only to the 16 winners.
+  const bool defer_cap = do_cap && (a.out_mult > 0.0f);
 
   // Each thread keeps its own top-16 over its slice (or simple iterative max over local regs <= 16 items/thread!).
   float lv[16];
   uint li[16];
   uint cnt = 0u;
   for (uint v = v0 + tid; v < v1 && cnt < 16u; v += 256u) {
-    float val = row[v] * a.out_mult;
-    if (do_cap) val = a.softcap * precise::tanh(clamp(val * inv_cap, -15.0f, 15.0f));
+    float val = row[v];
+    if (!defer_cap) {
+      val *= a.out_mult;
+      if (do_cap) val = a.softcap * precise::tanh(clamp(val * inv_cap, -15.0f, 15.0f));
+    }
     lv[cnt] = val;
     li[cnt] = v;
     cnt++;
@@ -373,7 +378,9 @@ struct DfWalkArgs {
       if (lane == 0u) {
         sg_v[0] = gm;
         sg_i[0] = gi;
-        p1_v[out_base + m] = gm;
+        float out_v = gm;
+        if (defer_cap) out_v = a.softcap * precise::tanh(clamp((gm * a.out_mult) * inv_cap, -15.0f, 15.0f));
+        p1_v[out_base + m] = out_v;
         p1_i[out_base + m] = gi;
       }
     }

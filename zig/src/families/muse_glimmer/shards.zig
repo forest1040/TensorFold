@@ -4,8 +4,11 @@ const mtl = @import("metal");
 const st = @import("core_bridge").safetensors;
 const config = @import("config.zig");
 const store = @import("store.zig");
+const sioq_w = @import("sioq_weights.zig");
 
 const copy_align: usize = 256;
+
+const BufKind = enum(u8) { other, trellis, embed };
 
 const Entry = struct {
     offset: usize,
@@ -13,7 +16,8 @@ const Entry = struct {
     dtype: st.DType,
     shape: [3]u32,
     rank: u8,
-    in_trellis_buf: bool = false,
+    buf_kind: BufKind = .other,
+    in_mmap: bool = false,
 };
 
 const File = struct {
@@ -21,10 +25,17 @@ const File = struct {
     map: ?mtl.MappedFile = null,
     buffer: ?mtl.Buffer = null,
     trellis_buf: ?mtl.Buffer = null,
+    embed_buf: ?mtl.Buffer = null,
+    embed_base: usize = 0,
     loaded: bool = false,
     loaded_bytes: u64 = 0,
     entries: std.StringHashMapUnmanaged(Entry) = .empty,
 };
+
+fn isEmbedWeight(name: []const u8) bool {
+    return std.mem.eql(u8, name, "model.language_model.embed_tokens.weight") or
+        std.mem.eql(u8, name, "model.embed_tokens.weight");
+}
 
 fn isWantedTensor(name: []const u8, include_vision: bool) bool {
     if (std.mem.startsWith(u8, name, "lm_head.")) return true;
@@ -47,14 +58,15 @@ fn wantDType(dt: st.DType) bool {
     };
 }
 
-fn makeEntry(offset: usize, value: st.Entry, in_trellis_buf: bool) !Entry {
+fn makeEntry(offset: usize, value: st.Entry, buf_kind: BufKind, in_mmap: bool) !Entry {
     var entry: Entry = .{
         .offset = offset,
         .bytes = value.end - value.begin,
         .dtype = value.dtype,
         .shape = .{ 1, 1, 1 },
         .rank = value.rank,
-        .in_trellis_buf = in_trellis_buf,
+        .buf_kind = buf_kind,
+        .in_mmap = in_mmap,
     };
     for (value.shape[0..value.rank], 0..) |dim, i| {
         entry.shape[i] = std.math.cast(u32, dim) orelse return error.BadSafetensors;
@@ -71,6 +83,7 @@ pub const Shards = struct {
     include_vision: bool = false,
     files: std.ArrayList(File) = .empty,
     where: std.StringHashMapUnmanaged(u32) = .empty,
+    sioq_store: ?sioq_w.SioqStore = null,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8) !Shards {
         return openOpts(gpa, io, device, dir, false);
@@ -87,6 +100,18 @@ pub const Shards = struct {
         const a = s.arena.allocator();
         s.dir = try a.dupe(u8, dir);
         s.cfg = try config.Config.loadFromDir(a, io, dir);
+
+        if (sioq_w.dirHasSioq(io, a, dir)) {
+            if (s.cfg.quant != .bf16) return error.UnsupportedQuantization;
+            if (s.cfg.hidden % 128 != 0 or s.cfg.intermediate % 128 != 0 or
+                s.cfg.qDim() % 128 != 0 or s.cfg.kvDim() % 128 != 0)
+            {
+                return error.BadGeometry;
+            }
+            s.sioq_store = try sioq_w.SioqStore.open(gpa, device, dir);
+            s.cfg.quant = .sioq;
+            return s;
+        }
 
         const idx_path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
         const index_text: ?[]u8 = std.Io.Dir.cwd().readFileAlloc(io, idx_path, a, .limited(st.index.max_bytes)) catch |err| switch (err) {
@@ -156,7 +181,7 @@ pub const Shards = struct {
                 if (!isWantedTensor(key, s.include_vision) or value.rank > 3 or !wantDType(value.dtype)) continue;
                 const slot = try out.getOrPut(a, key);
                 if (slot.found_existing) return error.DuplicateTensor;
-                slot.value_ptr.* = try makeEntry(data + value.begin, value, false);
+                slot.value_ptr.* = try makeEntry(data + value.begin, value, .other, true);
             }
             f.entries = out;
             f.buffer = try s.device.bufferNoCopy(map.bytes.ptr, map.bytes.len, opts);
@@ -166,13 +191,23 @@ pub const Shards = struct {
             return f;
         }
 
-        // Unaligned shard (common in ExLlamaV3 save_file): copy wanted tensors at 256B alignment and unmap.
+        // Unaligned shard (common in ExLlamaV3 save_file): keep embed_tokens zero-copy mmap, split-copy the rest.
         var other_bytes: usize = 0;
         var trellis_bytes: usize = 0;
+        var embed_bytes: usize = 0;
+        var embed_lo: usize = 0;
+        var embed_hi: usize = 0;
+        var has_embed = false;
+        const page = std.heap.pageSize();
         for (header.keys(), header.values()) |key, value| {
             if (!isWantedTensor(key, s.include_vision) or value.rank > 3 or !wantDType(value.dtype)) continue;
             const len = value.end - value.begin;
-            if (std.mem.endsWith(u8, key, ".trellis")) {
+            if (isEmbedWeight(key) and value.dtype == .bf16) {
+                has_embed = true;
+                embed_bytes += len;
+                embed_lo = std.mem.alignBackward(usize, data + value.begin, page);
+                embed_hi = @min(map.bytes.len, std.mem.alignForward(usize, data + value.end, page));
+            } else if (std.mem.endsWith(u8, key, ".trellis")) {
                 trellis_bytes = std.mem.alignForward(usize, trellis_bytes, copy_align) + len;
             } else {
                 other_bytes = std.mem.alignForward(usize, other_bytes, copy_align) + len;
@@ -182,12 +217,20 @@ pub const Shards = struct {
         errdefer if (other_buf) |b| b.deinit();
         const trellis_buf: ?mtl.Buffer = if (trellis_bytes > 0) try s.device.buffer(trellis_bytes, opts) else null;
         errdefer if (trellis_buf) |b| b.deinit();
+        const embed_buf: ?mtl.Buffer = if (has_embed) try s.device.bufferNoCopy(map.bytes.ptr + embed_lo, embed_hi - embed_lo, opts) else null;
+        errdefer if (embed_buf) |b| b.deinit();
 
         var o_cur: usize = 0;
         var t_cur: usize = 0;
         for (header.keys(), header.values()) |key, value| {
             if (!isWantedTensor(key, s.include_vision) or value.rank > 3 or !wantDType(value.dtype)) continue;
             const len = value.end - value.begin;
+            const slot = try out.getOrPut(a, key);
+            if (slot.found_existing) return error.DuplicateTensor;
+            if (isEmbedWeight(key) and value.dtype == .bf16) {
+                slot.value_ptr.* = try makeEntry((data + value.begin) - embed_lo, value, .embed, true);
+                continue;
+            }
             const src_slice = bytes[data + value.begin .. data + value.end];
             const is_tr = std.mem.endsWith(u8, key, ".trellis");
             const off = if (is_tr) blk: {
@@ -201,22 +244,33 @@ pub const Shards = struct {
                 o_cur = pos + len;
                 break :blk pos;
             };
-            const slot = try out.getOrPut(a, key);
-            if (slot.found_existing) return error.DuplicateTensor;
-            slot.value_ptr.* = try makeEntry(off, value, is_tr);
+            slot.value_ptr.* = try makeEntry(off, value, if (is_tr) .trellis else .other, false);
         }
 
-        keep_map = false;
+        if (has_embed) {
+            store.evictMmapPages(bytes);
+            f.map = map;
+        } else {
+            keep_map = false;
+        }
         f.entries = out;
         f.buffer = other_buf;
         f.trellis_buf = trellis_buf;
-        f.loaded_bytes = other_bytes + trellis_bytes;
+        f.embed_buf = embed_buf;
+        f.embed_base = embed_lo;
+        f.loaded_bytes = other_bytes + trellis_bytes + embed_bytes;
         f.loaded = true;
         return f;
     }
 
     pub fn source(s: *Shards) store.Source {
+        if (s.sioq_store) |*sq| return sq.source();
         return .{ .ptr = s, .getFn = getFn };
+    }
+
+    pub fn sioqStore(s: *Shards) ?*sioq_w.SioqStore {
+        if (s.sioq_store) |*sq| return sq;
+        return null;
     }
 
     fn getFn(ptr: *anyopaque, name: []const u8, dtype: ?store.DType, shape: []const u32, optional: bool) anyerror!?store.Tensor {
@@ -241,15 +295,22 @@ pub const Shards = struct {
             .u8 => .u8,
             else => return error.UnsupportedDType,
         };
-        const buf = (if (e.in_trellis_buf) f.trellis_buf else f.buffer) orelse return error.MissingTensor;
-        const host_slice = if (f.map) |m| m.bytes[e.offset .. e.offset + e.bytes] else buf.contents()[e.offset .. e.offset + e.bytes];
+        const buf = (switch (e.buf_kind) {
+            .other => f.buffer,
+            .trellis => f.trellis_buf,
+            .embed => f.embed_buf,
+        }) orelse return error.MissingTensor;
+        const host_slice = if (e.in_mmap) blk: {
+            const base = if (e.buf_kind == .embed) f.embed_base else 0;
+            break :blk f.map.?.bytes[base + e.offset ..][0..e.bytes];
+        } else buf.contents()[e.offset .. e.offset + e.bytes];
         const t = store.Tensor{
             .ref = .{ .buf = buf, .off = e.offset },
             .dtype = dt,
             .shape = e.shape,
             .rank = e.rank,
             .host = host_slice,
-            .host_is_mmap = (f.map != null),
+            .host_is_mmap = e.in_mmap,
         };
         if (dtype) |want_dt| {
             if (shape.len > 0) {
@@ -277,22 +338,30 @@ pub const Shards = struct {
     }
 
     pub fn buffers(s: *const Shards, out: *std.ArrayList(mtl.Buffer), a: std.mem.Allocator) !void {
+        if (s.sioq_store) |*sq| {
+            try sq.appendBuffers(out, a);
+            return;
+        }
         for (s.files.items) |f| {
             if (f.buffer) |b| try out.append(a, b);
             if (f.trellis_buf) |b| try out.append(a, b);
+            if (f.embed_buf) |b| try out.append(a, b);
         }
     }
 
     pub fn totalMappedBytes(s: *const Shards) u64 {
+        if (s.sioq_store) |*sq| return sq.total_bytes;
         var total: u64 = 0;
         for (s.files.items) |f| total += f.loaded_bytes;
         return total;
     }
 
     pub fn deinit(s: *Shards) void {
+        if (s.sioq_store) |*sq| sq.deinit();
         for (s.files.items) |*f| {
             if (f.trellis_buf) |b| b.deinit();
             if (f.buffer) |b| b.deinit();
+            if (f.embed_buf) |b| b.deinit();
             if (f.map) |*m| m.deinit();
         }
         s.arena.deinit();
