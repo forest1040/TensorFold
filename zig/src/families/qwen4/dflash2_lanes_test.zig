@@ -493,3 +493,32 @@ test "Qwen4 DFlash2 Metal kernel-owned buffers join the draft budget before lane
         try t.expectEqual(Serve.deviceBytes(&graph, streams) + extra_rings, Serve.deviceBytesFor(&graph, streams, 512));
     }
 }
+
+test "Qwen4 DFlash2 lanes: chances() exposes monotone cumulative landing probabilities from selector scores" {
+    var store = try fixtures.Store.initConfig(a, draftConfig());
+    defer store.deinit();
+    var graph = try store.graph(a);
+    defer graph.deinit();
+    var ops: Ops = .{};
+    var reads: Reads = .{};
+    var drafter = try Drafter.init(a, ops.ops(), &graph, .{ .ptr = &reads, .taps = Reads.taps, .cache = Reads.cache }, 4, 0.01, 1);
+    defer drafter.deinit();
+    const d = drafter.drafter();
+    try t.expect(d.facts().chances);
+    try t.expectEqual(@as(u32, 4), d.facts().slack);
+    var stream: L.Stream = undefined;
+    try d.open(&stream);
+    const follow: [4]u32 = @splat(0);
+    const features: L.backend.Features = .{ .buffer = 0, .rows = 4, .row_bytes = 0, .space = .device, .dtype = .bf16 };
+    try d.absorb(&.{.{ .stream = &stream, .features = features, .start = 0, .follow = &follow }});
+    try d.hold(&.{.{ .stream = &stream, .pending = 1, .position = 5, .depth = 4 }});
+    var probs: [4]f64 = undefined;
+    try t.expect(try d.chances(&stream, &probs));
+    for (probs, 0..) |p, i| {
+        try t.expect(std.math.isFinite(p) and p > 0.0 and p <= 1.0);
+        if (i > 0) try t.expect(p <= probs[i - 1] + 1e-12);
+    }
+    drafter.chances_enabled = false;
+    try t.expect(!d.facts().chances);
+    try t.expect(!(try d.chances(&stream, &probs)));
+}

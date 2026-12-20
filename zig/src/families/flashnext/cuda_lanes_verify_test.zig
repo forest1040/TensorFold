@@ -359,7 +359,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try t.expectEqual(@as(usize, 0), o.draft_many);
             try t.expectEqualSlices(bool, &.{ false, false, false }, &done);
         }
-
         test "shared verify dispatch: head screen dispatches only on unmasked, unpenalized greedy >16-row batches" {
             const screen_marker: u8 = 1;
             const head_on: Owner.Head = .{ .draw_batch = .{ .on = true, .device = .{ .ptr = 0x4000 } } };

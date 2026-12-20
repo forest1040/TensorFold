@@ -33,10 +33,11 @@ pub const Lut = struct {
     }
 };
 
-/// Scale storage for one host n-gram shard: per-tensor FP8 LUT, 128-row FP8 block scales, or raw BF16.
+/// Scale storage for one host n-gram shard: per-tensor FP8 LUT, 128-row FP8 block scales, OCP MXFP8 UE8M0 (per-32 elems), or raw BF16.
 pub const ScaleMode = union(enum) {
     per_tensor: Lut,
     block_128: []const f32,
+    mxfp8_ue8m0: []const u8,
     bf16_raw: void,
 };
 
@@ -91,6 +92,18 @@ pub const Rows = struct {
             switch (sh.scale) {
                 .bf16_raw => @memcpy(dst, sh.codes[at.row * rb ..][0..rb]),
                 .per_tensor => |*lut| lut.decodeRowBytes(sh.codes[at.row * r.dims ..][0..r.dims], dst),
+                .mxfp8_ue8m0 => |scales| {
+                    const g_per_row = r.dims / 32;
+                    const src = sh.codes[at.row * r.dims ..][0..r.dims];
+                    const sc_row = scales[at.row * g_per_row ..][0..g_per_row];
+                    for (src, 0..) |code, d| {
+                        const ue = sc_row[d >> 5];
+                        if (ue == 0xFF) return error.BadFp8Table;
+                        const s: f32 = if (ue == 0) @bitCast(@as(u32, 0x00400000)) else @bitCast(@as(u32, ue) << 23);
+                        const value: f32 = @floatCast(quant.fp8.e4m3(code));
+                        std.mem.writeInt(u16, dst[d * 2 ..][0..2], quant.convert.bf16(value * s), .little);
+                    }
+                },
                 .block_128 => |scales| {
                     const src = sh.codes[at.row * r.dims ..][0..r.dims];
                     const blk = at.row / 128;
@@ -109,7 +122,10 @@ pub const Rows = struct {
     pub fn spans(r: *const Rows, a: std.mem.Allocator) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         errdefer out.deinit(a);
-        for (r.shards) |s| try out.append(a, s.codes);
+        for (r.shards) |s| {
+            try out.append(a, s.codes);
+            if (s.scale == .mxfp8_ue8m0) try out.append(a, s.scale.mxfp8_ue8m0);
+        }
         return out.toOwnedSlice(a);
     }
 

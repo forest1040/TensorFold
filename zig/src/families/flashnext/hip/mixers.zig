@@ -326,8 +326,13 @@ pub fn sparseKeys(
         const kv = g.c.sparse(layer);
         const cap = g.c.layout.cap;
         const pos = g.pos;
-        try o.qkRope(forward.at(keys, off * d.kv_heads * hd), d.kv_heads * hd, hd, s.k_norm, d.eps, n, d.kv_heads, hd, d.rotary, d.theta, dev_pos + off * 4, null, kv.k, cap);
-        try o.kvWrite(forward.at(values, off * d.kv_heads * hd), kv.v, n, d.kv_heads, hd, cap, pos);
+        if (g.c.layout.kv_q8) {
+            try o.qkRopeQ8(forward.at(keys, off * d.kv_heads * hd), d.kv_heads * hd, hd, s.k_norm, d.eps, n, d.kv_heads, hd, d.rotary, d.theta, dev_pos + off * 4, kv.k, kv.ks, cap);
+            try o.kvWriteQ8(forward.at(values, off * d.kv_heads * hd), kv.v, kv.vs, n, d.kv_heads, hd, cap, pos);
+        } else {
+            try o.qkRope(forward.at(keys, off * d.kv_heads * hd), d.kv_heads * hd, hd, s.k_norm, d.eps, n, d.kv_heads, hd, d.rotary, d.theta, dev_pos + off * 4, null, kv.k, cap);
+            try o.kvWrite(forward.at(values, off * d.kv_heads * hd), kv.v, n, d.kv_heads, hd, cap, pos);
+        }
         try o.copyCols(forward.at(idx, off * width), width, d.index_heads * di, kv.raw + pos * di * m.act.size(), n, di);
         const blocks = (pos + n) / d.index_ratio;
         const pooled = g.c.pooled;
@@ -401,24 +406,47 @@ pub fn sparse(
         const cap = g.c.layout.cap;
         const pos = g.pos;
         const at_pos = dev_pos + off * 4;
-        try o.qkRope(
-            forward.at(keys, off * d.kv_heads * hd),
-            d.kv_heads * hd,
-            hd,
-            s.k_norm,
-            d.eps,
-            n,
-            d.kv_heads,
-            hd,
-            d.rotary,
-            d.theta,
-            at_pos,
-            null,
-            kv.k,
-            cap,
-        );
+        if (g.c.layout.kv_q8) {
+            try o.qkRopeQ8(
+                forward.at(keys, off * d.kv_heads * hd),
+                d.kv_heads * hd,
+                hd,
+                s.k_norm,
+                d.eps,
+                n,
+                d.kv_heads,
+                hd,
+                d.rotary,
+                d.theta,
+                at_pos,
+                kv.k,
+                kv.ks,
+                cap,
+            );
+        } else {
+            try o.qkRope(
+                forward.at(keys, off * d.kv_heads * hd),
+                d.kv_heads * hd,
+                hd,
+                s.k_norm,
+                d.eps,
+                n,
+                d.kv_heads,
+                hd,
+                d.rotary,
+                d.theta,
+                at_pos,
+                null,
+                kv.k,
+                cap,
+            );
+        }
         if (graphed) {
-            try o.kvWriteAt(forward.at(values, off * d.kv_heads * hd), kv.v, n, d.kv_heads, hd, cap, at_pos);
+            if (g.c.layout.kv_q8) {
+                try o.kvWriteAtQ8(forward.at(values, off * d.kv_heads * hd), kv.v, kv.vs, n, d.kv_heads, hd, cap, at_pos);
+            } else {
+                try o.kvWriteAt(forward.at(values, off * d.kv_heads * hd), kv.v, n, d.kv_heads, hd, cap, at_pos);
+            }
             const raw = try take(o, m.act, n * di);
             try o.copyCols(forward.at(idx, off * width), width, d.index_heads * di, raw.ptr, n, di);
             try o.kvWriteAt(raw, kv.raw, n, 1, di, cap, at_pos);
@@ -437,7 +465,11 @@ pub fn sparse(
                 o.stream,
             );
         } else {
-            try o.kvWrite(forward.at(values, off * d.kv_heads * hd), kv.v, n, d.kv_heads, hd, cap, pos);
+            if (g.c.layout.kv_q8) {
+                try o.kvWriteQ8(forward.at(values, off * d.kv_heads * hd), kv.v, kv.vs, n, d.kv_heads, hd, cap, pos);
+            } else {
+                try o.kvWrite(forward.at(values, off * d.kv_heads * hd), kv.v, n, d.kv_heads, hd, cap, pos);
+            }
             try o.copyCols(
                 forward.at(idx, off * width),
                 width,
@@ -510,7 +542,40 @@ fn attend(
     const di = d.index_dim;
     const kind = @backingInt(m.act);
     const key_stride = d.index_top * d.index_ratio + d.index_ratio;
+    const scale: f32 = @floatCast(1.0 / std.math.sqrt(@as(f64, @floatFromInt(hd))));
+    const wmma_fa_on = blk: {
+        const raw = std.c.getenv("TF_FLASHNEXT_HIP_WMMA_FA") orelse break :blk true;
+        const sv = std.mem.span(raw);
+        break :blk !(std.mem.eql(u8, sv, "0") or std.mem.eql(u8, sv, "false") or std.mem.eql(u8, sv, "off"));
+    };
     var r0: usize = 0;
+    // Fast single-launch 2-head x 2-dim-half Wave32 BF16 WMMA FlashAttention over the full dense causal prefix
+    // (pos + r < index_top * index_ratio, gated at >= 128 rows so short chat/code prompts keep 0-byte R2 parity!).
+    if (!graphed and wmma_fa_on and hd == 256 and m.act == .bf16 and o.l.affine.matrix_item) {
+        const dense_limit = d.index_top * d.index_ratio;
+        if (pos < dense_limit) {
+            const dense_n = @min(rows, dense_limit - pos);
+            if (dense_n >= 128) {
+                try o.l.fn_sparse_flash_wmma(
+                    @ptrFromInt(q32),
+                    @ptrFromInt(kv.k),
+                    if (kv.ks != 0) @ptrFromInt(kv.ks) else null,
+                    @ptrFromInt(kv.v),
+                    if (kv.vs != 0) @ptrFromInt(kv.vs) else null,
+                    @ptrFromInt(att),
+                    @intCast(dense_n),
+                    @intCast(pos),
+                    @intCast(d.heads),
+                    @intCast(d.kv_heads),
+                    @intCast(cap),
+                    scale,
+                    kv.ks != 0,
+                    o.stream,
+                );
+                r0 = dense_n;
+            }
+        }
+    }
     while (r0 < rows) : (r0 += slice_rows) {
         const n = @min(slice_rows, rows - r0);
         const mark = o.arena.mark();
@@ -571,27 +636,51 @@ fn attend(
         }
         const po = try o.arena.of(f32, n * d.heads * parts * hd);
         const pm = try o.arena.of(f32, n * d.heads * parts * 2);
-        const scale: f32 = @floatCast(1.0 / std.math.sqrt(@as(f64, @floatFromInt(hd))));
-        try o.l.fn_sparse_attention(
-            @ptrFromInt(q32 + r0 * d.heads * hd * 4),
-            @ptrFromInt(kv.k),
-            @ptrFromInt(kv.v),
-            @backingInt(m.act),
-            if (ids) |i| @ptrFromInt(i) else null,
-            @intCast(key_stride),
-            @ptrFromInt(count),
-            if (sparse_flags) |f| @ptrFromInt(f) else null,
-            @ptrFromInt(po),
-            @ptrFromInt(pm),
-            @ptrFromInt(att + r0 * d.heads * hd * 4),
-            @intCast(n),
-            @intCast(d.heads),
-            @intCast(d.kv_heads),
-            @intCast(hd),
-            @intCast(cap),
-            scale,
-            parts,
-            o.stream,
-        );
+        if (kv.ks != 0) {
+            try o.l.fn_sparse_attention_q8(
+                @ptrFromInt(q32 + r0 * d.heads * hd * 4),
+                @ptrFromInt(kv.k),
+                @ptrFromInt(kv.ks),
+                @ptrFromInt(kv.v),
+                @ptrFromInt(kv.vs),
+                if (ids) |i| @ptrFromInt(i) else null,
+                @intCast(key_stride),
+                @ptrFromInt(count),
+                if (sparse_flags) |f| @ptrFromInt(f) else null,
+                @ptrFromInt(po),
+                @ptrFromInt(pm),
+                @ptrFromInt(att + r0 * d.heads * hd * 4),
+                @intCast(n),
+                @intCast(d.heads),
+                @intCast(d.kv_heads),
+                @intCast(hd),
+                @intCast(cap),
+                scale,
+                parts,
+                o.stream,
+            );
+        } else {
+            try o.l.fn_sparse_attention(
+                @ptrFromInt(q32 + r0 * d.heads * hd * 4),
+                @ptrFromInt(kv.k),
+                @ptrFromInt(kv.v),
+                @backingInt(m.act),
+                if (ids) |i| @ptrFromInt(i) else null,
+                @intCast(key_stride),
+                @ptrFromInt(count),
+                if (sparse_flags) |f| @ptrFromInt(f) else null,
+                @ptrFromInt(po),
+                @ptrFromInt(pm),
+                @ptrFromInt(att + r0 * d.heads * hd * 4),
+                @intCast(n),
+                @intCast(d.heads),
+                @intCast(d.kv_heads),
+                @intCast(hd),
+                @intCast(cap),
+                scale,
+                parts,
+                o.stream,
+            );
+        }
     }
 }

@@ -40,7 +40,7 @@ pub fn Kernels(comptime cuda: type) type {
             k.* = undefined;
         }
         pub fn encode(k: *const Self, b: anytype, rows: usize, v: [12]View, tail_stride: usize) !void {
-            return k.testEncodeMode(b, rows, v, tail_stride, .production, 0, false);
+            return k.encodeLastOnly(b, rows, v, tail_stride, false);
         }
         pub fn encodeLastOnly(k: *const Self, b: anytype, rows: usize, v: [12]View, tail_stride: usize, last_only: bool) !void {
             return k.testEncodeMode(b, rows, v, tail_stride, .production, 0, last_only);
@@ -53,8 +53,7 @@ pub fn Kernels(comptime cuda: type) type {
             const wide = c.wide();
             const functions = if (control == .production) k.f else (k.controls orelse return error.Qwen4PleControls)[(@backingInt(control) - 1) * 2 ..][0..2].*;
             const tail_rows = (c.ple_conv - 1) * c.ngram;
-            const max_rows: usize = if (last_only) 8192 else 128;
-            if (rows == 0 or rows > max_rows or rows * wide > std.math.maxInt(c_int) or tail_stride % 16 != 0) return error.Qwen4PleGeometry;
+            if (rows == 0 or rows > 8192 or rows * wide > std.math.maxInt(c_int) or tail_stride % 16 != 0) return error.Qwen4PleGeometry;
             const tail = try std.math.mul(usize, tail_rows, wide * 2);
             const kept = if (last_only) tail else try std.math.add(usize, try std.math.mul(usize, rows - 1, tail_stride), tail);
             const needs = [_]usize{ rows * (wide + c.hidden) * 2, rows * wide * 2, wide * 4, wide * 4, wide * 4, rows * wide * 2, rows * wide * 2, rows * c.streams * 4, wide * c.ple_conv * 4, tail, tail + rows * wide * 2, kept };

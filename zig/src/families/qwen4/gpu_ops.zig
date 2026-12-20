@@ -58,8 +58,9 @@ pub fn Ops(comptime G: type) type {
         fn projectTwo(o: *Self, a: Model.Matrix, b: Model.Matrix, x: Tensor) ![2]Tensor {
             if (comptime @hasDecl(G, "projectPair")) {
                 const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
-                const eligible = a.exl3_halves != 0 and b.exl3_halves != 0 and o.trace == null;
-                if (eligible and x.rows != 0 and x.rows <= most and x.rows <= 16 and x.kind == .bf16 and x.width == a.params.k and x.width == b.params.k) {
+                const eligible = ((a.exl3_halves != 0 and b.exl3_halves != 0) or (a.sioq_hi_id != 0 and b.sioq_hi_id != 0)) and o.trace == null;
+                const pair_rows_ok = if (a.sioq_hi_id != 0) x.rows <= most else x.rows <= most and x.rows <= 16;
+                if (eligible and x.rows != 0 and pair_rows_ok and x.kind == .bf16 and x.width == a.params.k and x.width == b.params.k) {
                     const mark = o.scratch.used;
                     const ya = try o.take(x.rows, @intCast(a.params.n));
                     const yb = try o.take(x.rows, @intCast(b.params.n));
@@ -73,7 +74,8 @@ pub fn Ops(comptime G: type) type {
             if (x.rows == 0 or x.width != matrix.params.k or x.kind != .bf16) return o.refuse(matrix, x);
             const y = try o.take(x.rows, @intCast(matrix.params.n));
             const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
-            if (x.rows <= most) {
+            const unsliced = (comptime G.kind == .cuda) and (matrix.sioq_hi_id != 0 or (matrix.params.format == .bf16 and x.rows >= 16));
+            if (x.rows <= most or unsliced) {
                 try o.gpu.project(matrix, x, y);
                 return y;
             }
@@ -110,7 +112,9 @@ pub fn Ops(comptime G: type) type {
                             const count1 = try std.math.mul(usize, tokens.len, hidden);
                             const stage = try o.scratch.backend.beginStage(count1 * 2);
                             var stage_owned = true;
-                            errdefer if (stage_owned) o.scratch.backend.release(stage);
+                            errdefer if (stage_owned) {
+                                if (comptime @hasDecl(B, "releaseStage")) o.scratch.backend.releaseStage(stage) else o.scratch.backend.release(stage);
+                            };
                             const dst: [*]u16 = @ptrCast(@alignCast(stage.contents()));
                             try o.model.weights.lookupEmbedBatch(o.model.embedding, tokens, hidden, 1, dst[0..count1], o.problem);
                             stage_owned = false;
@@ -123,7 +127,9 @@ pub fn Ops(comptime G: type) type {
                     const count = try std.math.mul(usize, tokens.len, try std.math.mul(usize, streams, hidden));
                     const stage = try o.scratch.backend.beginStage(count * 2);
                     var stage_owned = true;
-                    errdefer if (stage_owned) o.scratch.backend.release(stage);
+                    errdefer if (stage_owned) {
+                        if (comptime @hasDecl(B, "releaseStage")) o.scratch.backend.releaseStage(stage) else o.scratch.backend.release(stage);
+                    };
                     const dst: [*]u16 = @ptrCast(@alignCast(stage.contents()));
                     try o.model.weights.lookupEmbedBatch(o.model.embedding, tokens, hidden, streams, dst[0..count], o.problem);
                     stage_owned = false;
@@ -364,7 +370,7 @@ pub fn Ops(comptime G: type) type {
             for (matrices) |m| {
                 const y = try o.project(m, x);
                 const placed = if (comptime @hasDecl(G, "packColumns")) try o.gpu.packColumns(y, out, col) else false;
-                if (!placed) if (@hasDecl(G, "copyPacked") and pitched and o.trace == null) try o.gpu.copyPacked(out, col, y) else if (comptime @hasDecl(G, "copyCols")) try o.gpu.copyCols(out, col, y) else for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
+                if (!placed) if (@hasDecl(G, "copyPacked") and pitched and o.trace == null) try o.gpu.copyPacked(out, col, y) else if (comptime @hasDecl(G, "copyCols")) try o.gpu.copyCols(out, col, y) else if (comptime @hasDecl(B, "copy2D")) try o.scratch.backend.copy2D(out.buffer, out.offset + col * 2, width * 2, y.buffer, y.offset, y.width * 2, y.width * 2, x.rows) else for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
                 col += y.width;
                 try o.scratch.rewind(mark);
             }
@@ -487,7 +493,7 @@ pub fn Ops(comptime G: type) type {
                 if (ahead) rows.adviseIds(o.host, o.model.weights, w.table, ids_all, width, o.problem, .{}) catch {};
                 const count = try std.math.mul(usize, tokens.len, c.ple_dim);
                 const stage = try o.scratch.backend.beginStage(count * 2);
-                errdefer o.scratch.backend.release(stage);
+                errdefer if (comptime @hasDecl(B, "releaseStage")) o.scratch.backend.releaseStage(stage) else o.scratch.backend.release(stage);
                 const dst: [*]u16 = @ptrCast(@alignCast(stage.contents()));
                 try o.model.weights.lookupPleBatch(w.table, ids_all, tokens.len, heads, width, dst[0..count], o.problem);
                 try o.scratch.backend.commitStage(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, stage, count * 2);

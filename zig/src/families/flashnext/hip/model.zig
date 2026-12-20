@@ -116,8 +116,18 @@ pub const Mixer = union(enum) { linear: Linear, sparse: Sparse };
 
 pub const Layer = struct { ahc: Hc, mhc: Hc, mixer: Mixer, moe: Routed };
 
-/// The n-gram layer: key and value projections stacked, three norms' fp32 scales (W), the conv's fp32 taps (W, taps).
-pub const Ple = struct { layer: usize, kv: Projection, key_scale: u64, query_scale: u64, conv_scale: u64, conv: u64 };
+/// The n-gram layer: key and value projections stacked (or split `key`/`value` when SiOQ rotations differ),
+/// three norms' fp32 scales (W), the conv's fp32 taps (W, taps).
+pub const Ple = struct {
+    layer: usize,
+    kv: Projection,
+    key: ?Projection = null,
+    value: ?Projection = null,
+    key_scale: u64,
+    query_scale: u64,
+    conv_scale: u64,
+    conv: u64,
+};
 
 /// The MTP head, whole on the drafting rank: input norms, projections, one sparse layer, its mixer, draft-vocab rows.
 pub const Head = struct {
@@ -133,6 +143,13 @@ pub const Head = struct {
 
 /// The DeltaNet's q and k normalization as RMS norms: constant fp32 weights (key dim wide) and their eps.
 pub const Qk = struct { q: u64, k: u64, eps: f32 };
+
+/// Runtime rank-2 post-branch projection overlay (OpenUncensored edit.safetensors).
+pub const Rank2View = struct {
+    b_ptr: u64,
+    row_active: u64,
+    layers: []const @import("../rank2_edit.zig").LayerSlot,
+};
 
 pub const Model = struct {
     dims: Dims,
@@ -153,6 +170,8 @@ pub const Model = struct {
     gdn: ?*@import("gdn_replay.zig").Slots = null,
     /// A drafter's tapped layers: each tapped layer's attention-entry mix lands in the stream's tap ring.
     taps: serve.draft_config.Taps = .{},
+    /// Optional per-request runtime rank-2 post-branch orthogonal projection overlay.
+    rank2: ?Rank2View = null,
 };
 
 test "a rank's dimensions: heads, value heads and the vocabulary split, the kv heads held two ranks a head" {

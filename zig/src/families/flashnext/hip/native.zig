@@ -19,6 +19,7 @@ const tfq6_pack = @import("tfq6_pack.zig");
 const Draft = serve.draft.Draft;
 
 pub const model_type = "qwen4_exp";
+pub const also_model_types: []const []const u8 = &.{ "qwen4_moe", "qwen4_moe_text" };
 /// Single-rank Flash Next accepts a DFlash2 drafter via --drafter.
 pub const takes_drafter = true;
 /// Single-rank Flash Next accepts `kv=host` mapped host sparse KV after kernel probe admission.
@@ -131,8 +132,55 @@ pub fn admitWithKv(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *const confi
 }
 
 fn readIndex(a: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
-    const path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26));
+    for ([_][]const u8{ "model.sioq.index.json", "model.safetensors.index.json" }) |name| {
+        const path = try std.fs.path.join(a, &.{ dir, name });
+        if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26))) |text| {
+            return text;
+        } else |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        }
+    }
+    return error.FileNotFound;
+}
+
+/// Validates a pure-`.sioq` (`SIOQ0001 v0.9.8`, `layout_abi = 4` gfx115x) directory when no
+/// `*.safetensors` shards are present. Returns true if `dir` is a valid pure-`.sioq` pack.
+pub fn probePureSioqGfx115x(io: std.Io, dir: []const u8) ?struct {
+    ver_major: u16,
+    ver_minor: u16,
+    shard_count: u32,
+    tensor_count: u32,
+    layout_abi: u32,
+    eff_align: u32,
+} {
+    var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return null;
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch return null) |e| {
+        if (e.kind != .file and e.kind != .sym_link) continue;
+        if (std.mem.endsWith(u8, e.name, ".safetensors") or std.mem.eql(u8, e.name, "model.safetensors.index.json")) {
+            return null;
+        }
+    }
+    const f = d.openFile(io, "model-00000.sioq", .{}) catch return null;
+    defer f.close(io);
+    var hdr: [256]u8 = undefined;
+    if ((f.readPositionalAll(io, &hdr, 0) catch return null) != 256) return null;
+    if (std.mem.readInt(u64, hdr[0..8], .little) != 0x31303030514F4953) return null; // "SIOQ0001"
+    var copy = hdr;
+    @memset(copy[68..72], 0);
+    if (std.hash.crc.@"CRC-32/ISCSI".hash(&copy) != std.mem.readInt(u32, hdr[68..72], .little)) return null;
+    const align_raw = std.mem.readInt(u32, hdr[172..176], .little);
+    const layout_abi = std.mem.readInt(u32, hdr[168..172], .little);
+    return .{
+        .ver_major = std.mem.readInt(u16, hdr[8..10], .little),
+        .ver_minor = std.mem.readInt(u16, hdr[10..12], .little),
+        .shard_count = std.mem.readInt(u32, hdr[24..28], .little),
+        .tensor_count = std.mem.readInt(u32, hdr[28..32], .little),
+        .layout_abi = layout_abi,
+        .eff_align = if (align_raw != 0) align_raw else 4096,
+    };
 }
 
 /// The bytes and activation support this rank's card grants a plan.
@@ -156,8 +204,28 @@ fn check(
     o: anytype,
     problem: *[]const u8,
 ) Refused!void {
-    var c = config.Config.readHip(gpa, io, dir) catch |err| return refuse(a, problem, "{s} is not a Flash Next checkpoint the HIP engine reads ({s})", .{ dir, @errorName(err) });
+    const is_sioq = probePureSioqGfx115x(io, dir) != null;
+    var c = (if (is_sioq) config.Config.readHipSioq(gpa, io, dir) else config.Config.readHip(gpa, io, dir)) catch |err| return refuse(a, problem, "{s} is not a Flash Next checkpoint the HIP engine reads ({s})", .{ dir, @errorName(err) });
     defer c.deinit();
+    if (probePureSioqGfx115x(io, dir)) |sq| {
+        if (sq.ver_major != 9 or sq.ver_minor < 8) {
+            return refuse(a, problem, "pure-SiOQ pack requires SIOQ0001 v0.9.8+; found v0.{d}.{d}", .{ sq.ver_major, sq.ver_minor });
+        }
+        if (sq.layout_abi != 4) {
+            return refuse(a, problem, "pure-SiOQ pack layout_abi={d} does not match AMD gfx115x (layout_abi=4)", .{sq.layout_abi});
+        }
+        if (o.world != 1) {
+            return refuse(a, problem, "pure-SiOQ gfx115x pack serves on one GPU (--tp 1); requested --tp {d}", .{o.world});
+        }
+        const card = cardCaps(gpa, io, dev) catch |err| return refuse(a, problem, "the native HIP engine cannot read the GPU's memory ({s})", .{@errorName(err)});
+        if (!card.bf16) {
+            return refuse(a, problem, "pure-SiOQ gfx115x pack requires BF16 activations; this GPU uses FP16", .{});
+        }
+        std.log.info("sioq_hip: admitted pure-SiOQ v0.{d}.{d} gfx115x pack ({d} shards, {d} tensors, align={d} B, room={d:.2} GiB)", .{
+            sq.ver_major, sq.ver_minor, sq.shard_count, sq.tensor_count, sq.eff_align, gibs(card.room),
+        });
+        return;
+    }
     const text = readIndex(a, io, dir) catch |err| return refuse(a, problem, "cannot read {s}/model.safetensors.index.json ({s})", .{ dir, @errorName(err) });
     const card = cardCaps(gpa, io, dev) catch |err| return refuse(a, problem, "the native HIP engine cannot read the GPU's memory ({s})", .{@errorName(err)});
     const bytes = card.room;
@@ -405,7 +473,8 @@ pub fn open(
             "serve --parallel {d}, or lower --context",
         .{ o.streams, gibs(p.per * o.streams), p.window, gibs(p.room), p.fit },
     );
-    const streams = @min(p.fit, @max(o.streams, 1));
+    const max_auto = if (!o.fixed and p.shared and o.cache_gib == null and p.fit > 3) p.fit - 2 else p.fit;
+    const streams = @min(max_auto, @max(o.streams, 1));
     const credited: u64 = if (p.draft) |x| x.pool.items.len * x.streamBytes() else 0;
     @import("kv_pages.zig").open(p.e, streams, p.per, credited) catch |err| return steps.refuseAll(
         a,
@@ -429,6 +498,24 @@ pub fn open(
             own.costs = .{};
         };
         for (own.costs.window[0..own.costs.windows]) |c| d.setCost(c.width, c.ms);
+        if (own.costs.windows > 0) {
+            std.log.info("dflash2 target window ms: w1={d:.2} w2={d:.2} w4={d:.2} w8={d:.2}", .{
+                own.costs.window[0].ms,
+                if (own.costs.windows > 1) own.costs.window[1].ms else 0.0,
+                if (own.costs.windows > 3) own.costs.window[3].ms else 0.0,
+                if (own.costs.windows > 7) own.costs.window[7].ms else 0.0,
+            });
+        }
+        if (own.costs.shareds > 0) {
+            std.log.info("dflash2 target shared ms: s0({d})={d:.2} s1({d})={d:.2} s_last({d})={d:.2}", .{
+                own.costs.shared[0].width,
+                own.costs.shared[0].ms,
+                if (own.costs.shareds > 1) own.costs.shared[1].width else 0,
+                if (own.costs.shareds > 1) own.costs.shared[1].ms else 0.0,
+                own.costs.shared[own.costs.shareds - 1].width,
+                own.costs.shared[own.costs.shareds - 1].ms,
+            });
+        }
     }
     var facts = own.fx.facts();
     facts_mod.applyCosts(&facts, &own.costs);

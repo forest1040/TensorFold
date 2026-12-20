@@ -34,3 +34,5 @@ pub const tfq6_moe_layout = host.tfq6_moe_layout;
 pub const tfq5_metal = @import("src/core/tfq5_metal.zig");
 pub const tfq5_store = @import("src/core/tfq5_metal_store.zig");
 pub const draft_metadata = host.draft_metadata;
+pub const sioq_kv_asym = host.sioq_kv_asym;
+pub const sioq_gdn_stepquant = host.sioq_gdn_stepquant;

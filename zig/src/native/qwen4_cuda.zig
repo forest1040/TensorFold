@@ -207,6 +207,7 @@ const P = struct {
     }
     pub fn close(p: *Self) !void {
         try p.storage.drain();
+        p.storage.deinit();
         p.storage.stream.deinit();
         p.context.deinit();
         p.driver.close();

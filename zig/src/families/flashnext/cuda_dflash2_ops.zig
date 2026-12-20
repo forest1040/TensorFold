@@ -16,6 +16,7 @@ pub const AttendArgs = extern struct {
     ring: u32,
     chunks: u32,
     scale: f32,
+    causal: u32 = 0,
 };
 pub const ActArgs = extern struct { count: u32 };
 pub const TopkArgs = extern struct { rows: u32, vocab: u32, k: u32, stride: u32 };
@@ -38,11 +39,24 @@ pub fn sampleParam(sm: ?lanes.sampling.Sampling, position: u64) SampleParam {
     if (!(s.temperature > 0)) return .{};
     return .{ .seed = s.seed, .position = position, .temp = @max(s.temperature, 1e-6), .active = 1 };
 }
+pub const SampleMeta = extern struct {
+    seed: u64 = 0,
+    pos0: u64 = 0,
+    inv_temp: f32 = 0.0,
+    top_p: f32 = 0.0,
+    min_log: f32 = -std.math.inf(f32),
+    top_k: u32 = 0,
+};
 
 pub fn chunks(keys: u32) !u32 {
     if (keys == 0 or keys > cfg.window_size + cfg.block_size) return error.DFlash2Shape;
     return (keys + 127) / 128;
 }
+
+pub const max_batch_lanes: usize = 8;
+pub const max_batch_rows: usize = cfg.block_size * max_batch_lanes; // 64
+pub const max_batch_draft_rows: usize = cfg.draft_rows * max_batch_lanes; // 56
+pub const max_top_k: usize = 24;
 
 pub const Kernels = struct {
     mod: cuda.Module,
@@ -52,14 +66,19 @@ pub const Kernels = struct {
     conv_fn: cuda.Function,
     ctx_kv_fn: cuda.Function,
     block_qkv_fn: cuda.Function,
+    block_qkv_batch_fn: cuda.Function,
     attend_fn: cuda.Function,
+    attend_batch_fn: cuda.Function,
     merge_fn: cuda.Function,
     silu_fn: cuda.Function,
     topk_fn: cuda.Function,
+    topk_map_fn: cuda.Function,
     walk_fn: cuda.Function,
     walk_sampled_fn: cuda.Function,
     gather_taps_fn: cuda.Function,
     ctx_kv_batch_fn: cuda.Function,
+    walk_batch_fn: cuda.Function,
+    pack_draft_x_fn: cuda.Function,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -73,14 +92,19 @@ pub const Kernels = struct {
             .conv_fn = try mod.function("tf_fn_df2_conv"),
             .ctx_kv_fn = try mod.function("tf_fn_df2_ctx_kv"),
             .block_qkv_fn = try mod.function("tf_fn_df2_block_qkv"),
+            .block_qkv_batch_fn = try mod.function("tf_fn_df2_block_qkv_batch"),
             .attend_fn = try mod.function("tf_fn_df2_attend"),
+            .attend_batch_fn = try mod.function("tf_fn_df2_attend_batch"),
             .merge_fn = try mod.function("tf_fn_df2_attend_merge"),
             .silu_fn = try mod.function("tf_fn_df2_silu_mul"),
             .topk_fn = try mod.function("tf_fn_df2_topk16"),
+            .topk_map_fn = try mod.function("tf_fn_df2_topk16_map"),
             .walk_fn = try mod.function("tf_fn_df2_walk"),
             .walk_sampled_fn = try mod.function("tf_fn_df2_walk_sampled"),
             .gather_taps_fn = try mod.function("tf_fn_df2_gather_taps"),
             .ctx_kv_batch_fn = try mod.function("tf_fn_df2_ctx_kv_batch"),
+            .walk_batch_fn = try mod.function("tf_fn_df2_walk_batch"),
+            .pack_draft_x_fn = try mod.function("tf_fn_df2_pack_draft_x"),
         };
     }
 
@@ -95,7 +119,7 @@ fn go(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, a: *cuda.
 }
 
 pub fn embed(k: *const Kernels, s: cuda.Stream, ids: u64, table: u64, out: u64, rows: usize) !void {
-    if (rows == 0 or rows > cfg.block_size) return error.DFlash2Shape;
+    if (rows == 0 or rows > max_batch_rows) return error.DFlash2Shape;
     var a: cuda.Args = .{};
     a.add(ids);
     a.add(table);
@@ -115,7 +139,7 @@ pub fn norm16(k: *const Kernels, s: cuda.Stream, x: u64, weight: u64, out: u64, 
 }
 
 pub fn norm(k: *const Kernels, s: cuda.Stream, residual: u64, x: u64, weight: u64, out: u64, rows: usize, add: bool, c: *const cfg.Config) !void {
-    if (rows == 0 or rows > cfg.block_size) return error.DFlash2Shape;
+    if (rows == 0 or rows > max_batch_rows) return error.DFlash2Shape;
     var a: cuda.Args = .{};
     a.add(residual);
     a.add(x);
@@ -126,7 +150,7 @@ pub fn norm(k: *const Kernels, s: cuda.Stream, residual: u64, x: u64, weight: u6
 }
 
 pub fn conv(k: *const Kernels, s: cuda.Stream, x: u64, dyn: u64, base: u64, out: u64, rows: usize, side: u32) !void {
-    if (rows == 0 or rows > cfg.block_size or side > 1) return error.DFlash2Shape;
+    if (rows == 0 or rows > max_batch_rows or side > 1) return error.DFlash2Shape;
     var a: cuda.Args = .{};
     a.add(x);
     a.add(dyn);
@@ -161,6 +185,86 @@ pub fn blockQkv(k: *const Kernels, s: cuda.Stream, qr: u64, kr: u64, vr: u64, qw
     a.add(kb);
     a.add(vb);
     try go(k.block_qkv_fn, s, .{ .x = cfg.q_heads + cfg.kv_heads, .y = cfg.block_size }, 32, &a);
+}
+
+pub fn blockQkvBatch(k: *const Kernels, s: cuda.Stream, qr: u64, kr: u64, vr: u64, qw: u64, kw: u64, meta_arr: u64, q: u64, kb: u64, vb: u64, rows: usize, c: *const cfg.Config) !void {
+    if (rows == 0 or rows > max_batch_rows) return error.DFlash2Shape;
+    var a: cuda.Args = .{};
+    a.add(qr);
+    a.add(kr);
+    a.add(vr);
+    a.add(qw);
+    a.add(kw);
+    a.add(meta_arr);
+    a.add(BlockQkvArgs{ .rows = @intCast(rows), .block = cfg.block_size, .eps = c.eps, .theta = c.theta });
+    a.add(q);
+    a.add(kb);
+    a.add(vb);
+    try go(k.block_qkv_batch_fn, s, .{ .x = cfg.q_heads + cfg.kv_heads, .y = @intCast(rows) }, 32, &a);
+}
+
+pub fn attendBatch(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, k_rings: u64, v_rings: u64, meta_arr: u64, part: u64, out: u64, a_in: AttendArgs) !void {
+    if (a_in.rows == 0 or a_in.rows > max_batch_rows or a_in.chunks == 0) return error.DFlash2Shape;
+    var a: cuda.Args = .{};
+    a.add(q);
+    a.add(kb);
+    a.add(vb);
+    a.add(k_rings);
+    a.add(v_rings);
+    a.add(meta_arr);
+    a.add(a_in);
+    a.add(part);
+    try go(k.attend_batch_fn, s, .{ .x = cfg.kv_heads * 2, .y = a_in.rows, .z = a_in.chunks }, 32, &a);
+    var m: cuda.Args = .{};
+    m.add(part);
+    m.add(a_in);
+    m.add(out);
+    try go(k.merge_fn, s, .{ .x = cfg.q_heads, .y = a_in.rows }, 32, &m);
+}
+
+pub fn packDraftX(k: *const Kernels, s: cuda.Stream, x: u64, out: u64, lanes_n: usize) !void {
+    if (lanes_n == 0 or lanes_n > max_batch_lanes) return error.DFlash2Shape;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(out);
+    a.add(@as(u32, @intCast(lanes_n)));
+    a.add(@as(u32, cfg.block_size));
+    a.add(@as(u32, cfg.hidden));
+    try go(k.pack_draft_x_fn, s, .{ .x = @intCast(lanes_n * cfg.draft_rows) }, 256, &a);
+}
+
+pub fn topkMap(k: *const Kernels, s: cuda.Stream, logits: u64, vocab_map: u64, vocab_len: usize, vals: u64, ids: u64, rows: usize) !void {
+    return topkMapK(k, s, logits, vocab_map, vocab_len, vals, ids, rows, cfg.top_k);
+}
+
+pub fn topkMapK(k: *const Kernels, s: cuda.Stream, logits: u64, vocab_map: u64, vocab_len: usize, vals: u64, ids: u64, rows: usize, top_k: u32) !void {
+    if (rows == 0 or rows > max_batch_draft_rows or top_k == 0 or top_k > max_top_k) return error.DFlash2Shape;
+    var a: cuda.Args = .{};
+    a.add(logits);
+    a.add(vocab_map);
+    a.add(TopkArgs{ .rows = @intCast(rows), .vocab = @intCast(vocab_len), .k = top_k, .stride = @intCast(vocab_len) });
+    a.add(vals);
+    a.add(ids);
+    try go(k.topk_map_fn, s, .{ .x = @intCast(rows) }, 256, &a);
+}
+
+pub fn walkBatch(k: *const Kernels, s: cuda.Stream, vals: u64, ids: u64, hid: u64, pred_cb: u64, succ_cb: u64, smeta: u64, seq: u64, probs: u64, lanes_n: usize, c: *const cfg.Config) !void {
+    return walkBatchK(k, s, vals, ids, hid, pred_cb, succ_cb, smeta, seq, probs, lanes_n, cfg.top_k, c);
+}
+
+pub fn walkBatchK(k: *const Kernels, s: cuda.Stream, vals: u64, ids: u64, hid: u64, pred_cb: u64, succ_cb: u64, smeta: u64, seq: u64, probs: u64, lanes_n: usize, top_k: u32, c: *const cfg.Config) !void {
+    if (lanes_n == 0 or lanes_n > max_batch_lanes or top_k == 0 or top_k > max_top_k) return error.DFlash2Shape;
+    var a: cuda.Args = .{};
+    a.add(vals);
+    a.add(ids);
+    a.add(hid);
+    a.add(pred_cb);
+    a.add(succ_cb);
+    a.add(smeta);
+    a.add(WalkArgs{ .slots = cfg.draft_rows, .rank = cfg.rank, .top = top_k, .vocab = cfg.vocab, .softcap = c.softcap });
+    a.add(seq);
+    a.add(probs);
+    try go(k.walk_batch_fn, s, .{ .x = @intCast(lanes_n) }, 256, &a);
 }
 
 pub fn attend(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, ring_k: u64, ring_v: u64, meta: u64, part: u64, out: u64, a_in: AttendArgs) !void {

@@ -81,13 +81,125 @@ pub const Out = struct { mixed: Tensor, streams: Tensor };
 /// A hyper-connection's read of the normed streams `x`: the block input, and the inject gates when `inject` is set.
 pub fn hcPre(o: Ops, m: *const model.Model, hc: model.Hc, x: Tensor, rows: usize, inject: ?Tensor) !Tensor {
     const d = m.dims;
-    const z = try o.project(x, hc.down, rows, true);
+    const bf16_compact = (m.act == .bf16 and d.hidden % 4 == 0);
+    // Fused 0-ULP MLX decode HC path: hc.down+hc_gates (kills z DRAM + 80 launches) and optional hc.up+hc_mix.
+    if (!o.prefill and (o.l.affine.fuse_hc_down_on or o.l.affine.fuse_hc_up_on) and m.act == .bf16 and d.streams == 4 and d.low == 256 and rows <= o.l.affine.fuse_hc_max_rows) {
+        const act_fused: ?Tensor = blk: {
+            if (!o.l.affine.fuse_hc_down_on) break :blk null;
+            const dh = hc.down.handle orelse break :blk null;
+            if (dh != .mlx or hc.down.nvfp4 != null or hc.down.fp8 != null) break :blk null;
+            const dm = dh.mlx;
+            if (dm.tables == .f32) break :blk null;
+            const d_kind: c_int = switch (dm.tables) {
+                .bf16 => 1,
+                .f16 => 2,
+                .f32 => 0,
+            };
+            const act = try take(o, m.act, rows * d.low);
+            const a_down: @import("hip").launches.affine.Arg = .{
+                .x = x.ptr,
+                .words = dm.words,
+                .scale = .{ .p = dm.scale, .kind = d_kind },
+                .bias = .{ .p = dm.bias, .kind = d_kind },
+                .out = if (inject) |i| i.ptr else 0,
+                .m = @intCast(rows),
+                .n = @intCast(hc.down.n),
+                .k = @intCast(hc.down.k),
+                .bits = @intCast(dm.bits),
+                .group = @intCast(dm.group),
+                .fp16 = 0,
+                .out16 = act.ptr,
+            };
+            if (try o.l.affine.hcDownGatesGo(o.l.r, a_down, @intCast(d.low), @intCast(d.streams), o.stream)) break :blk act;
+            break :blk null;
+        };
+        const act = act_fused orelse blk: {
+            const z = try o.project(x, hc.down, rows, !bf16_compact);
+            const a = try take(o, m.act, rows * d.low);
+            const kind: c_int = if (bf16_compact) 102 else @backingInt(m.act);
+            try o.l.fn_hc_gates(
+                @ptrFromInt(z.ptr),
+                @ptrFromInt(a.ptr),
+                if (inject) |i| @ptrFromInt(i.ptr) else null,
+                kind,
+                @intCast(rows),
+                @intCast(d.low),
+                @intCast(d.streams),
+                o.stream,
+            );
+            break :blk a;
+        };
+        if (o.l.affine.fuse_hc_up_on) {
+            if (hc.up.handle) |uh| if (uh == .mlx and hc.up.nvfp4 == null and hc.up.fp8 == null and uh.mlx.tables != .f32) {
+                const um = uh.mlx;
+                const u_kind: c_int = switch (um.tables) {
+                    .bf16 => 1,
+                    .f16 => 2,
+                    .f32 => 0,
+                };
+                const mixed = try take(o, m.act, rows * d.hidden);
+                const a_up: @import("hip").launches.affine.Arg = .{
+                    .x = act.ptr,
+                    .words = um.words,
+                    .scale = .{ .p = um.scale, .kind = u_kind },
+                    .bias = .{ .p = um.bias, .kind = u_kind },
+                    .out = 0,
+                    .m = @intCast(rows),
+                    .n = @intCast(hc.up.n),
+                    .k = @intCast(hc.up.k),
+                    .bits = @intCast(um.bits),
+                    .group = @intCast(um.group),
+                    .fp16 = 0,
+                    .out16 = 0,
+                };
+                if (try o.l.affine.hcUpMixGo(o.l.r, a_up, x.ptr, mixed.ptr, @intCast(d.hidden), o.stream)) {
+                    return mixed;
+                }
+            };
+        }
+        const g = try o.project(act, hc.up, rows, !bf16_compact);
+        const mixed = try take(o, m.act, rows * d.hidden);
+        const mix_streams: c_int = if (bf16_compact) -@as(c_int, @intCast(d.streams)) else @intCast(d.streams);
+        try o.l.fn_hc_mix(
+            @ptrFromInt(g.ptr),
+            @ptrFromInt(x.ptr),
+            @ptrFromInt(mixed.ptr),
+            @backingInt(m.act),
+            @intCast(rows),
+            mix_streams,
+            @intCast(d.hidden),
+            o.stream,
+        );
+        return mixed;
+    }
+    // Both tf_fn_hc_gates and tf_fn_hc_mix immediately round z and g to BF16: storing z and g directly
+    // as BF16 is 0-ULP bit-identical while halving DRAM traffic (saves ~21 GB at pp8K, ~5.2 GB at pp2K).
+    const z = try o.project(x, hc.down, rows, !bf16_compact);
     const act = try take(o, m.act, rows * d.low);
-    const kind = @backingInt(m.act);
-    try o.l.fn_hc_gates(@ptrFromInt(z.ptr), @ptrFromInt(act.ptr), if (inject) |i| @ptrFromInt(i.ptr) else null, kind, @intCast(rows), @intCast(d.low), @intCast(d.streams), o.stream);
-    const g = try o.project(act, hc.up, rows, true);
+    const kind: c_int = if (bf16_compact) 102 else @backingInt(m.act);
+    try o.l.fn_hc_gates(
+        @ptrFromInt(z.ptr),
+        @ptrFromInt(act.ptr),
+        if (inject) |i| @ptrFromInt(i.ptr) else null,
+        kind,
+        @intCast(rows),
+        @intCast(d.low),
+        @intCast(d.streams),
+        o.stream,
+    );
+    const g = try o.project(act, hc.up, rows, !bf16_compact);
     const mixed = try take(o, m.act, rows * d.hidden);
-    try o.l.fn_hc_mix(@ptrFromInt(g.ptr), @ptrFromInt(x.ptr), @ptrFromInt(mixed.ptr), kind, @intCast(rows), @intCast(d.streams), @intCast(d.hidden), o.stream);
+    const mix_streams: c_int = if (bf16_compact) -@as(c_int, @intCast(d.streams)) else @intCast(d.streams);
+    try o.l.fn_hc_mix(
+        @ptrFromInt(g.ptr),
+        @ptrFromInt(x.ptr),
+        @ptrFromInt(mixed.ptr),
+        @backingInt(m.act),
+        @intCast(rows),
+        mix_streams,
+        @intCast(d.hidden),
+        o.stream,
+    );
     return mixed;
 }
 
@@ -425,11 +537,33 @@ fn recordTap(o: Ops, m: *const model.Model, segs: []const Seg, in: Inputs, windo
     }
 }
 
+fn stageProfEnabled() bool {
+    const raw = std.c.getenv("TF_FLASHNEXT_STAGE_PROFILE") orelse return false;
+    const sv = std.mem.span(raw);
+    return std.mem.eql(u8, sv, "1") or std.mem.eql(u8, sv, "true");
+}
+
+fn profSyncNs(host: *Host, stream: hip.abi.Stream) u64 {
+    _ = host.d.api.hipStreamSynchronize(stream);
+    if (@import("builtin").os.tag != .linux) return 0;
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
 /// Every segment's rows through every layer: one stream's prompt chunk, or several streams' windows together.
 pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, window: bool, staged: Staged) !Out {
     var o = ops;
     o.prefill = !window;
     o.window = window;
+    const prof = o.stream != hip.counting and stageProfEnabled();
+    var ns_embed: u64 = 0;
+    var ns_ple: u64 = 0;
+    var ns_hc: u64 = 0;
+    var ns_linear: u64 = 0;
+    var ns_sparse: u64 = 0;
+    var ns_moe: u64 = 0;
+    var tp: u64 = if (prof) profSyncNs(host, o.stream) else 0;
     const d = m.dims;
     var rows: usize = 0;
     for (segs) |g| rows += g.tokens.len;
@@ -440,6 +574,11 @@ pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, wind
     const h = try take(o, m.act, rows * d.wide());
     const x = try take(o, m.act, rows * d.wide());
     try o.embedRows(m.embed, dev_ids, rows * d.streams, h);
+    if (prof) {
+        const tn = profSyncNs(host, o.stream);
+        ns_embed += tn -| tp;
+        tp = tn;
+    }
     var cins: [max_segs]u64 = undefined;
     if (segs.len > max_segs) return error.TooManyStreams;
     for (segs, cins[0..segs.len]) |g, *cin| cin.* = if (window)
@@ -450,10 +589,14 @@ pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, wind
     if (window and !staged.is_tree) {
         if (m.anchor) |st| {
             if (!st.active and st.round.ready == segs.len) try st.round.send(o.stream);
-        } else if (m.gdn) |s| for (segs) |g| {
-            const p = s.planFor(g.c.id) orelse return error.CachesNotPlanned;
-            try p.send(o.stream);
-        };
+        } else if (m.gdn) |s| {
+            if (segs.len > 1 and s.active_batch) {
+                if (s.batch) |*b| try b.send(o.stream);
+            } else for (segs) |g| {
+                const p = s.planFor(g.c.id) orelse return error.CachesNotPlanned;
+                try p.send(o.stream);
+            }
+        }
     }
     var qsa_idx: usize = 0;
     for (m.layers, 0..) |layer, i| {
@@ -475,20 +618,88 @@ pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, wind
                     off += g.tokens.len;
                 }
             }
+            if (prof) {
+                const tn = profSyncNs(host, o.stream);
+                ns_ple += tn -| tp;
+                tp = tn;
+            }
         }
         if (i == 0 or i == m.ple.layer) try hcNorm(o, m, h, null, null, x, layer.ahc.scale, rows);
         const inject = try take(o, m.act, rows * d.streams);
         const mixed = try hcPre(o, m, layer.ahc, x, rows, inject);
         if (i > 0) try recordTap(o, m, segs, in, window, mixed, rows, i - 1);
+        if (prof) {
+            const tn = profSyncNs(host, o.stream);
+            ns_hc += tn -| tp;
+            tp = tn;
+        }
         const branch = switch (layer.mixer) {
             .linear => |l| if (in.tree != 0) try tree.linear(o, m, l, segs, i, mixed, rows, in.tree) else try mixers.linear(o, m, l, segs, i, mixed, rows, window),
             .sparse => |s| if (in.tree != 0) try tree.sparse(o, m, d, s, segs, i, mixed, rows, in) else try mixers.sparse(o, m, d, s, segs, i, mixed, rows, dev_pos, host, .{ .ends = in.ends, .complete = in.complete, .bound = in.bound, .sparse_slots = qsa_slots }),
         };
+        if (prof) {
+            const tn = profSyncNs(host, o.stream);
+            if (layer.mixer == .linear) ns_linear += tn -| tp else ns_sparse += tn -| tp;
+            tp = tn;
+        }
+        if (o.stream != hip.counting) {
+            if (m.rank2) |r2| {
+                if (i < r2.layers.len and r2.layers[i].hasAttn()) {
+                    const b0 = r2.b_ptr + r2.layers[i].attn_off;
+                    const b1 = b0 + d.hidden * 4;
+                    try o.l.fn_rank2_project(
+                        @ptrFromInt(branch.ptr),
+                        @ptrFromInt(b0),
+                        @ptrFromInt(b1),
+                        @ptrFromInt(r2.row_active),
+                        r2.layers[i].attn_scale,
+                        @backingInt(branch.kind),
+                        @intCast(rows),
+                        @intCast(d.hidden),
+                        o.stream,
+                    );
+                }
+            }
+        }
         try hcBranch(o, m, h, branch, inject, x, layer.mhc.scale, rows);
         const mixed2 = try hcPre(o, m, layer.mhc, x, rows, inject);
+        if (prof) {
+            const tn = profSyncNs(host, o.stream);
+            ns_hc += tn -| tp;
+            tp = tn;
+        }
         const y = try hip.moe.run(o, m.act, layer.moe, mixed2, rows, !window);
+        if (prof) {
+            const tn = profSyncNs(host, o.stream);
+            ns_moe += tn -| tp;
+            tp = tn;
+        }
+        if (o.stream != hip.counting) {
+            if (m.rank2) |r2| {
+                if (i < r2.layers.len and r2.layers[i].hasMoe()) {
+                    const b0 = r2.b_ptr + r2.layers[i].moe_off;
+                    const b1 = b0 + d.hidden * 4;
+                    try o.l.fn_rank2_project(
+                        @ptrFromInt(y.ptr),
+                        @ptrFromInt(b0),
+                        @ptrFromInt(b1),
+                        @ptrFromInt(r2.row_active),
+                        r2.layers[i].moe_scale,
+                        @backingInt(y.kind),
+                        @intCast(rows),
+                        @intCast(d.hidden),
+                        o.stream,
+                    );
+                }
+            }
+        }
         const next = if (i + 1 < m.layers.len) m.layers[i + 1].ahc.scale else m.mix.scale;
         try hcBranch(o, m, h, y, inject, x, next, rows);
+        if (prof) {
+            const tn = profSyncNs(host, o.stream);
+            ns_hc += tn -| tp;
+            tp = tn;
+        }
     }
     // a window's count moves in `Engine.round`, which a replay runs too: the launches change nothing on the host
     if (!window) for (segs) |g| {
@@ -496,6 +707,25 @@ pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, wind
     };
     const out_mixed = try hcPre(o, m, m.mix, x, rows, null);
     if (m.layers.len > 0) try recordTap(o, m, segs, in, window, out_mixed, rows, m.layers.len - 1);
+    if (prof) {
+        const tn = profSyncNs(host, o.stream);
+        ns_hc += tn -| tp;
+        const tot = ns_embed + ns_ple + ns_hc + ns_linear + ns_sparse + ns_moe;
+        std.log.info(
+            "stage_profile mode={s} rows={d} total={d:.2}ms (embed={d:.2} ple={d:.2} hc={d:.2} linear={d:.2} sparse={d:.2} moe={d:.2})",
+            .{
+                if (window) "window" else "prefill",
+                rows,
+                @as(f64, @floatFromInt(tot)) / 1e6,
+                @as(f64, @floatFromInt(ns_embed)) / 1e6,
+                @as(f64, @floatFromInt(ns_ple)) / 1e6,
+                @as(f64, @floatFromInt(ns_hc)) / 1e6,
+                @as(f64, @floatFromInt(ns_linear)) / 1e6,
+                @as(f64, @floatFromInt(ns_sparse)) / 1e6,
+                @as(f64, @floatFromInt(ns_moe)) / 1e6,
+            },
+        );
+    }
     return .{ .mixed = out_mixed, .streams = h };
 }
 

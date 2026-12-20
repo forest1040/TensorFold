@@ -15,7 +15,8 @@ pub fn refusalFor(o: anytype, backend: @import("native_admission.zig").Backend) 
     if (o.mtp_confidence != null) return "Qwen4: --mtp-confidence is unsupported; the MTP head drafts at a fixed depth";
     if (o.mtp_drafts) |n| if (n > 15) return "Qwen4: --mtp-drafts must be 0 (off) through 15";
     if (o.slide) return "Qwen4: --slide is unsupported";
-    if (o.learn != null or o.learn_conversations) return "Qwen4: --learn and --learn-conversations are unsupported";
+    const auto_sioq_kv = o.learn != null and o.learn_min_free_gib == 0.25 and std.c.getenv("TF_SIOQ_KV_DIR") != null;
+    if ((o.learn != null or o.learn_conversations) and !auto_sioq_kv) return "Qwen4: --learn and --learn-conversations are unsupported";
     if (o.recall or o.record != null) return "Qwen4: --recall and --record are unsupported";
     if (o.speed_up != null or o.policy.len != 0) return "Qwen4: --speed-up and --policy are unsupported";
     if (o.segments) |n| if (n != 1) return "Qwen4: --segments must be 1; shared windows already pack independent streams";
@@ -53,6 +54,35 @@ pub fn configureDflash(drafter: anytype, target: anytype, shared_two: bool) void
     const priced = hasSharedPrices(target);
     drafter.lone_only = !shared_two and !priced;
     drafter.pair_block = if (shared_two) @import("dflash2_drafter.zig").pair_rows else 0;
+}
+
+/// Prompt-cache chunk granularity on Metal: uncapped to 2048 by default (env-overridable via
+/// `TF_QWEN4_CACHE_CHUNK`, clamped to `16..8192` and `<= prefill_window`). Non-Metal keeps 256.
+/// Zero device scratch buffers are sized by `cache_chunk`; all scratch uses `native_admission.maxBatchRows`.
+pub fn resolveCacheChunk(prefill_window: usize, backend: @import("native_admission.zig").Backend, env_raw: ?[]const u8) u32 {
+    const base = @max(prefill_window, 16);
+    if (backend != .metal) return @intCast(@min(base, 256));
+    var cap: usize = 2048;
+    if (env_raw) |raw| {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len > 0) {
+            if (std.fmt.parseInt(usize, s, 10)) |v| {
+                if (v >= 16) cap = @min(v, 8192);
+            } else |_| {}
+        }
+    }
+    return @intCast(@min(base, cap));
+}
+
+/// Prompt-cache placement rules for Qwen4. On CUDA and Metal, `.planned = true, .grid = min(64, cache_chunk), .grid_only = true`
+/// snaps saved history checkpoints onto a 64-token grid even when the server supplies `Request.chunks`
+/// (mirroring `flashnext/hip/lanes.zig:137` where `prefill_step = 0`), preventing a short trailing suffix
+/// rewrite from forcing a full prefill miss while preserving tiny unit fixtures and `info.prefill_step`.
+pub fn promptCacheRules(comptime Rules: type, backend: @import("native_admission.zig").Backend, cache_chunk: u32) Rules {
+    return if (backend == .cuda or backend == .metal)
+        .{ .lookahead = 0, .planned = true, .grid = @min(@as(u32, 64), cache_chunk), .grid_only = true, .chunk = cache_chunk, .warm = .on }
+    else
+        .{ .lookahead = 0, .chunk = cache_chunk, .warm = .on };
 }
 
 pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
@@ -148,6 +178,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             _ = try @import("native_admission.zig").check(&c, E.Gpu.kind, p);
             const uses_tfp6 = if (@hasDecl(E.Gpu, "usesTfp6")) c.experts > 0 and E.Gpu.usesTfp6(a, io, o.dir) else false;
             const tfp6_rows: usize = if ((comptime E.Gpu.kind == .metal) and uses_tfp6) try @import("tfp6_prefill_rows.zig").read() else 0;
+            const uses_sioq_pop25 = if (@hasDecl(E.Gpu, "usesSioqPop25")) c.experts > 0 and E.Gpu.usesSioqPop25(a, io, o.dir) else false;
+            const uses_sioq_hi = if (@hasDecl(E.Gpu, "usesSioqHi")) E.Gpu.usesSioqHi(a, io, o.dir) else false;
             // --no-drafts never drafts, so it never reads --drafter's files (missing or not, they refuse nothing)
             var ds_dir: ?[]const u8 = null;
             if (o.drafts) if (o.drafter) |dir| {
@@ -158,7 +190,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                     ds_dir = dir;
                 } else {
                     // Reader layout the engine uses: packed TFQ shared experts where supported.
-                    h.bound = try @import("dflash2.zig").startup(a, io, o.dir, dir, &c, if (uses_tfp6) .tfp6 else .safetensors, has_draft, p);
+                    const ple_dir: ?[]const u8 = if (@hasField(Api.Open, "ple_dir")) o.ple_dir else null;
+                    h.bound = try @import("dflash2.zig").startupWithPle(a, io, o.dir, dir, &c, if (uses_tfp6) .tfp6 else .safetensors, ple_dir, has_draft, p);
                 }
             } else if (c.experts > 0 and c.mtp_layers > 0 and (o.mtp_drafts orelse default_mtp_depth) > 0) {
                 try @import("mtp_config.zig").check(&c, p);
@@ -187,7 +220,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 null;
             var streams: usize = o.lanes;
             while (streams > 0) : (streams -= 1) {
-                const rows = @min(@as(usize, 128), streams * 16);
+                const rows = @min(@as(usize, 256), streams * 16);
                 const vis_bytes: u64 = if (comptime has_vision and @hasDecl(P, "visionBytes"))
                     if (o.vision) |vo| try platform.visionBytes(a, io, o.dir, c.hidden, streams, vo, p) else 0
                 else
@@ -204,18 +237,29 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 const pinned: u64 = if (mode == .host) if (@hasDecl(P, "pinnedRoom")) platform.pinnedRoom(a, io) catch return p.reject("--embedding-residency host: available host memory cannot be measured") else 0 else 0;
                 const shared_pool = if (mode == .host) if (@hasDecl(P, "sharedPool")) try platform.sharedPool() else false else false;
                 const is_metal4 = if (@hasDecl(P, "isMetal4")) platform.isMetal4() else false;
-                const wide_prefill = (comptime E.Gpu.kind == .metal) and is_metal4 and c.experts > 0 and (c.quant.mode == .exl3 or (uses_tfp6 and tfp6_rows == 0));
-                const cuda_wide = (comptime E.Gpu.kind == .cuda) and @import("prompt_rows.zig").cudaWidePrefill(c.experts, c.quant.mode, uses_tfp6);
+                const uses_cuda_sioq = (comptime E.Gpu.kind == .cuda) and if (@hasDecl(E.Gpu, "usesSioq")) E.Gpu.usesSioq(a, io, o.dir) else false;
+                const cuda_pw_env: usize = if (uses_cuda_sioq) blk: {
+                    const raw = std.c.getenv("TF_QWEN4_CUDA_PREFILL_ROWS") orelse break :blk 2048;
+                    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                    break :blk if (s.len == 0) 2048 else (std.fmt.parseInt(usize, s, 10) catch 2048);
+                } else 0;
+                const cuda_wide_ok = uses_cuda_sioq and c.experts > 0 and cuda_pw_env > @import("native_admission.zig").serving_window;
+                const wide_prefill = (comptime E.Gpu.kind == .metal) and is_metal4 and c.experts > 0 and (c.quant.mode == .exl3 or uses_sioq_pop25 or uses_sioq_hi or (uses_tfp6 and tfp6_rows == 0));
+                const cuda_wide = ((comptime E.Gpu.kind == .cuda) and @import("prompt_rows.zig").cudaWidePrefill(c.experts, c.quant.mode, uses_tfp6)) or cuda_wide_ok;
                 const metal_pw = [_]usize{ 8192, 4096, 2048, 1024, 512, 256, 0 };
-                const pw_memory: usize = if (room >= @as(u64, 64) << 30) 0 else if (room >= @as(u64, 32) << 30) 1 else if (room >= @as(u64, 16) << 30) 2 else 6;
-                const pw_start = if (wide_prefill) @max(pw_memory, try @import("prefill_invariant.zig").windowStart(a, io, &metal_pw)) else pw_memory;
-                const wide_slice: ?[]const usize = if (wide_prefill) metal_pw[pw_start..] else if (cuda_wide) &@import("prompt_rows.zig").cuda_wide_windows else null;
+                const pw_memory: usize = if (room >= @as(u64, 64) << 30) 0 else if (room >= @as(u64, 32) << 30) 1 else if (room >= @as(u64, 16) << 30) 2 else if (room >= @as(u64, 8) << 30) 3 else if (room >= @as(u64, 4) << 30) 4 else 5;
+                const pw_start = if (cuda_wide_ok) blk: {
+                    var idx: usize = 0;
+                    while (idx + 1 < metal_pw.len and metal_pw[idx] > cuda_pw_env) : (idx += 1) {}
+                    break :blk @max(pw_memory, idx);
+                } else if (wide_prefill) @max(pw_memory, try @import("prefill_invariant.zig").windowStart(a, io, &metal_pw)) else pw_memory;
+                const wide_slice: ?[]const usize = if (wide_prefill) metal_pw[pw_start..] else if (cuda_wide_ok) metal_pw[pw_start..] else if (cuda_wide) &@import("prompt_rows.zig").cuda_wide_windows else null;
                 const prefill_candidates = @import("tfp6_prefill_rows.zig").candidates(wide_slice, if (is_metal4) tfp6_rows else 0);
                 var opened = false;
                 for (prefill_candidates) |pw| {
                     const draw = base_draw + drafterBytes(h, streams, o.drafts, @min(pw, cap));
                     if (draw > room - cache) continue;
-                    const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = @import("native_admission.zig").serving_window, .prefill_window = pw, .decision_only = decision_bytes > 0 and E.Gpu.kind == .cuda and !uses_tfp6, .streams = streams, .budget = room - cache - draw, .config_digest = digest, .embedding_residency = mode, .pinned_budget = pinned, .shared_pool = shared_pool, .loops = o.loops, .hc_cascade = if (@hasField(Api.Open, "hc_cascade")) o.hc_cascade else null, .hc_cascade_phase_gated = if (@hasField(Api.Open, "hc_cascade_phase_gated")) o.hc_cascade_phase_gated else null, .variant = if (@hasField(Api.Open, "variant")) o.variant else null, .mapped = mapped };
+                    const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = @import("native_admission.zig").serving_window, .prefill_window = pw, .decision_only = decision_bytes > 0 and E.Gpu.kind == .cuda and !uses_tfp6, .streams = streams, .budget = room - cache - draw, .config_digest = digest, .embedding_residency = mode, .pinned_budget = pinned, .shared_pool = shared_pool, .loops = o.loops, .hc_cascade = if (@hasField(Api.Open, "hc_cascade")) o.hc_cascade else null, .hc_cascade_phase_gated = if (@hasField(Api.Open, "hc_cascade_phase_gated")) o.hc_cascade_phase_gated else null, .variant = if (@hasField(Api.Open, "variant")) o.variant else null, .mapped = mapped, .ple_dir = if (@hasField(Api.Open, "ple_dir")) o.ple_dir else null };
                     h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
                         if (err == error.Qwen4PathDoesNotFit) continue;
                         return err;
@@ -245,7 +289,12 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 h.adapter.vision = h.vis.?.hook();
                 vision_offer = h.vis.?.offer();
             }
-            h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
+            const cache_chunk_env: ?[]const u8 = if (comptime E.Gpu.kind == .metal)
+                (if (std.c.getenv("TF_QWEN4_CACHE_CHUNK")) |raw| std.mem.span(raw) else null)
+            else
+                null;
+            const cache_chunk: u32 = resolveCacheChunk(@import("native_admission.zig").prefillWindow(e.o), E.Gpu.kind, cache_chunk_env);
+            h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), promptCacheRules(Api.prompt_cache.Rules, E.Gpu.kind, cache_chunk), cache);
             h.store_ready = true;
             if (o.keep) |n| h.store.most = @intCast(n);
             var facts = h.adapter.facts();
@@ -303,7 +352,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 .{ .drafter = .{ .kind = "DSpark-16", .name = o.drafter_name orelse o.drafter.? } }
             else if (has_draft and h.dflash != null) .{ .drafter = .{ .kind = "DFlash2", .name = o.drafter_name orelse o.drafter.? } } else .{};
             const prefill_step: u32 = @intCast(@import("prompt_rows.zig").rows(e));
-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .readouts = decisions, .text_generation = decisions == null, .lanes = @intCast(e.o.streams), .context_window = @intCast(e.o.capacity), .context_fitted = e.o.capacity != cap, .structures = true, .penalties = @hasDecl(D, "penalize"), .prefill_step = prefill_step, .vision = vision_offer, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .draft_sources = draft_sources, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = policyOf(&c, e) });
+            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .readouts = decisions, .text_generation = decisions == null, .lanes = @intCast(e.o.streams), .context_window = @intCast(e.o.capacity), .context_fitted = e.o.capacity != cap, .structures = true, .logprobs = true, .penalties = @hasDecl(D, "penalize"), .prefill_step = prefill_step, .vision = vision_offer, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .draft_sources = draft_sources, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = policyOf(&c, e) });
             h.host.health = .{ .ctx = h, .read = healthy };
             h.host.explain = .{ .ctx = h, .text = explain };
             h.host.cache = if (cache > 0) &h.store else null;
@@ -320,6 +369,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
         fn policyOf(c: *const cfg.Config, e: anytype) []const u8 {
             if (e.reader.checkpoint.fitq != null) return "Qwen4 FITQ 1.0 projections and routed experts with A8 activations";
             if (c.quant.mode == .exl3) return "Qwen4 MoE, EXL3 projections and experts with disk-mapped n-gram rows";
+            if (comptime @hasField(@TypeOf(e.gpu), "sioq_pop25")) if (e.gpu.sioq_pop25 != null) return "Qwen4 MoE, SiOQ POP25 trellis routed experts with bf16 activations";
             if (e.reader.stats.shared_expert == .tfp6) return "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8";
             if (comptime @hasField(E, "expert_identity")) if (e.expert_identity != null) return "Qwen4 MoE, EXLR8 routed units with bf16 activations";
             if (comptime @hasField(@TypeOf(e.reader.stats), "routed")) switch (e.reader.stats.routed) {
@@ -344,7 +394,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             return switch (err) {
                 error.Qwen4Context => "the prompt and reply exceed --context",
                 error.Qwen4TextOnly => "Qwen4 serves text only",
-                error.Qwen4LogprobsUnsupported => "Qwen4 logprobs are not available",
+                error.Qwen4LogprobsUnsupported => "Qwen4 prompt_logprobs are not available",
                 error.Qwen4EngineFailed => "Qwen4 stopped after a device failure; restart the engine",
                 else => null,
             };
@@ -423,4 +473,46 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             a.destroy(h);
         }
     };
+}
+
+test "Qwen4 native host: resolveCacheChunk Metal default 2048 and TF_QWEN4_CACHE_CHUNK override" {
+    try std.testing.expectEqual(@as(u32, 2048), resolveCacheChunk(8192, .metal, null));
+    try std.testing.expectEqual(@as(u32, 2048), resolveCacheChunk(2048, .metal, null));
+    try std.testing.expectEqual(@as(u32, 1024), resolveCacheChunk(1024, .metal, null));
+    try std.testing.expectEqual(@as(u32, 16), resolveCacheChunk(16, .metal, null));
+    try std.testing.expectEqual(@as(u32, 256), resolveCacheChunk(8192, .metal, "256"));
+    try std.testing.expectEqual(@as(u32, 4096), resolveCacheChunk(8192, .metal, "4096"));
+    try std.testing.expectEqual(@as(u32, 8192), resolveCacheChunk(8192, .metal, "16384"));
+    try std.testing.expectEqual(@as(u32, 2048), resolveCacheChunk(8192, .metal, "bad"));
+    try std.testing.expectEqual(@as(u32, 256), resolveCacheChunk(8192, .cuda, "2048"));
+    try std.testing.expectEqual(@as(u32, 16), resolveCacheChunk(16, .cuda, null));
+}
+
+test "Qwen4 native host: promptCacheRules enables planned 64-token grid on CUDA and Metal" {
+    const Rules = @import("core").api.prompt_cache.Rules;
+    const cuda = promptCacheRules(Rules, .cuda, 256);
+    try std.testing.expect(cuda.planned);
+    try std.testing.expectEqual(@as(u32, 64), cuda.grid);
+    try std.testing.expect(cuda.grid_only);
+    try std.testing.expectEqual(@as(u32, 256), cuda.chunk);
+    try std.testing.expectEqual(@as(u32, 0), cuda.lookahead);
+    try std.testing.expect(cuda.warm == .on);
+
+    const cuda_tiny = promptCacheRules(Rules, .cuda, 16);
+    try std.testing.expect(cuda_tiny.planned);
+    try std.testing.expect(cuda_tiny.grid_only);
+    try std.testing.expectEqual(@as(u32, 16), cuda_tiny.grid);
+
+    const metal = promptCacheRules(Rules, .metal, 2048);
+    try std.testing.expect(metal.planned);
+    try std.testing.expectEqual(@as(u32, 64), metal.grid);
+    try std.testing.expect(metal.grid_only);
+    try std.testing.expectEqual(@as(u32, 2048), metal.chunk);
+    try std.testing.expectEqual(@as(u32, 0), metal.lookahead);
+    try std.testing.expect(metal.warm == .on);
+
+    const metal_tiny = promptCacheRules(Rules, .metal, 16);
+    try std.testing.expect(metal_tiny.planned);
+    try std.testing.expect(metal_tiny.grid_only);
+    try std.testing.expectEqual(@as(u32, 16), metal_tiny.grid);
 }

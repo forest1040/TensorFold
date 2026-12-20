@@ -111,8 +111,11 @@ pub fn Ops(comptime E: type, comptime K: type) type {
                 for ([_]dw.Tensor{ l.attention_conv.base, l.mlp_conv.base }) |t| try o.put(t, .{ .base = try o.upload(t.bytes, .bf16, t.bytes.len / 2) });
             }
             if (comptime has_quant) if (use_quant) {
-                if (e.model.head.params.format == .bf16 and e.model.head.params.n == c.vocab and e.model.head.params.k == c.hidden) {
-                    o.head_quant = try k.quantizeHead(e.model.head.weight, c.vocab, c.hidden, c.depth(), c.topk);
+                const head_m = e.model.head;
+                const head_sioq = (comptime @hasField(@TypeOf(head_m), "sioq_hi_id")) and head_m.sioq_hi_id != 0;
+                const head_exl3 = (comptime @hasField(@TypeOf(head_m), "exl3_halves")) and head_m.exl3_halves != 0;
+                if (!head_sioq and !head_exl3 and head_m.params.format == .bf16 and head_m.params.n == c.vocab and head_m.params.k == c.hidden) {
+                    o.head_quant = try k.quantizeHead(head_m.weight, c.vocab, c.hidden, c.depth(), c.topk);
                 }
                 try k.finishQuant();
                 quant_open = false;

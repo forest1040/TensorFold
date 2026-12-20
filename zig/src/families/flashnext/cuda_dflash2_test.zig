@@ -506,5 +506,56 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         comptime {
             _ = @import("cuda_dflash2_absorb_graph_test.zig").NS(S);
         }
+
+        test "Volta V5: bounded hot vocab v65k retains all 33 Qwen4 special tokens without duplicates" {
+            const base = try mtp.draftIds(std.testing.allocator);
+            defer std.testing.allocator.free(base);
+            const ids = try dflash2.Drafter.buildBoundedVocabIds(std.testing.allocator, base, 65536, true);
+            defer std.testing.allocator.free(ids);
+            try std.testing.expectEqual(@as(usize, 65536), ids.len);
+            // All 33 Qwen4 special tokens (248044..248076) must be present at the tail of the bounded 65K hot vocab.
+            const sp_start = ids.len - dflash2.Drafter.special_count;
+            for (0..dflash2.Drafter.special_count) |si| {
+                try std.testing.expectEqual(dflash2.Drafter.special_base + @as(u32, @intCast(si)), ids[sp_start + si]);
+            }
+        }
+
+        test "Volta V5: zero-cost N-gram copy fallback matches most recent suffix and handles ring wrap" {
+            var driver = fixtures.fakeDriver();
+            var dl = try dflash2.Lane.init(&driver, 4);
+            defer dl.deinit();
+            // History has two occurrences of [10, 20, 30, 40]: first followed by [1, 2, 3], second by [7, 8, 9].
+            dl.pushTokens(&.{ 10, 20, 30, 40, 1, 2, 3, 99, 10, 20, 30, 40, 7, 8, 9, 55, 10, 20, 30 });
+            var out: [7]u32 = undefined;
+            const n = dl.matchNgram(40, 4, 3, &out);
+            try std.testing.expectEqual(@as(usize, 3), n);
+            try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, out[0..n]);
+            // Non-matching pending token returns 0.
+            try std.testing.expectEqual(@as(usize, 0), dl.matchNgram(41, 4, 3, &out));
+        }
+
+        test "Volta R3: N-gram history self-heals on position discontinuity" {
+            var driver = fixtures.fakeDriver();
+            var dl = try dflash2.Lane.init(&driver, 4);
+            defer dl.deinit();
+            dl.pushTokens(&.{ 10, 20, 30, 40, 7, 8, 9, 10, 20, 30 });
+            try std.testing.expectEqual(@as(u64, 10), dl.hist_pos);
+            var out: [7]u32 = undefined;
+            // Matching at continuous position 10 succeeds.
+            dl.syncHistoryPos(10);
+            try std.testing.expectEqual(@as(usize, 3), dl.matchNgram(40, 4, 3, &out));
+            // Position jump (e.g. plain 1-token round or prefix-cache skip) clears stale history and resyncs hist_pos.
+            dl.syncHistoryPos(12);
+            try std.testing.expectEqual(@as(usize, 0), dl.hist_count);
+            try std.testing.expectEqual(@as(u64, 12), dl.hist_pos);
+            try std.testing.expectEqual(@as(usize, 0), dl.matchNgram(40, 4, 3, &out));
+            // Subsequent continuous pushes rebuild history and match cleanly again.
+            dl.pushTokens(&.{ 10, 20, 30, 40, 5, 6, 7, 10, 20, 30 });
+            try std.testing.expectEqual(@as(u64, 22), dl.hist_pos);
+            dl.syncHistoryPos(22);
+            const n = dl.matchNgram(40, 4, 3, &out);
+            try std.testing.expectEqual(@as(usize, 3), n);
+            try std.testing.expectEqualSlices(u32, &.{ 5, 6, 7 }, out[0..n]);
+        }
     };
 }

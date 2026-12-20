@@ -59,6 +59,19 @@ fn pleEmbedKv(o: Ops, m: *const model.Model, host: *forward.Host, in: forward.In
         }
         break :blk out;
     };
+    if (m.ple.key) |kp| if (m.ple.value) |vp| {
+        const kv = try take(o, m.act, rows * (kp.n + vp.n));
+        const mark = o.arena.mark();
+        defer o.arena.release(mark);
+        const k = try o.project(emb, kp, rows, false);
+        const v = try o.project(emb, vp, rows, false);
+        if (o.stream != @import("hip").launches.counting) {
+            const sq = o.l.sioq_v098 orelse return error.HipFailed;
+            const st: @import("hip").Stream = .{ .r = o.l.r, .handle = o.stream };
+            sq.concatColsBf16(st, k.ptr, v.ptr, kv.ptr, @intCast(rows), kp.n, vp.n) catch return error.HipFailed;
+        }
+        return kv;
+    };
     return o.project(emb, m.ple.kv, rows, false);
 }
 

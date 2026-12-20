@@ -4,9 +4,9 @@ const Config = @import("config.zig").Config;
 const shape_mod = @import("flashnext_memory").shape;
 const tfq3_files = @import("flashnext_memory").tfq3_files;
 
-/// A weight map's shard, as core's `shardName` takes it: plain names joined by `/`, none hidden, `.safetensors`.
+/// A weight map's shard, as core's `shardName` takes it: plain names joined by `/`, none hidden, `.safetensors` or `.sioq`.
 pub fn shardName(name: []const u8) bool {
-    if (!std.mem.endsWith(u8, name, ".safetensors")) return false;
+    if (!std.mem.endsWith(u8, name, ".safetensors") and !std.mem.endsWith(u8, name, ".sioq")) return false;
     var parts = std.mem.splitScalar(u8, name, '/');
     while (parts.next()) |part| if (!plainPart(part)) return false;
     return true;
@@ -563,7 +563,9 @@ test "a shard may sit in a folder inside the model folder; escapes keep their re
     // NVIDIA's own export writes `tensors/model-000NN-of-00021.safetensors`.
     for ([_][]const u8{
         "model-00001-of-00021.safetensors",
+        "model-00000.sioq",
         "tensors/model-00001-of-00021.safetensors",
+        "tensors/model-00001.sioq",
         "a/b/c.safetensors",
     }) |name| try std.testing.expect(shardName(name));
     for ([_][]const u8{

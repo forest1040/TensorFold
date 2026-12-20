@@ -69,20 +69,24 @@ pub const Config = struct {
     }
 
     pub fn read(gpa: std.mem.Allocator, io: std.Io, directory: []const u8) !Config {
-        return readWith(gpa, io, directory, false);
+        return readWith(gpa, io, directory, false, false);
     }
 
     /// Reads `config.json` allowing HIP-supported ModelOpt NVFP4 quantization configs in addition to MLX affine.
     pub fn readHip(gpa: std.mem.Allocator, io: std.Io, directory: []const u8) !Config {
-        return readWith(gpa, io, directory, true);
+        return readWith(gpa, io, directory, true, false);
     }
 
-    fn readWith(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, allow_modelopt: bool) !Config {
+    pub fn readHipSioq(gpa: std.mem.Allocator, io: std.Io, directory: []const u8) !Config {
+        return readWith(gpa, io, directory, true, true);
+    }
+
+    fn readWith(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, allow_modelopt: bool, allow_sioq: bool) !Config {
         const path = try std.fs.path.join(gpa, &.{ directory, "config.json" });
         defer gpa.free(path);
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 24));
         defer gpa.free(bytes);
-        return parseWith(gpa, bytes, allow_modelopt);
+        return parseWithOpts(gpa, bytes, allow_modelopt, allow_sioq);
     }
 
     pub fn wide(c: *const Config) !usize {
@@ -294,6 +298,10 @@ fn isExl3(quant: std.json.ObjectMap) bool {
 }
 
 fn parseWith(gpa: std.mem.Allocator, bytes: []const u8, allow_hip: bool) !Config {
+    return parseWithOpts(gpa, bytes, allow_hip, false);
+}
+
+fn parseWithOpts(gpa: std.mem.Allocator, bytes: []const u8, allow_hip: bool, allow_sioq: bool) !Config {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
     errdefer parsed.deinit();
     const root = try object(parsed.value);
@@ -302,10 +310,17 @@ fn parseWith(gpa: std.mem.Allocator, bytes: []const u8, allow_hip: bool) !Config
     if (tag != .string) return error.NotFlashNext;
     // transformers' qwen4_moe is qwen4_exp renamed: the same classes and weight names
     if (!std.mem.eql(u8, checkpoint_config.canonicalModelType(tag.string), "qwen4_exp")) return error.NotFlashNext;
-    const quant = try quantBlock(root, text);
-    const modelopt = allow_hip and isModeloptNvfp4(quant);
-    const exl3 = allow_hip and isExl3(quant);
-    if (!modelopt and !exl3) {
+    var sioq_unquant = false;
+    const quant = quantBlock(root, text) catch |err| blk: {
+        if (allow_sioq and err == error.MissingAffineConfig) {
+            sioq_unquant = true;
+            break :blk std.json.ObjectMap.empty;
+        }
+        return err;
+    };
+    const modelopt = allow_hip and !sioq_unquant and isModeloptNvfp4(quant);
+    const exl3 = allow_hip and !sioq_unquant and isExl3(quant);
+    if (!modelopt and !exl3 and !sioq_unquant) {
         if (quant.get("quant_method")) |v| if (v != .null and (v != .string or (!std.mem.eql(u8, v.string, "mlx") and !std.mem.eql(u8, v.string, "affine")))) return error.UnsupportedAffineMode;
     }
     const rope = (rope_config.params(text) catch return error.InvalidFlashConfig) orelse std.json.ObjectMap.empty;
@@ -363,7 +378,7 @@ fn parseWith(gpa: std.mem.Allocator, bytes: []const u8, allow_hip: bool) !Config
         .mtp = try mtpConfig(text),
         .mrope_interleaved = try boolean(rope, "mrope_interleaved", true),
         .mrope_section = .{ 11, 11, 10 },
-        .global_affine = if (modelopt) .{ .bits = 4, .group = 16 } else if (exl3) try affine.Spec.init(4, 32) else try spec(quant, null),
+        .global_affine = if (sioq_unquant) .{ .bits = 6, .group = 128 } else if (modelopt) .{ .bits = 4, .group = 16 } else if (exl3) try affine.Spec.init(4, 32) else try spec(quant, null),
         .quant_format = if (modelopt) .modelopt_nvfp4 else if (exl3) .exl3 else .mlx,
     };
     if (c.max_pos == 0) return error.InvalidFlashShape;

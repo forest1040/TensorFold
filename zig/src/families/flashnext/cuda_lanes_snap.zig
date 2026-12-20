@@ -62,6 +62,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const mtp_d = if (self.head != null) (if (l.draft) |*d| d else null) else null;
                     for (l.prepared[0..marks.len]) |p| try snap.finish(self.stream, &l.seq, mtp_d, p.?);
                     try self.stream.synchronize();
+                    if (self.engine.dynamoe) |dm| for (l.prepared[0..marks.len]) |p| dm.stampSnap(self.gpa, p.?);
                     if (s.reuse.hook) |k| for (marks) |m| k.at(k.ptr, s, @intCast(m.at));
                 }
 
@@ -101,12 +102,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         if (self.dflash != null) try dflash2.Drafter.flushLate(self.engine, self.stream, &l.seq, d) else try self.ops().flushLate(&l.seq, d);
                     }
                     const mtp_d = if (self.head != null) (if (l.draft) |*d| d else null) else null;
-                    if (self.ranks) |r| return try r.save(&l.seq, mtp_d);
                     if (self.dflash != null) if (l.dflash) |*dl| {
                         if (dl.end != at) return error.NotAtMark;
                     };
-                    const saved = try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, mtp_d);
-                    errdefer snap.drop(self.gpa, self.stream, saved);
+                    const saved = if (self.ranks) |r| try r.save(&l.seq, mtp_d) else try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, mtp_d);
+                    errdefer if (self.ranks) |r| r.dropSaved(saved) else snap.drop(self.gpa, self.stream, saved);
                     if (self.dflash != null) if (l.dflash) |*dl| {
                         var buf = try @import("cuda").DeviceBuffer.alloc(self.engine.driver, dflash2.ringBytes());
                         errdefer buf.free();
@@ -116,6 +116,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         saved.dflash_from = dl.from;
                         saved.dflash_end = dl.end;
                     };
+                    if (self.engine.dynamoe) |dm| dm.stampSnap(self.gpa, saved);
                     return saved;
                 }
 
@@ -127,6 +128,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const kept: *snap.Snap = @ptrCast(@alignCast(saved));
                     const mtp_d = if (self.head != null) (if (l.draft) |*d| d else null) else null;
                     if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= len) {
+                        s.reuse_failed = true;
+                    } else if (self.engine.dynamoe != null and !self.engine.dynamoe.?.checkOrRescueSnap(self.stream, kept.dynamoe_epoch, kept.dynamoe_bits, kept.dynamoe_touched, kept.dynamoe_prefix_manifest, kept.at, self.lanes.count())) {
                         s.reuse_failed = true;
                     } else if (l.dflash != null and (kept.dflash_buf == null or kept.dflash_end != kept.at)) {
                         s.reuse_failed = true;
@@ -153,10 +156,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const s: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
                     const l = try self.lane(s);
                     const kept: *snap.Snap = @ptrCast(@alignCast(saved));
+                    if (self.engine.dynamoe) |dm| if (!dm.checkOrRescueSnap(self.stream, kept.dynamoe_epoch, kept.dynamoe_bits, kept.dynamoe_touched, kept.dynamoe_prefix_manifest, kept.at, self.lanes.count())) return error.NoHeadState;
                     const mtp_d = if (self.head != null) (if (l.draft) |*d| d else null) else null;
                     if (l.dflash != null and (kept.dflash_buf == null or kept.dflash_end != kept.at)) return error.NoHeadState;
-                    if (self.ranks) |r| return r.restore(&l.seq, mtp_d, kept);
-                    try snap.restore(self.stream, &l.seq, mtp_d, kept);
+                    if (self.ranks) |r| try r.restore(&l.seq, mtp_d, kept) else try snap.restore(self.stream, &l.seq, mtp_d, kept);
                     if (l.dflash) |*dl| {
                         try dl.restoreRings(self.stream, kept.dflash_buf.?.ptr, kept.dflash_from, kept.dflash_end);
                         try self.stream.synchronize();

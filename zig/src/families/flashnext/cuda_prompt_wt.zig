@@ -126,9 +126,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             norm_offset: f32 = 0,
 
             pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Store {
-                const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
-                defer gpa.free(index);
-                const text = try std.Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26));
+                const text = try core.safetensors.index.readIndexRequired(gpa, io, dir);
                 defer gpa.free(text);
                 const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
                 errdefer parsed.deinit();

@@ -61,6 +61,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             add_streams: cuda.Function,
             prep: cuda.Function,
             prep_media: cuda.Function,
+            prep_fp4: cuda.Function,
+            prep_media_fp4: cuda.Function,
             pool_media: cuda.Function,
             gate: cuda.Function,
             pool: cuda.Function,
@@ -70,6 +72,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             chunks_ahead: cuda.Function,
             chunks_one: cuda.Function,
             fused: cuda.Function,
+            chunks_fp4: cuda.Function,
+            chunks_one_fp4: cuda.Function,
+            fused_fp4: cuda.Function,
             merge: cuda.Function,
             /// The cache entries through a page table (TF_FLASHNEXT_KV_PAGES).
             prep_paged: cuda.Function,
@@ -80,9 +85,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             chunks_ahead_paged: cuda.Function,
             /// A shared round's lanes in one launch a kernel (flashnext_attn_lanes.cuh, TF_FLASHNEXT_ATTN_LANES=1).
             prep_lanes: cuda.Function,
+            prep_lanes_fp4: cuda.Function,
             pool_lanes: cuda.Function,
             scores_lanes: cuda.Function,
             chunks_lanes: cuda.Function,
+            chunks_lanes_fp4: cuda.Function,
             merge_lanes: cuda.Function,
             chunks_one_paged: cuda.Function,
             fused_paged: cuda.Function,
@@ -166,6 +173,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .add_streams = try g.hc.function("fn_add_streams"),
                     .prep = try g.attn.function("fn_attn_prep"),
                     .prep_media = try g.attn.function("fn_attn_prep_media"),
+                    .prep_fp4 = try g.attn.function("fn_attn_prep_fp4"),
+                    .prep_media_fp4 = try g.attn.function("fn_attn_prep_media_fp4"),
                     .pool_media = try g.attn.function("fn_qsa_pool_media"),
                     .gate = try g.attn.function("fn_attn_gate"),
                     .pool = try g.attn.function("fn_qsa_pool"),
@@ -175,6 +184,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .chunks_ahead = try g.attn.function("fn_attn_chunks_ahead"),
                     .chunks_one = try g.attn.function("fn_attn_chunks_one"),
                     .fused = try g.attn.function("fn_attn_fused"),
+                    .chunks_fp4 = try g.attn.function("fn_attn_chunks_fp4"),
+                    .chunks_one_fp4 = try g.attn.function("fn_attn_chunks_one_fp4"),
+                    .fused_fp4 = try g.attn.function("fn_attn_fused_fp4"),
                     .merge = try g.attn.function("fn_attn_merge"),
                     .prep_paged = try g.attn.function("fn_attn_prep_paged"),
                     .prep_media_paged = try g.attn.function("fn_attn_prep_media_paged"),
@@ -183,9 +195,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .scores_paged = try g.attn.function("fn_qsa_scores_paged"),
                     .chunks_ahead_paged = try g.attn.function("fn_attn_chunks_ahead_paged"),
                     .prep_lanes = try g.attn.function("fn_attn_prep_lanes"),
+                    .prep_lanes_fp4 = try g.attn.function("fn_attn_prep_lanes_fp4"),
                     .pool_lanes = try g.attn.function("fn_qsa_pool_lanes"),
                     .scores_lanes = try g.attn.function("fn_qsa_scores_lanes"),
                     .chunks_lanes = try g.attn.function("fn_attn_chunks_lanes"),
+                    .chunks_lanes_fp4 = try g.attn.function("fn_attn_chunks_lanes_fp4"),
                     .merge_lanes = try g.attn.function("fn_attn_merge_lanes"),
                     .chunks_one_paged = try g.attn.function("fn_attn_chunks_one_paged"),
                     .fused_paged = try g.attn.function("fn_attn_fused_paged"),
@@ -194,8 +208,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
                 try g.f.chunks_one.allowDynamicShared(oneSmem());
                 try g.f.fused.allowDynamicShared(oneSmem());
+                try g.f.chunks_fp4.allowDynamicShared(chunkSmem(1));
+                try g.f.chunks_one_fp4.allowDynamicShared(oneSmem());
+                try g.f.fused_fp4.allowDynamicShared(oneSmem());
                 try g.f.chunks_ahead_paged.allowDynamicShared(chunkSmem(2));
                 try g.f.chunks_lanes.allowDynamicShared(chunkSmem(2));
+                try g.f.chunks_lanes_fp4.allowDynamicShared(chunkSmem(1));
                 try g.f.chunks_one_paged.allowDynamicShared(oneSmem());
                 try g.f.fused_paged.allowDynamicShared(oneSmem());
                 return g;
@@ -261,7 +279,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 a.add(eps);
                 ints(&a, &.{ h.projN(), h.q, h.kv, wt.index_heads, wt.index_dim, wt.half });
                 if (pg.pt != 0) a.add(pg);
-                const f = if (pg.pt != 0) g.f.prep_paged else g.f.prep;
+                const f = if (pg.pt != 0) g.f.prep_paged else if (Heads.kvFp4()) g.f.prep_fp4 else g.f.prep;
                 try g.go(f, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
             }
 
@@ -276,6 +294,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 a.add(@as(f32, 0.0625));
                 ints(&a, &.{ wt.index_idw, @intFromBool(qsa) });
                 if (pg.pt != 0) a.add(pg);
+                if (pg.pt == 0 and Heads.kvFp4()) {
+                    const use_one = rows > ahead_rows;
+                    return g.go(if (use_one) g.f.chunks_one_fp4 else g.f.chunks_fp4, s, .{ rows, kv, chunks }, 128, if (use_one) oneSmem() else chunkSmem(1), &a);
+                }
                 const ahead = rows <= ahead_rows;
                 const f = if (ahead) g.f.chunks_ahead else g.f.chunks_one;
                 const paged = if (ahead) g.f.chunks_ahead_paged else g.f.chunks_one_paged;
@@ -293,7 +315,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 a.add(@as(f32, 0.0625));
                 ints(&a, &.{ wt.index_idw, 1 });
                 if (pg.pt != 0) a.add(pg);
-                try g.go(if (pg.pt != 0) g.f.fused_paged else g.f.fused, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
+                const f = if (pg.pt != 0) g.f.fused_paged else if (Heads.kvFp4()) g.f.fused_fp4 else g.f.fused;
+                try g.go(f, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
             }
 
             pub fn attnMerge(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, pos: u64, out: u64, nk: u64, sparse: u64, rows: usize, h: Heads, qsa: bool) !void {
@@ -338,7 +361,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 ptrs(&a, &.{ proj, lp, li, q_scale, k_scale, i_scale, inv, q, iq });
                 a.add(eps);
                 ints(&a, &.{ wt.proj_n, wt.q_heads, wt.kv_heads, wt.index_heads, wt.index_dim, wt.half });
-                try g.go(g.f.prep_lanes, s, .{ rows, wt.q_heads + wt.kv_heads + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
+                const f = if (Heads.kvFp4()) g.f.prep_lanes_fp4 else g.f.prep_lanes;
+                try g.go(f, s, .{ rows, wt.q_heads + wt.kv_heads + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
             }
 
             /// qsaPool for `lanes` lanes of up to `max_rows` rows each.
@@ -368,7 +392,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 ints(&a, &.{ wt.q_heads, kv, group, 512, wt.nch });
                 a.add(@as(f32, 0.0625));
                 ints(&a, &.{ wt.index_idw, 1 });
-                try g.go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, chunkSmem(2), &a);
+                const fp4 = Heads.kvFp4();
+                try g.go(if (fp4) g.f.chunks_lanes_fp4 else g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, if (fp4) chunkSmem(1) else chunkSmem(2), &a);
             }
 
             /// attnMerge (sparse) over the round's rows.
@@ -477,7 +502,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             /// hcWriteback then hcNormalize with `scale` into `norm`, one block a row.
             pub fn hcWritebackNorm(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, scale: u64, norm: u64, eps: f32, rs: usize, rows: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize) !void {
-                if (dims != 2560 or streams != 4) return error.RowShape;
+                if ((dims != 2560 and dims != 2048) or streams != 4) return error.RowShape;
                 var a: cuda.Args = .{};
                 const grid: [3]usize = .{ rows, 1, 1 };
                 switch (mode) {

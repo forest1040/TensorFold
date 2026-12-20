@@ -236,7 +236,14 @@ fn denseAs(format: @import("mtp_weights.zig").Format, gpa: std.mem.Allocator, dr
     return p;
 }
 
-/// E4M3 codes and UE8M0 group-32 scales are permuted only; calibration metadata is not applied as another scale.
+/// Opt-in TF_FLASHNEXT_DENSE_E2M3=1: pack MXFP8 dense/HC/lm_head projections into OCP FP6 E2M3 (6.25 bpw, -24.2% bytes).
+pub fn denseE2m3Enabled() bool {
+    const raw = std.c.getenv("TF_FLASHNEXT_DENSE_E2M3") orelse return false;
+    const s = std.mem.span(raw);
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
+/// E4M3 codes and UE8M0 group-32 scales are permuted (or quantized to OCP FP6 E2M3 when TF_FLASHNEXT_DENSE_E2M3=1).
 pub fn mxfp8(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safetensors.Tensor, s: core.safetensors.Tensor) !Projection {
     if (w.rank != 2 or w.dtype != .f8_e4m3 or w.dim(0) == 0 or w.dim(1) == 0 or w.dim(1) % 64 != 0)
         return error.UnexpectedTensor;
@@ -245,6 +252,25 @@ pub fn mxfp8(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safeten
     const count = try std.math.mul(usize, n, k);
     if (w.bytes.len != count or !s.is(.u8, &.{ n, k / 32 }) or s.bytes.len != count / 32)
         return error.UnexpectedTensor;
+    if (denseE2m3Enabled()) {
+        const codes = try gpa.alloc(u8, cuda.e2m3.packedCodeBytes(n, k));
+        defer gpa.free(codes);
+        const scales = try gpa.alloc(u8, cuda.e2m3.padded(n) * (k / 32));
+        defer gpa.free(scales);
+        if (cuda.kernels.built_sm != null and cuda.kernels.built_sm.? == 70) {
+            try cuda.e2m3.quantizeMxfp8ToQpn6(gpa, codes, scales, w.bytes, s.bytes, n, k);
+        } else {
+            try cuda.e2m3.quantizeMxfp8ToTiles(gpa, codes, scales, w.bytes, s.bytes, n, k);
+        }
+        var p = Projection.empty(driver);
+        p.w = try cuda.DeviceBuffer.fromHost(driver, codes);
+        errdefer p.w.free();
+        p.s = try cuda.DeviceBuffer.fromHost(driver, scales);
+        p.n = n;
+        p.k = k;
+        p.native = cuda.e2m3.weight(p.w.ptr, p.s.ptr, n, k);
+        return p;
+    }
     const codes = try gpa.alloc(u8, cuda.mxfp8.padded(n) * k);
     defer gpa.free(codes);
     const scales = try gpa.alloc(u8, codes.len / 32);
@@ -261,6 +287,43 @@ pub fn mxfp8(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safeten
     return p;
 }
 
+/// Pre-packed SiOQ row-major OCP FP6 E2M3 codes ([n, k*3/4] U8, 3 B / 4 weights) and UE8M0 scales ([n, k/32] U8) packed for qmmf.
+pub fn e2m3(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safetensors.Tensor, s: core.safetensors.Tensor) !Projection {
+    if (w.rank != 2 or w.dtype != .u8 or w.dim(0) == 0 or w.dim(1) == 0) return error.UnexpectedTensor;
+    if (s.rank != 2 or (s.dtype != .u8 and s.dtype != .f8_e8m0) or s.dim(0) != w.dim(0) or s.dim(1) == 0)
+        return error.UnexpectedTensor;
+    const n = w.dim(0);
+    const k = try std.math.mul(usize, s.dim(1), 32);
+    const row_bytes = (k / 4) * 3;
+    if (k % 64 != 0 or w.dim(1) != row_bytes) return error.UnexpectedTensor;
+    if (w.bytes.len != try std.math.mul(usize, n, row_bytes) or s.bytes.len != try std.math.mul(usize, n, k / 32))
+        return error.UnexpectedTensor;
+    const codes = try gpa.alloc(u8, cuda.e2m3.packedCodeBytes(n, k));
+    defer gpa.free(codes);
+    const scales = try gpa.alloc(u8, cuda.e2m3.padded(n) * (k / 32));
+    defer gpa.free(scales);
+    if (cuda.kernels.built_sm != null and cuda.kernels.built_sm.? == 70) {
+        if (w.fp6_split_4_2) return error.UnsupportedQuantization;
+        cuda.e2m3.packFromSioqQpn6(codes, w.bytes, n, k);
+        cuda.e2m3.packScalesQpn6(scales, s.bytes, n, k);
+    } else {
+        if (w.fp6_split_4_2) {
+            cuda.e2m3.packFromSioqSplit42(codes, w.bytes, n, k);
+        } else {
+            cuda.e2m3.packFromSioqRowMajor(codes, w.bytes, n, k);
+        }
+        cuda.e2m3.packScales(scales, s.bytes, n, k);
+    }
+    var p = Projection.empty(driver);
+    p.w = try cuda.DeviceBuffer.fromHost(driver, codes);
+    errdefer p.w.free();
+    p.s = try cuda.DeviceBuffer.fromHost(driver, scales);
+    p.n = n;
+    p.k = k;
+    p.native = cuda.e2m3.weight(p.w.ptr, p.s.ptr, n, k);
+    return p;
+}
+
 /// NVFP4 e2m1 codes [n, k/2], e4m3 group-16 scales [n, k/16], and f32 global scale packed for qmmf.
 pub fn nvfp4(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safetensors.Tensor, s: core.safetensors.Tensor, global_scale: f32) !Projection {
     if (w.rank != 2 or w.dtype != .u8 or w.dim(0) == 0 or w.dim(1) == 0 or w.dim(1) % 32 != 0)
@@ -274,8 +337,13 @@ pub fn nvfp4(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safeten
     defer gpa.free(words);
     const scales = try gpa.alloc(u8, npad * (k / 16));
     defer gpa.free(scales);
-    cuda.nvfp4.packWords(words, w.bytes, n, k);
-    cuda.nvfp4.packScales(scales, s.bytes, n, k);
+    if (cuda.kernels.built_sm != null and cuda.kernels.built_sm.? == 70) {
+        cuda.nvfp4.packWordsQpn2(words, w.bytes, n, k);
+        cuda.nvfp4.packScalesQpn2(scales, s.bytes, n, k);
+    } else {
+        cuda.nvfp4.packWords(words, w.bytes, n, k);
+        cuda.nvfp4.packScales(scales, s.bytes, n, k);
+    }
     var p = Projection.empty(driver);
     p.w = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(words));
     errdefer p.w.free();
@@ -306,6 +374,50 @@ pub fn dequantMicroBf16(a: std.mem.Allocator, codes: []const u8, scales: []const
         for (0..sg) |g| {
             const sc = ue8m0(srow[g]);
             for (0..32) |j| dst[g * 32 + j] = core.quant.convert.bf16(@as(f32, @floatCast(core.quant.fp8.e4m3(crow[g * 32 + j]))) * sc);
+        }
+    }
+    return out;
+}
+
+/// Dequantize all or selected rows of a pre-packed SiOQ row-major or v0.9.6 split 4+2 E2M3 projection into BF16 u16s.
+pub fn dequantE2m3Bf16(a: std.mem.Allocator, codes: []const u8, scales: []const u8, n: usize, k: usize, ids: ?[]const u32, fp6_split_4_2: bool) ![]u16 {
+    const out_rows = if (ids) |s| s.len else n;
+    const out = try a.alloc(u16, try std.math.mul(usize, out_rows, k));
+    errdefer a.free(out);
+    const lo_bytes = k / 2;
+    const row_bytes = (k / 4) * 3;
+    const sg = k / 32;
+    for (0..out_rows) |oi| {
+        const ri: usize = if (ids) |s| s[oi] else oi;
+        if (ri >= n) return error.UnexpectedTensor;
+        const crow = codes[ri * row_bytes ..][0..row_bytes];
+        const srow = scales[ri * sg ..][0..sg];
+        const dst = out[oi * k ..][0..k];
+        if (fp6_split_4_2) {
+            const lo = crow[0..lo_bytes];
+            const hi = crow[lo_bytes..row_bytes];
+            for (0..sg) |g| {
+                const sc = ue8m0(srow[g]);
+                for (0..32) |j| {
+                    const col = g * 32 + j;
+                    const lb = lo[col >> 1];
+                    const lo4: u8 = if ((col & 1) == 0) (lb & 0x0F) else (lb >> 4);
+                    const hi2: u8 = (hi[col >> 2] >> @intCast((col & 3) * 2)) & 0x03;
+                    dst[col] = core.quant.convert.bf16(cuda.e2m3.decodeE2m3(lo4 | (hi2 << 4)) * sc);
+                }
+            }
+        } else {
+            for (0..sg) |g| {
+                const sc = ue8m0(srow[g]);
+                for (0..8) |q| {
+                    const bp = g * 24 + q * 3;
+                    const bits24: u32 = @as(u32, crow[bp]) | (@as(u32, crow[bp + 1]) << 8) | (@as(u32, crow[bp + 2]) << 16);
+                    inline for (0..4) |sub| {
+                        const c6: u8 = @truncate((bits24 >> @intCast(sub * 6)) & 0x3F);
+                        dst[g * 32 + q * 4 + sub] = core.quant.convert.bf16(cuda.e2m3.decodeE2m3(c6) * sc);
+                    }
+                }
+            }
         }
     }
     return out;

@@ -24,7 +24,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             for (o.e.layers[0..o.e.n_layers], 0..) |*lw, layer| {
                 if (!lw.linear) continue;
                 const lk = d.keep.layers[layer];
-                t.j[n] = .{ .win = seq.conv[n].ptr, .hist = lk.hist, .rows = lk.proj, .stride = @intCast(gdn.proj_width), .taps = @intCast(gdn.taps - 1), .c = @intCast(gdn.conv_dim) };
+                t.j[n] = .{ .win = seq.conv[n].ptr, .hist = lk.hist, .rows = lk.proj, .stride = @intCast(lw.heads.projWidth()), .taps = @intCast(gdn.taps - 1), .c = @intCast(lw.heads.convDim()) };
                 n += 1;
             }
             t.j[n] = .{ .win = seq.tail.ptr, .hist = d.saved.ptr + d.layout.tail_at, .rows = d.saved.ptr + d.layout.nrow_at, .stride = @intCast(wt.wide), .taps = @intCast(wt.ple_tail_n), .c = @intCast(wt.wide) };

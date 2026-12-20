@@ -31,6 +31,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// fn_gdn_rows over `rows` rows from `state`, in place or (state_out) to fn_gdn_rows_to's; readouts into ys.
         pub fn chain(self: anytype, g: *const Gdn, h: Heads, gq: u64, gk: u64, gv: u64, ggb: u64, state: u64, state_out: u64, rows: usize, ys: u64) !void {
+            if (gdn.dk == 128 and gdn.dv == 128) {
+                if (self.k.native_lane.sm70_cublas) |sc| {
+                    if (sc.w6_gdn) return sc.runGdnRowsV4(self.stream, gq, gk, gv, ggb, state, if (state_out != 0) state_out else state, rows, h.nk, h.nv, ys);
+                }
+            }
             var a: cuda.Args = .{};
             a.add(gq);
             a.add(gk);

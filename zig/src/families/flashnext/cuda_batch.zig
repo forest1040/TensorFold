@@ -94,6 +94,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         pub const scoreStride = parts.scoreStride;
         pub const scoreBytes = parts.scoreBytes;
         pub const Lane = parts.Lane;
+        pub const Rank2BankSlot = parts.Rank2BankSlot;
+        pub const Rank2View = parts.Rank2View;
         pub const Model = parts.Model;
         const Gather = parts.Gather;
 
@@ -138,12 +140,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 prof: ?*round_prof.Prof = null,
                 /// Looped overlay LoRAs for this step (cuda_loop_pass.zig); null uses stock blocks.
                 lora: ?@import("cuda_loop_state.zig").At = null,
+                /// True when sm70_cublas.f16Mixed() holds the exact FP16 twin of s.mixed for rows 0..n (n <= 16).
+                mixed_f16: bool = false,
 
                 // ---- launches ----
 
                 /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); the slices.
                 pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
-                    return if (w.isSplitParts()) hc.laneParts(self, x, w, out, m, sk) else tiles.matmul(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk, tiles.reducedOk(self.tri));
+                    return self.laneF16(x, 0, xs, w, out, part, m, sk);
+                }
+
+                pub fn laneF16(self: *Self, x: u64, x_f16: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
+                    return if (w.isSplitParts()) hc.lanePartsF16(self, x, x_f16, w, out, m, sk) else tiles.matmulF16(self.k, self.stream, x, x_f16, xs, w, out, part, self.s.native_part, m, sk, tiles.reducedOk(self.tri));
                 }
                 pub fn sumSlices(self: *Self, part: u64, out: u64, bf16: bool, n: usize, sk: usize) !void {
                     return ops.sumSlices(self.k, self.stream, part, out, bf16, n, sk);
@@ -205,6 +213,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
                 /// readout, keeping what its backward reads (rows r0 = 0 on): streams, normed rows, v, up.
                 pub fn readoutKeep(self: *Self, hc_w: HcW, r0: usize, n: usize, keep: HcKeep) !void {
+                    self.mixed_f16 = false;
                     const s = self.s;
                     const h = s.h + r0 * wide * 2;
                     const pss = s.pss + r0 * pss_n * 4;
@@ -266,7 +275,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const g = try self.k.gdnSet(h); // before any launch: the full kernels, or the _h8 twins for a rank's half
                     const pw = h.projWidth();
                     const cd = h.convDim();
-                    _ = try self.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, n, 1);
+                    const mixed_f16_ptr: u64 = if (self.mixed_f16 and n <= 32) (if (self.k.native_lane.sm70_cublas) |sc| sc.f16Mixed() else 0) else 0;
+                    _ = try self.laneF16(s.mixed, mixed_f16_ptr, s.xsm, lw.proj, s.proj, s.dummy, n, 1);
                     if (self.lora) |at| try loop_pass.gdnProj(self, at, pw);
                     // a lone pass keeps its projection and conv window; a shared pass keeps each lane's own
                     if (self.lanes.len == 0) {
@@ -276,9 +286,34 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     // every row's conv, norms and gates, the recurrence, then the gated norm
                     const vsplit = self.lanes.len == 0 and n >= 64 and keep.log == 0 and h.eql(.full) and self.k.gdn_vsplit != null;
                     const fused = !vsplit and self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
-                    const cuts = try marks.cuts(self, li, fused or vsplit);
+                    const sm70_wy_cuts = if (self.k.native_lane.sm70_cublas) |sc| sc.wy_cuts else false;
+                    const sm70_wy_on: bool = blk_wy: {
+                        if (self.k.native_lane.sm70_cublas == null) break :blk_wy false;
+                        const min_wy_n: usize = if (sm70_wy_cuts) 64 else 128;
+                        if (self.lanes.len != 0 or n < min_wy_n or keep.log != 0) break :blk_wy false;
+                        if (!sm70_wy_cuts and marks.inPass(self)) break :blk_wy false;
+                        if (std.c.getenv("TF_SM70_GDN_WY")) |raw| {
+                            if (std.mem.eql(u8, std.mem.span(raw), "0")) break :blk_wy false;
+                        }
+                        break :blk_wy true;
+                    };
+                    const cuts = try marks.cuts(self, li, fused or vsplit or sm70_wy_on);
                     if (fused and keep.log != 0) return error.UnexpectedTensor;
-                    if (fused) {
+                    const sm70_single_lane = self.lanes.len == 1 and self.lanes[0].keep == null and self.lanes[0].rows == n and (if (self.k.native_lane.sm70_cublas) |sc| sc.w6_gdn else false);
+                    var conv_shifted = false;
+                    if (sm70_wy_on) {
+                        const st = self.seq.state[li].ptr;
+                        const st_out = if (keep.state_out != 0) keep.state_out else st;
+                        if (sm70_wy_cuts and marks.inPass(self)) {
+                            const wy_cuts = [_]cuda.qmmf.Sm70Cublas.GdnCut{
+                                .{ .row = cuts[0].row, .state = cuts[0].state },
+                                .{ .row = cuts[1].row, .state = cuts[1].state },
+                            };
+                            try self.k.native_lane.sm70_cublas.?.runGdnWyWithCuts(self.stream, s.proj, self.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, st, st_out, s.ys, n, h.nk, h.nv, &wy_cuts);
+                        } else {
+                            try self.k.native_lane.sm70_cublas.?.runGdnWy(self.stream, s.proj, self.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, st, st_out, s.ys, n, h.nk, h.nv);
+                        }
+                    } else if (fused) {
                         // the three in one kernel a value head: the same per-row op sequences
                         const st = self.seq.state[li].ptr;
                         const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
@@ -287,11 +322,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
                         try gdn_launch.vsplit(self, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys, cuts);
                     } else if (self.lanes.len == 0 and keep.log != 0) {
-                        // pending rows (one GPU, whole heads: --tp refuses them): the window into the log
+                        // pending rows (one or two GPUs, full or half heads): the window into the log
                         try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
-                        try late.chain(self.k, self.stream, s.gq, keep, self.seq.state[li].ptr, n, s.ys);
-                    } else if (self.lanes.len == 0) {
-                        try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                        try late.chain(self.k, self.stream, lw, s.gq, keep, self.seq.state[li].ptr, n, s.ys);
+                    } else if (self.lanes.len == 0 or sm70_single_lane) {
+                        const sm70_fused_conv = if (self.k.native_lane.sm70_cublas) |sc| (sc.hasFusedConv() and n <= 16 and gdn.taps == 4 and gdn.dk == 128 and gdn.dv == 128) else false;
+                        if (sm70_fused_conv) {
+                            try self.k.native_lane.sm70_cublas.?.runGdnFrontShift(self.stream, s.proj, self.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, s.gq, s.gk, s.gv, s.ggb, n, h.nk, h.nv);
+                            conv_shifted = true;
+                        } else {
+                            try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                        }
                         try gdn_launch.chain(self, g, h, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys);
                     } else if (!try gdn_lanes.once(self, lw, layer, li)) {
                         // shared rounds: each lane's rows kept, fronted and chained on its own conv window and state
@@ -306,7 +347,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                             try self.copy(lk.hist, l.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
                             if (lk.log != 0) {
                                 try late.front(self.k, self.stream, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, lk);
-                                try late.chain(self.k, self.stream, s.gq + qk, lk, l.seq.state[li].ptr, l.rows, s.ys + v);
+                                try late.chain(self.k, self.stream, lw, s.gq + qk, lk, l.seq.state[li].ptr, l.rows, s.ys + v);
                             } else {
                                 try gdn_launch.front(self, g, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb);
                                 try gdn_launch.chain(self, g, h, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb, l.seq.state[li].ptr, lk.state_out, l.rows, s.ys + v);
@@ -316,9 +357,21 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                             row0 += l.rows;
                         }
                     }
-                    if (!fused) try gdn_fused.norm(g.norm, self.k.pdl, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
-                    if (self.lanes.len == 0) try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, n, gdn.taps - 1, cd);
-                    self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
+                    var gout_f16: u64 = 0;
+                    if (!fused or sm70_wy_on) {
+                        if (self.k.native_lane.sm70_cublas) |sc| {
+                            if (sc.w6_gdn and gdn.dv == 128) {
+                                if (sc.w6_f16 and n <= 32) gout_f16 = sc.f16Gout();
+                                try sc.runGdnNormF16(self.stream, s.ys, s.proj, lw.norm.ptr, eps, cd, pw, h.nv, s.gout, gout_f16, s.gxs, n);
+                            } else {
+                                try gdn_fused.norm(g.norm, self.k.pdl, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
+                            }
+                        } else {
+                            try gdn_fused.norm(g.norm, self.k.pdl, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
+                        }
+                    }
+                    if ((self.lanes.len == 0 or sm70_single_lane) and !conv_shifted) try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, n, gdn.taps - 1, cd);
+                    self.out_slices = try split_lane.outF16(self, s.gout, gout_f16, s.gxs, lw);
                     if (self.lora) |at| try loop_pass.outProj(self, at, s.gout, true);
                 }
 
@@ -338,34 +391,67 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const pa = s.proj;
                     const h = lw.heads;
                     const pn = h.projN();
-                    _ = try self.lane(s.mixed, s.xsm, lw.proj, pa, s.dummy, n, 1);
+                    const mixed_f16_ptr: u64 = if (self.mixed_f16 and n <= 32) (if (self.k.native_lane.sm70_cublas) |sc| sc.f16Mixed() else 0) else 0;
+                    _ = try self.laneF16(s.mixed, mixed_f16_ptr, s.xsm, lw.proj, pa, s.dummy, n, 1);
                     if (self.lora) |at| try loop_pass.attnProj(self, at, pn);
                     const qw2 = h.q * 2 * head_dim;
                     const kw = h.kv * head_dim;
                     try self.copyCols(pa, pn, keep.pq, qw2, qw2, n);
                     try self.copyCols(pa + qw2 * 2, pn, keep.pk, kw, kw, n);
                     try self.copyCols(pa + (qw2 + kw) * 2, pn, keep.pv, kw, kw, n);
-                    if (self.lanes_attn) {
-                        try batch_lanes.attn(self, lw, ai, pa);
-                    } else if (self.lanes.len > 0) {
-                        // shared rounds: each lane's rope, cache writes, selection and attention
+                    var gated_f16: u64 = 0;
+                    const gated = if (keep.gated != 0) keep.gated else s.gated;
+                    const single_lane_qsa = self.lanes.len == 1 and self.lanes[0].rows == n;
+                    const sm70_qsa_gate = (if (self.k.native_lane.sm70_cublas) |sc| sc.w6_qsa else false) and
+                        !self.lanes_attn and (self.lanes.len == 0 or single_lane_qsa) and n <= 16 and
+                        self.seq.pg.pt == 0 and !@import("cuda_heads.zig").NS(S).Heads.kvFp4() and
+                        head_dim == 256 and h.q / h.kv <= 8 and keep.gated == 0;
+                    if (sm70_qsa_gate) {
+                        const sc = self.k.native_lane.sm70_cublas.?;
                         const own_seq = self.seq;
                         const own_pos0 = self.pos0;
-                        defer {
+                        if (single_lane_qsa) {
+                            self.seq = self.lanes[0].seq;
+                            self.pos0 = self.lanes[0].pos;
+                        }
+                        defer if (single_lane_qsa) {
                             self.seq = own_seq;
                             self.pos0 = own_pos0;
-                        }
-                        var row0: usize = 0;
-                        for (self.lanes, 0..) |l, i| {
-                            self.seq = l.seq;
-                            self.pos0 = l.pos;
-                            try self.attnRows(lw, ai, pa + row0 * pn * 2, l.rows, .{ .pos = s.pos + i * 16, .q = s.q + row0 * h.q * head_dim * 2, .iq = s.iq + row0 * index_heads * index_dim * 2, .ao = s.ao + row0 * h.q * head_dim * 2 });
-                            row0 += l.rows;
-                        }
-                    } else try self.attnRows(lw, ai, pa, n, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao });
-                    const gated = if (keep.gated != 0) keep.gated else s.gated;
-                    try self.tri.attnGate(s.ao, pa, gated, s.gxs_attn, n, pn, h.q, head_dim);
-                    self.out_slices = try split_lane.out(self, gated, s.gxs_attn, lw);
+                        };
+                        try self.attnRowsCache(lw, ai, pa, n, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao });
+                        const ends = self.pos0 + n;
+                        if (ends > self.seq.cap) return error.UnexpectedTensor;
+                        const nb = scoreStride(self.seq.cap);
+                        if (ends / ratio > top) try self.tri.qsaScores(s.iq, self.seq.pooled[ai].ptr, s.pos, self.seq.scores, nb, n, @min(nb, cdiv(ends, ratio)), self.seq.pg);
+                        try @import("cuda_qsa_select.zig").NS(S).run(self, n, ends, s.pos, s.qids, s.qnk, s.qspr, nb);
+                        const chunks = cdiv(@min(ends, wt.dense_keys), 512);
+                        const max_sk = @max(@as(usize, 1), (att_rows * nch) / n);
+                        const want_sk: usize = if (n == 1) @min(chunks * 4, 16) else if (n <= 4) @min(chunks * 2, 8) else chunks;
+                        const sk_kv: usize = @min(want_sk, max_sk);
+                        if (sc.w6_f16 and n <= 32) gated_f16 = sc.f16Ao();
+                        try sc.runQsaDecodeGateF16(self.stream, s.q, self.seq.kc[ai].ptr, self.seq.vc[ai].ptr, s.pos, s.qids, s.qnk, s.qspr, s.po, s.pm, s.pl, pa, gated, gated_f16, s.gxs_attn, n, h.q, h.kv, idw, pn, sk_kv);
+                    } else {
+                        if (self.lanes_attn) {
+                            try batch_lanes.attn(self, lw, ai, pa);
+                        } else if (self.lanes.len > 0) {
+                            // shared rounds: each lane's rope, cache writes, selection and attention
+                            const own_seq = self.seq;
+                            const own_pos0 = self.pos0;
+                            defer {
+                                self.seq = own_seq;
+                                self.pos0 = own_pos0;
+                            }
+                            var row0: usize = 0;
+                            for (self.lanes, 0..) |l, i| {
+                                self.seq = l.seq;
+                                self.pos0 = l.pos;
+                                try self.attnRows(lw, ai, pa + row0 * pn * 2, l.rows, .{ .pos = s.pos + i * 16, .q = s.q + row0 * h.q * head_dim * 2, .iq = s.iq + row0 * index_heads * index_dim * 2, .ao = s.ao + row0 * h.q * head_dim * 2 });
+                                row0 += l.rows;
+                            }
+                        } else try self.attnRows(lw, ai, pa, n, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao });
+                        try self.tri.attnGate(s.ao, pa, gated, s.gxs_attn, n, pn, h.q, head_dim);
+                    }
+                    self.out_slices = try split_lane.outF16(self, gated, gated_f16, s.gxs_attn, lw);
                     if (self.lora) |at| try loop_pass.outProj(self, at, gated, false);
                 }
 
@@ -410,7 +496,32 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                                 try self.tri.attnMerge(s.po, s.pm, s.pl, pos, at.ao + r0 * qr, s.qnk, s.qspr, m, h, true);
                             }
                         }
-                        if (fused) try self.tri.attnFused(at.q + g0 * qr, kc, vc, at.pos + (g0 / att_rows) * 16, at.ao + g0 * qr, s.qids, s.qnk, s.qspr, gm, h, pg);
+                        if (fused) {
+                            if (self.k.native_lane.sm70_cublas) |sc| {
+                                if (pg.pt == 0 and !@import("cuda_heads.zig").NS(S).Heads.kvFp4() and head_dim == 256 and h.q / h.kv <= 8) {
+                                    const g_start = self.pos0 + g0;
+                                    if (g_start + gm <= wt.dense_keys) {
+                                        try sc.runQsaPrefill(self.stream, at.q + g0 * qr, kc, vc, at.pos + (g0 / att_rows) * 16, s.qids, s.qnk, s.qspr, at.ao + g0 * qr, gm, h.q, h.kv, idw, true);
+                                    } else if (g_start < wt.dense_keys) {
+                                        // Split at dense_keys boundary (aligned to att_rows=16) so dense prefix uses fast Br=32 HMMA!
+                                        const dense_m = ((wt.dense_keys - g_start) / att_rows) * att_rows;
+                                        if (dense_m > 0) {
+                                            try sc.runQsaPrefill(self.stream, at.q + g0 * qr, kc, vc, at.pos + (g0 / att_rows) * 16, s.qids, s.qnk, s.qspr, at.ao + g0 * qr, dense_m, h.q, h.kv, idw, true);
+                                        }
+                                        const sp_m = gm - dense_m;
+                                        if (sp_m > 0) {
+                                            try sc.runQsaPrefill(self.stream, at.q + (g0 + dense_m) * qr, kc, vc, at.pos + ((g0 + dense_m) / att_rows) * 16, s.qids + dense_m * idw * 4, s.qnk + dense_m * 4, s.qspr + dense_m * 4, at.ao + (g0 + dense_m) * qr, sp_m, h.q, h.kv, idw, false);
+                                        }
+                                    } else {
+                                        try sc.runQsaPrefill(self.stream, at.q + g0 * qr, kc, vc, at.pos + (g0 / att_rows) * 16, s.qids, s.qnk, s.qspr, at.ao + g0 * qr, gm, h.q, h.kv, idw, false);
+                                    }
+                                } else {
+                                    try self.tri.attnFused(at.q + g0 * qr, kc, vc, at.pos + (g0 / att_rows) * 16, at.ao + g0 * qr, s.qids, s.qnk, s.qspr, gm, h, pg);
+                                }
+                            } else {
+                                try self.tri.attnFused(at.q + g0 * qr, kc, vc, at.pos + (g0 / att_rows) * 16, at.ao + g0 * qr, s.qids, s.qnk, s.qspr, gm, h, pg);
+                            }
+                        }
                     }
                 }
 
@@ -425,14 +536,29 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const n = self.rows;
                     const pairs = n * s.slots;
                     try self.copy(keep.moe_x, s.mixed, n * dims * 2);
-                    try self.tri.routerMany(s.mixed, lw.router.ptr, s.router_l, dims, n);
+                    const router_fast = if (n >= 64) blk_rt: {
+                        if (self.k.native_lane.sm70_cublas) |sc| {
+                            break :blk_rt try sc.runRouterGemm(self.stream, s.mixed, lw.router.ptr, s.router_l, n, experts_n + 1, dims);
+                        }
+                        break :blk_rt false;
+                    } else if (n <= 32 and self.mixed_f16) blk_rf16: {
+                        if (self.k.native_lane.sm70_cublas) |sc| {
+                            if (sc.w6_moe and sc.w6_f16) {
+                                try sc.runRouterF16(self.stream, sc.f16Mixed(), lw.router.ptr, s.router_l, n, dims, experts_n + 1);
+                                break :blk_rf16 true;
+                            }
+                        }
+                        break :blk_rf16 false;
+                    } else false;
+                    if (!router_fast) try self.tri.routerMany(s.mixed, lw.router.ptr, s.router_l, dims, n);
                     if (self.lora) |at| try loop_pass.router(self, at);
                     try self.tri.topkMany(s.router_l, s.picks, s.wts, n, s.slots);
                     try self.copy(keep.moe_ids, s.picks, pairs * 4);
                     try self.copy(keep.moe_wts, s.wts, pairs * 4);
                     const e = experts_n + 1;
                     const plan: cuda.grouped.Plan = .{ .members = s.members, .items = s.items, .counts = s.counts, .rank = s.rank, .hist = s.hist };
-                    if (lw.native_experts) |*native| return moe_native.run(self, native, n, pairs, plan);
+                    const layer: usize = (@intFromPtr(lw) - @intFromPtr(self.m.layers.ptr)) / @sizeOf(Layer);
+                    if (lw.native_experts) |*native| return moe_native.run(self, layer, native, n, pairs, plan);
                     if (n >= 64) {
                         // prompt rows on 64-pair factored tiles, expert_rows' bits
                         try self.k.router.route(self.stream, s.picks, pairs, e, tk.fexp_tile, plan);
@@ -494,6 +620,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     self.pos0 = pos0;
                     self.pending = null;
                     self.pending_f32 = false;
+                    self.mixed_f16 = false;
                     if (prof) |p| p.begin();
                     // the gather writes the scratch's pinned rows, so the last pass's uploads must have read them first
                     if (!self.prepared and !self.staged) try s.ready();
@@ -523,7 +650,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         }
                         if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
                             try hc.writebackNorm(self, lw.attn_hc, 0, n);
-                            try hc.readoutNative(self, lw.attn_hc, 0, n);
+                            try hc.readoutNativeF16(self, lw.attn_hc, 0, n, dims == 2048 and streams == 4 and self.k.native_lane.sm70_cublas != null and n <= 32);
                         } else {
                             try self.writeback(0, n);
                             try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
@@ -552,20 +679,64 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         } else {
                             try self.attnBlockKeep(lw, wt.attnIndex(layer), keep);
                         }
+                        if (self.m.rank2) |r2| {
+                            const part_slices = @max(self.out_slices, 1);
+                            if (r2.bank_enabled and r2.bank_slots_ptr != 0) {
+                                try self.applyRank2Bank(r2, s.part, layer, 0, part_slices * n, 1, n);
+                            } else if (layer < r2.layers.len and r2.layers[layer].hasAttn()) {
+                                try self.applyRank2(r2, s.part, r2.layers[layer].attn_off, r2.layers[layer].attn_scale, part_slices * n, 1, n);
+                            }
+                        }
                         if (prof) |p| p.mark(.attn);
                         if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
                         const rs = n * dims;
                         if (layer + 1 == self.m.layers.len and @import("cuda_batch_input.zig").NS(S).unreadTail(self)) break; // head(.none) reads none of these rows
-                        if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
-                            try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, rs, n, dims, streams, 4, 1, 1, self.out_slices);
-                            try hc.readoutNative(self, lw.mlp_hc, 0, n);
+                        var mlp_n = n;
+                        var mlp_rs = rs;
+                        if (layer + 1 == self.m.layers.len and n > 1 and self.hooks.logits == .last and self.hooks.streams == 0 and self.hooks.keep == null and self.hooks.moe_add == null and self.lanes.len == 0) {
+                            // Only the final row contributes to last-token logits; slice to row 0 before L39 MLP + MoE + AR.
+                            const r = n - 1;
+                            try self.copy(s.h, s.h + r * wide * 2, wide * 2);
+                            try self.copy(s.pss, s.pss + r * pss_n * 4, pss_n * 4);
+                            try self.copy(s.inj, s.inj + r * streams * 2, streams * 2);
+                            for (0..self.out_slices) |sl| {
+                                try self.copy(s.part + sl * dims * 4, s.part + (sl * rs + r * dims) * 4, dims * 4);
+                            }
+                            self.rows = 1;
+                            mlp_n = 1;
+                            mlp_rs = dims;
+                        }
+                        if (hc.fuses(self, lw.mlp_hc, mlp_n, keep.mlp_hc)) {
+                            const use_sm70_mlp = dims == 2048 and streams == 4 and self.k.native_lane.sm70_cublas != null;
+                            if (use_sm70_mlp) {
+                                const sc = self.k.native_lane.sm70_cublas.?;
+                                try sc.runHcWbNorm(self.stream, 4, s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, if (sc.w6_f16 and mlp_n <= 32) sc.f16Norm() else 0, mlp_rs, eps, 1, 1, self.out_slices, mlp_n);
+                            } else {
+                                try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, mlp_rs, mlp_n, dims, streams, 4, 1, 1, self.out_slices);
+                            }
+                            try hc.readoutNativeF16(self, lw.mlp_hc, 0, mlp_n, use_sm70_mlp and mlp_n <= 32);
                         } else {
-                            try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", rs, n, dims, streams, 4, 1, 1, self.out_slices);
-                            try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
+                            try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", mlp_rs, mlp_n, dims, streams, 4, 1, 1, self.out_slices);
+                            try self.readoutKeep(lw.mlp_hc, 0, mlp_n, keep.mlp_hc);
                         }
                         if (prof) |p| p.mark(.readout);
                         try self.moeBlockKeep(lw, keep);
                         try self.moeAdds(layer, keep);
+                        if (self.m.rank2) |r2| {
+                            if (r2.bank_enabled and r2.bank_slots_ptr != 0) {
+                                if (self.pending_f32) {
+                                    try self.applyRank2Bank(r2, s.moe_f32, layer, 1, mlp_n, 1, mlp_n);
+                                } else {
+                                    try self.applyRank2Bank(r2, s.y, layer, 1, mlp_n * s.slots, s.slots, mlp_n);
+                                }
+                            } else if (layer < r2.layers.len and r2.layers[layer].hasMoe()) {
+                                if (self.pending_f32) {
+                                    try self.applyRank2(r2, s.moe_f32, r2.layers[layer].moe_off, r2.layers[layer].moe_scale, mlp_n, 1, mlp_n);
+                                } else {
+                                    try self.applyRank2(r2, s.y, r2.layers[layer].moe_off, r2.layers[layer].moe_scale, mlp_n * s.slots, s.slots, mlp_n);
+                                }
+                            }
+                        }
                         if (prof) |p| p.mark(.moe);
                         self.pending = layer;
                     }
@@ -585,6 +756,41 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 /// After a layer's experts, when something keeps its output: slots' fp32 sum, adds, branch.
                 pub fn moeAdds(self: *Self, layer: usize, keep: LayerKeep) !void {
                     return @import("cuda_batch_moe.zig").NS(S).moeAdds(self, layer, keep);
+                }
+
+                /// Exact rank-2 post-branch projection: `y[r, :] -= scale * (B (B^T y[r, :]))` on active rows.
+                fn applyRank2(self: *Self, r2: Rank2View, y_ptr: u64, b_off: usize, scale: f32, total_rows: usize, row_div: usize, row_mod: usize) !void {
+                    if (total_rows == 0) return;
+                    const b0 = r2.b_ptr + b_off;
+                    const b1 = b0 + dims * 4;
+                    var a: cuda.Args = .{};
+                    a.add(y_ptr);
+                    a.add(b0);
+                    a.add(b1);
+                    a.add(r2.row_active);
+                    a.add(scale);
+                    a.add(cint(total_rows));
+                    a.add(cint(dims));
+                    a.add(cint(row_div));
+                    a.add(cint(row_mod));
+                    try cuda.launch.launch(self.k.rank2_project, .{ .pdl = self.k.pdl, .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 256 } }, self.stream, &a);
+                }
+
+                /// R3/R4 W1: Static-graph K<=16 indirect rank-2 bank projection (`fn_rank2_bank_project_f32`).
+                /// Fixed device address `slots` table -> 0 CUDA graph recaptures across live mount/unmount!
+                fn applyRank2Bank(self: *Self, r2: Rank2View, y_ptr: u64, layer: usize, site: usize, total_rows: usize, row_div: usize, row_mod: usize) !void {
+                    if (total_rows == 0) return;
+                    const bank_fn = self.k.rank2_bank_project;
+                    const slot_table_ptr = r2.bank_slots_ptr + (layer * 2 + site) * 17 * @sizeOf(Rank2BankSlot);
+                    var a: cuda.Args = .{};
+                    a.add(y_ptr);
+                    a.add(slot_table_ptr);
+                    a.add(r2.row_active);
+                    a.add(cint(total_rows));
+                    a.add(cint(dims));
+                    a.add(cint(row_div));
+                    a.add(cint(row_mod));
+                    try cuda.launch.launch(bank_fn, .{ .pdl = self.k.pdl, .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 256 } }, self.stream, &a);
                 }
 
                 pub fn head(self: *Self, logits_host: ?[]u8) !void {

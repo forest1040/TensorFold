@@ -1,9 +1,10 @@
 //! Qwen4 uses Flash Next's maintained 128-wide recurrence with runtime heads, exact weight reads and explicit gating.
 const std = @import("std");
 const wo = @import("core").weight_only;
+const stepquant = @import("core").sioq_gdn_stepquant;
 pub const Gate = enum(c_int) { silu, sigmoid };
 pub const Control = @import("gdn_control_source.zig").Control;
-pub const Params = struct { rows: usize, keys: usize, values: usize, eps: f32, gate: Gate = .silu, weight_flags: u4 = 3, row_stride: usize = 0 };
+pub const Params = struct { rows: usize, keys: usize, values: usize, eps: f32, gate: Gate = .silu, weight_flags: u4 = 3, row_stride: usize = 0, last_only: bool = false };
 /// Widened storage retains checkpoint dtypes at the convolution and norm rounding nodes.
 pub fn weightFlags(conv_bf16: bool, norm_bf16: bool) u4 {
     return @as(u4, if (norm_bf16) 3 else 7) | @as(u4, if (conv_bf16) 8 else 0);
@@ -23,7 +24,7 @@ pub fn sizes(p: Params) !Sizes {
         .conv_state = try std.math.mul(usize, channels, 6),
         .conv_weight = try std.math.mul(usize, channels, if (p.weight_flags & 1 != 0) @as(usize, 16) else 8),
         .state = try std.math.mul(usize, p.values, 128 * 128 * 4),
-        .snapshots = try extent(p, state),
+        .snapshots = if (p.last_only) state else try extent(p, state),
         .scalar = try std.math.mul(usize, p.values, 4),
         .norm = if (p.weight_flags & 2 != 0) 512 else 256,
         .output = try std.math.mul(usize, try std.math.mul(usize, p.rows, p.values), 256),
@@ -44,7 +45,7 @@ pub fn saveConvMode(backend: anytype, p: Params, dest: anytype, projection: anyt
     const width = z.conv_state / 3;
     const input_stride = z.projection / p.rows;
     const stride = if (p.row_stride == 0) z.conv_state else p.row_stride;
-    if (last_only) {
+    if (last_only or p.last_only) {
         if (dest.len < z.conv_state or projection.len < z.projection or prior.len < z.conv_state) return error.Qwen4GdnBuffer;
         const r = p.rows - 1;
         for (0..3) |tap| {
@@ -117,11 +118,26 @@ pub fn validateMode(p: Params, ranges: [10]wo.Range, last_only: bool) !void {
     };
 }
 pub fn Kernels(comptime cuda: type) type {
+    const has_fast = @hasDecl(cuda, "kernels") and @hasDecl(cuda, "DeviceBuffer");
+    const OptBuf = if (has_fast) ?cuda.DeviceBuffer else void;
     return struct {
         const Self = @This();
         module: cuda.Module,
         function: cuda.Function,
+        stepquant_mod: ?cuda.Module = null,
+        stepquant_fn: ?cuda.Function = null,
+        fast_mod: ?cuda.Module = null,
+        fast_prep: ?cuda.Function = null,
+        fast_recur: ?cuda.Function = null,
+        fast_post: ?cuda.Function = null,
+        fast_scratch: OptBuf = if (has_fast) null else {},
+        fast_scratch_cap: usize = 0,
         controls: ?[4]cuda.Function = null,
+        fn fastEnvEnabled() bool {
+            const raw = std.c.getenv("TF_QWEN4_CUDA_GDN_FAST") orelse return true;
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            return !std.mem.eql(u8, s, "0");
+        }
         pub fn load(driver: *const cuda.Driver, image: []const u8) !Self {
             return loadControls(driver, image, false);
         }
@@ -131,6 +147,34 @@ pub fn Kernels(comptime cuda: type) type {
             const function = try module.function("qwen4_gdn_chain");
             if (try function.attribute(.max_threads_per_block) < 1024) return error.Qwen4GdnThreads;
             var out: Self = .{ .module = module, .function = function };
+            if (stepquant.envEnabled()) if (comptime @hasDecl(cuda, "kernels")) {
+                if (cuda.kernels.available and cuda.kernels.sioq_hi6_lut64.len > 0) {
+                    var smod = try cuda.Module.load(driver, cuda.kernels.sioq_hi6_lut64);
+                    errdefer smod.unload();
+                    out.stepquant_fn = try smod.function("qwen4_gdn_stepquant_f32");
+                    out.stepquant_mod = smod;
+                    std.log.info("qwen4 cuda: SiOQ v0.9.8 STEPQuant + LeapQuant DAMP GDN recurrent-state quantization active (base_bits=6, leap->8 on kappa>12)", .{});
+                }
+            };
+            if (comptime has_fast) {
+                if (fastEnvEnabled() and cuda.kernels.available and cuda.kernels.sioq_hi6_lut64.len > 0) {
+                    if (cuda.Module.load(driver, cuda.kernels.sioq_hi6_lut64)) |fmod_val| {
+                        var fmod = fmod_val;
+                        const fp = fmod.function("tf_qwen4_gdn_prep_f32") catch null;
+                        const fr = fmod.function("tf_qwen4_gdn_recur_vsplit4_rpw8") catch null;
+                        const fo = fmod.function("tf_qwen4_gdn_post_f32") catch null;
+                        if (fp != null and fr != null and fo != null) {
+                            out.fast_mod = fmod;
+                            out.fast_prep = fp;
+                            out.fast_recur = fr;
+                            out.fast_post = fo;
+                            std.log.info("qwen4 cuda: parallel-V 0-ULP GDN prefill active (vsplit=4, rpw=8, steps=8)", .{});
+                        } else {
+                            fmod.unload();
+                        }
+                    } else |_| {}
+                }
+            }
             if (controls) {
                 var fns: [4]cuda.Function = undefined;
                 for (&fns, @import("gdn_control_source.zig").cuda_names) |*f, name| {
@@ -141,9 +185,27 @@ pub fn Kernels(comptime cuda: type) type {
             }
             return out;
         }
+        pub fn unloadExtra(self: *Self) void {
+            if (comptime has_fast) {
+                if (self.fast_scratch) |*b| {
+                    b.free();
+                    self.fast_scratch = null;
+                    self.fast_scratch_cap = 0;
+                }
+            }
+            if (self.fast_mod) |*fmod| {
+                fmod.unload();
+                self.fast_mod = null;
+            }
+            if (self.stepquant_mod) |*smod| {
+                smod.unload();
+                self.stepquant_mod = null;
+            }
+        }
         pub fn close(self: *Self, stream: cuda.Stream) !void {
             if (stream.d != self.module.d) return error.Qwen4GdnContext;
             try stream.synchronize();
+            self.unloadExtra();
             self.module.unload();
             self.* = undefined;
         }
@@ -159,21 +221,108 @@ pub fn Kernels(comptime cuda: type) type {
         fn testEncodeMode(self: *Self, stream: cuda.Stream, p: Params, ranges: [10]wo.Range, control: Control, repeat: u32, last_only: bool) !void {
             if (stream.d != self.module.d) return error.Qwen4GdnContext;
             if (repeat > std.math.maxInt(c_int)) return error.Qwen4GdnShape;
-            const function = if (control == .production) self.function else (self.controls orelse return error.Qwen4GdnControls)[@backingInt(control) - 1];
-            try validateMode(p, ranges, last_only);
-            var args: cuda.Args = .{};
-            for (ranges[0..7]) |range| args.add(@as(u64, @intCast(range.address)));
-            args.add(p.eps);
-            args.add(@as(c_int, @intCast(p.rows)));
-            for (ranges[7..]) |range| args.add(@as(u64, @intCast(range.address)));
-            args.add(@as(c_int, @intCast(p.keys)));
-            args.add(@as(c_int, @intCast(p.values)));
-            args.add(@as(c_int, @backingInt(p.gate)));
-            args.add(@as(c_int, p.weight_flags));
-            const stride_f32: u64 = if (last_only) 0 else @intCast((if (p.row_stride == 0) (try sizes(p)).state else p.row_stride) / 4);
-            args.add(stride_f32);
-            if (control != .production) args.add(@as(c_int, @intCast(repeat)));
-            try cuda.launch.launch(function, .{ .grid = .{ .x = @intCast(p.values) }, .block = .{ .x = 1024 } }, stream, &args);
+            const eff_last_only = last_only or p.last_only;
+            try validateMode(p, ranges, eff_last_only);
+            const state_stride_floats: u64 = if (eff_last_only) 0 else @intCast((if (p.row_stride == 0) (try sizes(p)).state else p.row_stride) / 4);
+            const use_fast = (comptime has_fast) and control == .production and eff_last_only and p.rows >= 16 and self.fast_prep != null;
+            if (use_fast) {
+                const align256 = struct {
+                    fn up(x: usize) usize {
+                        return (x + 255) & ~@as(usize, 255);
+                    }
+                }.up;
+                const q_bytes = try std.math.mul(usize, try std.math.mul(usize, p.keys, p.rows), 128 * 4);
+                const k_bytes = q_bytes;
+                const v_bytes = try std.math.mul(usize, try std.math.mul(usize, p.values, p.rows), 128 * 2);
+                const gb_bytes = try std.math.mul(usize, try std.math.mul(usize, p.values, p.rows), 8);
+                const ys_bytes = v_bytes;
+                const off_k = align256(q_bytes);
+                const off_v = off_k + align256(k_bytes);
+                const off_gb = off_v + align256(v_bytes);
+                const off_ys = off_gb + align256(gb_bytes);
+                const total = off_ys + align256(ys_bytes);
+                if (total > self.fast_scratch_cap) {
+                    try stream.synchronize();
+                    var nb = try cuda.DeviceBuffer.alloc(self.module.d, total);
+                    errdefer nb.free();
+                    if (self.fast_scratch) |*old| old.free();
+                    self.fast_scratch = nb;
+                    self.fast_scratch_cap = total;
+                }
+                const base_ptr: u64 = self.fast_scratch.?.ptr;
+                const q_ptr = base_ptr;
+                const k_ptr = base_ptr + off_k;
+                const v_ptr = base_ptr + off_v;
+                const gb_ptr = base_ptr + off_gb;
+                const ys_ptr = base_ptr + off_ys;
+                const rb_y: u32 = @intCast((p.rows + 7) / 8);
+
+                var pa: cuda.Args = .{};
+                pa.add(@as(u64, @intCast(ranges[0].address)));
+                pa.add(@as(u64, @intCast(ranges[1].address)));
+                pa.add(@as(u64, @intCast(ranges[2].address)));
+                pa.add(@as(u64, @intCast(ranges[4].address)));
+                pa.add(@as(u64, @intCast(ranges[5].address)));
+                pa.add(q_ptr);
+                pa.add(k_ptr);
+                pa.add(v_ptr);
+                pa.add(gb_ptr);
+                pa.add(@as(c_int, @intCast(p.rows)));
+                pa.add(@as(c_int, @intCast(p.keys)));
+                pa.add(@as(c_int, @intCast(p.values)));
+                pa.add(@as(c_int, p.weight_flags));
+                try cuda.launch.launch(self.fast_prep.?, .{ .grid = .{ .x = @intCast(p.values), .y = rb_y }, .block = .{ .x = 128 } }, stream, &pa);
+
+                var ra: cuda.Args = .{};
+                ra.add(q_ptr);
+                ra.add(k_ptr);
+                ra.add(v_ptr);
+                ra.add(gb_ptr);
+                ra.add(@as(u64, @intCast(ranges[3].address)));
+                ra.add(@as(u64, @intCast(ranges[9].address)));
+                ra.add(ys_ptr);
+                ra.add(@as(c_int, @intCast(p.rows)));
+                ra.add(@as(c_int, @intCast(p.keys)));
+                ra.add(@as(c_int, @intCast(p.values)));
+                try cuda.launch.launch(self.fast_recur.?, .{ .grid = .{ .x = @intCast(p.values), .y = 4 }, .block = .{ .x = 128 } }, stream, &ra);
+
+                var oa: cuda.Args = .{};
+                oa.add(ys_ptr);
+                oa.add(@as(u64, @intCast(ranges[0].address)));
+                oa.add(@as(u64, @intCast(ranges[6].address)));
+                oa.add(p.eps);
+                oa.add(@as(c_int, @intCast(p.rows)));
+                oa.add(@as(u64, @intCast(ranges[7].address)));
+                oa.add(@as(u64, @intCast(ranges[8].address)));
+                oa.add(@as(c_int, @intCast(p.keys)));
+                oa.add(@as(c_int, @intCast(p.values)));
+                oa.add(@as(c_int, @backingInt(p.gate)));
+                oa.add(@as(c_int, p.weight_flags));
+                try cuda.launch.launch(self.fast_post.?, .{ .grid = .{ .x = @intCast(p.values), .y = rb_y }, .block = .{ .x = 128 } }, stream, &oa);
+            } else {
+                const function = if (control == .production) self.function else (self.controls orelse return error.Qwen4GdnControls)[@backingInt(control) - 1];
+                var args: cuda.Args = .{};
+                for (ranges[0..7]) |range| args.add(@as(u64, @intCast(range.address)));
+                args.add(p.eps);
+                args.add(@as(c_int, @intCast(p.rows)));
+                for (ranges[7..]) |range| args.add(@as(u64, @intCast(range.address)));
+                args.add(@as(c_int, @intCast(p.keys)));
+                args.add(@as(c_int, @intCast(p.values)));
+                args.add(@as(c_int, @backingInt(p.gate)));
+                args.add(@as(c_int, p.weight_flags));
+                args.add(state_stride_floats);
+                if (control != .production) args.add(@as(c_int, @intCast(repeat)));
+                try cuda.launch.launch(function, .{ .grid = .{ .x = @intCast(p.values) }, .block = .{ .x = 1024 } }, stream, &args);
+            }
+            if (control == .production) if (self.stepquant_fn) |sq_fn| {
+                var sq_args: cuda.Args = .{};
+                sq_args.add(@as(u64, @intCast(ranges[9].address)));
+                sq_args.add(@as(c_int, @intCast(p.values)));
+                sq_args.add(@as(c_int, @intCast(p.rows)));
+                sq_args.add(@as(c_int, 6));
+                sq_args.add(state_stride_floats);
+                try cuda.launch.launch(sq_fn, .{ .grid = .{ .x = @intCast(p.values), .y = @intCast(p.rows), .z = 1 }, .block = .{ .x = 128 } }, stream, &sq_args);
+            };
         }
     };
 }

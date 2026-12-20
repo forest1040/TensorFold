@@ -286,7 +286,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         e.batch_k.pdl = false;
                         const f: cuda.Function = .{ .d = d, .handle = @ptrFromInt(1) };
                         e.batch_k.shift = f;
-                        e.batch_k.gdn_h8 = .{ .front = f, .chain = f, .chain_to = f, .chain_tpr = f, .fused = f, .norm = f };
+                        e.batch_k.gdn_h8 = .{ .front = f, .front_log = f, .chain = f, .chain_late = f, .chain_to = f, .chain_tpr = f, .fused = f, .norm = f };
                         for (e.layers[0..4], 0..) |*lw, i| {
                             lw.* = undefined;
                             lw.linear = wt.linearLayer(i);
@@ -482,11 +482,20 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const Pass = struct {
                         s: struct { mixed: u64 = 0, xsm: u64 = 0, head_local: u64, dummy: u64 = 0, cap: usize, head_rows: usize },
                         m: struct { head: struct { n: usize }, collective: ?*Coll },
+                        k: struct { native_lane: struct { sm70_cublas: ?struct {
+                            pub fn f16Mixed(_: @This()) u64 {
+                                return 0;
+                            }
+                        } = null } = .{} } = .{},
+                        mixed_f16: bool = false,
                         stream: u8 = 0,
                         copies: usize = 0,
                         bad_stride: usize = 0,
                         local: []u16,
                         out: []u16,
+                        pub fn laneF16(p: *@This(), x: u64, _: u64, xsm: u64, w: anytype, dst: u64, dummy: u64, m: usize, g: usize) !usize {
+                            return p.lane(x, xsm, w, dst, dummy, m, g);
+                        }
                         pub fn lane(p: *@This(), _: u64, _: u64, _: anytype, dst: u64, _: u64, m: usize, _: usize) !usize {
                             const off = (@as(usize, @intCast(dst)) - @intFromPtr(p.local.ptr)) / 2;
                             for (0..m) |r| for (0..p.m.head.n) |col| {

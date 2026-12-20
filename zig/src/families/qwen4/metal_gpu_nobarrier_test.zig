@@ -159,8 +159,8 @@ test "Qwen4 in-frame MTP: HC up-mix twins match every row tier with and without 
             k.hcUpMix(.{ .log = &a }, rows, hidden, 64, 4, h, 16, wt, nw, 32, y, 48);
             try t.expect(E.hcUpMix(&k, .{ .log = &b }, rows, hidden, 64, 4, h, 16, wt, nw, 32, y, 48));
             try expectTwin(&a, &b);
-            const nax_pipe = std.mem.eql(u8, b.events[0].pipe, "qwen4_hc_up_mix_nax");
-            try t.expectEqual(nax and rows >= 32 and hidden >= 32, nax_pipe);
+            const nax_pipe = std.mem.startsWith(u8, b.events[0].pipe, "qwen4_hc_up_mix_nax");
+            try t.expectEqual(nax and rows >= 16 and hidden >= 32, nax_pipe);
         };
     }
 }
@@ -203,5 +203,5 @@ test "Qwen4 in-frame MTP: with a Q8 cache present the twins encode nothing and d
     defer n.deinit();
     n.q8 = .{ .device = .{}, .a = t.allocator };
     try t.expect(E.hcUpMix(&n, .{ .log = &b }, 32, 64, 64, 4, h, 16, wt, nw, 32, y, 48));
-    try t.expectEqualStrings("qwen4_hc_up_mix_nax", b.events[0].pipe);
+    try t.expect(std.mem.startsWith(u8, b.events[0].pipe, "qwen4_hc_up_mix_nax"));
 }

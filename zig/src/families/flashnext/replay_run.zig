@@ -239,7 +239,7 @@ pub const Run = struct {
         b.deinit();
     }
 
-    /// Every tensor of a safetensors file in the index, at its absolute offset.
+    /// Every tensor of a safetensors or SIOQ0001 file in the index, at its absolute offset.
     pub fn indexFile(r: *Run, path: [:0]const u8) !void {
         const fd = platform.c.open(path, .{ .ACCMODE = .RDONLY });
         if (fd < 0) return error.OpenFailed;
@@ -247,18 +247,15 @@ pub const Run = struct {
             _ = platform.c.close(fd);
             return err;
         };
-        var head: [8]u8 = undefined;
-        try readAll(fd, &head, 0);
         const end = platform.c.lseek(fd, 0, platform.c.SEEK.END);
         if (end < 8) return error.BadSafetensors;
         const size = std.math.cast(usize, end) orelse return error.BadSafetensors;
-        const n = try safetensors.headerSize(std.mem.readInt(u64, &head, .little), size);
-        const text = try r.arena.alloc(u8, n);
-        try readAll(fd, text, 8);
-        const entries = try safetensors.parseHeader(r.arena, text, size - 8 - n);
+        const span = try safetensors.readHeaderWith(r.arena, r.arena, size, fd, readAll);
+        const entries = try safetensors.parseHeader(r.arena, span.json, span.data_len);
+        try safetensors.validateSpanEntries(span, entries);
         try r.index.ensureUnusedCapacity(r.arena, @intCast(entries.count()));
         for (entries.keys(), entries.values()) |name, tensor| {
-            r.index.putAssumeCapacity(name, .{ .fd = fd, .at = 8 + n + tensor.begin, .len = tensor.end - tensor.begin });
+            r.index.putAssumeCapacity(name, .{ .fd = fd, .at = span.data_offset + tensor.begin, .len = tensor.end - tensor.begin });
         }
     }
 

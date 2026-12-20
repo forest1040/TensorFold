@@ -2,6 +2,7 @@
 const std = @import("std");
 const cfg = @import("config.zig");
 const state_ = @import("state.zig");
+const kv_asym = @import("core").sioq_kv_asym;
 pub fn Snapshot(comptime B: type) type {
     return struct {
         const Self = @This();
@@ -67,11 +68,19 @@ pub fn Snapshot(comptime B: type) type {
         fn move(s: *Self, state: *State, save: bool) !void {
             var cursor: usize = 0;
             try s.piece(state, state.layout.kv_bytes, state.layout.state_bytes, &cursor, save);
+            const use_asym = state.layout.isKvAsym(s.c);
             for (state.layout.layers[0..state.layout.count]) |layer| {
                 if (layer.key.bytes == 0) continue;
-                const kv = s.at * s.c.kv_heads * s.c.head_dim * 2;
-                try s.piece(state, layer.key.offset, kv, &cursor, save);
-                try s.piece(state, layer.value.offset, kv, &cursor, save);
+                if (use_asym) {
+                    const kb = try kv_asym.keyBufferBytes(s.at, s.c.kv_heads, s.c.head_dim);
+                    const vb = try kv_asym.valueBufferBytes(s.at, s.c.kv_heads, s.c.head_dim);
+                    try s.piece(state, layer.key.offset, kb, &cursor, save);
+                    try s.piece(state, layer.value.offset, vb, &cursor, save);
+                } else {
+                    const kv = s.at * s.c.kv_heads * s.c.head_dim * 2;
+                    try s.piece(state, layer.key.offset, kv, &cursor, save);
+                    try s.piece(state, layer.value.offset, kv, &cursor, save);
+                }
                 try s.piece(state, layer.index.offset, s.at * s.c.index_dim * 2, &cursor, save);
                 try s.piece(state, layer.pooled.offset, s.at / s.c.index_ratio * s.c.index_dim * 2, &cursor, save);
             }

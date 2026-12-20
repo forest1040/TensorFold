@@ -331,7 +331,7 @@ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
             if (logits.buffer.deviceId() != d.backend.device.id or logits.offset > logits.buffer.length() or input > logits.buffer.length() - logits.offset) return error.Qwen4DrawBuffer;
             if (bits.len != 0 and bits.len != n * d.words) return error.Qwen4DrawMask;
             try @import("draw_inputs.zig").check(d.vocab, positions, sampling, bits);
-            var pos: [128]u32 = undefined;
+            var pos: [256]u32 = undefined;
             for (positions, 0..) |p, i| {
                 if (p > std.math.maxInt(i32)) return error.Qwen4DrawPosition;
                 pos[i] = @intCast(p);
@@ -390,9 +390,9 @@ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
             e.setBuffer(logits.buffer, logits.offset, 0);
             if (active) {
                 const rule = L.gpu_rule.rule(sampling.?);
-                var seeds: [256]u32 = undefined;
-                var cfgs: [512]f32 = undefined;
-                var caps: [128]u32 = undefined;
+                var seeds: [512]u32 = undefined;
+                var cfgs: [1024]f32 = undefined;
+                var caps: [256]u32 = undefined;
                 for (0..n) |i| {
                     seeds[2 * i ..][0..2].* = rule.seedHalves();
                     cfgs[4 * i ..][0..4].* = rule.cfg();
@@ -422,7 +422,7 @@ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
 }
 
 pub fn drawBytes(vocab: usize, rows: usize, streams: usize) !usize {
-    if (vocab == 0 or rows == 0 or rows > 128 or streams == 0 or streams > 128 or rows > std.math.maxInt(u32) / vocab) return error.Qwen4DrawShape;
+    if (vocab == 0 or rows == 0 or rows > 256 or streams == 0 or streams > 256 or rows > std.math.maxInt(u32) / vocab) return error.Qwen4DrawShape;
     return std.math.mul(usize, try std.math.add(usize, try std.math.mul(usize, rows, 1 + (vocab + 31) / 32), try std.math.add(usize, rows, streams)), 4);
 }
 

@@ -14,6 +14,7 @@ pub fn Gpu(comptime C: type) type {
     const Fitq = if (@hasDecl(C, "fitq")) @import("cuda_fitq_weights.zig").Weights(C) else void;
     const SafetensorsMoe = if (@hasDecl(C, "experts") and @hasDecl(C, "grouped") and @hasDecl(C, "modelopt")) @import("cuda_safetensors_experts.zig").Experts(C) else void;
     const Norms = if (@hasDecl(C, "norms")) C.norms.Norms else void;
+    const Sioq = if (@hasDecl(C, "sioq_hi6_lut64")) @import("cuda_sioq.zig").Runtime(C) else void;
     const Projection = core.weight_only_cuda_adapter(core.weight_only, C);
     const Activation = core.hc_activation_cuda_adapter(core.hc_activation, C);
     const Pointwise = core.hc_pointwise_cuda_adapter(core.hc_pointwise, C);
@@ -37,6 +38,7 @@ pub fn Gpu(comptime C: type) type {
         exl3: ?Exl3 = null,
         fitq: ?Fitq = null,
         safetensors_moe: ?SafetensorsMoe = null,
+        sioq: ?Sioq = null,
         backend: *B,
         c: *const cfg.Config,
         rounding: core.hc_pointwise.Rounding,
@@ -73,8 +75,8 @@ pub fn Gpu(comptime C: type) type {
         marks: ?[2]C.Event = null, // TF_QWEN4_PROFILE's part start and end on the inference stream
         /// Fused rows by weight type, log2 height and projection direction.
         hcn_rows: ?HcnRows.Functions(C) = null,
-        pub fn supportsLastStateOnly(g: *const Self) bool {
-            return SafetensorsMoe != void and g.safetensors_moe != null;
+        pub fn supportsLastStateOnly(_: *const Self) bool {
+            return true;
         }
         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, images: Images, rounding: core.hc_pointwise.Rounding) !Self {
             try b.enter();
@@ -144,6 +146,23 @@ pub fn Gpu(comptime C: type) type {
             if (Exl3 == void) return error.Qwen4RoutedLayer;
             g.exl3 = try Exl3.load(a, reader, g, matrices, rows, p);
         }
+        pub fn usesSioq(_: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+            return Sioq != void and @import("sioq_reader.zig").hasPureSioq(io, dir);
+        }
+        pub fn sioqBytes(g_backend: *B, store: *const @import("sioq_reader.zig").Store, p: *cfg.Problem) !usize {
+            if (Sioq == void) return error.Qwen4RoutedLayer;
+            const ctx = g_backend.context orelse return error.Qwen4ContextMissing;
+            const sm: u32 = @intCast(try ctx.attribute(.compute_capability_major) * 10 + try ctx.attribute(.compute_capability_minor));
+            return Sioq.planBytes(store, sm, p);
+        }
+        pub fn loadSioq(g: *Self, a: std.mem.Allocator, store: *const @import("sioq_reader.zig").Store, rows: usize, p: *cfg.Problem) !void {
+            if (Sioq == void) return error.Qwen4RoutedLayer;
+            try g.backend.enter();
+            const ctx = g.backend.context orelse return error.Qwen4ContextMissing;
+            const sm: u32 = @intCast(try ctx.attribute(.compute_capability_major) * 10 + try ctx.attribute(.compute_capability_minor));
+            const sms: usize = @max(1, @as(usize, @intCast(try ctx.attribute(.multiprocessor_count))));
+            g.sioq = try Sioq.load(a, g, sm, sms, store, rows, p);
+        }
         pub fn usesSafetensorsMoe(reader: *const @import("reader.zig").Reader, c: *const cfg.Config) bool {
             return reader.checkpoint.fitq == null and SafetensorsMoe != void and SafetensorsMoe.matches(reader, c);
         }
@@ -186,6 +205,8 @@ pub fn Gpu(comptime C: type) type {
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Tfp6 != void) if (g.tfp6) |*v|
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
+            if (Sioq != void) if (g.sioq) |*v|
+                return v.expertsForward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Routed == void) return error.Qwen4RoutedLayer;
             try g.experts.?.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
         }
@@ -194,12 +215,15 @@ pub fn Gpu(comptime C: type) type {
             if (Exlr8 != void) if (g.exlr8) |*e| e.deinit();
             if (Routed != void) if (g.experts) |*e| e.deinit();
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
+            if (Sioq != void) if (g.sioq) |*s| s.deinit();
             if (SafetensorsMoe != void) if (g.safetensors_moe) |*e| e.deinit();
             if (Exl3 != void) if (g.exl3) |*e| e.deinit();
             if (Fitq != void) if (g.fitq) |*e| e.deinit();
             if (Norms != void) if (g.norms) |*n| n.unload();
+            if (g.gdn) |*k| k.unloadExtra();
             inline for (.{ "lexical", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.module.unload();
             if (g.attention) |*k| {
+                if (k.asym_module) |*m| m.unload();
                 k.batch.unload();
                 k.attention.unload();
             }
@@ -305,13 +329,39 @@ pub fn Gpu(comptime C: type) type {
                 const exl3 = if (g.exl3) |*v| v else return error.Qwen4RoutedLayer;
                 return exl3.project(g.backend.stream, w, x, y);
             }
-            if (x.rows > projection_rows) return error.Qwen4ProjectionShape;
-            const input = try view(Projection.View, &x);
+            if (Sioq != void and w.sioq_hi_id != 0) {
+                const sq = if (g.sioq) |*v| v else return error.Qwen4RoutedLayer;
+                return sq.projectDenseById(g.backend.stream, w.sioq_hi_id, x, y);
+            }
+            if (Sioq != void and w.sioq_hi_id == 0 and w.exl3_halves == 0 and w.params.format == .bf16 and x.kind == .bf16 and y.kind == .bf16 and x.rows >= 16) {
+                if (g.sioq) |*sq| {
+                    const use_tc = if (std.c.getenv("TF_QWEN4_CUDA_BF16_TC")) |env_raw|
+                        !std.mem.eql(u8, std.mem.trim(u8, std.mem.span(env_raw), " \t\r\n"), "0")
+                    else
+                        true;
+                    if (use_tc and try sq.projectBf16Tc(g.backend.stream, x.buffer.ptr + x.offset, w.weight.ptr, y.buffer.ptr + y.offset, @intCast(x.rows), @intCast(w.params.n), @intCast(w.params.k))) {
+                        return;
+                    }
+                }
+            }
             const weight = raw(Projection.View, &w.weight);
             const scales = raw(Projection.View, &w.scales);
             const biases = raw(Projection.View, &w.biases);
-            const out = try view(Projection.View, &y);
             const proj = &g.projection.?;
+            if (x.rows > projection_rows) {
+                var from: usize = 0;
+                while (from < x.rows) : (from += projection_rows) {
+                    const n_rows = @min(projection_rows, x.rows - from);
+                    var sp = p;
+                    sp.rows = @intCast(n_rows);
+                    const xs = try x.subRows(from, n_rows);
+                    const ys = try y.subRows(from, n_rows);
+                    try proj.encode(g.backend.stream, sp, try view(Projection.View, &xs), weight, scales, biases, try view(Projection.View, &ys));
+                }
+                return;
+            }
+            const input = try view(Projection.View, &x);
+            const out = try view(Projection.View, &y);
             if (g.wide_x) |*scratch| {
                 if (g.split_sums) |*sums| {
                     if (try proj.encodeSplit(g.backend.stream, p, input, weight, scales, biases, out, raw(Projection.View, scratch), raw(Projection.View, sums))) return;
@@ -350,6 +400,10 @@ pub fn Gpu(comptime C: type) type {
         pub fn hcnRows(g: *Self, pair: HcnPair, w: *const Model.Hc, normed: Tensor, low: Tensor, gates: ?Tensor, mixed: Tensor) !void {
             return HcnRows.launchPair(C, g.backend.stream, pair, w, normed, low, gates, mixed);
         }
+        fn hcnWeight(w: Model.Matrix) bool {
+            const p = w.params;
+            return w.exl3_halves == 0 and w.sioq_hi_id == 0 and p.group == 64 and (p.format == .bf16 or (p.format == .mlx8 and p.scale_kind == .bf16));
+        }
         pub fn canHcnDownAct(g: *const Self, w: Model.Matrix, normed: Tensor, streams: usize) bool {
             return HcnRows.canDownAct(g.hcn_downact != null, projection_rows, w, normed, streams);
         }
@@ -364,6 +418,7 @@ pub fn Gpu(comptime C: type) type {
         }
         pub fn supportsFusedArgmax(g: *const Self, w: Model.Matrix) bool {
             if (w.isFitq()) return false;
+            if (w.sioq_hi_id != 0) return false;
             const proj = g.projection orelse return false;
             return proj.supportsFusedArgmax(w.params);
         }
@@ -494,7 +549,7 @@ pub fn Gpu(comptime C: type) type {
             const input = try state.current(l.recurrent);
             const out = try state.rowSpan(l.recurrent);
             const last_only = g.last_state_only and x.rows > 1;
-            const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = if (last_only) 0 else state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
+            const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = if (last_only) 0 else state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16), .last_only = last_only };
             try g.gdn.?.encodeLastOnly(g.backend.stream, p, .{
                 try g.range(x.buffer, x.offset, try x.bytes()),          try g.range(cs.buffer, cs.offset, cs.len),    try g.range(w.conv, 0, w.conv.len),               try g.range(input.buffer, input.offset, input.len),
                 try g.range(w.alog, 0, w.alog.len),                      try g.range(w.dt, 0, w.dt.len),               try g.range(w.norm.buffer, 0, w.norm.buffer.len), try g.range(y.buffer, y.offset, try y.bytes()),

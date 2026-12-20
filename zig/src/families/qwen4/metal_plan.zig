@@ -20,6 +20,7 @@ pub const Inventory = struct {
     embedding: @import("input_embedding.zig").Bytes = .{},
     tfp6: bool = false,
     exl3: bool = false,
+    sioq: bool = false,
     pub fn at(i: Inventory, c: *const cfg.Config, rows: usize) !u64 {
         const extra: u64 = if (i.tfp6)
             tfp6.scratchBytes(rows)
@@ -46,20 +47,30 @@ pub fn inventory(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cf
     _ = try admission.check(c, .metal, p);
     const uses_tfp6 = c.experts > 0 and tfp6.hasFirst(a, io, dir);
     const uses_exl3 = !uses_tfp6 and c.experts > 0 and c.quant.mode == .exl3;
+    const uses_sioq = !uses_tfp6 and !uses_exl3 and c.experts > 0 and (@import("metal_sioq_pop25_moe.zig").hasFile(a, io, dir) or @import("metal_sioq_hi.zig").hasContainer(a, io, dir));
     var reader = try @import("reader.zig").Reader.openLayout(a, io, dir, c, if (uses_tfp6) .tfp6 else .safetensors, p);
     defer reader.close();
-    const uses_bf16_moe = !uses_tfp6 and !uses_exl3 and @import("metal_bf16_moe.zig").matches(&reader, c);
+    const uses_bf16_moe = !uses_tfp6 and !uses_exl3 and !uses_sioq and @import("metal_bf16_moe.zig").matches(&reader, c);
     const experts = if (uses_tfp6)
         try @import("metal_tfq6_layout.zig").bytes(a, io, dir, c, p)
     else if (uses_exl3)
         try @import("metal_exl3_nax.zig").bytes(&reader, c, 0, p) - try @import("metal_exl3_nax.zig").scratchBytes(c, 0)
-    else if (uses_bf16_moe)
+    else if (uses_sioq) blk: {
+        const hi_mod = @import("metal_sioq_hi.zig");
+        const pop_mod = @import("metal_sioq_pop25_moe.zig");
+        if (hi_mod.hasUnifiedContainer(a, io, dir)) {
+            var idx = try hi_mod.Index.open(a, io, dir, p);
+            defer idx.deinit();
+            break :blk try std.math.add(usize, @intCast(idx.file_bytes), try pop_mod.scratchBytes(c, 128));
+        }
+        break :blk try pop_mod.bytes(a, io, dir, c, 128, p);
+    } else if (uses_bf16_moe)
         try @import("metal_bf16_moe.zig").bytes(&reader, c, p)
     else
         try @import("moe_quant.zig").bytes(a, io, dir, c, p);
     const weights = try @import("device_weights.zig").Placed(Storage).measure(a, &reader, c, p);
     const embedding = try @import("input_embedding.zig").measure(Storage, &reader, c, .auto, p);
-    return .{ .weights = try std.math.add(u64, weights, experts), .tfp6 = uses_tfp6, .exl3 = uses_exl3, .embedding = embedding };
+    return .{ .weights = try std.math.add(u64, weights, experts), .tfp6 = uses_tfp6, .exl3 = uses_exl3, .sioq = uses_sioq, .embedding = embedding };
 }
 
 pub fn room(working_set: u64, allocated: u64, reserve: u64) !u64 {
@@ -88,7 +99,7 @@ pub fn fit(c: *const cfg.Config, i: Inventory, o: Options, available: u64, p: *c
         }
         const all_pw = [_]usize{ 8192, 4096, 2048, 1024, 512, 256, 16 };
         const tfp6_override = o.metal4 and i.tfp6 and o.tfp6_prefill_rows > 0;
-        const wide_prefill = o.metal4 and (i.exl3 or (i.tfp6 and !tfp6_override));
+        const wide_prefill = o.metal4 and (i.exl3 or i.sioq or (i.tfp6 and !tfp6_override));
         const pw_start: usize = if (!wide_prefill)
             6
         else if (available >= @as(u64, 64) << 30)
@@ -97,8 +108,10 @@ pub fn fit(c: *const cfg.Config, i: Inventory, o: Options, available: u64, p: *c
             1
         else if (available >= @as(u64, 16) << 30)
             2
+        else if (available >= @as(u64, 8) << 30)
+            3
         else
-            6;
+            4;
         const tfp6_pw = [_]usize{ o.tfp6_prefill_rows, 16 };
         // pre-M5 Metal keeps every prompt pass at the 16-row state window (975-M1)
         const tfp6_wide = tfp6_override;

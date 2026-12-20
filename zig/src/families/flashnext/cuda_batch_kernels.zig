@@ -16,8 +16,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// The DeltaNet kernels of one head geometry: the full heads', or their `_h8` twins'.
         pub const Gdn = struct {
             front: cuda.Function,
+            front_log: cuda.Function,
             chain: cuda.Function,
             chain_to: cuda.Function,
+            chain_late: cuda.Function,
             chain_tpr: cuda.Function,
             /// front + chain + gated norm in one kernel a value head (prompt passes of 64 rows or more).
             fused: cuda.Function,
@@ -25,7 +27,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             /// The entry point of `field` for the full heads (suffix "") or a twin set (suffix "_h8").
             pub fn symbol(comptime field: []const u8, comptime suffix: [:0]const u8) [:0]const u8 {
-                const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_tpr = "fn_gdn_chain_tpr", .fused = "fn_gdn_fused", .norm = "fn_gdn_norm" };
+                const names = .{ .front = "fn_gdn_front", .front_log = "fn_gdn_front_log", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_late = "fn_gdn_rows_late", .chain_tpr = "fn_gdn_chain_tpr", .fused = "fn_gdn_fused", .norm = "fn_gdn_norm" };
                 return @field(names, field) ++ suffix;
             }
 
@@ -127,6 +129,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             affine4_pack_mod: cuda.Module,
             affine_n: cuda.qlinear.AffineNKernels,
             nvfp4: cuda.experts.Nvfp4Experts,
+            /// SiOQ v0.9 OCP FP6 E2M3 (6.25 bpw) routed experts (sm_80+ only; null on sm_70).
+            e2m3: ?cuda.experts.E2M3Experts = null,
             /// Block-FP8 routed experts (the MTP head of NVIDIA's NVFP4 checkpoint; cuda_moe_native.zig).
             fp8: cuda.experts.Fp8Experts,
             /// Fused BF16 routed experts for the qwen4_moe MTP head.
@@ -163,6 +167,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             late_roll: cuda.Function,
             sum: cuda.Function,
             moe_sum: cuda.Function,
+            fwht128: cuda.Function,
+            rank2_project: cuda.Function,
+            rank2_bank_project: cuda.Function,
+            peft_bank_project: cuda.Function,
             copy_cols: cuda.Function,
             ep_picks: cuda.Function,
             shift: cuda.Function,
@@ -218,6 +226,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer k.affine_n.deinit();
                 k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
                 errdefer k.nvfp4.unload();
+                k.e2m3 = if (cuda.kernels.experts_e2m3.len > 0) try cuda.experts.E2M3Experts.load(d, @intCast(sms)) else null;
+                errdefer if (k.e2m3) |*e| e.unload();
                 k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
                 errdefer k.fp8.unload();
                 k.bf16 = if (flashnext_geom.isQwen4Moe(S)) try cuda.experts.Bf16Experts.load(d, @intCast(sms)) else null;
@@ -228,6 +238,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer if (k.gdn_vsplit) |*v| v.deinit();
                 k.sum = try k.batch.function("fn_sum_slices");
                 k.moe_sum = try k.batch.function("fn_moe_sum");
+                k.fwht128 = try k.batch.function("tf_sioq_fwht128_bf16");
+                k.rank2_project = try k.batch.function("fn_rank2_project_f32");
+                k.rank2_bank_project = try k.batch.function("fn_rank2_bank_project_f32");
+                k.peft_bank_project = try k.batch.function("fn_peft_bank_project_f32");
                 k.copy_cols = try k.batch.function("fn_copy_cols");
                 k.ep_picks = try k.batch.function("fn_ep_picks");
                 k.shift = try k.batch.function("fn_shift_window");
@@ -253,9 +267,21 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 return k.native_lane.matmulOut(s, x, ldx, m, w, y, out, part);
             }
 
+            /// Volta sm_70 FP16 fast-lane native projection (falls back to BF16 `x` when `x_f16 == 0`).
+            pub fn nativeMatmulF16(k: *const Kernels, s: cuda.Stream, x: u64, x_f16: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
+                return k.native_lane.matmulOutF16(s, x, x_f16, ldx, m, w, y, out, part);
+            }
+
             /// Resident native projection (`qmmf` or g32 `affine8`) over m rows into BF16/FP32 `y`.
             pub fn projectionMatmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: @import("cuda_prompt_wt.zig").NS(S).Q4, y: u64, part: u64, out: cuda.qmmf.Out) !void {
                 if (w.native) |native| return k.nativeMatmul(s, x, ldx, m, native, y, part, out);
+                if (w.affine8) |a8| return k.affine_n.matmulG32(s, x, ldx, a8, y, m, out == .f32);
+                return error.UnexpectedTensor;
+            }
+
+            /// Resident native projection with optional sm_70 FP16 fast-lane input `x_f16`.
+            pub fn projectionMatmulF16(k: *const Kernels, s: cuda.Stream, x: u64, x_f16: u64, ldx: usize, m: usize, w: @import("cuda_prompt_wt.zig").NS(S).Q4, y: u64, part: u64, out: cuda.qmmf.Out) !void {
+                if (w.native) |native| return k.nativeMatmulF16(s, x, x_f16, ldx, m, native, y, part, out);
                 if (w.affine8) |a8| return k.affine_n.matmulG32(s, x, ldx, a8, y, m, out == .f32);
                 return error.UnexpectedTensor;
             }
@@ -328,6 +354,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (k.expert_tile) |*tile| tile.unload();
                 if (k.bf16) |*b| b.unload();
                 k.fp8.unload();
+                if (k.e2m3) |*e| e.unload();
                 k.nvfp4.unload();
                 k.affine_n.deinit();
                 k.affine4_pack_mod.unload();
@@ -343,7 +370,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         };
 
         test "a split layer's DeltaNet launches, the rollback replay's front and chain too, take the _h8 twins; a whole one today's" {
-            const want = [_][:0]const u8{ "fn_gdn_front_h8", "fn_gdn_rows_h8", "fn_gdn_rows_to_h8", "fn_gdn_chain_tpr_h8", "fn_gdn_fused_h8", "fn_gdn_norm_h8" };
+            const want = [_][:0]const u8{ "fn_gdn_front_h8", "fn_gdn_front_log_h8", "fn_gdn_rows_h8", "fn_gdn_rows_to_h8", "fn_gdn_rows_late_h8", "fn_gdn_chain_tpr_h8", "fn_gdn_fused_h8", "fn_gdn_norm_h8" };
             const names = @typeInfo(Gdn).@"struct".field_names;
             inline for (names, want) |field, name| {
                 try std.testing.expectEqualStrings(name, Gdn.symbol(field, "_h8"));

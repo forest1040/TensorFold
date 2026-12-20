@@ -16,6 +16,91 @@ const index = @import("../index.zig");
 const gdn = @import("gdn_replay.zig");
 const anchor = @import("anchor.zig");
 pub const KeepItem = anchor.KeepItem;
+const rank2_edit = @import("../rank2_edit.zig");
+
+/// Device-resident rank-2 post-branch orthogonal projection overlay (`TF_FLASHNEXT_LORA_FILE`).
+pub const Rank2Device = struct {
+    b_buf: hip.DeviceBuffer,
+    rows_buf: hip.DeviceBuffer,
+    rows_host: hip.HostBuffer,
+    layers: []rank2_edit.LayerSlot,
+    max_rows: usize,
+
+    pub fn initFromBytes(gpa: std.mem.Allocator, driver: *const hip.Runtime, n_layers: usize, dims: usize, raw_bytes: []const u8) !Rank2Device {
+        const scale_mult: f32 = if (@import("sys").environment.Process.get(.{}, "TF_FLASHNEXT_LORA_SCALE")) |raw_s|
+            std.fmt.parseFloat(f32, std.mem.trim(u8, raw_s, " \t\r\n")) catch 1.0
+        else
+            1.0;
+        var host = try rank2_edit.loadBytes(gpa, raw_bytes, n_layers, dims, scale_mult);
+        defer host.deinit();
+        const b_bytes = std.mem.sliceAsBytes(host.packed_b);
+        var b_buf = try hip.DeviceBuffer.fromHost(driver, b_bytes);
+        errdefer b_buf.free();
+        const max_rows: usize = 4096;
+        var rows_buf = try hip.DeviceBuffer.alloc(driver, max_rows);
+        errdefer rows_buf.free();
+        try rows_buf.fill8(0);
+        var rows_host = try hip.HostBuffer.alloc(driver, max_rows);
+        errdefer rows_host.free();
+        @memset(rows_host.bytes, 0);
+        const layers = try gpa.dupe(rank2_edit.LayerSlot, host.layers);
+        std.log.info(
+            "flashnext hip: mounted W1 LoRA overlay ({d} layers, {d} KiB GPU, scale_mult {d:.3})",
+            .{ host.active_layers, (b_bytes.len + 1023) / 1024, host.scale_mult },
+        );
+        return .{ .b_buf = b_buf, .rows_buf = rows_buf, .rows_host = rows_host, .layers = layers, .max_rows = max_rows };
+    }
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *const hip.Runtime, n_layers: usize, dims: usize) !?Rank2Device {
+        var host = (try rank2_edit.loadFromEnv(gpa, io, n_layers, dims)) orelse return null;
+        defer host.deinit();
+        const b_bytes = std.mem.sliceAsBytes(host.packed_b);
+        var b_buf = try hip.DeviceBuffer.fromHost(driver, b_bytes);
+        errdefer b_buf.free();
+        const max_rows: usize = 4096;
+        var rows_buf = try hip.DeviceBuffer.alloc(driver, max_rows);
+        errdefer rows_buf.free();
+        try rows_buf.fill8(0);
+        var rows_host = try hip.HostBuffer.alloc(driver, max_rows);
+        errdefer rows_host.free();
+        @memset(rows_host.bytes, 0);
+        const layers = try gpa.dupe(rank2_edit.LayerSlot, host.layers);
+        std.log.info(
+            "flashnext hip: runtime rank-2 overlay loaded ({d} layers, {d} KiB GPU, scale_mult {d:.3})",
+            .{ host.active_layers, (b_bytes.len + 1023) / 1024, host.scale_mult },
+        );
+        return .{ .b_buf = b_buf, .rows_buf = rows_buf, .rows_host = rows_host, .layers = layers, .max_rows = max_rows };
+    }
+
+    pub fn deinit(self: *Rank2Device, gpa: std.mem.Allocator) void {
+        self.b_buf.free();
+        self.rows_buf.free();
+        self.rows_host.free();
+        gpa.free(self.layers);
+    }
+
+    pub fn view(self: *const Rank2Device) model.Rank2View {
+        return .{ .b_ptr = self.b_buf.base(), .row_active = self.rows_buf.base(), .layers = self.layers };
+    }
+
+    pub fn setUniform(self: *Rank2Device, driver: *const hip.Runtime, stream: hip.abi.Stream, active: bool, rows: usize) !void {
+        const n = @min(rows, self.max_rows);
+        if (n == 0) return;
+        @memset(self.rows_host.bytes[0..n], if (active) 1 else 0);
+        try hip.runtime.check(driver.api.hipMemcpyHtoDAsync(@ptrFromInt(self.rows_buf.base()), self.rows_host.bytes.ptr, n, stream));
+    }
+
+    pub fn setSegs(self: *Rank2Device, driver: *const hip.Runtime, stream: hip.abi.Stream, segs: []const forward.Seg) !void {
+        var at: usize = 0;
+        for (segs) |g| {
+            const take_n = @min(g.tokens.len, self.max_rows -| at);
+            if (take_n > 0) @memset(self.rows_host.bytes[at..][0..take_n], if (g.c.adapter_id > 0) g.c.adapter_id else @intFromBool(g.c.lora_active));
+            at += take_n;
+        }
+        if (at == 0) return;
+        try hip.runtime.check(driver.api.hipMemcpyHtoDAsync(@ptrFromInt(self.rows_buf.base()), self.rows_host.bytes.ptr, at, stream));
+    }
+};
 
 pub const Options = struct {
     device: c_int = 0,
@@ -69,6 +154,7 @@ pub const Engine = struct {
     o: Options,
     cfg: config.Config,
     ck: core.checkpoint.Checkpoint,
+    sioq_store: ?*@import("load_sioq.zig").Store = null,
     /// The n-gram tables' row views and other loader leftovers that live as long as the engine.
     keep: std.heap.ArenaAllocator,
     weights: loader.Weights,
@@ -81,6 +167,7 @@ pub const Engine = struct {
     drawer: serve.draw.Drawer,
     comm: ?hip.collective.Comm = null,
     act: model.Kind,
+    kv_q8: bool = false,
     eos: i64,
     /// Rounds replay their shape's graph unless the policy says `graphs=off`.
     graphed: bool,
@@ -98,6 +185,8 @@ pub const Engine = struct {
     anchor: ?*anchor.State = null,
     idx_work: hip.DeviceBuffer,
     gdn: ?*gdn.Slots = null,
+    /// Optional runtime rank-2 post-branch orthogonal projection overlay (`TF_FLASHNEXT_LORA_FILE`).
+    rank2: ?Rank2Device = null,
 
     /// `load`, this rank's failure heard by the other ranks at the step they wait at.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, o: Options) !*Engine {
@@ -133,6 +222,12 @@ pub const Engine = struct {
         e.lib = try hip.Launcher.load(&e.driver, o.policy.choices(), hip.kernels.images);
         errdefer e.lib.unload();
         e.act = if (caps.act == .f16) .f16 else .bf16;
+        // Q8_g32 QSA KV cache: explicit TF_FLASHNEXT_HIP_QSA_KV_Q8={0,1}, or auto-enabled for long-context (> 65536, e.g. 128K).
+        e.kv_q8 = e.act == .bf16 and blk: {
+            const raw = std.c.getenv("TF_FLASHNEXT_HIP_QSA_KV_Q8") orelse break :blk (o.capacity > 65536);
+            const sv = std.mem.span(raw);
+            break :blk !(std.mem.eql(u8, sv, "0") or std.mem.eql(u8, sv, "false") or std.mem.eql(u8, sv, "off"));
+        };
         e.stream = try hip.Stream.init(&e.driver);
         errdefer e.stream.deinit();
         if (o.policy.kv == .host) try @import("kv_host.zig").admit(&e.driver, &e.lib, e.stream);
@@ -142,26 +237,39 @@ pub const Engine = struct {
         if (o.world > 1) e.comm = try (o.group orelse return error.NoGroup).open();
         errdefer if (e.comm) |c| c.close();
         _ = try steps.done(.{ 0, 0 }, .first);
-        e.cfg = try config.Config.readHip(gpa, io, dir);
+        const is_sioq = @import("native.zig").probePureSioqGfx115x(io, dir) != null;
+        e.cfg = if (is_sioq) try config.Config.readHipSioq(gpa, io, dir) else try config.Config.readHip(gpa, io, dir);
         errdefer e.cfg.deinit();
-        e.ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
-        errdefer e.ck.close();
+        e.ck = undefined;
+        e.sioq_store = null;
         e.keep = .init(gpa);
         errdefer e.keep.deinit();
-        const rank: ?core.quant.Rank = if (o.world > 1) .{ .rank = o.rank, .world = o.world } else null;
-        // the index drives MTP presence/root and the n-gram table spelling and layout
-        const map = try weightMapOf(e.keep.allocator(), io, dir);
-        const exl3 = e.cfg.quant_format == .exl3;
-        if (exl3 and o.world > 1) return error.Exl3OneRank;
-        const tfq6 = if (exl3) null else try @import("tfq6_pack.zig").openCheck(io, dir, o.world, e.act, e.cfg.mtp.layers, e.cfg.quant_format, map);
-        if (exl3) try e.ck.add(dir, tables_bf16.file);
-        e.weights = if (exl3) try @import("exl3_load.zig").load(gpa, &e.driver, &e.ck, &e.cfg, e.act, index.optionalMtpRoot(map, e.cfg.mtp.layers, .exl3)) else try loader.loadWith(gpa, &e.driver, &e.ck, &e.cfg, rank, e.act, tfq6.?.mtp_root, if (tfq6.?.has_tfq6) .{ .io = io, .dir = dir } else null);
+        if (is_sioq) {
+            if (o.world > 1) return error.SioqOneRank;
+            const loaded_sq = try @import("load_sioq.zig").load(gpa, e.keep.allocator(), io, &e.driver, dir, &e.cfg, e.act);
+            e.sioq_store = loaded_sq.store;
+            e.weights = loaded_sq.weights;
+            e.tables = loaded_sq.tables;
+        } else {
+            e.ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
+            errdefer e.ck.close();
+            const rank: ?core.quant.Rank = if (o.world > 1) .{ .rank = o.rank, .world = o.world } else null;
+            // the index drives MTP presence/root and the n-gram table spelling and layout
+            const map = try weightMapOf(e.keep.allocator(), io, dir);
+            const exl3 = e.cfg.quant_format == .exl3;
+            if (exl3 and o.world > 1) return error.Exl3OneRank;
+            const tfq6 = if (exl3) null else try @import("tfq6_pack.zig").openCheck(io, dir, o.world, e.act, e.cfg.mtp.layers, e.cfg.quant_format, map);
+            if (exl3) try e.ck.add(dir, tables_bf16.file);
+            e.weights = if (exl3) try @import("exl3_load.zig").load(gpa, &e.driver, &e.ck, &e.cfg, e.act, index.optionalMtpRoot(map, e.cfg.mtp.layers, .exl3)) else try loader.loadWith(gpa, &e.driver, &e.ck, &e.cfg, rank, e.act, tfq6.?.mtp_root, if (tfq6.?.has_tfq6) .{ .io = io, .dir = dir } else null);
+            e.tables = if (exl3)
+                try tables_bf16.init(e.keep.allocator(), &e.ck, io, &e.cfg, e.weights.model.ple.layer, @import("tensors.zig").transformers)
+            else
+                try tables.Tables.init(e.keep.allocator(), &e.ck, io, &e.cfg, e.weights.model.ple.layer, index.ngramSpelling(map), try index.ngramLayout(map, &e.cfg), e.act, tfq6.?.has_tfq6);
+        }
         errdefer e.weights.deinit();
+        errdefer if (e.sioq_store) |st| st.deinit();
+        errdefer if (e.sioq_store == null) e.ck.close();
         e.weights.model.tp = e.comm;
-        e.tables = if (exl3)
-            try tables_bf16.init(e.keep.allocator(), &e.ck, io, &e.cfg, e.weights.model.ple.layer, @import("tensors.zig").transformers)
-        else
-            try tables.Tables.init(e.keep.allocator(), &e.ck, io, &e.cfg, e.weights.model.ple.layer, index.ngramSpelling(map), try index.ngramLayout(map, &e.cfg), e.act, tfq6.?.has_tfq6);
         // 1: the gather's threads must be gone before anything they read is freed (deinit runs last to first)
         errdefer e.tables.deinit(e.keep.allocator());
         const c = mixers.qkConstants(e.cfg.key_dim);
@@ -186,11 +294,13 @@ pub const Engine = struct {
         e.narrowed = null;
         e.pool = .{}; // before the scratch's dry run makes caches (unpaged: no pages yet)
         // every weight is on the device now: only the n-gram rows a gather reads stay resident
-        const live = try e.tables.spans(e.keep.allocator());
-        e.ck.releaseExcept(live);
+        if (e.sioq_store == null) {
+            const live = try e.tables.spans(e.keep.allocator());
+            e.ck.releaseExcept(live);
+        }
         e.arena = try hip.Arena.init(&e.driver, try e.fittedScratch());
         errdefer e.arena.deinit();
-        if (exl3) if (e.weights.model.mtp) |*h| {
+        if (e.sioq_store == null and e.cfg.quant_format == .exl3) if (e.weights.model.mtp) |*h| {
             h.draft = try @import("draft_head.zig").build(gpa, &e.driver, e.ops(&e.arena), e.stream, h.draft, e.act, &e.weights.buffers);
         };
         e.drawer = try serve.draw.Drawer.init(
@@ -215,6 +325,12 @@ pub const Engine = struct {
         e.anchor = rb.anchor;
         e.gdn = rb.gdn;
         errdefer anchor.deinitRollback(gpa, &e.weights.model, &e.anchor, &e.gdn);
+        e.rank2 = try Rank2Device.init(gpa, io, &e.driver, e.cfg.layers, e.weights.model.dims.hidden);
+        if (e.rank2) |*r2| e.weights.model.rank2 = r2.view();
+        errdefer if (e.rank2) |*r2| {
+            r2.deinit(gpa);
+            e.weights.model.rank2 = null;
+        };
         _ = try steps.done(.{ 0, 0 }, .first);
         return e;
     }
@@ -232,6 +348,10 @@ pub const Engine = struct {
         );
         e.graphs.deinit();
         if (e.tail) |*t| t.deinit();
+        if (e.rank2) |*r2| {
+            r2.deinit(e.gpa);
+            e.weights.model.rank2 = null;
+        }
         anchor.deinitRollback(e.gpa, &e.weights.model, &e.anchor, &e.gdn);
         e.idx_work.free();
         e.pool.deinit(e.gpa);
@@ -243,7 +363,7 @@ pub const Engine = struct {
         for (&e.qk) |*b| b.free();
         e.weights.deinit();
         e.keep.deinit();
-        e.ck.close();
+        if (e.sioq_store) |st| st.deinit() else e.ck.close();
         e.cfg.deinit();
         if (e.comm) |c| c.close();
         e.stream.deinit();
@@ -273,7 +393,7 @@ pub const Engine = struct {
         const m = &e.weights.model;
         const tap = m.taps.ringBytes(m.dims.hidden);
         if (e.o.policy.kv == .host) return cache.Caches.initHost(e.gpa, &e.driver, &e.lib, e.stream, m.dims, try e.kinds(&buf), cap, e.act, e.eos, tap);
-        return cache.Caches.initWith(e.gpa, &e.driver, m.dims, try e.kinds(&buf), cap, e.act, e.eos, tap, e.pool.pages);
+        return cache.Caches.initWithQ8(e.gpa, &e.driver, m.dims, try e.kinds(&buf), cap, e.act, e.eos, tap, e.pool.pages, e.kv_q8);
     }
 
     /// Device bytes a stream takes at `cap` positions: its caches, window snapshots, the head's caches and its rows.
@@ -281,15 +401,15 @@ pub const Engine = struct {
         var buf: [config.max_layers]bool = undefined;
         const ks = e.kinds(&buf) catch return std.math.maxInt(usize);
         const m = &e.weights.model;
-        const l = cache.Layout.of(m.dims, ks, cap, e.act);
-        const extra = if (m.taps.n > 0) cache.Caches.tapBytes(m.taps.ringBytes(m.dims.hidden)) else if (m.mtp) |h| @import("kv_host.zig").headBytes(e.o.policy.kv, cache.Layout.of(h.dims, &.{false}, cap, e.act)) else 0;
+        const l = cache.Layout.ofWith(m.dims, ks, cap, e.act, e.kv_q8);
+        const extra = if (m.taps.n > 0) cache.Caches.tapBytes(m.taps.ringBytes(m.dims.hidden)) else if (m.mtp) |h| @import("kv_host.zig").headBytes(e.o.policy.kv, cache.Layout.ofWith(h.dims, &.{false}, cap, e.act, false)) else 0;
         return @import("kv_pages.zig").slotBytes(e, l) + l.windowBytes() + l.cinBytes() + extra + cache.max_window * m.dims.wide() * e.act.size();
     }
 
     /// The scratch for `o.chunk` rows, or the fallback's when the larger chunk admits fewer of the streams asked for.
     fn fittedScratch(e: *Engine) !usize {
         const larger = try e.scratchBytes();
-        e.o.policy.kv_pages = try @import("kv_pages.zig").resolve(e, larger); // before any stream's bytes are counted
+        e.o.policy.kv_pages = if (e.kv_q8) .off else try @import("kv_pages.zig").resolve(e, larger); // before any stream's bytes are counted
         const small = e.o.fallback orelse return larger;
         if (small >= e.o.chunk) return larger;
         const pool = try hip.admission.budget(e.gpa, e.io, e.ctx);
@@ -388,9 +508,12 @@ pub const Engine = struct {
     pub fn keepDevice(e: *Engine, c: *cache.Caches, kept: usize, window_rows: usize) !void {
         const l = c.layout;
         const s = e.stream.handle;
-        const plan = if (e.weights.model.gdn) |p| p.planFor(c.id) else null;
+        const gdn_slots = e.weights.model.gdn;
+        const plan = if (gdn_slots) |p| p.planFor(c.id) else null;
         // a plan leaves the state where its window began, so a keep always runs; a one-row window wrote it back
-        if (plan) |p| {
+        if (gdn_slots != null and gdn_slots.?.active_batch and gdn_slots.?.batch != null and (try gdn_slots.?.batch.?.keepSlot(e.ops(&e.arena), c.id, kept))) {
+            // replayed via the multi-slot batch plan
+        } else if (plan) |p| {
             try p.keep(e.ops(&e.arena), kept);
         } else if (kept < window_rows) {
             for (c.linear, 0..) |linear, i| {
@@ -444,6 +567,7 @@ pub const Engine = struct {
         }
         try c.prepareWrite(c.len, tokens.len);
         e.stage_from = held.stage.?.from;
+        if (e.rank2) |*r2| try r2.setUniform(&e.driver, e.stream.handle, c.lora_active, tokens.len);
         const out = try forward.run(e.ops(&e.arena), &e.weights.model, &e.host, &segs, false, held.take());
         c.len += tokens.len;
         return out;
@@ -482,13 +606,23 @@ pub const Engine = struct {
         if (is_tree) {
             for (segs) |g| try e.flushPending(g.c);
             if (e.anchor) |st| st.active = false;
-        } else if (e.anchor) |st| try st.prepareRound(segs) else if (e.weights.model.gdn) |s| for (segs) |g| {
-            const p = s.planFor(g.c.id) orelse return error.CachesNotPlanned;
-            try p.fill(g.c, g.tokens.len);
-        };
+            if (e.weights.model.gdn) |s| s.active_batch = false;
+        } else if (e.anchor) |st| try st.prepareRound(segs) else if (e.weights.model.gdn) |s| {
+            if (segs.len > 1 and s.batch != null and segs.len + 1 <= s.batch.?.max_slots) {
+                try s.batch.?.fill(segs);
+                s.active_batch = true;
+            } else {
+                s.active_batch = false;
+                for (segs) |g| {
+                    const p = s.planFor(g.c.id) orelse return error.CachesNotPlanned;
+                    try p.fill(g.c, g.tokens.len);
+                }
+            }
+        }
         const began = nowNs(e.io);
         defer e.graphs.submit_ns += @intCast(nowNs(e.io) - began);
         e.graphs.rounds += 1;
+        if (e.rank2) |*r2| try r2.setSegs(&e.driver, e.stream.handle, segs);
         const ctx: Body = .{ .e = e, .segs = segs, .staged = staged };
         const entry = e.chosen orelse return body(ctx);
         e.chosen = null;
@@ -572,8 +706,7 @@ fn nowNs(io: std.Io) i96 {
 
 /// The checkpoint index's weight_map, read from `dir` (the answer and everything it points at live on `a`).
 fn weightMapOf(a: std.mem.Allocator, io: std.Io, dir: []const u8) !std.json.ObjectMap {
-    const path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26));
+    const bytes = try core.safetensors.index.readIndexRequired(a, io, dir);
     const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
     return core.safetensors.index.weightMap(doc);
 }

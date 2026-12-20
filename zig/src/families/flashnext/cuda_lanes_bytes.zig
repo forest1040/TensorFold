@@ -45,7 +45,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             // the store's aliases take the checkpoint's mtp.layers.0... as well as language_model.mtp.layers.0...
             if (store.has(routed ++ ".gate_up_proj")) return .bf16;
             const name = routed ++ ".0.gate_proj.weight";
-            return if (store.has(name) and (try store.tensor(name)).dtype == .f8_e4m3) .fp8 else .nvfp4;
+            if (!store.has(name)) return .nvfp4;
+            const t = try store.tensor(name);
+            if (t.dtype == .f8_e4m3) return .fp8;
+            if (t.dtype == .u8 and t.rank == 2 and t.dim(1) == (weights.dims / 4) * 3) return .e2m3;
+            return .nvfp4;
         }
 
         /// The head's shared expert on the device: gate_proj's rows and stored forms.

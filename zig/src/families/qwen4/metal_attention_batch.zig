@@ -142,6 +142,7 @@ pub fn encodeBatch(
     const B = segments.len;
     if (B < 2 or B > 64 or g.trace != null) return false;
     const k = &(g.attention orelse return false);
+    if (k.kv_asym_parts != null) return false;
     const prep_batch = k.prep_cache_batch orelse return false;
     const attn_p16 = k.batch_p16 orelse return false;
     const attn_h1 = k.batch_h1 orelse return false;

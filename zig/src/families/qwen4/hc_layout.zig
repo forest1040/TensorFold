@@ -12,7 +12,7 @@ pub const Geometry = struct {
 pub const Call = struct { rows: usize, width: usize = 0, eps: f32 = 1e-6 };
 pub fn sizes(g: Geometry, p: Call, op: Op) ![4]usize {
     try g.validate();
-    if (p.rows == 0 or p.rows > 128 or !std.math.isFinite(p.eps) or p.eps <= 0) return error.Qwen4HcShape;
+    if (p.rows == 0 or p.rows > 8192 or !std.math.isFinite(p.eps) or p.eps <= 0) return error.Qwen4HcShape;
     const wide = try std.math.mul(usize, p.rows, try std.math.mul(usize, g.hidden, g.streams));
     const x = try std.math.mul(usize, wide, 2);
     const sums = try std.math.mul(usize, wide / 256, 4);

@@ -63,7 +63,7 @@ test "Qwen4 native host: advertised capabilities, real shared host startup and f
     try t.expect(!info.plain_only and !info.greedy_only and info.structures and info.loop_guard and info.answer_limit);
     try t.expectEqual(@as(u32, 16), info.prefill_step);
     try t.expect(!info.prompt_cache and !info.warm_turns);
-    try t.expect(info.vision == null and !info.logprobs and !info.prompt_logprobs);
+    try t.expect(info.vision == null and info.logprobs and !info.prompt_logprobs);
     P.live.?.storage.fail_drain = true;
     opened.close(opened.ctx);
     try t.expectEqual(@as(usize, 0), P.freed);

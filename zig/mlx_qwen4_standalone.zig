@@ -51,9 +51,13 @@ pub const Session = struct {
         const ceiling = device.maxWorkingSet();
         if (ceiling == 0) return error.Qwen4MemoryBudget;
         const room = @min(opts.budget orelse ceiling, ceiling -| device.allocated() -| reserve);
+        const prefill_win: usize = if (device.tensorUnits() and queue.isMetal4()) @min(@as(usize, 2048), opts.context) else @min(@as(usize, 256), opts.context);
         const draw = try D.bytes(vocab, window, 1);
         if (draw > room) return error.Qwen4PathDoesNotFit;
-        s.engine = try E.open(a, io, dir, &s.storage, .{ .capacity = opts.context, .window = window, .budget = room - draw }, p, Loader{});
+        s.engine = E.open(a, io, dir, &s.storage, .{ .capacity = opts.context, .window = window, .prefill_window = prefill_win, .budget = room - draw }, p, Loader{}) catch |err| blk: {
+            if (err != error.Qwen4PathDoesNotFit) return err;
+            break :blk try E.open(a, io, dir, &s.storage, .{ .capacity = opts.context, .window = window, .budget = room - draw }, p, Loader{});
+        };
         errdefer s.engine.close() catch s.engine.fail();
         s.drawer = try D.load(a, &s.storage, s.engine.c.vocab, s.engine.plan.rows, 1);
         return s;
@@ -127,9 +131,10 @@ pub const Session = struct {
         const start = std.Io.Clock.awake.now(s.io);
         const slot = try engine.lease();
         defer engine.release(slot) catch engine.fail();
+        const prefill_step: usize = @max(window, engine.plan.rows);
         var used: usize = 0;
         while (used < tokens.len) {
-            const n = @min(window, tokens.len - used);
+            const n = @min(prefill_step, tokens.len - used);
             try engine.forward(&.{.{ .state = &slot.state, .tokens = tokens[used..][0..n] }}, E.NoDraw{}, p);
             try engine.keep(slot, n);
             engine.backend.drain() catch |err| {

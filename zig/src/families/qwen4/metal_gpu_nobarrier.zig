@@ -75,15 +75,51 @@ pub fn Encoders(comptime M: type) type {
         /// `K.hcUpMix` without its barrier; false (nothing encoded) where the Q8 cache would take it, which barriers.
         pub fn hcUpMix(k: *K, enc: M.ComputeEncoder, rows: usize, hidden: usize, kdim: usize, streams: usize, low_buf: M.Buffer, low_off: usize, w_buf: M.Buffer, normed_buf: M.Buffer, normed_off: usize, y_buf: M.Buffer, y_off: usize) bool {
             const args: HcUpMixArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .k = @intCast(kdim), .streams = @intCast(streams) };
-            if (rows >= 32 and hidden >= 32) if (k.nax) |nax| {
-                enc.setPipeline(nax.hc_up_mix);
-                enc.setBuffer(low_buf, low_off, 0);
-                enc.setBuffer(w_buf, 0, 1);
-                enc.setBuffer(normed_buf, normed_off, 2);
-                enc.setBuffer(y_buf, y_off, 3);
-                enc.setBytes(std.mem.asBytes(&args), 4);
-                enc.dispatchGroups(M.Size.of((hidden + 63) / 64, (rows + 63) / 64, 1), M.Size.of(128, 1, 1));
-                return true;
+            if (k.nax) |nax| if (rows >= nax.min_rows and hidden >= 32) {
+                if (nax.mode != 0 and rows < 128) {
+                    if (nax.mode == 4 and rows > 32) {
+                        if (nax.hc_up_mix_m64n32) |p64| {
+                            enc.setPipeline(p64);
+                            enc.setBuffer(low_buf, low_off, 0);
+                            enc.setBuffer(w_buf, 0, 1);
+                            enc.setBuffer(normed_buf, normed_off, 2);
+                            enc.setBuffer(y_buf, y_off, 3);
+                            enc.setBytes(std.mem.asBytes(&args), 4);
+                            enc.dispatchGroups(M.Size.of((hidden + 31) / 32, (rows + 63) / 64, 1), M.Size.of(128, 1, 1));
+                            return true;
+                        }
+                    } else if (nax.mode == 4 and rows > 16) {
+                        if (nax.hc_up_mix_m32n32) |p32| {
+                            enc.setPipeline(p32);
+                            enc.setBuffer(low_buf, low_off, 0);
+                            enc.setBuffer(w_buf, 0, 1);
+                            enc.setBuffer(normed_buf, normed_off, 2);
+                            enc.setBuffer(y_buf, y_off, 3);
+                            enc.setBytes(std.mem.asBytes(&args), 4);
+                            enc.dispatchGroups(M.Size.of((hidden + 31) / 32, (rows + 31) / 32, 1), M.Size.of(64, 1, 1));
+                            return true;
+                        }
+                    }
+                    if (nax.hc_up_mix_m16n32) |p16| {
+                        enc.setPipeline(p16);
+                        enc.setBuffer(low_buf, low_off, 0);
+                        enc.setBuffer(w_buf, 0, 1);
+                        enc.setBuffer(normed_buf, normed_off, 2);
+                        enc.setBuffer(y_buf, y_off, 3);
+                        enc.setBytes(std.mem.asBytes(&args), 4);
+                        enc.dispatchGroups(M.Size.of((hidden + 31) / 32, (rows + 15) / 16, 1), M.Size.of(32, 1, 1));
+                        return true;
+                    }
+                } else if (rows >= 32) {
+                    enc.setPipeline(nax.hc_up_mix);
+                    enc.setBuffer(low_buf, low_off, 0);
+                    enc.setBuffer(w_buf, 0, 1);
+                    enc.setBuffer(normed_buf, normed_off, 2);
+                    enc.setBuffer(y_buf, y_off, 3);
+                    enc.setBytes(std.mem.asBytes(&args), 4);
+                    enc.dispatchGroups(M.Size.of((hidden + 63) / 64, (rows + 63) / 64, 1), M.Size.of(128, 1, 1));
+                    return true;
+                }
             };
             if (k.q8 != null) return false;
             const pipe_idx: usize = Pipe.hc_up_mix_r1 + @as(usize, if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3);
@@ -122,11 +158,22 @@ pub fn Encoders(comptime M: type) type {
             const n_inj: u32 = @intCast(inj_p.n);
             const kdim: u32 = @intCast(down_p.k);
             const args: HcDownInjectArgs = .{ .rows = rows, .n_down = n_down, .n_inj = n_inj, .k = kdim, .ldy_down = @intCast(ldy_down), .ldy_inj = @intCast(ldy_inj), .streams = streams };
-            if (rows >= 32 and n_down >= 32 and n_inj <= 64 and (y_down_off & 7) == 0 and (y_inj_off & 7) == 0) if (k.nax) |nax| {
-                enc.setPipeline(nax.hc_down_inject);
-                bindDownInject(enc, x_buf, x_off, w_down, w_inj, y_down, y_down_off, y_inj, y_inj_off, &args);
-                enc.dispatchGroups(M.Size.of((@as(usize, n_down) + 63) / 64 + 1, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
-                return true;
+            if (k.nax) |nax| if (rows >= nax.min_rows and n_down >= 32 and n_inj <= 64 and (y_down_off & 7) == 0 and (y_inj_off & 7) == 0) {
+                if (nax.mode != 0 and rows < 128) {
+                    if (nax.mode == 3) {
+                        if (nax.hc_down_inject_m16n16) |p16| {
+                            enc.setPipeline(p16);
+                            bindDownInject(enc, x_buf, x_off, w_down, w_inj, y_down, y_down_off, y_inj, y_inj_off, &args);
+                            enc.dispatchGroups(M.Size.of((@as(usize, n_down) + 15) / 16 + 1, (@as(usize, rows) + 15) / 16, 1), M.Size.of(32, 1, 1));
+                            return true;
+                        }
+                    }
+                } else if (rows >= 32) {
+                    enc.setPipeline(nax.hc_down_inject);
+                    bindDownInject(enc, x_buf, x_off, w_down, w_inj, y_down, y_down_off, y_inj, y_inj_off, &args);
+                    enc.dispatchGroups(M.Size.of((@as(usize, n_down) + 63) / 64 + 1, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
+                    return true;
+                }
             };
             if (k.q8 != null) return false;
             if (n_down <= 640 and kdim >= 1024) {

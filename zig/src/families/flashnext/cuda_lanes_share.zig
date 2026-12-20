@@ -42,7 +42,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         };
 
         /// A kept state's DeltaNet states and n-gram tail at `at` in held pages (`ids`); DFlash2's rings in `ring`.
-        pub const Held = struct { at: u32, history: [2]i64, ids: []u32, ring: []u32 = &.{}, ring_from: u64 = 0 };
+        pub const Held = struct {
+            at: u32,
+            history: [2]i64,
+            ids: []u32,
+            ring: []u32 = &.{},
+            ring_from: u64 = 0,
+            dynamoe_epoch: u64 = 0,
+            dynamoe_bits: ?[]u64 = null,
+            dynamoe_touched: ?[]u8 = null,
+            dynamoe_prefix_manifest: ?[]@import("core").sioq_dynamoe_proto.PrefixExpertEntry = null,
+        };
 
         /// What the store's save and restore are handed: the stream, and the state a resume puts in as its lane opens.
         pub const Owner = struct { s: *lanes.Stream, pending: ?*Held = null };
@@ -134,6 +144,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     if (kept.at != b.from) return error.KeptStateMismatch;
                     // a drafter's lane resumes with the rings kept beside the state, never with stale ones
                     if (l.dflash != null and kept.ring.len == 0) return error.KeptStateMismatch;
+                    if (self.engine.dynamoe) |dm| {
+                        if (!dm.checkOrRescueSnap(self.stream, kept.dynamoe_epoch, kept.dynamoe_bits, kept.dynamoe_touched, kept.dynamoe_prefix_manifest, kept.at, self.lanes.count())) {
+                            s.reuse_failed = true;
+                            return;
+                        }
+                    }
                     try snap.moveOwn(self.stream, &l.seq, self.kv.pool.?.heldAt(kept.ids), false);
                     if (l.dflash) |*dl| {
                         try snap.moveRings(self.stream, dl, self.kv.pool.?.heldAt(kept.ring), false);
@@ -192,6 +208,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     try self.stream.synchronize();
                     const ring_from = if (l.dflash) |*dl| dl.from else 0;
                     held.* = .{ .at = at, .history = l.seq.history, .ids = ids, .ring = ring, .ring_from = ring_from };
+                    if (self.engine.dynamoe) |dm| dm.stampSnap(self.gpa, held);
                     l.shared.kept += 1;
                     return held;
                 }
@@ -199,6 +216,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 /// A kept state's held pages back to the pool once the copies out of them are done, then the state.
                 pub fn drop(self: *Cuda, kept: *Held) void {
                     cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a kept state's drop did not drain");
+                    if (kept.dynamoe_bits) |bits| self.gpa.free(bits);
+                    if (kept.dynamoe_touched) |t| self.gpa.free(t);
+                    if (kept.dynamoe_prefix_manifest) |m| self.gpa.free(m);
                     kp.dropBlob(self.gpa, &self.kv.pool.?.pool, &kept.ids);
                     kp.dropBlob(self.gpa, &self.kv.pool.?.pool, &kept.ring);
                     self.gpa.destroy(kept);

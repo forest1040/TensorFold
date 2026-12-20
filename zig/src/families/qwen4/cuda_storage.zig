@@ -6,11 +6,20 @@ pub fn Backend(comptime cuda: type) type {
         pub const Buffer = cuda.DeviceBuffer;
         pub const supports_fitq = @hasDecl(cuda, "fitq");
         pub const Mapped = struct { host: cuda.HostBuffer, buffer: Buffer };
+        pub const Stage = struct {
+            slot: usize,
+            ptr: [*]u8,
+            pub fn contents(self: Stage) [*]u8 {
+                return self.ptr;
+            }
+        };
         driver: *const cuda.Driver,
         stream: cuda.Stream,
         context: ?*const cuda.Context = null,
         uncertain: std.atomic.Value(bool) = .init(false),
         projection: ?@import("cuda_projection_memory.zig").Plan = null,
+        stage_slots: [2]cuda.copy_source.Stage = .{ .{}, .{} },
+        stage_next: usize = 0,
         pub fn healthy(self: *const Self) bool {
             return !self.uncertain.load(.acquire);
         }
@@ -52,6 +61,43 @@ pub fn Backend(comptime cuda: type) type {
             if (to_offset > to.len or n > to.len - to_offset or from_offset > from.len or n > from.len - from_offset) return error.Qwen4StateRange;
             if (n == 0) return;
             try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(try to.at(to_offset), try from.at(from_offset), n, self.stream.handle), "qwen4 state copy");
+        }
+        /// Single async 2D D2D copy for strided column packing (replaces per-row copy loops).
+        pub fn copy2D(self: *Self, to: Buffer, to_offset: usize, dst_pitch: usize, from: Buffer, from_offset: usize, src_pitch: usize, width: usize, height: usize) !void {
+            try self.enter();
+            if (self.stream.d != self.driver or to.d != self.driver or from.d != self.driver) return error.Qwen4DeviceContext;
+            if (width == 0 or height == 0) return;
+            const src_need = try std.math.add(usize, try std.math.mul(usize, height - 1, src_pitch), width);
+            const dst_need = try std.math.add(usize, try std.math.mul(usize, height - 1, dst_pitch), width);
+            if (from_offset > from.len or src_need > from.len - from_offset or to_offset > to.len or dst_need > to.len - to_offset) return error.Qwen4StateRange;
+            const desc: cuda.abi.Memcpy2D = .{
+                .src = try from.at(from_offset),
+                .src_pitch = src_pitch,
+                .dst = try to.at(to_offset),
+                .dst_pitch = dst_pitch,
+                .width = width,
+                .height = height,
+            };
+            try self.driver.check(self.driver.api.cuMemcpy2DAsync_v2(&desc, self.stream.handle), "qwen4 pack copy2d");
+        }
+        /// Persistent double-buffered pinned host stage: lets embed/PLE batch lookups write directly without extra alloc or memcpy.
+        pub fn beginStage(self: *Self, n: usize) !Stage {
+            try self.enter();
+            const slot = self.stage_next & 1;
+            self.stage_next +%= 1;
+            const buf = try self.stage_slots[slot].take(self.driver, @max(n, 4096));
+            return .{ .slot = slot, .ptr = buf.ptr };
+        }
+        pub fn commitStage(self: *Self, to: Buffer, offset: usize, staging: Stage, n: usize) !void {
+            try self.enter();
+            if (self.stream.d != self.driver or to.d != self.driver) return error.Qwen4DeviceContext;
+            if (offset > to.len or n > to.len - offset) return error.Qwen4StateRange;
+            if (n == 0) return;
+            try self.stage_slots[staging.slot].copyRangeTo(to, offset, 0, n, self.stream);
+        }
+        pub fn releaseStage(_: *Self, _: Stage) void {}
+        pub fn deinit(self: *Self) void {
+            for (&self.stage_slots) |*s| s.deinit();
         }
         pub fn upload(self: *Self, bytes: []const u8) !Buffer {
             try self.enter();

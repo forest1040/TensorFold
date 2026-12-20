@@ -48,12 +48,13 @@ pub const Options = struct {
     hc_cascade: ?[]const u8 = null,
     hc_cascade_phase_gated: ?bool = null,
     ane_columns: u32 = 0,
+    ple_dir: ?[]const u8 = null,
 };
 pub fn prefillWindow(o: Options) usize {
     return if (o.prefill_window > 0) @min(o.prefill_window, o.capacity) else o.window;
 }
 pub fn verifyRows(o: Options) !usize {
-    return @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
+    return @min(@as(usize, 256), try std.math.mul(usize, o.window, o.streams));
 }
 pub fn maxBatchRows(o: Options) !usize {
     return @max(prefillWindow(o), try verifyRows(o));
@@ -110,8 +111,16 @@ pub const ScratchShape = struct { rows: usize, call_rows: usize, logit_rows: usi
 
 /// Scratch for one layer's temporaries over `s.rows` rows (finishLayer reuses them only after its residual write).
 pub fn scratchBytes(c: *const cfg.Config, g: qsa.Geometry, backend: Backend, s: ScratchShape) !usize {
+    return scratchBytesWithQsaSplits(c, g, backend, s, if (backend == .cuda) qsa.qsaSplitsEnv() else 0);
+}
+
+pub fn scratchBytesWithQsaSplits(c: *const cfg.Config, g: qsa.Geometry, backend: Backend, s: ScratchShape, qsa_splits: usize) !usize {
     if (backend == .cuda) {
         var bytes = try @import("cuda_scratch_budget.zig").bytes(c, g, s);
+        if (qsa_splits > 1) {
+            const extra = try qsaSplitsExtra(c, g, s, qsa_splits);
+            bytes = try std.math.add(usize, bytes, extra);
+        }
         // A borrowed MTP window retains its input preparation prefix below the layer mark.
         if (c.mtp_layers > 0) {
             var draft = s;
@@ -119,14 +128,50 @@ pub fn scratchBytes(c: *const cfg.Config, g: qsa.Geometry, backend: Backend, s: 
             draft.call_rows = @min(s.call_rows, draft.rows);
             draft.logit_rows = 1;
             draft.streams = 1;
-            bytes = @max(bytes, try conservativeScratchBytes(c, g, backend, draft));
+            bytes = @max(bytes, try conservativeScratchBytesWithQsaSplits(c, g, backend, draft, qsa_splits));
         }
         return bytes;
     }
-    return conservativeScratchBytes(c, g, backend, s);
+    return conservativeScratchBytesWithQsaSplits(c, g, backend, s, qsa_splits);
+}
+
+fn qsaSplitsExtra(c: *const cfg.Config, g: qsa.Geometry, s: ScratchShape, qsa_splits: usize) !usize {
+    const call: qsa.Call = .{ .rows = s.call_rows, .start = s.capacity -| s.call_rows, .capacity = s.capacity, .eps = c.eps };
+    const z_base = try qsa.sizesWithSplits(g, call, 0);
+    const z_split = try qsa.sizesWithSplits(g, call, qsa_splits);
+    var max_bytes = z_split.bytes;
+    const rows8 = @min(s.call_rows, 8);
+    const z8 = try qsa.sizesWithSplits(g, .{ .rows = rows8, .start = s.capacity -| rows8, .capacity = s.capacity, .eps = c.eps }, qsa_splits);
+    const chunks8 = @max(z8.chunks, qsa_splits);
+    const part8 = try std.math.mul(usize, try std.math.mul(usize, rows8, g.heads), try std.math.mul(usize, chunks8, 4));
+    max_bytes[17] = @max(max_bytes[17], try std.math.mul(usize, part8, 256));
+    max_bytes[18] = @max(max_bytes[18], part8);
+    max_bytes[19] = @max(max_bytes[19], part8);
+    for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 20, 21, 22 }) |i| max_bytes[i] = @max(max_bytes[i], z8.bytes[i]);
+    if (s.call_rows > 8) {
+        const rows16 = @min(s.call_rows, 16);
+        const z16 = try qsa.sizesWithSplits(g, .{ .rows = rows16, .start = s.capacity -| rows16, .capacity = s.capacity, .eps = c.eps }, qsa_splits);
+        const chunks16 = @max(z16.chunks, @min(qsa_splits, 4));
+        const part16 = try std.math.mul(usize, try std.math.mul(usize, rows16, g.heads), try std.math.mul(usize, chunks16, 4));
+        max_bytes[17] = @max(max_bytes[17], try std.math.mul(usize, part16, 256));
+        max_bytes[18] = @max(max_bytes[18], part16);
+        max_bytes[19] = @max(max_bytes[19], part16);
+        for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 20, 21, 22 }) |i| max_bytes[i] = @max(max_bytes[i], z16.bytes[i]);
+    }
+    var extra: usize = 0;
+    for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |i| {
+        if (max_bytes[i] > z_base.bytes[i]) {
+            extra = try std.math.add(usize, extra, max_bytes[i] - z_base.bytes[i]);
+        }
+    }
+    return extra;
 }
 
 pub fn conservativeScratchBytes(c: *const cfg.Config, g: qsa.Geometry, backend: Backend, s: ScratchShape) !usize {
+    return conservativeScratchBytesWithQsaSplits(c, g, backend, s, if (backend == .cuda) qsa.qsaSplitsEnv() else 0);
+}
+
+fn conservativeScratchBytesWithQsaSplits(c: *const cfg.Config, g: qsa.Geometry, backend: Backend, s: ScratchShape, qsa_splits: usize) !usize {
     var columns = try std.math.mul(usize, c.wide(), 64);
     for ([_]usize{ c.intermediate, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth() }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
     var scratch = try std.math.mul(usize, try std.math.mul(usize, s.rows, columns), 2);
@@ -153,8 +198,34 @@ pub fn conservativeScratchBytes(c: *const cfg.Config, g: qsa.Geometry, backend: 
         const z = try @import("metal_attention.zig").sizes(g, call);
         for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));
     } else {
-        const z = try qsa.sizes(g, call);
-        for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));
+        const z = try qsa.sizesWithSplits(g, call, qsa_splits);
+        var max_bytes = z.bytes;
+        if (qsa_splits > 1) {
+            // chooseChunkSize rounds up to 32-token multiples, making chunks non-monotonic in span.
+            // Reserve worst-case partial-reduction buffers (17, 18, 19) for both M<=8 (qsa_splits)
+            // and 9<=M<=16 (min(qsa_splits, 4)) decode tiers so no intermediate context length can OOM.
+            const rows8 = @min(s.call_rows, 8);
+            const z8 = try qsa.sizesWithSplits(g, .{ .rows = rows8, .start = s.capacity -| rows8, .capacity = s.capacity, .eps = c.eps }, qsa_splits);
+            const chunks8 = @max(z8.chunks, qsa_splits);
+            const part8 = try std.math.mul(usize, try std.math.mul(usize, rows8, g.heads), try std.math.mul(usize, chunks8, 4));
+            max_bytes[17] = @max(max_bytes[17], try std.math.mul(usize, part8, 256));
+            max_bytes[18] = @max(max_bytes[18], part8);
+            max_bytes[19] = @max(max_bytes[19], part8);
+            for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 20, 21, 22 }) |i| max_bytes[i] = @max(max_bytes[i], z8.bytes[i]);
+            if (s.call_rows > 8) {
+                const rows16 = @min(s.call_rows, 16);
+                const z16 = try qsa.sizesWithSplits(g, .{ .rows = rows16, .start = s.capacity -| rows16, .capacity = s.capacity, .eps = c.eps }, qsa_splits);
+                const chunks16 = @max(z16.chunks, @min(qsa_splits, 4));
+                const part16 = try std.math.mul(usize, try std.math.mul(usize, rows16, g.heads), try std.math.mul(usize, chunks16, 4));
+                max_bytes[17] = @max(max_bytes[17], try std.math.mul(usize, part16, 256));
+                max_bytes[18] = @max(max_bytes[18], part16);
+                max_bytes[19] = @max(max_bytes[19], part16);
+                for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 20, 21, 22 }) |i| max_bytes[i] = @max(max_bytes[i], z16.bytes[i]);
+            }
+        }
+        for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |i| {
+            scratch = try std.math.add(usize, scratch, try std.math.add(usize, max_bytes[i], 15));
+        }
     }
     return scratch;
 }
@@ -239,4 +310,33 @@ test "Qwen4 input residency: pinned budget and exact device/host breakdown are c
     o.budget += 1;
     _ = try Plan.make(&c, .cuda, 100, o, &p);
     try t.expectEqual(@import("input_embedding.zig").Residency.auto, (Options{ .capacity = 32, .budget = 1 }).embedding_residency);
+}
+
+test "Qwen4 CUDA QSA_SPLITS admission covers non-monotonic 32-token rounded chunk counts" {
+    const t = std.testing;
+    var p: cfg.Problem = .{};
+    var c = try cfg.parse(t.allocator, @embedFile("fixtures/native-dense.json"), &p);
+    defer c.deinit();
+    c.context = 4096;
+    c.index_budget = 2048;
+    c.index_ratio = 16;
+    const g = try check(&c, .cuda, &p);
+    // Capacity 1050 with qsa_splits=8 hits non-monotonic rounding: at span=1050, ceil(1050/8)=132 -> aligned 160 -> 7 chunks,
+    // whereas mid-generation at span=1024, ceil(1024/8)=128 -> aligned 128 -> 8 chunks!
+    const cap: usize = 1050;
+    const z_cap = try qsa.sizesWithSplits(g, .{ .rows = 8, .start = cap - 8, .capacity = cap, .eps = c.eps }, 8);
+    const z_mid = try qsa.sizesWithSplits(g, .{ .rows = 8, .start = 1024 - 8, .capacity = cap, .eps = c.eps }, 8);
+    try t.expect(z_mid.chunks > z_cap.chunks);
+    const s_shape: ScratchShape = .{ .rows = 16, .call_rows = 16, .logit_rows = 16, .streams = 1, .capacity = cap };
+    const base_scratch = try scratchBytesWithQsaSplits(&c, g, .cuda, s_shape, 0);
+    const split_scratch = try scratchBytesWithQsaSplits(&c, g, .cuda, s_shape, 8);
+    const z_base = try qsa.sizesWithSplits(g, .{ .rows = 16, .start = cap - 16, .capacity = cap, .eps = c.eps }, 0);
+    // Verify the reserved delta covers z_mid's partial-reduction buffers (indices 17, 18, 19).
+    var base_attn: usize = 0;
+    var mid_attn: usize = 0;
+    for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |i| {
+        base_attn += z_base.bytes[i] + 15;
+        mid_attn += @max(z_base.bytes[i], z_mid.bytes[i]) + 15;
+    }
+    try t.expect(split_scratch - base_scratch >= mid_attn - base_attn);
 }

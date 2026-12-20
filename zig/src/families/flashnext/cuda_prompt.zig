@@ -69,6 +69,226 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const round_prof = @import("cuda_round_prof.zig").NS(S);
         const pages = @import("cuda_pages.zig").NS(S);
         const carveout = @import("cuda_carve.zig").NS(S);
+        const rank2_edit = @import("rank2_edit.zig");
+
+        /// Device-resident multi-adapter rank-2 post-branch orthogonal projection bank (`TF_FLASHNEXT_LORA_FILE` or `TF_SIOQ_LORA_BANK_DIR`).
+        /// Uses a fixed-address `[layers_n * 2 * 17]Rank2BankSlot` table on GPU so mounting/unmounting slots 1..16
+        /// causes ZERO CUDA graph recaptures and zero base-model overhead (`aid == 0` early-exits in kernel).
+        pub const Rank2Device = struct {
+            pub const max_slots: usize = 17; // slot 0 = base (no-op), slots 1..16 = mounted adapters
+            pub const BankSlot = batch.Rank2BankSlot;
+
+            driver: *cuda.Driver,
+            stream: *cuda.Stream,
+            bank_buf: cuda.DeviceBuffer, // [layers_n * 2 * 17]BankSlot at fixed device address
+            bank_host: []BankSlot,
+            rows_buf: cuda.DeviceBuffer,
+            slot_b: [max_slots]?cuda.DeviceBuffer = @splat(null),
+            slot_layers: [max_slots]?[]rank2_edit.LayerSlot = @splat(null),
+            layers: []rank2_edit.LayerSlot, // legacy/env view for slot 1
+            max_rows: usize,
+            rows_host: [4096]u8 = @splat(0),
+            bank_enabled: bool = false,
+
+            fn bankDirConfigured() bool {
+                const raw = @import("sys").environment.Process.get(.{}, "TF_SIOQ_LORA_BANK_DIR") orelse return false;
+                return std.mem.trim(u8, raw, " \t\r\n").len > 0;
+            }
+
+            pub fn initBankEmpty(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream) !Rank2Device {
+                const total_entries = layers_n * 2 * max_slots;
+                const bank_bytes = total_entries * @sizeOf(BankSlot);
+                const bank_host = try gpa.alloc(BankSlot, total_entries);
+                errdefer gpa.free(bank_host);
+                @memset(bank_host, .{});
+                var bank_buf = try cuda.DeviceBuffer.alloc(driver, bank_bytes);
+                errdefer bank_buf.free();
+                try bank_buf.upload(0, std.mem.sliceAsBytes(bank_host));
+                const max_rows: usize = 4096;
+                var rows_buf = try cuda.DeviceBuffer.alloc(driver, max_rows);
+                errdefer rows_buf.free();
+                try driver.check(driver.api.cuMemsetD8Async(rows_buf.ptr, 0, max_rows, stream.handle), "cuMemsetD8Async");
+                cuda.memory.retainPool(.lora_bank, true, bank_bytes + max_rows);
+                const layers = try gpa.alloc(rank2_edit.LayerSlot, layers_n);
+                errdefer gpa.free(layers);
+                @memset(layers, .{});
+                return .{
+                    .driver = driver,
+                    .stream = stream,
+                    .bank_buf = bank_buf,
+                    .bank_host = bank_host,
+                    .rows_buf = rows_buf,
+                    .layers = layers,
+                    .max_rows = max_rows,
+                    .bank_enabled = true,
+                };
+            }
+
+            pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream) !?Rank2Device {
+                var env_host = try rank2_edit.loadFromEnv(gpa, io, layers_n, dims);
+                defer if (env_host) |*h| h.deinit();
+                const bank_on = bankDirConfigured();
+                if (env_host == null and !bank_on) return null;
+
+                const total_entries = layers_n * 2 * max_slots;
+                const bank_bytes = total_entries * @sizeOf(BankSlot);
+                const bank_host = try gpa.alloc(BankSlot, total_entries);
+                errdefer gpa.free(bank_host);
+                @memset(bank_host, .{});
+
+                var bank_buf = try cuda.DeviceBuffer.alloc(driver, bank_bytes);
+                errdefer bank_buf.free();
+                try bank_buf.upload(0, std.mem.sliceAsBytes(bank_host));
+
+                const max_rows: usize = 4096;
+                var rows_buf = try cuda.DeviceBuffer.alloc(driver, max_rows);
+                errdefer rows_buf.free();
+                try driver.check(driver.api.cuMemsetD8Async(rows_buf.ptr, 0, max_rows, stream.handle), "cuMemsetD8Async");
+                cuda.memory.retainPool(.lora_bank, true, bank_bytes + max_rows);
+
+                const layers = try gpa.alloc(rank2_edit.LayerSlot, layers_n);
+                errdefer gpa.free(layers);
+                @memset(layers, .{});
+
+                var dev: Rank2Device = .{
+                    .driver = driver,
+                    .stream = stream,
+                    .bank_buf = bank_buf,
+                    .bank_host = bank_host,
+                    .rows_buf = rows_buf,
+                    .layers = layers,
+                    .max_rows = max_rows,
+                    .bank_enabled = bank_on,
+                };
+                if (env_host) |*h| {
+                    try dev.installHostEdit(gpa, 1, h);
+                    @memcpy(dev.layers, h.layers);
+                    std.log.info(
+                        "flashnext cuda: runtime rank-2 overlay loaded ({d} layers, {d} KiB GPU, scale_mult {d:.3})",
+                        .{ h.active_layers, (std.mem.sliceAsBytes(h.packed_b).len + 1023) / 1024, h.scale_mult },
+                    );
+                } else {
+                    std.log.info(
+                        "flashnext cuda: W1 multi-adapter rank-2 GPU bank ready ({d} layers x 16 slots, {d} KiB fixed table)",
+                        .{ layers_n, (bank_bytes + max_rows + 1023) / 1024 },
+                    );
+                }
+                return dev;
+            }
+
+            fn installHostEdit(self: *Rank2Device, gpa: std.mem.Allocator, slot_id: u8, h: *const rank2_edit.HostEdit) !void {
+                if (slot_id == 0 or slot_id >= max_slots) return error.InvalidAdapterSlot;
+                self.unmountSlot(gpa, slot_id);
+                const b_bytes = std.mem.sliceAsBytes(h.packed_b);
+                var b_buf = try cuda.DeviceBuffer.alloc(self.driver, b_bytes.len);
+                errdefer b_buf.free();
+                try b_buf.upload(0, b_bytes);
+                const ls = try gpa.dupe(rank2_edit.LayerSlot, h.layers);
+                errdefer gpa.free(ls);
+                cuda.memory.retainPool(.lora_bank, true, b_bytes.len);
+                self.slot_b[slot_id] = b_buf;
+                self.slot_layers[slot_id] = ls;
+                for (0..layers_n) |l| {
+                    const attn_idx = (l * 2 + 0) * max_slots + slot_id;
+                    const moe_idx = (l * 2 + 1) * max_slots + slot_id;
+                    if (ls[l].hasAttn()) {
+                        const b0 = b_buf.ptr + ls[l].attn_off;
+                        self.bank_host[attn_idx] = .{ .b0 = b0, .b1 = b0 + dims * 4, .scale = ls[l].attn_scale };
+                    } else {
+                        self.bank_host[attn_idx] = .{};
+                    }
+                    if (ls[l].hasMoe()) {
+                        const b0 = b_buf.ptr + ls[l].moe_off;
+                        self.bank_host[moe_idx] = .{ .b0 = b0, .b1 = b0 + dims * 4, .scale = ls[l].moe_scale };
+                    } else {
+                        self.bank_host[moe_idx] = .{};
+                    }
+                }
+                try self.bank_buf.upload(0, std.mem.sliceAsBytes(self.bank_host));
+                self.bank_enabled = true;
+            }
+
+            pub fn mountSlot(self: *Rank2Device, gpa: std.mem.Allocator, slot_id: u8, raw_bytes: []const u8) !void {
+                const scale_mult: f32 = if (@import("sys").environment.Process.get(.{}, "TF_FLASHNEXT_LORA_SCALE")) |raw_s|
+                    std.fmt.parseFloat(f32, std.mem.trim(u8, raw_s, " \t\r\n")) catch 1.0
+                else
+                    1.0;
+                var h = try rank2_edit.loadBytes(gpa, raw_bytes, layers_n, dims, scale_mult);
+                defer h.deinit();
+                try self.installHostEdit(gpa, slot_id, &h);
+                std.log.info(
+                    "flashnext cuda: mounted W1 LoRA slot={d} ({d} layers, {d} KiB GPU, scale_mult {d:.3}, 0 graph recaptures)",
+                    .{ slot_id, h.active_layers, (std.mem.sliceAsBytes(h.packed_b).len + 1023) / 1024, h.scale_mult },
+                );
+            }
+
+            pub fn unmountSlot(self: *Rank2Device, gpa: std.mem.Allocator, slot_id: u8) void {
+                if (slot_id == 0 or slot_id >= max_slots) return;
+                if (self.slot_b[slot_id] == null) return;
+                for (0..layers_n) |l| {
+                    self.bank_host[(l * 2 + 0) * max_slots + slot_id] = .{};
+                    self.bank_host[(l * 2 + 1) * max_slots + slot_id] = .{};
+                }
+                self.bank_buf.upload(0, std.mem.sliceAsBytes(self.bank_host)) catch {};
+                self.stream.synchronize() catch {};
+                if (self.slot_b[slot_id]) |*b| {
+                    cuda.memory.releasePool(.lora_bank, true, b.len);
+                    b.free();
+                    self.slot_b[slot_id] = null;
+                }
+                if (self.slot_layers[slot_id]) |ls| {
+                    gpa.free(ls);
+                    self.slot_layers[slot_id] = null;
+                }
+            }
+
+            pub fn deinit(self: *Rank2Device, gpa: std.mem.Allocator) void {
+                for (1..max_slots) |sid| {
+                    if (self.slot_b[sid]) |*b| {
+                        cuda.memory.releasePool(.lora_bank, true, b.len);
+                        b.free();
+                        self.slot_b[sid] = null;
+                    }
+                    if (self.slot_layers[sid]) |ls| {
+                        gpa.free(ls);
+                        self.slot_layers[sid] = null;
+                    }
+                }
+                cuda.memory.releasePool(.lora_bank, true, self.bank_buf.len + self.rows_buf.len);
+                self.bank_buf.free();
+                self.rows_buf.free();
+                gpa.free(self.bank_host);
+                gpa.free(self.layers);
+            }
+
+            pub fn view(self: *const Rank2Device) batch.Rank2View {
+                const b1_ptr: u64 = if (self.slot_b[1]) |b| b.ptr else 0;
+                return .{
+                    .b_ptr = b1_ptr,
+                    .row_active = self.rows_buf.ptr,
+                    .layers = self.layers,
+                    .bank_slots_ptr = self.bank_buf.ptr,
+                    .bank_enabled = self.bank_enabled,
+                };
+            }
+
+            pub fn setUniformId(self: *Rank2Device, stream: cuda.Stream, adapter_id: u8, rows: usize) !void {
+                const n = @min(rows, self.max_rows);
+                if (n == 0) return;
+                try stream.d.check(stream.d.api.cuMemsetD8Async(self.rows_buf.ptr, adapter_id, n, stream.handle), "cuMemsetD8Async");
+            }
+
+            pub fn setUniform(self: *Rank2Device, stream: cuda.Stream, active: bool, rows: usize) !void {
+                try self.setUniformId(stream, if (active) 1 else 0, rows);
+            }
+
+            pub fn setRows(self: *Rank2Device, stream: cuda.Stream, flags: []const u8) !void {
+                const n = @min(flags.len, self.max_rows);
+                if (n == 0) return;
+                @memcpy(self.rows_host[0..n], flags[0..n]);
+                try self.rows_buf.uploadAsync(0, self.rows_host[0..n], stream.handle);
+            }
+        };
         /// One loaded checkpoint: the embedding table, every layer, the mixer and head, and the batched pass's scratch.
         pub const Engine = struct {
             gpa: std.mem.Allocator,
@@ -119,6 +339,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             prof: ?round_prof.Prof = null,
             /// --loop-adapter overlay, with extra sequence slots; null keeps the stock model.
             loop: ?*loop_state.Loop = null,
+            /// Optional runtime rank-2 post-branch orthogonal projection overlay (`TF_FLASHNEXT_LORA_FILE`).
+            rank2: ?Rank2Device = null,
+            /// Optional SiOQ v0.9.2 adaptive runtime MoE quantization engine (`TF_SIOQ_DYNAMOE_MODE`).
+            dynamoe: ?*@import("cuda_sioq_dynamoe.zig").NS(S).DynaMoe = null,
             pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
                 return initRank(gpa, io, driver, stream, model_dir, 1, 0, true);
             }
@@ -249,10 +473,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.busy_chunk = busy;
                 e.prof = null;
                 if (batch.Kernels.roundProfile()) e.prof = try round_prof.Prof.init(driver, stream.*);
+                e.rank2 = try Rank2Device.init(gpa, io, driver, stream);
+                e.dynamoe = if (world == 1 and e.n_layers > 0 and e.layers[0].native_experts != null and e.layers[0].native_experts.?.experts.format == .nvfp4)
+                    try @import("cuda_sioq_dynamoe.zig").NS(S).DynaMoe.initFromEnv(gpa, io, driver, e.n_layers, experts_n, dims, moe_w)
+                else
+                    null;
                 return e;
             }
             pub fn deinit(e: *Engine) void {
                 e.ahead.deinit(e.gpa); // its thread reads the n-gram table
+                if (e.dynamoe) |dm| dm.deinit();
+                if (e.rank2) |*r2| r2.deinit(e.gpa);
                 if (e.prof) |*p| p.deinit();
                 e.round_graph.clear();
                 e.graphs.clear(e.gpa);
@@ -301,7 +532,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             /// The resident weights a pass reads, with the taught layers' pockets.
             pub fn model(e: *Engine) batch.Model {
                 const m = e.pockets.mask();
-                return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .screen = e.head_screen, .head_int4 = if (e.head_int4) |*h| h.mat() else null, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null, .loop = e.loop };
+                return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .screen = e.head_screen, .head_int4 = if (e.head_int4) |*h| h.mat() else null, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null, .loop = e.loop, .rank2 = if (e.rank2) |*r2| r2.view() else null, .dynamoe = e.dynamoe };
             }
 
             /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.
@@ -424,6 +655,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if ((hooks.keep != null or hooks.logits == .all) and ids.len > e.chunk) return error.UnexpectedTensor;
                 const s = try e.reserve(@min(ids.len, e.chunk));
                 const scores = try e.reserveScores(seq.cap, s.cap);
+                if (e.rank2) |*r2| try r2.setUniformId(e.stream.*, if (seq.adapter_id > 0) seq.adapter_id else @intFromBool(seq.lora_active), @min(ids.len, e.chunk));
                 var p: batch.Pass(Tri) = .{
                     .gpa = e.gpa,
                     .io = e.io,
@@ -487,6 +719,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const reads = pocket.reads(untaught, scales);
                 defer e.taught_rows = 0;
                 if (reads == .some and e.pockets.mask() != 0) e.taught_rows = try e.pockets.rowScales(e.driver, e.stream, scales);
+                if (e.rank2) |*r2| {
+                    var lora_flags: [64]u8 = @splat(0);
+                    const n_f = @min(seqs.len, lora_flags.len);
+                    for (seqs[0..n_f], 0..) |q, idx| lora_flags[idx] = if (q.adapter_id > 0) q.adapter_id else @intFromBool(q.lora_active);
+                    try r2.setRows(e.stream.*, lora_flags[0..n_f]);
+                }
                 var p: batch.Pass(Tri) = .{
                     .gpa = e.gpa,
                     .io = e.io,
@@ -503,9 +741,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const has_media = for (seqs) |q| {
                     if (q.media != null) break true;
                 } else false;
-                if (e.prof == null and e.collective != null and round_graph.enabled() and !has_media and e.layers[0].dense_cut == null) {
+                const graph_ok = if (e.collective) |c| (e.layers[0].dense_cut == null or c.shm != null) else true;
+                if (e.prof == null and round_graph.enabled() and !has_media and graph_ok) {
                     const key = try round_graph.Key.init(seqs, s.ids, scores, out);
-                    e.collective.?.round_graph = &e.round_graph;
+                    if (e.collective) |c| c.round_graph = &e.round_graph;
                     try e.round_graph.run(key, &p, ids);
                 } else try p.chunk(ids, 0, null);
                 try e.complete();
@@ -543,6 +782,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             cap: usize,
             /// The model as shipped: no learned neuron acts on its rows (a lesson writer's and its judge's reads).
             untaught: bool = false,
+            /// Whether this stream activates the runtime rank-2 uncensored overlay (`TF_FLASHNEXT_LORA_ALIAS`).
+            lora_active: bool = false,
+            adapter_id: u8 = 0,
 
             /// The caches a batched pass reads and leaves; `scores` the engine's block scores (Engine.reserveScores).
             pub fn view(s: *Seq, scores: u64) batch.SeqState {

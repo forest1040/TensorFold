@@ -64,12 +64,22 @@ fn serial(f: *Fx, requests: []const be.DraftRequest) anyerror!void {
         const depth = @min(r.depth, lanes_mod.max_depth);
         // a chain past the first round ends after a draft the head gives under the confidence (--mtp-confidence)
         const stop_under: f32 = if (r.rows != null) @floatCast(e.o.policy.mtp.confidence) else 0.0;
+        var max_tok: u32 = 0;
+        for (follow) |ft| if (ft > max_tok) {
+            max_tok = ft;
+        };
+        var fallback_full = false;
+        const limit_id: u32 = if (f.draft_ids.len > 0) blk: {
+            const v = head_mod.draftVocabLimitForMax(@intCast(f.draft_ids.len), max_tok, false);
+            break :blk if (v > 0 and v < f.draft_ids.len) f.draft_ids[v - 1] else std.math.maxInt(u32);
+        } else std.math.maxInt(u32);
+        if (max_tok > limit_id) fallback_full = true;
         var d: usize = 0;
         var chained: usize = 0;
         while (d < depth) : (d += 1) {
             var tok: [1]u32 = undefined;
             var prob: [1]f32 = undefined;
-            try @import("tail.zig").draws(e, o, mixed, f.draft_ids, &tok, &prob);
+            try @import("tail.zig").drawsAdaptiveTier(e, o, mixed, f.draft_ids, &tok, &prob, max_tok, fallback_full);
             lane.held[d] = tok[0];
             chained = d + 1;
             if (d + 1 == depth or prob[0] < stop_under) break;
@@ -159,9 +169,21 @@ fn batched(f: *Fx, requests: []const be.DraftRequest) anyerror!void {
         ));
         s.chain = out.streams.ptr + (s.row_at + s.row_n - 1) * row_bytes;
     }
+    var max_tok: u32 = 0;
+    for (segs[0..n]) |sg| {
+        for (sg.tokens) |ft| if (ft > max_tok) {
+            max_tok = ft;
+        };
+    }
+    var fallback_full = false;
+    const limit_id: u32 = if (f.draft_ids.len > 0) blk: {
+        const v = head_mod.draftVocabLimitForMax(@intCast(f.draft_ids.len), max_tok, false);
+        break :blk if (v > 0 and v < f.draft_ids.len) f.draft_ids[v - 1] else std.math.maxInt(u32);
+    } else std.math.maxInt(u32);
+    if (max_tok > limit_id) fallback_full = true;
     var toks: [forward.max_segs]u32 = undefined;
     var probs: [forward.max_segs]f32 = undefined;
-    try head_mod.draws(
+    try head_mod.drawsAdaptiveTier(
         o,
         m,
         &e.host,
@@ -172,6 +194,8 @@ fn batched(f: *Fx, requests: []const be.DraftRequest) anyerror!void {
         toks[0..n],
         probs[0..n],
         true,
+        max_tok,
+        fallback_full,
     );
     var next: usize = 0;
     for (active[0..active_n]) |si| {
@@ -208,7 +232,7 @@ fn batched(f: *Fx, requests: []const be.DraftRequest) anyerror!void {
             .{ .ptr = step_rows, .kind = m.act },
             f.ones,
         );
-        try head_mod.draws(
+        try head_mod.drawsAdaptiveTier(
             o,
             m,
             &e.host,
@@ -219,6 +243,8 @@ fn batched(f: *Fx, requests: []const be.DraftRequest) anyerror!void {
             toks[0..active_n],
             probs[0..active_n],
             true,
+            max_tok,
+            fallback_full,
         );
         for (active[0..active_n], 0..) |si, a| slots[si].chain = step_out.streams.ptr + a * row_bytes;
         next = 0;

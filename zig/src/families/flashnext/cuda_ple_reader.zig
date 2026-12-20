@@ -6,22 +6,56 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const std = @import("std");
         const core = @import("core");
         const fp8 = @import("cuda_ple_fp8.zig").NS(S);
-        pub const Mode = enum { mmap, pread };
+        pub const Mode = enum { mmap, pread, direct };
         /// A row's bytes in the shard file.
         pub const Span = struct { at: u64, len: u64 };
         pub const Reader = struct {
             file: std.Io.File,
             io: std.Io,
+            direct_fd: std.posix.fd_t = -1,
             codes_at: u64,
             scales_at: u64,
             table: union(enum) { nvfp4: core.nvfp4_rows.Table, fp8: fp8.Table },
             pub fn init(file: *const core.safetensors.File, io: std.Io, table: core.nvfp4_rows.Table) Reader {
                 const base = @intFromPtr(file.map.memory.ptr);
-                return .{ .file = file.file, .io = io, .codes_at = @intFromPtr(table.codes.ptr) - base, .scales_at = @intFromPtr(table.scales.ptr) - base, .table = .{ .nvfp4 = table } };
+                return .{ .file = file.file, .io = io, .direct_fd = openDirectFd(file.path), .codes_at = @intFromPtr(table.codes.ptr) - base, .scales_at = @intFromPtr(table.scales.ptr) - base, .table = .{ .nvfp4 = table } };
             }
             /// An FP8 table has no scale bytes a row.
             pub fn initFp8(file: *const core.safetensors.File, io: std.Io, table: fp8.Table) Reader {
-                return .{ .file = file.file, .io = io, .codes_at = @intFromPtr(table.codes.ptr) - @intFromPtr(file.map.memory.ptr), .scales_at = 0, .table = .{ .fp8 = table } };
+                return .{ .file = file.file, .io = io, .direct_fd = openDirectFd(file.path), .codes_at = @intFromPtr(table.codes.ptr) - @intFromPtr(file.map.memory.ptr), .scales_at = 0, .table = .{ .fp8 = table } };
+            }
+            pub fn closeDirect(r: *Reader) void {
+                if (r.direct_fd >= 0) {
+                    _ = std.c.close(r.direct_fd);
+                    r.direct_fd = -1;
+                }
+            }
+            fn openDirectFd(path: []const u8) std.posix.fd_t {
+                if (@import("builtin").os.tag != .linux) return -1;
+                const raw = std.c.getenv("TF_FLASHNEXT_PLE_DIRECT") orelse return -1;
+                const s = std.mem.span(raw);
+                if (!(std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true"))) return -1;
+                var pbuf: [1024]u8 = undefined;
+                if (path.len >= pbuf.len) return -1;
+                @memcpy(pbuf[0..path.len], path);
+                pbuf[path.len] = 0;
+                const fd = std.c.open(@ptrCast(&pbuf), .{ .ACCMODE = .RDONLY, .DIRECT = true }, @as(std.c.mode_t, 0));
+                return if (fd >= 0) fd else -1;
+            }
+            fn readSpanDirect(fd: std.posix.fd_t, dst: []u8, at: u64) bool {
+                if (@import("builtin").os.tag != .linux or fd < 0 or dst.len == 0) return false;
+                const align_b: u64 = 4096;
+                const lo = at & ~(align_b - 1);
+                const end = at + dst.len;
+                const hi = (end + align_b - 1) & ~(align_b - 1);
+                const need: usize = @intCast(hi - lo);
+                if (need > 16384) return false;
+                var buf: [16384]u8 align(4096) = undefined;
+                const got = std.c.pread(fd, &buf, need, @intCast(lo));
+                if (got < @as(isize, @intCast(end - lo))) return false;
+                const off: usize = @intCast(at - lo);
+                @memcpy(dst, buf[off .. off + dst.len]);
+                return true;
             }
             /// A row's codes, then its scales (empty for FP8).
             pub fn spans(r: Reader, row: usize) [2]Span {
@@ -50,8 +84,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 defer if (size > stack.len) a.free(bytes);
                 const codes = bytes[0..@intCast(at[0].len)];
                 const scales = bytes[codes.len..];
-                if (try r.file.readPositionalAll(r.io, codes, at[0].at) != codes.len) return error.PleShortRead;
-                if (scales.len != 0 and try r.file.readPositionalAll(r.io, scales, at[1].at) != scales.len) return error.PleShortRead;
+                if (!readSpanDirect(r.direct_fd, codes, at[0].at)) {
+                    if (try r.file.readPositionalAll(r.io, codes, at[0].at) != codes.len) return error.PleShortRead;
+                }
+                if (scales.len != 0 and !readSpanDirect(r.direct_fd, scales, at[1].at)) {
+                    if (try r.file.readPositionalAll(r.io, scales, at[1].at) != scales.len) return error.PleShortRead;
+                }
                 switch (r.table) {
                     .nvfp4 => |t| {
                         const local: core.nvfp4_rows.Table = .{ .codes = codes, .scales = scales, .width = t.width, .rows = 1, .global = t.global };

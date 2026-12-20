@@ -2,7 +2,16 @@
 const std = @import("std");
 const gdn = @import("cuda_gdn.zig");
 const wo = @import("core").weight_only;
+const stepquant = @import("core").sioq_gdn_stepquant;
 pub const Control = @import("gdn_control_source.zig").Control;
+pub const stepquant_source: []const u8 = @embedFile("../../../kernels/metal/qwen4/gdn_stepquant.metal");
+const StepQuantArgs = extern struct {
+    nv: u32,
+    rows: u32,
+    base_bits: u32,
+    pad0: u32 = 0,
+    state_stride_bytes: u64,
+};
 pub fn source(a: std.mem.Allocator, keys: usize, values: usize, gate: gdn.Gate) ![]u8 {
     return @import("../flashnext/hybrid_sources.zig").Gdn.metal(a, @embedFile("../../../kernels/metal/decode/fn_gdn.metal"), @embedFile("../../../kernels/metal/flashnext/q4_gdn_step_af87f500308a9afb.metal"), keys, values, gate == .sigmoid);
 }
@@ -93,6 +102,7 @@ pub fn Kernels(comptime metal: type) type {
         fast_batch_r1: ?metal.Pipeline = null,
         fast_batch_step: ?metal.Pipeline = null,
         chunk_nax: ?ChunkNax = null,
+        stepquant_pipe: ?metal.Pipeline = null,
         keys: usize,
         values: usize,
         gate: gdn.Gate,
@@ -171,13 +181,26 @@ pub fn Kernels(comptime metal: type) type {
                 } else |_| {}
             };
             const chunk_nax = if (control == .production) ChunkNax.load(device, values, metal4) else null;
-            return .{ .device = device, .pipe = pipe, .fast_r1 = fast_r1, .fast_step = fast_step, .fast_norm = fast_norm, .fast_norm_b4 = fast_norm_b4, .fast_batch_r1 = fast_batch_r1, .fast_batch_step = fast_batch_step, .chunk_nax = chunk_nax, .keys = keys, .values = values, .gate = gate, .control = control };
+            var stepquant_pipe: ?metal.Pipeline = null;
+            if (control == .production and stepquant.envEnabled()) {
+                const slib = try metal.Library.fromSource(device, stepquant_source, metal.CompileOptions.mlx());
+                defer slib.deinit();
+                const sp = try metal.Pipeline.init(device, slib, "qwen4_gdn_stepquant_f32", false);
+                if (sp.maxThreads() < 128 or sp.simdWidth() != 32) {
+                    sp.deinit();
+                    return error.Qwen4GdnThreads;
+                }
+                stepquant_pipe = sp;
+                std.log.info("qwen4: SiOQ v0.9.8 STEPQuant + LeapQuant DAMP GDN recurrent-state quantization active (base_bits=6, leap->8 on kappa>12)", .{});
+            }
+            return .{ .device = device, .pipe = pipe, .fast_r1 = fast_r1, .fast_step = fast_step, .fast_norm = fast_norm, .fast_norm_b4 = fast_norm_b4, .fast_batch_r1 = fast_batch_r1, .fast_batch_step = fast_batch_step, .chunk_nax = chunk_nax, .stepquant_pipe = stepquant_pipe, .keys = keys, .values = values, .gate = gate, .control = control };
         }
         pub fn supportsLastOnly(self: *const Self) bool {
             return self.fast_step != null and self.fast_norm != null;
         }
         /// The owner drains its queue before releasing a recurrence used by queued work.
         pub fn deinit(self: *Self) void {
+            if (self.stepquant_pipe) |p| p.deinit();
             if (self.chunk_nax) |*cn| cn.deinit();
             if (self.fast_batch_step) |p| p.deinit();
             if (self.fast_batch_r1) |p| p.deinit();
@@ -187,6 +210,21 @@ pub fn Kernels(comptime metal: type) type {
             if (self.fast_r1) |p| p.deinit();
             self.pipe.deinit();
             self.* = undefined;
+        }
+        fn applyStepQuant(self: *const Self, encoder: metal.ComputeEncoder, state_out: View, rows: usize, row_stride: usize, last_only: bool) void {
+            const sp = self.stepquant_pipe orelse return;
+            const n_states: usize = if (last_only or rows == 1) 1 else rows;
+            const sq_args: StepQuantArgs = .{
+                .nv = @intCast(self.values),
+                .rows = @intCast(n_states),
+                .base_bits = 6,
+                .state_stride_bytes = @intCast(if (n_states == 1) 0 else row_stride),
+            };
+            encoder.setPipeline(sp);
+            encoder.setBuffer(state_out.buffer, state_out.offset, 0);
+            encoder.setBytes(std.mem.asBytes(&sq_args), 1);
+            encoder.dispatchGroups(metal.Size.of(self.values, n_states, 1), metal.Size.of(128, 1, 1));
+            encoder.barrier();
         }
         /// Batched multi-stream GDN recurrence + RMSNorm/gate in 2 dispatches (2..64 streams, 0-ULP exact).
         pub fn encodeBatch(
@@ -198,6 +236,7 @@ pub fn Kernels(comptime metal: type) type {
             res_ids: anytype,
             all_single: bool,
         ) !bool {
+            if (self.stepquant_pipe != null) return false;
             if (comptime !(@hasDecl(metal.ComputeEncoder, "useResources") and @hasField(metal.Buffer, "id"))) return false;
             if (self.control != .production or slots.len < 2 or slots.len > 64 or p.rows == 0) return false;
             if (p.weight_flags & 3 != 3 or p.keys != self.keys or p.values != self.values or p.gate != self.gate) return false;
@@ -309,6 +348,7 @@ pub fn Kernels(comptime metal: type) type {
                 encoder.setBytes(std.mem.asBytes(&args), 3);
                 encoder.dispatchGroups(metal.Size.of(p.values, 1, 1), metal.Size.of(32, 1, 1));
                 encoder.barrier();
+                self.applyStepQuant(encoder, views[9], 1, p.row_stride, true);
                 return;
             };
             if (self.control == .production and last_only and p.rows >= 32) if (self.chunk_nax) |cn| if (p.rows <= cn.max_r) if (self.fast_norm) |fn_p| {
@@ -386,6 +426,7 @@ pub fn Kernels(comptime metal: type) type {
                     encoder.dispatchGroups(metal.Size.of(p.values, p.rows, 1), metal.Size.of(32, 1, 1));
                 }
                 encoder.barrier();
+                self.applyStepQuant(encoder, views[9], p.rows, p.row_stride, true);
                 return;
             };
             if (self.control == .production and p.rows > 1 and p.rows <= max_rows) if (self.fast_step) |fs| if (self.fast_norm) |fn_p| {
@@ -423,6 +464,7 @@ pub fn Kernels(comptime metal: type) type {
                     encoder.dispatchGroups(metal.Size.of(p.values, p.rows, 1), metal.Size.of(32, 1, 1));
                 }
                 encoder.barrier();
+                self.applyStepQuant(encoder, views[9], p.rows, p.row_stride, last_only);
                 return;
             };
             if (last_only and p.rows > 1) return error.Qwen4GdnShape;
@@ -443,6 +485,7 @@ pub fn Kernels(comptime metal: type) type {
             encoder.setBytes(std.mem.asBytes(&conv_round), 16);
             encoder.dispatchGroups(metal.Size.of(p.values, 1, 1), metal.Size.of(1024, 1, 1));
             encoder.barrier();
+            self.applyStepQuant(encoder, views[9], p.rows, p.row_stride, last_only);
         }
     };
 }

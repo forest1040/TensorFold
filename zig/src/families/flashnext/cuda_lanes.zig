@@ -243,6 +243,8 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                     .probabilities = probabilitiesFn,
                     .score = @import("cuda_score.zig").NS(S).Hook(Cuda, Tri).call,
                     .first_masked = firstMaskedFn,
+                    .mount_adapter = mountAdapterFn,
+                    .unmount_adapter = unmountAdapterFn,
                 };
                 const ranked_table = comptime @import("cuda_score.zig").NS(S).withoutScore(scoring_table);
                 return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .penalties = pens.offered(self.ranks != null), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
@@ -307,7 +309,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                 var part_seq: ?cuda.DeviceBuffer = null;
                 var part_kv: ?cuda.DeviceBuffer = null;
                 if (from == .pool) begun.handed(); // the open below holds the adopted pages from here
-                gop.value_ptr.* = .{ .seq = (if (self.ranks) |r| r.create(cap) else if (from == .pool) self.kv.pool.?.openWith(cap, begun.pages()) else seq_parts.openPooled(self.engine, self.gpa, &self.parts, cap, &part_seq, &part_kv)) catch |err| {
+                gop.value_ptr.* = .{ .seq = (if (self.ranks) |r| r.createWithAdapter(cap, if (s.adapter_id > 0) s.adapter_id else @intFromBool(s.lora_active)) else if (from == .pool) self.kv.pool.?.openWith(cap, begun.pages()) else seq_parts.openPooled(self.engine, self.gpa, &self.parts, cap, &part_seq, &part_kv)) catch |err| {
                     self.lanes.removeByPtr(gop.key_ptr);
                     return err;
                 }, .from = from, .part_seq = part_seq, .part_kv = part_kv };
@@ -315,6 +317,8 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                 const l = gop.value_ptr;
                 l.shared = begun.take();
                 l.seq.untaught = s.untaught;
+                l.seq.lora_active = s.lora_active or s.adapter_id > 0;
+                l.seq.adapter_id = if (s.adapter_id > 0) s.adapter_id else @intFromBool(s.lora_active);
                 errdefer {
                     dropLane(self, l);
                     self.lanes.removeByPtr(gop.key_ptr);
@@ -355,7 +359,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                 var ahead = self.engine.ngram.warmAsync(ids, cut.stop, @min(ids.len, cut.stop + rows));
                 defer ahead.join();
                 const next = ids[cut.stop..@min(ids.len, cut.stop + rows)];
-                if (self.dflash) |df| try df.prefillLane(Tri, self.tri(), self.engine, self.stream, &l.seq, &l.dflash, ids, at, cut.stop, marks, last) else if (l.draft) |*d| {
+                if (self.dflash) |df| try df.prefillLaneRanks(Tri, self.tri(), self.ranks, self.engine, self.stream, &l.seq, &l.dflash, ids, at, cut.stop, marks, last) else if (l.draft) |*d| {
                     try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks, next);
                 } else if (self.ranks) |r| {
                     try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true });
@@ -404,6 +408,8 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
 
         fn dropLane(self: *Cuda, l: *Lane) void {
             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
+            // D1 fix: fire boundary update unconditionally (even at c >= 2!) without blocking concurrent lanes
+            if (self.engine.dynamoe) |dm| dm.onBoundary(self.stream);
             snaps.dropPrepared(self, l);
             if (l.dflash) |*dl| dl.deinit();
             l.shared.deinit(self.gpa);
@@ -430,7 +436,12 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
         /// One chunk of the stream's prompt between the other streams' rounds; the first call opens its caches.
         fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, _: u32) anyerror!bool {
             const self = of(ptr);
-            if (self.lanes.getPtr(s) == null and self.kv.waits(s.prompt().len + s.max_new, self.lanes.count())) return false;
+            const is_new = self.lanes.getPtr(s) == null;
+            if (is_new and self.kv.waits(s.prompt().len + s.max_new, self.lanes.count())) return false;
+            if (is_new) {
+                const has_prefix_hit = (s.reuse.saved != null) or (self.kv.share and s.cached > 0);
+                if (self.engine.dynamoe) |dm| dm.onPrePrefill(self.stream, s.prompt(), self.lanes.count() + 1, has_prefix_hit);
+            }
             const l = if (self.lanes.getPtr(s)) |x| (if (x.filled != null) x else try self.open(s)) else try self.open(s);
             return self.step(s, l, 0);
         }
@@ -439,10 +450,32 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
             if (of(ptr).lanes.getPtr(s)) |l| if (l.filled) |at| s.keepInterruptedPrefill(@intCast(at));
         }
 
+        fn dumpPromptLogits(logits: []const u8) void {
+            const raw = std.c.getenv("TF_SIOQ_DUMP_LOGITS_FILE") orelse return;
+            const path = std.mem.span(raw);
+            if (path.len == 0) return;
+            var zbuf: [1024]u8 = undefined;
+            if (path.len >= zbuf.len) return;
+            @memcpy(zbuf[0..path.len], path);
+            zbuf[path.len] = 0;
+            const fd = std.c.open(zbuf[0..path.len :0].ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+            if (fd < 0) return;
+            defer _ = std.c.close(fd);
+            var off: usize = 0;
+            while (off < logits.len) {
+                const n = std.c.write(fd, logits[off..].ptr, logits.len - off);
+                if (n <= 0) break;
+                off += @intCast(n);
+            }
+        }
+
         fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
             const self = of(ptr);
             const l = try self.lane(s);
             if (l.filled != null or position != l.seq.fed) return error.PositionMismatch;
+            dumpPromptLogits(l.seq.logits);
+            // Post-prefill / pre-decode-step-1 seam: identical token index for draft=true and draft=false!
+            if (self.engine.dynamoe) |dm| dm.onPrefillDone(self.stream, s.prompt());
             return self.take(try self.tokenAt(&l.seq, s, position, &.{}, null));
         }
 
@@ -509,6 +542,8 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                 if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
             }
             for (seqs[0..plain], at_window[0..plain]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks, windows[wi]);
+            // Token-clocked continuous adaptation under c >= 2 load (strictly post-verify / pre-next-verify!)
+            if (self.engine.dynamoe) |dm| dm.onVerifyStep(self.stream, windows.len);
         }
 
         /// Each window keeps its first rows (a chain's prefix): the DeltaNet states replayed over them alone.
@@ -518,7 +553,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                 if (path.len == 0 or path.len > w.rows()) return error.CannotRewind;
                 for (path, 0..) |r, i| if (r != i) return error.CannotRewind;
                 const l = try self.lane(w.stream);
-                if (l.draft) |*d| try (if (self.dflash) |df| df.keepLane(self.engine, self.stream, &l.seq, d, &l.dflash, path.len) else self.ops().rollback(&l.seq, d, path.len)) else if (path.len != w.rows()) return error.CannotRewind;
+                if (l.draft) |*d| try (if (self.dflash) |df| df.keepLaneRanks(Tri, self.tri(), self.ranks, self.engine, self.stream, &l.seq, d, &l.dflash, path.len) else self.ops().rollback(&l.seq, d, path.len)) else if (path.len != w.rows()) return error.CannotRewind;
             }
         }
 
@@ -566,6 +601,26 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                 // its rounds drain first, or the process ends: a failed wait never frees what the GPU may still use
                 @import("qwen_vision").completion.drain(self.engine.driver, self.stream);
                 dropLane(self, &l);
+            }
+        }
+
+        fn mountAdapterFn(ptr: *anyopaque, slot_id: u8, raw_bytes: []const u8) anyerror!void {
+            const self = of(ptr);
+            if (self.engine.rank2) |*r2| {
+                try r2.mountSlot(self.engine.gpa, slot_id, raw_bytes);
+            } else {
+                // Lazily initialize the W1 multi-adapter GPU bank if TF_SIOQ_LORA_BANK_DIR was enabled dynamically.
+                var dev = (try prompt.Rank2Device.initBankEmpty(self.engine.gpa, self.engine.driver, self.engine.stream));
+                errdefer dev.deinit(self.engine.gpa);
+                try dev.mountSlot(self.engine.gpa, slot_id, raw_bytes);
+                self.engine.rank2 = dev;
+            }
+        }
+
+        fn unmountAdapterFn(ptr: *anyopaque, slot_id: u8) void {
+            const self = of(ptr);
+            if (self.engine.rank2) |*r2| {
+                r2.unmountSlot(self.engine.gpa, slot_id);
             }
         }
 
