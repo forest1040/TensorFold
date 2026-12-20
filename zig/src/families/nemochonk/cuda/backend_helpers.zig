@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const lanes = @import("lanes");
 const State = @import("state.zig").State;
+const vision = @import("vision.zig");
 
 pub const window: u32 = 16;
 
@@ -17,6 +18,7 @@ pub const Slot = struct {
     held_parents: [16]i32 = @splat(-1),
     held_count: u32 = 0,
     held_is_tree: bool = false,
+    vis: vision.SlotState = .{},
 };
 
 // Calibrated verify window costs (ms) for bit-exact LBF11 BF16 + native MXFP4 with CUDA Graphs.

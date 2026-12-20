@@ -7,6 +7,7 @@ const shards_mod = @import("shards.zig");
 const wt = @import("weight_types.zig");
 const lbf11_mod = @import("weights_lbf11.zig");
 const sioq_mod = @import("cuda_sioq.zig");
+const vision = @import("vision.zig");
 
 const Driver = cuda.Driver;
 const Stream = cuda.Stream;
@@ -385,6 +386,7 @@ pub const Model = struct {
     ready: usize = 0,
     head: Head = undefined,
     mtp: ?Mtp = null,
+    vision: ?vision.VisionWeights = null,
     owned: Owned,
     sioq_pack: ?sioq_mod.StagedPack = null,
     has_sioq: bool = false,
@@ -565,7 +567,7 @@ pub const Model = struct {
     pub fn loadSioq(gpa: std.mem.Allocator, d: *const Driver, c: Config, dir: []const u8, opts: LoadOptions) !Model {
         var loader = try sioq_mod.fmt.SioqLoader.open(dir);
         defer loader.close();
-        var sp = try sioq_mod.StagedPack.loadFiltered(gpa, d, dir, sioq_mod.isVisionTensor);
+        var sp = try sioq_mod.StagedPack.loadFiltered(gpa, d, dir, if (opts.load_vision) null else sioq_mod.isVisionTensor);
         errdefer sp.deinit();
 
         var m = Model{
@@ -677,10 +679,15 @@ pub const Model = struct {
             }
         }
 
+        if (opts.load_vision) if (c.vision) |*vc| {
+            m.vision = try vision.loadFromSioq(gpa, d, &m.owned, &sp, &loader, &c, vc);
+        };
+
         m.total_vram_bytes = sp.device_bytes + m.owned.bytes;
         m.sioq_pack = sp;
-        std.log.info("nemochonk_cuda: staged SIOQ0001 v0.9.8 (HI6_LUT64/HI6_G128 + stacked MXFP4) into {d:.2} GiB VRAM (skipped {d} vision tensors)", .{
+        std.log.info("nemochonk_cuda: staged SIOQ0001 v0.9.8 (HI6_LUT64/HI6_G128 + stacked MXFP4) into {d:.2} GiB VRAM (vision={s}, skipped {d} vision tensors)", .{
             @as(f64, @floatFromInt(m.total_vram_bytes)) / @as(f64, 1024 * 1024 * 1024),
+            if (m.vision != null) "on" else "off",
             sp.ignored_vision_tensors,
         });
         return m;
@@ -872,6 +879,7 @@ pub const Model = struct {
                 blk.ffn.moe.experts_lo.free();
             }
         }
+        if (m.vision) |*v| m.gpa.free(v.layers);
         if (m.sioq_pack) |*sp| sp.deinit();
         m.owned.deinit();
         m.gpa.free(m.blocks);

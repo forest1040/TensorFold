@@ -6,6 +6,7 @@ const weights = @import("weights.zig");
 const kernels = @import("kernels.zig");
 const layer = @import("layer.zig");
 const taps_mod = @import("taps.zig");
+const vision = @import("vision.zig");
 const State = @import("state.zig").State;
 const Scratch = @import("round.zig").Scratch;
 
@@ -18,6 +19,7 @@ pub const ForwardOpts = struct {
     argmax_only: bool = false,
     taps: ?taps_mod.TapCtx = null,
     adaptive_topk: bool = false,
+    vis: vision.ScatterOpts = .{},
 };
 
 pub fn encodeTarget(
@@ -36,6 +38,7 @@ pub fn encodeTarget(
     const zero3 = [3]f32{ 0, 0, 0 };
 
     try k.embedWide(s, sc.ref("ids"), m.head.tok_emb_lo, m.head.tok_emb_hi, sc.ref("streams"), rows, H, m.head.vocab_half);
+    _ = try vision.scatterSpans(&k.vis, s, sc.ref("streams"), opts.vis, rows, H);
 
     const b0 = &m.blocks[0];
     const b0_has_sc = (b0.ffn == .moe);
@@ -163,7 +166,9 @@ pub fn encodeTarget(
             const da_lo = kernels.DenseArgs{ .K = H, .N = m.head.lm_head_lo.rows(), .rows = lr, .x_stride = H, .y_stride = c.vocab };
             const da_hi = kernels.DenseArgs{ .K = H, .N = m.head.lm_head_hi.rows(), .rows = lr, .x_stride = H, .y_stride = c.vocab };
             try k.dense(s, h_ref, m.head.lm_head_lo, sc.ref("logits"), true, da_lo);
-            try k.dense(s, h_ref, m.head.lm_head_hi, sc.ref("logits").at(@as(usize, m.head.lm_head_lo.rows()) * 4), true, da_hi);
+            if (m.head.lm_head_hi.rows() > 0) {
+                try k.dense(s, h_ref, m.head.lm_head_hi, sc.ref("logits").at(@as(usize, m.head.lm_head_lo.rows()) * 4), true, da_hi);
+            }
             try k.argmaxF32(s, sc.ref("logits"), sc.ref("argmax_part"), sc.ref("tokens"), lr, c.vocab);
         }
     }

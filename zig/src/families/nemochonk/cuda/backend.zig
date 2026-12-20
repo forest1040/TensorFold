@@ -11,6 +11,7 @@ const forward = @import("forward.zig");
 const tree_draft = @import("tree_draft.zig");
 const taps_mod = @import("taps.zig");
 const backend_taps = @import("backend_taps.zig");
+const vision = @import("vision.zig");
 const Kernels = @import("kernels.zig").Kernels;
 const kernels = @import("kernels.zig");
 
@@ -42,6 +43,8 @@ pub const CudaBackend = struct {
     last: []f32,
     slot_h_last: []u8,
     slot_verify_h: cuda.DeviceBuffer,
+    vis_scratch: ?vision.VisScratch = null,
+    vis_image_tokens: u32 = 0,
     values: []f32,
     answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
     next: u64 = 0,
@@ -57,6 +60,10 @@ pub const CudaBackend = struct {
     }
 
     pub fn init(a: std.mem.Allocator, d: *const cuda.Driver, ctx: cuda.Context, stream: cuda.Stream, model: *weights.Model, k: *const Kernels, streams: u32, capacity: u32, use_mtp: bool, use_graphs: bool, adaptive_topk: bool) !*CudaBackend {
+        return initWith(a, d, ctx, stream, model, k, streams, capacity, use_mtp, use_graphs, adaptive_topk, 0);
+    }
+
+    pub fn initWith(a: std.mem.Allocator, d: *const cuda.Driver, ctx: cuda.Context, stream: cuda.Stream, model: *weights.Model, k: *const Kernels, streams: u32, capacity: u32, use_mtp: bool, use_graphs: bool, adaptive_topk: bool, vis_image_tokens: u32) !*CudaBackend {
         if (streams == 0 or streams > 8 or capacity == 0) return error.InvalidNemochonkCapacity;
         const m = try a.create(CudaBackend);
         errdefer a.destroy(m);
@@ -81,6 +88,24 @@ pub const CudaBackend = struct {
         const values = try a.alloc(f32, c.vocab);
         errdefer a.free(values);
 
+        var vis_scratch: ?vision.VisScratch = null;
+        if (model.vision != null and c.vision != null and vis_image_tokens > 0) {
+            var vs = try vision.VisScratch.init(d, &c.vision.?, c.hidden, vision.max_vis_patches);
+            errdefer vs.deinit();
+            const emb_bytes = @as(usize, vis_image_tokens) * c.hidden * 2;
+            var ready: usize = 0;
+            errdefer for (slots[0..ready]) |*sl| sl.vis.deinit(a);
+            for (slots) |*sl| {
+                sl.vis.emb = try cuda.DeviceBuffer.alloc(d, @max(emb_bytes, 256));
+                ready += 1;
+            }
+            vis_scratch = vs;
+        }
+        errdefer {
+            for (slots) |*sl| sl.vis.deinit(a);
+            if (vis_scratch) |*vs| vs.deinit();
+        }
+
         m.* = .{
             .a = a,
             .d = d,
@@ -97,6 +122,8 @@ pub const CudaBackend = struct {
             .last = last,
             .slot_h_last = slot_h_last,
             .slot_verify_h = slot_verify_h,
+            .vis_scratch = vis_scratch,
+            .vis_image_tokens = if (vis_scratch != null) vis_image_tokens else 0,
             .values = values,
         };
         return m;
@@ -106,6 +133,8 @@ pub const CudaBackend = struct {
         m.ensureCtx() catch {};
         if (m.taps) |*ts| ts.deinit();
         m.graphs.deinit();
+        for (m.slots) |*sl| sl.vis.deinit(m.a);
+        if (m.vis_scratch) |*vs| vs.deinit();
         m.slot_verify_h.free();
         m.a.free(m.slot_h_last);
         m.a.free(m.last);
@@ -212,8 +241,14 @@ pub const CudaBackend = struct {
                 const idx: u32 = @intCast(i);
                 try m.state.reset(idx, m.stream.handle);
                 try m.stream.synchronize();
-                slot.* = .{ .stream = s };
-                errdefer slot.* = .{};
+                var vis = slot.vis;
+                vis.reset();
+                slot.* = .{ .stream = s, .vis = vis };
+                errdefer {
+                    var v2 = slot.vis;
+                    v2.reset();
+                    slot.* = .{ .vis = v2 };
+                }
                 if (s.reuse.saved) |ptr| {
                     const snap: *const @import("snapshot.zig").Snap = @ptrCast(@alignCast(ptr));
                     const df2_ok = if (m.on_restore) |cb| blk: {
@@ -287,6 +322,29 @@ pub const CudaBackend = struct {
         const prompt = s.prompt();
         for (prompt[pos..end]) |id| if (id >= m.model.c.vocab) return error.NemochonkTokenOutOfRange;
 
+        if (s.images.len > 0 and !m.slots[slot].vis.encoded) {
+            const vw = &(m.model.vision orelse return error.NemochonkTextOnly);
+            const vs = &(m.vis_scratch orelse return error.NemochonkTextOnly);
+            const vemb = m.slots[slot].vis.emb orelse return error.NemochonkTextOnly;
+            try vision.encodeSlotImages(
+                m.a,
+                m.d,
+                m.stream,
+                m.k,
+                &m.model.c,
+                vw,
+                vs,
+                vemb,
+                &m.slots[slot].vis.spans,
+                m.vis_image_tokens,
+                &m.healthy,
+                s.images,
+                s.prompt_len,
+                pos,
+            );
+            m.slots[slot].vis.encoded = true;
+        }
+
         const H: usize = m.model.c.hidden;
         const need_bridge = m.use_mtp and pos > 0 and m.slots[slot].mtp_pos < pos;
         if (need_bridge) {
@@ -308,7 +366,7 @@ pub const CudaBackend = struct {
             try m.scratch.uploadMtpMeta(prompt[pos + 1 .. pos + 1 + mtp_rows], pmr, m.stream);
         }
 
-        try forward.encodeTarget(m.model, m.k, &m.state, &m.scratch, m.stream, .{ .logits_rows = if (is_final) 1 else 0, .adaptive_topk = m.adaptive_topk, .taps = m.tapCtx() });
+        try forward.encodeTarget(m.model, m.k, &m.state, &m.scratch, m.stream, .{ .logits_rows = if (is_final) 1 else 0, .adaptive_topk = m.adaptive_topk, .taps = m.tapCtx(), .vis = m.slots[slot].vis.scatterOpts(pos) });
         if (mtp_rows > 0) {
             try forward.encodeMtpEx(m.model, m.k, &m.state, &m.scratch, m.stream, m.scratch.ref("mtp_sync_ids"), m.scratch.ref("h_final"), m.scratch.ref("mtp_mrows"), m.scratch.ref("mtp_h_out"), null, mtp_rows, pos + mtp_rows - 1);
         }
@@ -575,6 +633,8 @@ pub const CudaBackend = struct {
         if (m.taps) |*ts| ts.clearSlot(slot);
         m.state.reset(slot, m.stream.handle) catch {};
         m.stream.synchronize() catch {};
-        m.slots[slot] = .{};
+        var vis = m.slots[slot].vis;
+        vis.reset();
+        m.slots[slot] = .{ .vis = vis };
     }
 };

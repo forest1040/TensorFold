@@ -467,7 +467,9 @@ pub const StagedPack = struct {
                 0;
             if (v.kind == .hi6_lut64 or v.kind == .hi6_g128) {
                 out.max_k = @max(out.max_k, sv.cols);
-                out.max_n = @max(out.max_n, sv.rows);
+                if (!std.mem.eql(u8, raw_name, "output.weight") and !std.mem.eql(u8, raw_name, "output")) {
+                    out.max_n = @max(out.max_n, sv.rows);
+                }
             }
 
             const gop = try out.tensors.getOrPut(gpa, name_dup);
