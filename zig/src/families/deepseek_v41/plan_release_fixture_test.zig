@@ -110,7 +110,7 @@ test "release fixture: every rank of worlds 1, 2 and 4 plans the whole release o
                 for (l.groups) |g| switch (g.form) {
                     .fp8_block => |f| for ([_]u32{ f.rows.lo, f.rows.len, f.cols.lo, f.cols.len }) |x| try testing.expect(x % 32 == 0),
                     .bf16 => {},
-                    .exl3 => return error.TestUnexpectedResult,
+                    .exl3, .int8_g32, .hi6_lut64, .bf16_c12 => return error.TestUnexpectedResult,
                 };
                 if (l.index != 2) continue;
                 for (l.groups) |g| switch (g.proj) {

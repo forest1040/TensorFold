@@ -636,6 +636,7 @@ fn moe(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !v
     try x.mv(e.*, hn2, w.gate_w, x.at(s.logits, o, 4 * c.experts), R, H, c.experts, true);
     g.route(x.p.route, e.*, .{ .logits = x.at(s.logits, o, 4 * c.experts), .bias = w.gate_b, .bias_vl = w.gate_bvl orelse w.gate_b, .image = x.at(s.image, o, 1), .picks = x.at(s.picks, o, 4 * K), .weights = x.at(s.wts, o, 4 * K) }, R, K, c.routed_scale);
     try cut(x, e, .route);
+    if (w.has_pop25_moe and x.dynamoe == null) return error.MissingDynaMoE;
     const run_hot_moe = !w.has_pop25_moe or (if (x.dynamoe) |dm| (dm.has_hi and dm.mode != .off) else true);
     if (run_hot_moe) ex.use(e.*, w.backing());
     if (w.x3) |*m| return moeExl3(x, e, w.layer, m, o);
