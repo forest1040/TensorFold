@@ -299,7 +299,6 @@ pub fn resetSlot(slot: *Slot, stream: ?*lanes.Stream) void {
     vis.reset();
     slot.* = .{ .stream = stream, .vis = vis };
 }
-
 /// O(0) Speculative Tree Commit: copies winning GDP leaf state + winning DSA path KV/ix.
 pub fn isTreeParents(parents: []const i32) bool {
     for (parents, 0..) |p, i| if (p != @as(i32, @intCast(i)) - 1) return true;

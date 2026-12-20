@@ -532,7 +532,8 @@
       }
     } else if (sg == 6u && lane < nr) {
       device const bfloat* qkvg_row = qkvg + ulong(seg.first + r0 + lane) * QKVG_STRIDE;
-      t_gb[lane * 4u + 0u] = precise::exp(neg_A * nc_softplus(float(qkvg_row[D_OFF + h]) + dt_b));
+      // Clamp log-decay to a.decay_lower_bound for exact parity with nc_gdp_dec (lines 86, 219) and ref.
+      t_gb[lane * 4u + 0u] = precise::exp(nc_gdp_log_decay(neg_A, float(qkvg_row[D_OFF + h]), dt_b, a.decay_lower_bound));
       t_gb[lane * 4u + 1u] = nc_sigmoid(float(qkvg_row[B_OFF + h * NH + 0u]));
       t_gb[lane * 4u + 2u] = nc_sigmoid(float(qkvg_row[B_OFF + h * NH + 1u]));
       t_gb[lane * 4u + 3u] = nc_sigmoid(float(qkvg_row[B_OFF + h * NH + 2u]));

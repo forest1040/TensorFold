@@ -498,3 +498,23 @@ pub const NemochonkText = struct {
 test {
     _ = @import("nemochonk_text_test.zig");
 }
+
+test "nemochonk vision rendering emits [IMG], reorders lone trailing image, and refuses without --vision" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var problem: []const u8 = "";
+    const msgs_single = (try json.parse(a,
+        \\[{"role":"user","content":[{"type":"text","text":"Describe"},{"type":"image_url","image_url":{"url":"x"}}]}]
+    )).ok;
+    const r1 = try NemochonkText.render(undefined, a, msgs_single, .{ .images = true }, &problem);
+    try std.testing.expect(std.mem.indexOf(u8, r1.text, "[INST][IMG]Describe[/INST]") != null);
+    try std.testing.expectError(error.Template, NemochonkText.render(undefined, a, msgs_single, .{ .images = false }, &problem));
+    try std.testing.expect(std.mem.indexOf(u8, problem, "--vision") != null);
+
+    const msgs_multi = (try json.parse(a,
+        \\[{"role":"user","content":[{"type":"text","text":"A:"},{"type":"image_url","image_url":{"url":"a"}},{"type":"text","text":"B:"},{"type":"image_url","image_url":{"url":"b"}}]}]
+    )).ok;
+    const r2 = try NemochonkText.render(undefined, a, msgs_multi, .{ .images = true }, &problem);
+    try std.testing.expect(std.mem.indexOf(u8, r2.text, "[INST]A:[IMG]B:[IMG][/INST]") != null);
+}

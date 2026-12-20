@@ -390,6 +390,108 @@ pub fn growDynamicTree(
     return res;
 }
 
+pub const sioq_max_drafts: u32 = 3;
+
+/// SiOQ checkpoints do not carry an LBF11/BF16 shortlist head, so MTP uses exact linear chain drafting.
+pub fn usesLinearMtp(draft_head_is_sioq: bool) bool {
+    return draft_head_is_sioq;
+}
+
+/// Bound linear SiOQ MTP draft depth to the advertised MTP-3 horizon and remaining context room.
+pub fn sioqDraftDepth(depth: u32, room: u32) u32 {
+    return @min(@min(depth, sioq_max_drafts), room);
+}
+
+/// Linear MTP-3 drafter for SiOQ packs using the exact SiOQ `lm_head` + FP32 argmax path.
+pub fn growSioqLinearChain(
+    model: *const weights.Model,
+    k: *const kernels.Kernels,
+    state: *const State,
+    sc: *Scratch,
+    queue: mtl.Queue,
+    slot: u32,
+    sync_rows: u32,
+    mtp_start: u32,
+    n_draft: u32,
+    pending_commit: ?PendingCommit,
+) !TreeOut {
+    const H: usize = model.c.hidden;
+    const row_sz = @sizeOf(kernels.DsaRow);
+    const extra_steps: u32 = if (n_draft > 1) n_draft - 1 else 0;
+    if (sync_rows == 0 or sync_rows + extra_steps > sc.rows_max + 8) return error.NemochonkDraftArgs;
+
+    const mr = sc.mtp_mrows.slice(kernels.DsaRow, sync_rows + extra_steps);
+    for (0..sync_rows) |j| mr[j] = .{ .slot = slot, .pos = mtp_start + @as(u32, @intCast(j)) };
+    for (0..extra_steps) |j| mr[sync_rows + j] = .{ .slot = slot, .pos = mtp_start + sync_rows + @as(u32, @intCast(j)) };
+
+    {
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.concurrent);
+        if (pending_commit) |pc| {
+            forward.encodeTreeCommit(model, k, state, sc, enc, pc.slot, pc.prefix_len, pc.accepted_node, pc.n_accept);
+            layer.sync(enc);
+        }
+        const tok0_dst: ?kernels.Ref = if (n_draft > 0) sc.ref("mtp_draft_ids") else null;
+        forward.encodeMtpEx(
+            model,
+            k,
+            state,
+            sc,
+            enc,
+            sc.ref("mtp_sync_ids"),
+            sc.ref("h_final"),
+            sc.ref("mtp_mrows"),
+            sc.ref("mtp_h_out"),
+            tok0_dst,
+            sync_rows,
+            mtp_start + sync_rows - 1,
+        );
+        var step: u32 = 1;
+        while (step < n_draft) : (step += 1) {
+            layer.sync(enc);
+            const h_in = if (step == 1)
+                sc.ref("mtp_h_out").at(@as(usize, sync_rows - 1) * H * 2)
+            else if ((step & 1) == 0)
+                sc.ref("mtp_h_b")
+            else
+                sc.ref("mtp_h_out");
+            const h_out = if ((step & 1) == 1)
+                sc.ref("mtp_h_b")
+            else
+                sc.ref("mtp_h_out");
+            const pos_step = mtp_start + sync_rows + (step - 1);
+            forward.encodeMtpEx(
+                model,
+                k,
+                state,
+                sc,
+                enc,
+                sc.ref("mtp_draft_ids").at(@as(usize, step - 1) * 4),
+                h_in,
+                sc.ref("mtp_mrows").at(@as(usize, sync_rows + step - 1) * row_sz),
+                h_out,
+                sc.ref("mtp_draft_ids").at(@as(usize, step) * 4),
+                1,
+                pos_step,
+            );
+        }
+        enc.end();
+        try runCb(cb);
+    }
+
+    var res = TreeOut{ .count = n_draft, .levels = n_draft };
+    if (n_draft > 0) {
+        const toks = sc.mtp_draft_ids.slice(u32, n_draft);
+        for (0..n_draft) |i| {
+            res.tokens[i] = toks[i];
+            res.parents[i] = @as(i32, @intCast(i)) - 1;
+        }
+    }
+    return res;
+}
+
 /// Select dynamic tree settings for lone rounds or linear chain settings for shared rounds.
 pub fn draftPlan(depth: u32, room: u32, multi_stream: bool) TreeCfg {
     if (multi_stream) {
@@ -466,7 +568,10 @@ pub fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
             try m.flushPendingCommit();
             break :blk null;
         } else null;
-        const out = try growDynamicTree(&m.graph.model, m.k, &m.state, &m.scratch, m.queue, slot, sync_rows, mtp_start, cfg, pc);
+        const out = if (usesLinearMtp(m.graph.model.head.draft_head.sioq != null))
+            try growSioqLinearChain(&m.graph.model, m.k, &m.state, &m.scratch, m.queue, slot, sync_rows, mtp_start, sioqDraftDepth(r.depth, room), pc)
+        else
+            try growDynamicTree(&m.graph.model, m.k, &m.state, &m.scratch, m.queue, slot, sync_rows, mtp_start, cfg, pc);
         rec.mtp_pos = mtp_start + sync_rows;
         rec.held_count = out.count;
         rec.held_is_tree = !shared and prefill_mod.isTreeParents(out.parents[0..out.count]);

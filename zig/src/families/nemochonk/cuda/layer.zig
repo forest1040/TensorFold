@@ -18,6 +18,7 @@ pub const Ctx = struct {
     k: *const Kernels,
     st: *const State,
     sc: *const Scratch,
+    adaptive_topk: bool = false, // TENSORFOLD_NEMOCHONK_ADAPTIVE_TOPK: L8 folding on non-boundary blocks
 };
 
 pub fn runGdp(x: Ctx, s: Stream, gdp_idx: u32, g: *const weights.Gdp) !void {
@@ -26,14 +27,43 @@ pub fn runGdp(x: Ctx, s: Stream, gdp_idx: u32, g: *const weights.Gdp) !void {
     const sc = x.sc;
     const H = c.hidden;
     const stride = c.gdpQkvgDbDim();
-
-    try k.denseMat(s, sc.ref("x_mixer"), g.qkvg_fused, sc.ref("qkvg"), sc.ref("lbf11_tmp_a"), false, .{
-        .K = H,
-        .N = stride,
-        .rows = sc.rows,
-        .x_stride = H,
-        .y_stride = stride,
-    });
+    if (g.qkvg_sioq) |sp| {
+        const qd = c.gdpQDim();
+        const kd = c.gdpKDim();
+        const vd = c.gdpVDim();
+        const od = c.gdpOutDim();
+        const dh = c.gdp_heads;
+        const db = c.gdp_heads * c.gdp_householder;
+        const xin = sc.ref("x_mixer");
+        const dst = sc.ref("qkvg");
+        const parts = [_]struct { w: kernels.DenseWeight, n: u32 }{
+            .{ .w = sp.wq, .n = qd },
+            .{ .w = sp.wk, .n = kd },
+            .{ .w = sp.wv, .n = vd },
+            .{ .w = sp.wg, .n = od },
+            .{ .w = sp.wd, .n = dh },
+            .{ .w = sp.wb, .n = db },
+        };
+        var off: usize = 0;
+        for (parts) |pt| {
+            try k.denseMat(s, xin, pt.w, dst.at(off * 2), null, false, .{
+                .K = H,
+                .N = pt.n,
+                .rows = sc.rows,
+                .x_stride = H,
+                .y_stride = stride,
+            });
+            off += pt.n;
+        }
+    } else {
+        try k.denseMat(s, sc.ref("x_mixer"), g.qkvg_fused, sc.ref("qkvg"), sc.ref("lbf11_tmp_a"), false, .{
+            .K = H,
+            .N = stride,
+            .rows = sc.rows,
+            .x_stride = H,
+            .y_stride = stride,
+        });
+    }
 
     const gw = kernels.GdpWeights{
         .conv_q = g.conv_q.ptr,
@@ -94,13 +124,26 @@ pub fn runDsa(
     const stride = if (has_ix) c.dsaQkvIxDim() else qkv_dim;
     const q_dim = c.dsaOutDim();
 
-    try k.denseMat(s, sc.ref("x_mixer"), d.qkv_fused, sc.ref("dsa_qkv"), sc.ref("lbf11_tmp_a"), false, .{
-        .K = H,
-        .N = stride,
-        .rows = rows,
-        .x_stride = H,
-        .y_stride = stride,
-    });
+    if (d.qkv_sioq) |sp| {
+        const qd = c.attn_heads * c.head_dim;
+        const kvd = c.kv_heads * c.head_dim;
+        const xin = sc.ref("x_mixer");
+        const dst = sc.ref("dsa_qkv");
+        try k.denseMat(s, xin, sp.wq, dst, null, false, .{ .K = H, .N = qd, .rows = rows, .x_stride = H, .y_stride = stride });
+        try k.denseMat(s, xin, sp.wk, dst.at(@as(usize, qd) * 2), null, false, .{ .K = H, .N = kvd, .rows = rows, .x_stride = H, .y_stride = stride });
+        try k.denseMat(s, xin, sp.wv, dst.at(@as(usize, qd + kvd) * 2), null, false, .{ .K = H, .N = kvd, .rows = rows, .x_stride = H, .y_stride = stride });
+        if (sp.ix_wk) |iw| {
+            try k.denseMat(s, xin, iw, dst.at(@as(usize, qd + 2 * kvd) * 2), null, false, .{ .K = H, .N = c.ix_dim, .rows = rows, .x_stride = H, .y_stride = stride });
+        }
+    } else {
+        try k.denseMat(s, sc.ref("x_mixer"), d.qkv_fused, sc.ref("dsa_qkv"), sc.ref("lbf11_tmp_a"), false, .{
+            .K = H,
+            .N = stride,
+            .rows = rows,
+            .x_stride = H,
+            .y_stride = stride,
+        });
+    }
 
     const active_len = if (sc.graph_mode and sc.graph_sparse_len > 0) sc.graph_sparse_len else (max_pos + 1);
     const sparse_active = use_sparse and (if (sc.graph_mode) (sc.graph_sparse_len > c.dsa_topk) else (active_len > c.dsa_topk));
@@ -198,7 +241,7 @@ pub fn runDenseFfn(x: Ctx, s: Stream, df: *const weights.DenseFfn, rows: u32) !v
     });
 }
 
-pub fn runMoeRouted(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
+pub fn runMoeRouted(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32, bi: ?u32) !void {
     const c = x.c;
     const k = x.k;
     const sc = x.sc;
@@ -206,18 +249,40 @@ pub fn runMoeRouted(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
     const L = c.latent;
     const I = c.moe_inter;
 
-    try k.gateDown(s, sc.ref("x_shortcut"), m.gate_down_fused, sc.ref("rlogits"), sc.ref("lat_in"), sc.ref("lbf11_tmp_b"), .{
-        .K = H,
-        .N_gate = c.experts,
-        .N_down = L,
-        .rows = rows,
-    });
+    if (m.gate_sioq) {
+        try k.denseMat(s, sc.ref("x_shortcut"), m.gate, sc.ref("rlogits"), null, true, .{
+            .K = H,
+            .N = c.experts,
+            .rows = rows,
+            .x_stride = H,
+            .y_stride = c.experts,
+        });
+        try k.denseMat(s, sc.ref("x_shortcut"), m.down_proj, sc.ref("lat_in"), null, false, .{
+            .K = H,
+            .N = L,
+            .rows = rows,
+            .x_stride = H,
+            .y_stride = L,
+        });
+    } else {
+        try k.gateDown(s, sc.ref("x_shortcut"), m.gate_down_fused, sc.ref("rlogits"), sc.ref("lat_in"), sc.ref("lbf11_tmp_b"), .{
+            .K = H,
+            .N_gate = c.experts,
+            .N_down = L,
+            .rows = rows,
+        });
+    }
 
     try k.routeTopk(s, sc.ref("rlogits"), m.router_biases, sc.ref("tids"), sc.ref("tw"), rows, .{
         .experts = c.experts,
         .topk = c.topk,
         .routed_scale = c.routed_scale,
     });
+
+    // L8 adaptive top-k (TENSORFOLD_NEMOCHONK_ADAPTIVE_TOPK): the boundary blocks keep every expert.
+    if (bi) |li| if (x.adaptive_topk and adaptiveLayer(li, c.num_blocks)) {
+        try k.routeTopkAdaptive(s, sc.ref("tids"), sc.ref("tw"), rows, .{ .topk = @intCast(c.topk), .min_keep = adaptive_min_keep, .cover = adaptive_cover });
+    };
 
     if (rows == 1) {
         const up_args = kernels.XpArgs{ .K = L, .N = I, .topk = c.topk, .rows = 1, .clamp_scale = c.clamp_scale };
@@ -276,6 +341,14 @@ pub fn runMoeRouted(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
     });
 }
 
+/// 0x666c6f's L8 bounds: at least this many picks, then the fewest covering this share; edge blocks route full.
+pub const adaptive_min_keep: u32 = 6;
+pub const adaptive_cover: f32 = 0.9;
+
+pub fn adaptiveLayer(bi: u32, num_blocks: u32) bool {
+    return bi >= 2 and bi + 1 < num_blocks;
+}
+
 pub fn runMoeShared(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
     const c = x.c;
     const k = x.k;
@@ -299,7 +372,7 @@ pub fn runMoeShared(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
     });
 }
 
-pub fn runMoe(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
-    try runMoeRouted(x, s, m, rows);
+pub fn runMoe(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32, bi: ?u32) !void {
+    try runMoeRouted(x, s, m, rows, bi);
     try runMoeShared(x, s, m, rows);
 }

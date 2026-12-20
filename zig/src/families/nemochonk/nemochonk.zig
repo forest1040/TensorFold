@@ -3,6 +3,8 @@ pub const config = @import("config.zig");
 pub const store = @import("store.zig");
 pub const shards = @import("shards.zig");
 pub const shard_stage = @import("shard_stage.zig");
+pub const sioq_weights = @import("sioq_weights.zig");
+pub const sioq = @import("sioq.zig");
 pub const kernels = @import("kernels.zig");
 pub const weights = @import("weights.zig");
 pub const graph = @import("graph.zig");
@@ -34,6 +36,8 @@ test {
     _ = draw32;
     _ = @import("backend_prefill.zig");
     _ = @import("kernels_lbf11_lmh.zig");
+    _ = @import("kernels_dsa.zig");
+    _ = snapshot;
     _ = taps;
     _ = dflash2_config;
     _ = dflash2_kernels;
@@ -42,4 +46,5 @@ test {
     _ = @import("dflash2_test.zig");
     _ = @import("backend_test.zig");
     _ = shard_stage;
+    _ = sioq_weights;
 }

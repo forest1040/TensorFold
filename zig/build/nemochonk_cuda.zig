@@ -26,6 +26,7 @@ pub const units = [_]Unit{
 };
 
 const headers = [_][]const u8{
+    "nc_route_adaptive.cuh",
     "nc_common.cuh",
     "nc_gdp_common.cuh",
     "nc_experts_common.cuh",
@@ -39,8 +40,14 @@ const common_headers = [_][]const u8{
     "ldmatrix2t.cuh",
 };
 
+pub const sioq_units = [_]Unit{
+    .{ .key = "sioq_hi6_lut64", .src = "sioq_hi6_lut64.cu" },
+    .{ .key = "sioq_hsq4_g16", .src = "sioq_hsq4_g16.cu" },
+};
+
 pub const Images = struct {
     files: [units.len]std.Build.LazyPath,
+    sioq_files: [sioq_units.len]std.Build.LazyPath,
 };
 
 fn compileFatbin(
@@ -79,12 +86,28 @@ pub fn buildImages(b: *std.Build, nvcc: ?[]const u8, prebuilt: ?[]const u8, sm: 
             };
             p.* = b.graph.cwdRelativePath(path);
         }
+        for (sioq_units, &out.sioq_files) |u, *p| {
+            const path = b.pathJoin(&.{ dir, b.fmt("{s}.fatbin", .{u.key}) });
+            std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch {
+                step.dependOn(&b.addFail(b.fmt("Missing SiOQ fatbin: {s}", .{path})).step);
+                return null;
+            };
+            p.* = b.graph.cwdRelativePath(path);
+        }
     } else if (nvcc) |compiler| {
         const ver_cmd = b.addSystemCommand(&.{ compiler, "--version" });
         ver_cmd.has_side_effects = true;
         const ver = ver_cmd.captureStdOut(.{});
         for (units, &out.files) |u, *p| {
             p.* = compileFatbin(b, compiler, ver, u, sm);
+        }
+        for (sioq_units, &out.sioq_files) |u, *p| {
+            const run = b.addSystemCommand(&.{ compiler, "--fatbin", "-O3" });
+            run.addFileInput(ver);
+            run.addArg(b.fmt("-gencode=arch=compute_{s},code=sm_{s}", .{ sm, sm }));
+            run.addArg("-o");
+            p.* = run.addOutputFileArg(b.fmt("{s}.fatbin", .{u.key}));
+            run.addFileArg(b.path(b.fmt("zig/kernels/cuda/{s}", .{u.src})));
         }
     } else {
         step.dependOn(&b.addFail("fatbins-nemochonk requires -Dnemochonk-nvcc=PATH or -Dnemochonk-fatbins=DIR").step);
@@ -103,6 +126,10 @@ fn attachImages(b: *std.Build, m: *std.Build.Module, embedded: ?*const Images) v
     const empty = b.addWriteFiles().add("empty-nemochonk.fatbin", "");
     for (units, 0..) |u, i| {
         const file = if (embedded) |im| im.files[i] else empty;
+        m.addAnonymousImport(b.fmt("nemochonk_fatbin_{s}", .{u.key}), .{ .root_source_file = file });
+    }
+    for (sioq_units, 0..) |u, i| {
+        const file = if (embedded) |im| im.sioq_files[i] else empty;
         m.addAnonymousImport(b.fmt("nemochonk_fatbin_{s}", .{u.key}), .{ .root_source_file = file });
     }
 }

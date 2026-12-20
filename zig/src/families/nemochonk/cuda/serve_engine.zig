@@ -10,8 +10,8 @@ const GiB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 pub const backends: []const []const u8 = &.{"cuda"};
 pub const families: []const api.Family = &.{
-    .{ .model_type = "mistral_large5", .formats = &.{ "mxfp4", "mxfp8", "bf16" } },
-    .{ .model_type = "nemochonk", .formats = &.{ "mxfp4", "mxfp8", "bf16" } },
+    .{ .model_type = "mistral_large5", .formats = &.{ "mxfp4", "mxfp8", "bf16", "sioq" } },
+    .{ .model_type = "nemochonk", .formats = &.{ "mxfp4", "mxfp8", "bf16", "sioq" } },
 };
 pub const serves: []const []const u8 = &.{ "--context", "--parallel", "--prompt-cache-gib", "--checkpoint-slots", "--no-drafts", "--drafter" };
 
@@ -25,6 +25,7 @@ const Host = struct {
     ctx: ?cuda.Context = null,
     stream: ?cuda.Stream = null,
     k: ?family.kernels.Kernels = null,
+    sioq_runner: ?@import("cuda_sioq.zig").Runner = null,
     model: ?family.weights.Model = null,
     be_impl: ?*family.backend.CudaBackend = null,
     dflash2: ?*family.dflash2.Drafter = null,
@@ -48,6 +49,7 @@ const Host = struct {
         if (h.dflash2) |df| df.deinit();
         if (h.be_impl) |m| m.deinit();
         if (h.model) |*m| m.deinit();
+        if (h.sioq_runner) |*sr| sr.deinit();
         if (h.k) |*k| k.deinit();
         if (h.stream) |*s| s.deinit();
         if (h.ctx) |*ctx| ctx.deinit();
@@ -128,6 +130,7 @@ fn requestedLanes(o: api.Open) u32 {
 }
 
 pub fn refusal(o: api.Open) ?[]const u8 {
+    if (o.tp == 2) return "NemoChonk CUDA: --tp 2 sharding/NCCL plumbing is staged (tp.zig + cuda_sioq.zig), but live TP=2 execution is blocked on hardcoded kernel constants (H_NUM=24 in nc_gdp_common.cuh, N_HEADS=16 in nc_dsa*.cu, unconditional table[] in nc_xp_w1/w2_r1) and sm_70 BF16 MMA support in zig/kernels/cuda/nemochonk/";
     if (o.tp != 1 or o.rank != 0) return "NemoChonk CUDA: only single-GPU (--tp 1 --rank 0) is supported";
     if (o.vision != null) return "NemoChonk CUDA: image input is deferred to phase 2 on this text adapter";
     if (o.slide or o.learn != null or o.learn_conversations or o.recall or o.record != null or o.spill != .off)
@@ -175,6 +178,8 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const use_mtp = o.drafts and !use_dflash2 and (env.read(bool, "TF_NEMOCHONK_MTP", c.mtp != null) catch (c.mtp != null));
     const use_shortlist = env.read(bool, "TF_NEMOCHONK_SHORTLIST", true) catch true;
     const use_graphs = env.read(bool, "TF_NEMOCHONK_GRAPHS", true) catch true;
+    // TF_NEMOCHONK_ADAPTIVE_TOPK: 0x666c6f's L8 fold; non-boundary blocks route the fewest covering 90% (min 6).
+    const adaptive_topk = env.read(bool, "TF_NEMOCHONK_ADAPTIVE_TOPK", false) catch false;
     const dev_ord: c_int = @intCast(o.device orelse 0);
 
     const h = try gpa.create(Host);
@@ -188,13 +193,30 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     h.stream = try cuda.Stream.init(d, true);
     h.k = try family.kernels.Kernels.load(gpa, d);
 
-    var sh = try family.shards.Shards.open(gpa, io, o.dir);
-    defer sh.deinit();
+    const sioq_mod = @import("cuda_sioq.zig");
+    const is_sioq = sioq_mod.dirHasSioq(io, gpa, o.dir);
+    if (is_sioq) {
+        h.model = try family.weights.Model.loadSioq(gpa, d, c, o.dir, .{
+            .load_mtp = use_mtp,
+            .build_shortlist = false,
+        });
+        if (h.model.?.has_sioq) {
+            const cap = try d.currentCapability();
+            const is_sm70 = (cap >= 70 and cap < 80);
+            const max_k = @max(h.model.?.sioq_max_k, c.dense_inter);
+            const max_n = @max(h.model.?.sioq_max_n, c.dense_inter);
+            h.sioq_runner = try sioq_mod.Runner.init(d, 2048, max_k, max_n, 64, c.vocab, is_sm70);
+            h.k.?.sioq = &h.sioq_runner.?;
+        }
+    } else {
+        var sh = try family.shards.Shards.open(gpa, io, o.dir);
+        defer sh.deinit();
 
-    h.model = try family.weights.Model.load(gpa, io, d, h.stream.?, &h.k.?, c, &sh, .{
-        .load_mtp = use_mtp,
-        .build_shortlist = use_shortlist and (use_mtp or use_dflash2),
-    });
+        h.model = try family.weights.Model.load(gpa, io, d, h.stream.?, &h.k.?, c, &sh, .{
+            .load_mtp = use_mtp,
+            .build_shortlist = use_shortlist and (use_mtp or use_dflash2),
+        });
+    }
 
     h.be_impl = try family.backend.CudaBackend.init(
         gpa,
@@ -207,6 +229,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         @intCast(capacity),
         use_mtp,
         use_graphs,
+        adaptive_topk,
     );
     const m = h.be_impl.?;
     if (drafter_dir) |ddir| {

@@ -311,26 +311,26 @@ pub fn encodeMoeUp(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u
 pub fn encodeMoeSharedW1(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32) void {
     const wv_act = (rows >= 6 and rows <= 16 and m.shared_w1.lbf11 != null and m.shared_w2.lbf11 != null and
         x.k.lbf11ChainWv(x.c.hidden, x.c.moe_inter, x.c.hidden, rows));
-    x.k.denseEx(e, x.sc.ref("x_ffn"), x.sc.ref("x_ffn_aux"), x.auxMode(rows), m.shared_w1, x.sc.ref("sh_act"), false, wv_act, .{
+    layer.denseMat(x, e, x.sc.ref("x_ffn"), x.sc.ref("x_ffn_aux"), x.auxMode(rows), m.shared_w1, x.sc.ref("sh_act"), false, wv_act, .{
         .K = x.c.hidden,
         .N = x.c.moe_inter,
         .rows = rows,
         .x_stride = x.c.hidden,
         .y_stride = x.c.moe_inter,
         .clamp_scale = x.c.clamp_scale,
-    }, x.sc.ref("lbf11_xp"));
+    });
 }
 
 pub fn encodeMoeSharedW2(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32) void {
     const wv_act = (rows >= 6 and rows <= 16 and m.shared_w1.lbf11 != null and m.shared_w2.lbf11 != null and
         x.k.lbf11ChainWv(x.c.hidden, x.c.moe_inter, x.c.hidden, rows));
-    x.k.denseEx(e, x.sc.ref("sh_act"), x.sc.ref("sh_act"), if (wv_act) .wv else .bf16, m.shared_w2, x.sc.ref("s_out"), false, false, .{
+    layer.denseMat(x, e, x.sc.ref("sh_act"), x.sc.ref("sh_act"), if (wv_act) .wv else .bf16, m.shared_w2, x.sc.ref("s_out"), false, false, .{
         .K = x.c.moe_inter,
         .N = x.c.hidden,
         .rows = rows,
         .x_stride = x.c.moe_inter,
         .y_stride = x.c.hidden,
-    }, x.sc.ref("lbf11_xp"));
+    });
 }
 
 /// Advance one stage of routed MoE (`stage`: 0=plan, 1=gather, 2=w1, 3=w2, 4=combine, 5=up, 6=done).

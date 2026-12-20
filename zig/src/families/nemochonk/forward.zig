@@ -93,8 +93,7 @@ pub fn encodeTarget(
                             x,
                             e,
                             d,
-                            arena.kv,
-                            arena.ix,
+                            arena,
                             .{ .buf = arena.qkv_tree },
                             0,
                             sc.ref("tree_anc_mask"),
@@ -112,8 +111,7 @@ pub fn encodeTarget(
                             x,
                             e,
                             d,
-                            arena.kv,
-                            arena.ix,
+                            arena,
                             sc.ref("mrows"),
                             rows,
                             sc.max_pos,
@@ -135,7 +133,7 @@ pub fn encodeTarget(
                 .gdp => |*g| layer.runGdp(x, e, blk.spec.gdp_idx, g),
                 .dsa => |*d| {
                     const arena = st.dsa[blk.spec.dsa_idx];
-                    layer.runDsa(x, e, d, arena.kv, arena.ix, sc.ref("mrows"), rows, sc.max_pos, blk.spec.use_sparse);
+                    layer.runDsa(x, e, d, arena, sc.ref("mrows"), rows, sc.max_pos, blk.spec.use_sparse);
                 },
             }
             sync(e);
@@ -219,17 +217,17 @@ pub fn encodeTarget(
     if (lr > 0) {
         const row0 = rows - lr;
         const h_ref = sc.ref("h_final").at(@as(usize, row0) * H * 2);
-        if (opts.logits_only_argmax and lr <= 16) {
+        if (opts.logits_only_argmax and lr <= 16 and m.head.lm_head.sioq == null) {
             const h_aux: ?Ref = if (use_aux and lr == rows) sc.ref("h_final_aux") else null;
             k.lmheadSampleEx(e, h_ref, h_aux, x.auxMode(lr), m.head.lm_head, sc.ref("argmax_part"), sc.ref("tokens"), lr, H, c.vocab, sc.ref("lbf11_xp"), opts.sample_args);
         } else {
-            k.denseWv(e, h_ref, m.head.lm_head, sc.ref("logits"), true, .{
+            layer.denseMatWv(x, e, h_ref, m.head.lm_head, sc.ref("logits"), true, .{
                 .K = H,
                 .N = c.vocab,
                 .rows = lr,
                 .x_stride = H,
                 .y_stride = c.vocab,
-            }, sc.ref("lbf11_xp"));
+            });
             sync(e);
             if (!opts.skip_argmax) k.argmaxF32(e, sc.ref("logits"), sc.ref("argmax_part"), sc.ref("tokens"), lr, c.vocab);
         }
@@ -262,7 +260,7 @@ pub fn encodeMtpExLogits(
     // 1. Fused embed + norm_e + norm_h + concat -> mtp_linear -> mtp_res
     k.mtpPrep(e, ids_ref, m.head.tok_emb, h_in_ref, mtp.norm_e, mtp.norm_h, sc.ref("mtp_cat"), rows, norm_args);
     sync(e);
-    k.dense(e, sc.ref("mtp_cat"), mtp.linear, sc.ref("mtp_res"), false, .{ .K = 2 * H, .N = H, .rows = rows, .x_stride = 2 * H, .y_stride = H });
+    layer.denseMatWv(x, e, sc.ref("mtp_cat"), mtp.linear, sc.ref("mtp_res"), false, .{ .K = 2 * H, .N = H, .rows = rows, .x_stride = 2 * H, .y_stride = H });
     sync(e);
 
     // 2-5. MTP DSA attention + residual add/ffn_norm + MoE (shortcut concurrent or sequential).
@@ -275,8 +273,7 @@ pub fn encodeMtpExLogits(
                 x,
                 e,
                 &mtp.dsa,
-                arena.kv,
-                arena.ix,
+                arena,
                 mrows_ref,
                 rows,
                 max_pos,
@@ -287,7 +284,7 @@ pub fn encodeMtpExLogits(
             );
             sync(e);
         } else {
-            layer.runDsa(x, e, &mtp.dsa, arena.kv, arena.ix, mrows_ref, rows, max_pos, true);
+            layer.runDsa(x, e, &mtp.dsa, arena, mrows_ref, rows, max_pos, true);
             sync(e);
             k.addRmsNorm(e, sc.ref("mtp_res"), sc.ref("m_out"), null, mtp.ffn_norm, sc.ref("x_ffn"), wide_args);
             sync(e);
@@ -297,7 +294,7 @@ pub fn encodeMtpExLogits(
     } else {
         k.rmsNorm(e, sc.ref("mtp_res"), mtp.attn_norm, sc.ref("x_mixer"), rows, norm_args);
         sync(e);
-        layer.runDsa(x, e, &mtp.dsa, arena.kv, arena.ix, mrows_ref, rows, max_pos, true);
+        layer.runDsa(x, e, &mtp.dsa, arena, mrows_ref, rows, max_pos, true);
         sync(e);
         k.addRmsNorm(e, sc.ref("mtp_res"), sc.ref("m_out"), null, mtp.ffn_norm, sc.ref("x_ffn"), wide_args);
         sync(e);
@@ -313,13 +310,13 @@ pub fn encodeMtpExLogits(
     if (out_tok_ref) |tok_dst| {
         const last_h = out_h_ref.at(@as(usize, rows - 1) * H * 2);
         const head_w = m.head.lm_head;
-        if (logits_row == 0xFFFFFFFF) {
+        if (logits_row == 0xFFFFFFFF and head_w.sioq == null) {
             k.lmheadArgmaxR1(e, last_h, head_w, sc.ref("argmax_part"), tok_dst, H, @min(draft_vocab, c.vocab));
         } else {
-            const lrow: usize = @min(logits_row, sc.logits_rows_max - 1);
+            const lrow: usize = if (logits_row == 0xFFFFFFFF) 0 else @min(logits_row, sc.logits_rows_max - 1);
             const logits_dst = sc.ref("logits").at(lrow * c.vocab * 4);
             const part_dst = sc.ref("argmax_part").at(lrow * 128 * 8);
-            k.dense(e, last_h, head_w, logits_dst, true, .{ .K = H, .N = c.vocab, .rows = 1, .x_stride = H, .y_stride = c.vocab });
+            layer.denseMatWv(x, e, last_h, head_w, logits_dst, true, .{ .K = H, .N = c.vocab, .rows = 1, .x_stride = H, .y_stride = c.vocab });
             sync(e);
             k.argmaxF32(e, logits_dst, part_dst, tok_dst, 1, c.vocab);
         }
@@ -483,7 +480,7 @@ pub fn encodeTreeCommit(
             const stride = if (has_ix) c.dsaQkvIxDim() else c.dsaQkvDim();
             const ln_w = if (d.indexer) |*ix| ix.k_norm_w else sc.ref("dsa_qkv");
             const ln_b = if (d.indexer) |*ix| ix.k_norm_b else sc.ref("dsa_qkv");
-            k.dsaTreeCommitKv(e, .{ .buf = d_arena.qkv_tree }, sc.ref("tree_accept_ids"), .{ .buf = d_arena.kv }, ln_w, ln_b, .{ .buf = d_arena.ix }, .{
+            k.dsaTreeCommitKv(e, .{ .buf = d_arena.qkv_tree }, sc.ref("tree_accept_ids"), .{ .buf = d_arena.kv }, ln_w, ln_b, .{ .buf = d_arena.ix }, d_arena.ixScaleRef(), .{
                 .rows = sc.rows,
                 .slot = slot,
                 .slot_keys = st.limits.max_ctx,
@@ -527,7 +524,7 @@ pub fn encodeMtpTreeLevel(
 
     k.mtpPrep(e, ids_ref, m.head.tok_emb, h_in_ref, mtp.norm_e, mtp.norm_h, sc.ref("mtp_cat"), rows, norm_args);
     sync(e);
-    k.dense(e, sc.ref("mtp_cat"), mtp.linear, sc.ref("mtp_res"), false, .{ .K = 2 * H, .N = H, .rows = rows, .x_stride = 2 * H, .y_stride = H });
+    layer.denseMatWv(x, e, sc.ref("mtp_cat"), mtp.linear, sc.ref("mtp_res"), false, .{ .K = 2 * H, .N = H, .rows = rows, .x_stride = 2 * H, .y_stride = H });
     sync(e);
     const arena = st.mtp_dsa.?;
     if (mtp.moe.shortcut_norm) |sn| {
@@ -537,8 +534,7 @@ pub fn encodeMtpTreeLevel(
             x,
             e,
             &mtp.dsa,
-            arena.kv,
-            arena.ix,
+            arena,
             qkv_all_ref,
             q_off,
             anc_ref,
@@ -554,7 +550,7 @@ pub fn encodeMtpTreeLevel(
     } else {
         k.rmsNorm(e, sc.ref("mtp_res"), mtp.attn_norm, sc.ref("x_mixer"), rows, norm_args);
         sync(e);
-        layer_tree.runDsaTree(x, e, &mtp.dsa, arena.kv, arena.ix, qkv_all_ref, q_off, anc_ref, ix_mrows_ref, slot, prefix_len, rows, true);
+        layer_tree.runDsaTree(x, e, &mtp.dsa, arena, qkv_all_ref, q_off, anc_ref, ix_mrows_ref, slot, prefix_len, rows, true);
         sync(e);
         k.addRmsNorm(e, sc.ref("mtp_res"), sc.ref("m_out"), null, mtp.ffn_norm, sc.ref("x_ffn"), wide_args);
         sync(e);

@@ -183,6 +183,17 @@ pub const DsaArgs = extern struct {
     ix_w_scale: f32 = 0.04419417382415922,
 };
 
+pub const DsaTopkPartArgs = extern struct {
+    rows: u32,
+    slot_keys: u32,
+    topk: u32,
+    row_base: u32 = 0,
+    scores_stride: u32 = 0,
+    parts: u32,
+    pass: u32 = 0,
+    _pad: u32 = 0,
+};
+
 /// A 2D projection weight in exact native BF16 (16B-aligned Private+Untracked GPU buffer).
 pub const Lbf11Weight = struct {
     data: Ref,
@@ -192,11 +203,28 @@ pub const Lbf11Weight = struct {
     base_pair: u32,
 };
 
+pub const SioqKind = enum(u8) {
+    hi6_lut64 = 1,
+    hi6_g128 = 2,
+};
+
+pub const SioqMat = struct {
+    kind: SioqKind,
+    use_rot: bool,
+    rot_seed_right: u64,
+    n: u32,
+    k: u32,
+    codes: Ref,
+    scales: Ref,
+    rot_signs: ?Ref = null,
+};
+
 pub const DenseWeight = struct {
     w: Ref,
     N: u32,
     K: u32,
     lbf11: ?Lbf11Weight = null,
+    sioq: ?SioqMat = null,
     raw_freed: bool = false,
 
     pub fn rowsN(self: DenseWeight) u32 {

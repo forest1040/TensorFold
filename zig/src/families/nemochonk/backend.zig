@@ -89,9 +89,10 @@ pub const Metal = struct {
         streams: u32,
         capacity: u32,
         use_mtp: bool,
+        ix_q8: bool,
         source_buffers: []const mtl.Buffer,
     ) !*Metal {
-        return initWith(a, graph, device, queue, k, streams, capacity, use_mtp, source_buffers, 0);
+        return initWith(a, graph, device, queue, k, streams, capacity, use_mtp, ix_q8, source_buffers, 0);
     }
 
     pub fn initWith(
@@ -103,6 +104,7 @@ pub const Metal = struct {
         streams: u32,
         capacity: u32,
         use_mtp: bool,
+        ix_q8: bool,
         source_buffers: []const mtl.Buffer,
         vis_image_tokens: u32,
     ) !*Metal {
@@ -115,10 +117,14 @@ pub const Metal = struct {
             .slots = streams,
             .log_rows = window,
             .max_ctx = capacity,
+            .ix_q8 = ix_q8,
         }, mtp_on);
         errdefer state.deinit();
         var scratch = try round.Scratch.init(device, &c, prefillRows(&c), capacity);
         errdefer scratch.deinit();
+        if (graph.model.has_sioq) {
+            try scratch.initSioq(device, &c, graph.model.sioq_max_k, graph.model.sioq_max_n);
+        }
         const slots = try a.alloc(Slot, streams);
         errdefer a.free(slots);
         @memset(slots, .{});
@@ -282,7 +288,7 @@ pub const Metal = struct {
         return n;
     }
 
-    pub fn modelFacts(hidden: u32, streams: u32, logits_rows_max: u32, use_mtp: bool) lanes.Model {
+    pub fn modelFactsEx(hidden: u32, streams: u32, logits_rows_max: u32, use_mtp: bool, is_sioq: bool) lanes.Model {
         const is_large = (hidden >= 4096);
         const batch_rows = sharedBatchRows(logits_rows_max);
         if (use_mtp) {
@@ -299,10 +305,10 @@ pub const Metal = struct {
                 .mtp = true,
                 .speculate = true,
                 .speculate_early = false,
-                .plain_guard = false,
+                .plain_guard = is_sioq,
                 .head_trees = false,
                 .shared_trees = false,
-                .drafts = 15,
+                .drafts = if (is_sioq) 3 else 15,
                 .mtp_step_ms = if (is_large) 1.05 else 0.58,
                 .window_costs = if (is_large) &flash_window_costs else &mtp_window_costs,
                 .lane_costs = if (is_large) &flash_lane_costs else &mtp_lane_costs,
@@ -321,8 +327,12 @@ pub const Metal = struct {
         };
     }
 
+    pub fn modelFacts(hidden: u32, streams: u32, logits_rows_max: u32, use_mtp: bool) lanes.Model {
+        return modelFactsEx(hidden, streams, logits_rows_max, use_mtp, false);
+    }
+
     pub fn facts(m: *const Metal) lanes.Model {
-        return modelFacts(m.graph.c.hidden, @intCast(m.slots.len), m.scratch.logits_rows_max, m.use_mtp);
+        return modelFactsEx(m.graph.c.hidden, @intCast(m.slots.len), m.scratch.logits_rows_max, m.use_mtp, m.graph.model.has_sioq);
     }
 
     const vtable: be.Backend.VTable = .{

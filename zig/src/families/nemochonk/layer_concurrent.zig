@@ -3,6 +3,7 @@ const mtl = @import("metal");
 const weights = @import("weights.zig");
 const kernels = @import("kernels.zig");
 const round = @import("round.zig");
+const DsaArena = @import("state.zig").DsaArena;
 const layer = @import("layer.zig");
 const tree = @import("layer_tree.zig");
 
@@ -76,13 +77,13 @@ pub fn runGdpMoeConcurrent(
         e.dispatchGroups(mtl.Size.of(ca.h_num, ca.rows, 1), mtl.Size.of(32, 1, 1));
         layer.sync(e);
 
-        k.denseWv(e, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{
+        layer.denseMatWv(x, e, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{
             .K = c.gdpOutDim(),
             .N = H,
             .rows = rows,
             .x_stride = c.gdpOutDim(),
             .y_stride = H,
-        }, sc.ref("lbf11_xp"));
+        });
         layer.sync(e);
 
         k.wideWriteRead(e, sc.ref("streams"), sc.ref("m_out"), null, attn_conn.write_logit, attn_conn.ret_logit, ffn_conn.read_logit, ffn_norm, sc.ref("x_ffn"), null, null, null, wide_args);
@@ -111,13 +112,13 @@ pub fn runGdpMoeConcurrent(
             } else {
                 k.gdpOnorm2d(e, sc.ref("gdp_u"), sc.ref("gdp_head_ss"), g.o_norm, sc.ref("gdp_y"), rows, c.norm_eps, wv_y);
                 layer.sync(e);
-                k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
+                layer.denseMat(x, e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
                     .K = c.gdpOutDim(),
                     .N = H,
                     .rows = rows,
                     .x_stride = c.gdpOutDim(),
                     .y_stride = H,
-                }, sc.ref("lbf11_xp"));
+                });
                 layer.stepRoutedStage(x, e, m, rows, &stage);
                 layer.sync(e);
             }
@@ -140,13 +141,13 @@ pub fn runGdpMoeConcurrent(
             layer.encodeMoeTopk(x, e, m, rows);
             layer.sync(e);
 
-            k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
+            layer.denseMat(x, e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
                 .K = c.gdpOutDim(),
                 .N = H,
                 .rows = rows,
                 .x_stride = c.gdpOutDim(),
                 .y_stride = H,
-            }, sc.ref("lbf11_xp"));
+            });
             layer.stepRoutedStage(x, e, m, rows, &stage);
             layer.sync(e);
         }
@@ -199,13 +200,13 @@ pub fn runGdpMoeConcurrent(
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
 
-        k.denseWv(e, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{
+        layer.denseMatWv(x, e, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{
             .K = c.gdpOutDim(),
             .N = H,
             .rows = rows,
             .x_stride = c.gdpOutDim(),
             .y_stride = H,
-        }, sc.ref("lbf11_xp"));
+        });
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
 
@@ -238,8 +239,7 @@ pub fn runDsaMoeConcurrent(
     x: Ctx,
     e: mtl.ComputeEncoder,
     d: *const weights.Dsa,
-    kv_cache: mtl.Buffer,
-    ix_cache: mtl.Buffer,
+    arena: DsaArena,
     mrows: Ref,
     rows: u32,
     max_pos: u32,
@@ -296,15 +296,15 @@ pub fn runDsaMoeConcurrent(
     // Wave 2: DSA kv_ix_write (+ ix_wq_b if sparse) || MoE routeTopk [1 TG - FREE!]
     const ln_w = if (d.indexer) |*ix| ix.k_norm_w else sc.ref("dsa_qkv");
     const ln_b = if (d.indexer) |*ix| ix.k_norm_b else sc.ref("dsa_qkv");
-    k.dsaKvIxWrite(e, sc.ref("dsa_qkv"), .{ .buf = kv_cache }, ln_w, ln_b, .{ .buf = ix_cache }, mrows, dsa_args);
+    k.dsaKvIxWrite(e, sc.ref("dsa_qkv"), .{ .buf = arena.kv }, ln_w, ln_b, .{ .buf = arena.ix }, arena.ixScaleRef(), mrows, dsa_args);
     if (d.indexer) |*ix| if (sparse_active) {
-        k.denseWv(e, sc.ref("ix_qn"), ix.wq_b, sc.ref("ix_q"), false, .{
+        layer.denseMatWv(x, e, sc.ref("ix_qn"), ix.wq_b, sc.ref("ix_q"), false, .{
             .K = H,
             .N = c.ix_heads * c.ix_dim,
             .rows = rows,
             .x_stride = H,
             .y_stride = c.ix_heads * c.ix_dim,
-        }, null);
+        });
     };
     layer.encodeMoeTopk(x, e, m, rows);
     layer.sync(e);
@@ -319,10 +319,10 @@ pub fn runDsaMoeConcurrent(
             sub_a.rows = sub_r;
             sub_a.row_base = rb;
             sub_a.scores_stride = s_stride;
-            k.dsaIxScores(e, sc.ref("ix_q"), sc.ref("ix_w"), .{ .buf = ix_cache }, mrows, sc.ref("ix_scores"), active_len, sc.nseg == 1, sub_a);
+            k.dsaIxScores(e, sc.ref("ix_q"), sc.ref("ix_w"), .{ .buf = arena.ix }, arena.ixScaleRef(), mrows, sc.ref("ix_scores"), active_len, sc.nseg == 1, sub_a);
             layer.stepRoutedStage(x, e, m, rows, &stage);
             layer.sync(e);
-            k.dsaIxTopk(e, sc.ref("ix_scores"), mrows, sc.ref("topk_idx"), sub_a);
+            k.dsaIxTopk(e, sc.ref("ix_scores"), mrows, sc.ref("topk_idx"), active_len, sc.dsaTopkScratch(), sub_a);
             layer.stepRoutedStage(x, e, m, rows, &stage);
             layer.sync(e);
             rb += sub_r;
@@ -341,11 +341,11 @@ pub fn runDsaMoeConcurrent(
 
     // DSA MQA attention overlapped with routed MoE!
     if (splits == 1) {
-        k.dsaMqaDirect(e, sc.ref("dsa_qkv"), .{ .buf = kv_cache }, mrows, sc.ref("topk_idx"), sc.ref("dsa_y"), dsa_args);
+        k.dsaMqaDirect(e, sc.ref("dsa_qkv"), .{ .buf = arena.kv }, mrows, sc.ref("topk_idx"), sc.ref("dsa_y"), dsa_args);
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
     } else {
-        k.dsaMqaAttend(e, sc.ref("dsa_qkv"), .{ .buf = kv_cache }, mrows, sc.ref("topk_idx"), sc.ref("dsa_partial"), dsa_args);
+        k.dsaMqaAttend(e, sc.ref("dsa_qkv"), .{ .buf = arena.kv }, mrows, sc.ref("topk_idx"), sc.ref("dsa_partial"), dsa_args);
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
         k.dsaMqaMerge(e, sc.ref("dsa_partial"), sc.ref("dsa_y"), dsa_args);
@@ -354,13 +354,13 @@ pub fn runDsaMoeConcurrent(
     }
 
     // DSA wo(dsa_y -> m_out) || next routed MoE stage (xp_w2_nax on prefill!)
-    k.denseWv(e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
+    layer.denseMatWv(x, e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
         .K = q_dim,
         .N = H,
         .rows = rows,
         .x_stride = q_dim,
         .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    });
     layer.stepRoutedStage(x, e, m, rows, &stage);
     layer.sync(e);
 

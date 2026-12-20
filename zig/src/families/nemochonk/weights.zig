@@ -5,6 +5,7 @@ const config = @import("config.zig");
 const store = @import("store.zig");
 const kernels = @import("kernels.zig");
 const vision = @import("vision.zig");
+const sioq_w = @import("sioq_weights.zig");
 
 const Config = config.Config;
 const Ref = kernels.Ref;
@@ -18,6 +19,7 @@ pub const LoadOptions = struct {
     dir: []const u8 = "",
     io: ?std.Io = null,
     lbf11_k: ?*const kernels.Kernels = null,
+    sioq: ?*sioq_w.SioqStore = null,
 };
 
 pub const WideConn = struct {
@@ -29,9 +31,19 @@ pub const WideConn = struct {
     rt: [3]f32 = .{ 0, 0, 0 },
 };
 
+pub const GdpSplit = struct {
+    wq: DenseWeight,
+    wk: DenseWeight,
+    wv: DenseWeight,
+    wg: DenseWeight,
+    wd: DenseWeight,
+    wb: DenseWeight,
+};
+
 pub const Gdp = struct {
     qkvg_fused: DenseWeight, // [18528, 3072] exact BF16 (q|k|v|g|decay|beta)
-    wo: DenseWeight, // [3072, 1536] exact BF16
+    qkvg_sioq: ?GdpSplit = null,
+    wo: DenseWeight, // [3072, 1536] exact BF16 or SiOQ HI6_LUT64
     conv_q: Ref, // [3072, 4] BF16
     conv_k: Ref, // [9216, 4] BF16
     conv_v: Ref, // [4608, 4] BF16
@@ -43,15 +55,23 @@ pub const Gdp = struct {
 pub const Indexer = struct {
     q_input_norm_w: Ref, // [3072] BF16
     q_input_norm_b: Ref, // [3072] BF16
-    wq_b: DenseWeight, // [512, 3072] exact BF16
+    wq_b: DenseWeight, // [512, 3072] exact BF16 or SiOQ HI6_LUT64
     k_norm_w: Ref, // [128] BF16
     k_norm_b: Ref, // [128] BF16
     weights_proj: DenseWeight, // [4, 3072] exact BF16
 };
 
+pub const DsaSplit = struct {
+    wq: DenseWeight,
+    wk: DenseWeight,
+    wv: DenseWeight,
+    ix_wk: ?DenseWeight = null,
+};
+
 pub const Dsa = struct {
     qkv_fused: DenseWeight, // [4736, 3072] (with ix_wk) or [4608, 3072] exact BF16
-    wo: DenseWeight, // [3072, 4096] exact BF16
+    qkv_sioq: ?DsaSplit = null,
+    wo: DenseWeight, // [3072, 4096] exact BF16 or SiOQ HI6_LUT64
     indexer: ?Indexer = null,
 };
 
@@ -179,11 +199,45 @@ fn loadWideConn(src: store.Source, p: *Packer, sub: u32, kind: []const u8, max_f
     };
 }
 
-fn loadDsa(c: *const Config, prefix: []const u8, has_indexer: bool, src: store.Source, p: *Packer) !Dsa {
+fn loadDsa(c: *const Config, prefix: []const u8, has_indexer: bool, src: store.Source, p: *Packer, sioq_opt: ?*sioq_w.SioqStore) !Dsa {
     var b: [160]u8 = undefined;
     const H = c.hidden;
     const q_dim = c.attn_heads * c.head_dim;
     const kv_dim = c.kv_heads * c.head_dim;
+
+    if (sioq_opt) |sq| {
+        const wq = try sq.getLinear(try fmt(&b, "{s}.attention.wq.weight", .{prefix}), q_dim, H);
+        const wk = try sq.getLinear(try fmt(&b, "{s}.attention.wk.weight", .{prefix}), kv_dim, H);
+        const wv = try sq.getLinear(try fmt(&b, "{s}.attention.wv.weight", .{prefix}), kv_dim, H);
+        const wo = try sq.getLinear(try fmt(&b, "{s}.attention.wo.weight", .{prefix}), H, q_dim);
+        if (has_indexer) {
+            const qin_w = try src.get(try fmt(&b, "{s}.attention.indexer.q_input_norm.weight", .{prefix}), .bf16, &.{H});
+            const qin_b = try src.get(try fmt(&b, "{s}.attention.indexer.q_input_norm.bias", .{prefix}), .bf16, &.{H});
+            const wqb = try sq.getLinear(try fmt(&b, "{s}.attention.indexer.wq_b.weight", .{prefix}), c.ix_heads * c.ix_dim, H);
+            const ix_wk = try sq.getLinear(try fmt(&b, "{s}.attention.indexer.wk.weight", .{prefix}), c.ix_dim, H);
+            const kn_w = try src.get(try fmt(&b, "{s}.attention.indexer.k_norm.weight", .{prefix}), .bf16, &.{c.ix_dim});
+            const kn_b = try src.get(try fmt(&b, "{s}.attention.indexer.k_norm.bias", .{prefix}), .bf16, &.{c.ix_dim});
+            const wp = try src.get(try fmt(&b, "{s}.attention.indexer.weights_proj.weight", .{prefix}), .bf16, &.{ c.ix_heads, H });
+            return .{
+                .qkv_fused = wq,
+                .qkv_sioq = .{ .wq = wq, .wk = wk, .wv = wv, .ix_wk = ix_wk },
+                .wo = wo,
+                .indexer = .{
+                    .q_input_norm_w = try p.copyPrivate(qin_w),
+                    .q_input_norm_b = try p.copyPrivate(qin_b),
+                    .wq_b = wqb,
+                    .k_norm_w = try p.copyPrivate(kn_w),
+                    .k_norm_b = try p.copyPrivate(kn_b),
+                    .weights_proj = .{ .w = try p.copyPrivate(wp), .N = c.ix_heads, .K = H },
+                },
+            };
+        }
+        return .{
+            .qkv_fused = wq,
+            .qkv_sioq = .{ .wq = wq, .wk = wk, .wv = wv },
+            .wo = wo,
+        };
+    }
 
     const wq = try src.get(try fmt(&b, "{s}.attention.wq.weight", .{prefix}), .bf16, &.{ q_dim, H });
     const wk = try src.get(try fmt(&b, "{s}.attention.wk.weight", .{prefix}), .bf16, &.{ kv_dim, H });
@@ -233,8 +287,14 @@ fn loadMoe(c: *const Config, prefix: []const u8, has_wide: bool, has_shortcut: b
     const dp = try src.get(try fmt(&b, "{s}.routed_expert_down_proj.weight", .{prefix}), .bf16, &.{ L, H });
     const en = try p.copyPrivate(try src.get(try fmt(&b, "{s}.routed_expert_norm.weight", .{prefix}), .bf16, &.{L}));
     const up = try src.get(try fmt(&b, "{s}.routed_expert_up_proj.weight", .{prefix}), .bf16, &.{ H, L });
-    const sw1 = try src.get(try fmt(&b, "{s}.shared_experts.w1.weight", .{prefix}), .bf16, &.{ I, H });
-    const sw2 = try src.get(try fmt(&b, "{s}.shared_experts.w2.weight", .{prefix}), .bf16, &.{ H, I });
+    const sw1_w: DenseWeight = if (opts.sioq) |sq|
+        try sq.getLinear(try fmt(&b, "{s}.shared_experts.w1.weight", .{prefix}), I, H)
+    else
+        try p.one(try src.get(try fmt(&b, "{s}.shared_experts.w1.weight", .{prefix}), .bf16, &.{ I, H }));
+    const sw2_w: DenseWeight = if (opts.sioq) |sq|
+        try sq.getLinear(try fmt(&b, "{s}.shared_experts.w2.weight", .{prefix}), H, I)
+    else
+        try p.one(try src.get(try fmt(&b, "{s}.shared_experts.w2.weight", .{prefix}), .bf16, &.{ H, I }));
 
     const table_bytes = @as(usize, E) * @sizeOf(kernels.ExpertPtrs);
     const staging = try device.buffer(table_bytes, mtl.ResourceOptions.shared);
@@ -244,7 +304,21 @@ fn loadMoe(c: *const Config, prefix: []const u8, has_wide: bool, has_shortcut: b
     var slab_w1s_off: usize = 0;
     var slab_w2_off: usize = 0;
     var slab_w2s_off: usize = 0;
-    if (opts.private_experts) {
+    if (opts.sioq) |sq| {
+        const pair = try sq.getMxfp4ExpertPair(prefix, E, I, L);
+        const w1p_base = pair.w1_codes.gpuAddress();
+        const w1s_base = pair.w1_scales.gpuAddress();
+        const w2p_base = pair.w2_codes.gpuAddress();
+        const w2s_base = pair.w2_scales.gpuAddress();
+        for (0..E) |ei| {
+            rows[ei] = .{
+                .w1p = w1p_base + ei * pair.w1_bytes_per_e,
+                .w1s = w1s_base + ei * pair.w1s_bytes_per_e,
+                .w2p = w2p_base + ei * pair.w2_bytes_per_e,
+                .w2s = w2s_base + ei * pair.w2s_bytes_per_e,
+            };
+        }
+    } else if (opts.private_experts) {
         const w1_e: usize = @as(usize, I) * (L / 2);
         const w1s_e: usize = @as(usize, I) * (L / 32);
         const w2_e: usize = @as(usize, L) * (I / 2);
@@ -306,8 +380,8 @@ fn loadMoe(c: *const Config, prefix: []const u8, has_wide: bool, has_shortcut: b
         .down_proj = gd_fused.sliceRows(E, L),
         .expert_norm = en,
         .up_proj = try p.one(up),
-        .shared_w1 = try p.one(sw1),
-        .shared_w2 = try p.one(sw2),
+        .shared_w1 = sw1_w,
+        .shared_w2 = sw2_w,
         .table = table,
         .slab = slab,
         .slab_w1s_off = slab_w1s_off,
@@ -326,6 +400,9 @@ pub const Model = struct {
     vision: ?vision.VisionWeights = null,
     owned: Owned,
     owns_all_weights: bool = false,
+    has_sioq: bool = false,
+    sioq_max_k: u32 = 0,
+    sioq_max_n: u32 = 0,
 
     pub fn usesShards(m: *const Model) bool {
         return !m.owns_all_weights;
@@ -365,25 +442,47 @@ pub const Model = struct {
                     const kd = c.gdpKDim();
                     const vd = c.gdpVDim();
                     const od = c.gdpOutDim();
-                    const wq = try src.get(try fmt(&b, "layers.{d}.attention.wq.weight", .{ms}), .bf16, &.{ qd, H });
-                    const wk = try src.get(try fmt(&b, "layers.{d}.attention.wk.weight", .{ms}), .bf16, &.{ kd, H });
-                    const wv = try src.get(try fmt(&b, "layers.{d}.attention.wv.weight", .{ms}), .bf16, &.{ vd, H });
-                    const wg = try src.get(try fmt(&b, "layers.{d}.attention.wo_gate.weight", .{ms}), .bf16, &.{ od, H });
-                    const wd = try src.get(try fmt(&b, "layers.{d}.attention.w_decay.weight", .{ms}), .bf16, &.{ c.gdp_heads, H });
-                    const wb = try src.get(try fmt(&b, "layers.{d}.attention.w_beta.weight", .{ms}), .bf16, &.{ c.gdp_heads * c.gdp_householder, H });
-                    const wo = try src.get(try fmt(&b, "layers.{d}.attention.wo.weight", .{ms}), .bf16, &.{ H, od });
-                    break :blk .{ .gdp = .{
-                        .qkvg_fused = try packer.fused(&.{ wq, wk, wv, wg, wd, wb }, H),
-                        .wo = try packer.one(wo),
-                        .conv_q = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.q_conv1d.weight", .{ms}), .bf16, &.{ qd, c.gdp_conv })),
-                        .conv_k = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.k_conv1d.weight", .{ms}), .bf16, &.{ kd, c.gdp_conv })),
-                        .conv_v = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.v_conv1d.weight", .{ms}), .bf16, &.{ vd, c.gdp_conv })),
-                        .A_log = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.decay.A_log", .{ms}), .bf16, &.{c.gdp_heads})),
-                        .dt_bias = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.decay.dt_bias", .{ms}), .bf16, &.{c.gdp_heads})),
-                        .o_norm = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.o_norm.weight", .{ms}), .bf16, &.{od})),
-                    } };
+                    const gdp_val: Gdp = if (opts.sioq) |sq| gblk: {
+                        const wq = try sq.getLinear(try fmt(&b, "layers.{d}.attention.wq.weight", .{ms}), qd, H);
+                        const wk = try sq.getLinear(try fmt(&b, "layers.{d}.attention.wk.weight", .{ms}), kd, H);
+                        const wv = try sq.getLinear(try fmt(&b, "layers.{d}.attention.wv.weight", .{ms}), vd, H);
+                        const wg = try sq.getLinear(try fmt(&b, "layers.{d}.attention.wo_gate.weight", .{ms}), od, H);
+                        const wd = try sq.getLinear(try fmt(&b, "layers.{d}.attention.w_decay.weight", .{ms}), c.gdp_heads, H);
+                        const wb = try sq.getLinear(try fmt(&b, "layers.{d}.attention.w_beta.weight", .{ms}), c.gdp_heads * c.gdp_householder, H);
+                        const wo = try sq.getLinear(try fmt(&b, "layers.{d}.attention.wo.weight", .{ms}), H, od);
+                        break :gblk .{
+                            .qkvg_fused = wq,
+                            .qkvg_sioq = .{ .wq = wq, .wk = wk, .wv = wv, .wg = wg, .wd = wd, .wb = wb },
+                            .wo = wo,
+                            .conv_q = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.q_conv1d.weight", .{ms}), .bf16, &.{ qd, c.gdp_conv })),
+                            .conv_k = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.k_conv1d.weight", .{ms}), .bf16, &.{ kd, c.gdp_conv })),
+                            .conv_v = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.v_conv1d.weight", .{ms}), .bf16, &.{ vd, c.gdp_conv })),
+                            .A_log = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.decay.A_log", .{ms}), .bf16, &.{c.gdp_heads})),
+                            .dt_bias = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.decay.dt_bias", .{ms}), .bf16, &.{c.gdp_heads})),
+                            .o_norm = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.o_norm.weight", .{ms}), .bf16, &.{od})),
+                        };
+                    } else gblk: {
+                        const wq = try src.get(try fmt(&b, "layers.{d}.attention.wq.weight", .{ms}), .bf16, &.{ qd, H });
+                        const wk = try src.get(try fmt(&b, "layers.{d}.attention.wk.weight", .{ms}), .bf16, &.{ kd, H });
+                        const wv = try src.get(try fmt(&b, "layers.{d}.attention.wv.weight", .{ms}), .bf16, &.{ vd, H });
+                        const wg = try src.get(try fmt(&b, "layers.{d}.attention.wo_gate.weight", .{ms}), .bf16, &.{ od, H });
+                        const wd = try src.get(try fmt(&b, "layers.{d}.attention.w_decay.weight", .{ms}), .bf16, &.{ c.gdp_heads, H });
+                        const wb = try src.get(try fmt(&b, "layers.{d}.attention.w_beta.weight", .{ms}), .bf16, &.{ c.gdp_heads * c.gdp_householder, H });
+                        const wo = try src.get(try fmt(&b, "layers.{d}.attention.wo.weight", .{ms}), .bf16, &.{ H, od });
+                        break :gblk .{
+                            .qkvg_fused = try packer.fused(&.{ wq, wk, wv, wg, wd, wb }, H),
+                            .wo = try packer.one(wo),
+                            .conv_q = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.q_conv1d.weight", .{ms}), .bf16, &.{ qd, c.gdp_conv })),
+                            .conv_k = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.k_conv1d.weight", .{ms}), .bf16, &.{ kd, c.gdp_conv })),
+                            .conv_v = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.v_conv1d.weight", .{ms}), .bf16, &.{ vd, c.gdp_conv })),
+                            .A_log = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.decay.A_log", .{ms}), .bf16, &.{c.gdp_heads})),
+                            .dt_bias = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.decay.dt_bias", .{ms}), .bf16, &.{c.gdp_heads})),
+                            .o_norm = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.attention.o_norm.weight", .{ms}), .bf16, &.{od})),
+                        };
+                    };
+                    break :blk .{ .gdp = gdp_val };
                 },
-                .dsa => .{ .dsa = try loadDsa(&c, try fmt(&b, "layers.{d}", .{ms}), spec.has_indexer, src, &packer) },
+                .dsa => .{ .dsa = try loadDsa(&c, try fmt(&b, "layers.{d}", .{ms}), spec.has_indexer, src, &packer, opts.sioq) },
             };
 
             var fn_ref: ?Ref = null;
@@ -394,6 +493,11 @@ pub const Model = struct {
                     const fs = spec.ffn_sub;
                     fn_ref = try packer.copyPrivate(try src.get(try fmt(&b, "layers.{d}.ffn_norm.weight", .{fs}), .bf16, &.{H}));
                     fc_opt = try loadWideConn(src, &packer, fs, "ffn", c.max_forget);
+                    if (opts.sioq) |sq| {
+                        const w1 = try sq.getLinear(try fmt(&b, "layers.{d}.ffn.ffn.w1.weight", .{fs}), c.dense_inter, H);
+                        const w2 = try sq.getLinear(try fmt(&b, "layers.{d}.ffn.ffn.w2.weight", .{fs}), H, c.dense_inter);
+                        break :blk .{ .dense = .{ .w1 = w1, .w2 = w2 } };
+                    }
                     const w1 = try src.get(try fmt(&b, "layers.{d}.ffn.ffn.w1.weight", .{fs}), .bf16, &.{ c.dense_inter, H });
                     const w2 = try src.get(try fmt(&b, "layers.{d}.ffn.ffn.w2.weight", .{fs}), .bf16, &.{ H, c.dense_inter });
                     break :blk .{ .dense = .{
@@ -422,50 +526,66 @@ pub const Model = struct {
         }
 
         const emb = try src.get("tok_embeddings.weight", .bf16, &.{ c.vocab, H });
-        const tok_emb = if (opts.private_experts) (try packer.one(emb)).w else emb.ref;
+        const tok_emb = if (opts.private_experts and opts.sioq == null) (try packer.one(emb)).w else emb.ref;
         const frl_t = try src.get("wide_residual_readout.read_logit", .bf16, &.{3});
         const frl = try packer.copyPrivate(frl_t);
         const frd = precomputeReadSc(frl_t);
         const fnorm = try packer.copyPrivate(try src.get("norm.weight", .bf16, &.{H}));
-        const lmh = try src.get("output.weight", .bf16, &.{ c.vocab, H });
-        const temp_heads = (opts.lbf11_k != null);
-        var temp_lm_buf: ?mtl.Buffer = null;
-        defer if (temp_lm_buf) |tb| tb.deinit();
-        const lm_priv: DenseWeight = if (temp_heads) blk: {
-            const bytes = @as(usize, c.vocab) * H * 2;
-            const tb = try device.buffer(bytes, mtl.ResourceOptions.private | mtl.ResourceOptions.untracked);
-            temp_lm_buf = tb;
-            try packer.blits.append(packer.gpa, .{ .src = lmh.ref, .dst = .{ .buf = tb, .off = 0 }, .bytes = bytes });
-            break :blk .{ .w = .{ .buf = tb }, .N = c.vocab, .K = H };
-        } else try packer.one(lmh);
-        const sh = if ((opts.load_mtp and c.mtp != null) or opts.build_shortlist)
-            try shortlist.build(gpa, device, opts.io, opts.dir, lmh, lm_priv, &packer, temp_heads)
-        else
-            shortlist.Result{ .head = lm_priv.sliceRows(0, @min(32768, c.vocab)) };
-        defer if (sh.temp_buf) |tb| tb.deinit();
-        m.head = .{
-            .tok_emb = tok_emb,
-            .read_logit = frl,
-            .read_sc = frd,
-            .norm = fnorm,
-            .lm_head = lm_priv,
-            .draft_head = sh.head,
-            .short_to_vocab = sh.lut_buf,
-        };
+        if (opts.sioq) |sq| {
+            const lm_sioq = try sq.getLinear("output.weight", c.vocab, H);
+            m.head = .{
+                .tok_emb = tok_emb,
+                .read_logit = frl,
+                .read_sc = frd,
+                .norm = fnorm,
+                .lm_head = lm_sioq,
+                .draft_head = lm_sioq,
+                .short_to_vocab = null,
+            };
+        } else {
+            const lmh = try src.get("output.weight", .bf16, &.{ c.vocab, H });
+            const temp_heads = (opts.lbf11_k != null);
+            var temp_lm_buf: ?mtl.Buffer = null;
+            defer if (temp_lm_buf) |tb| tb.deinit();
+            const lm_priv: DenseWeight = if (temp_heads) blk: {
+                const bytes = @as(usize, c.vocab) * H * 2;
+                const tb = try device.buffer(bytes, mtl.ResourceOptions.private | mtl.ResourceOptions.untracked);
+                temp_lm_buf = tb;
+                try packer.blits.append(packer.gpa, .{ .src = lmh.ref, .dst = .{ .buf = tb, .off = 0 }, .bytes = bytes });
+                break :blk .{ .w = .{ .buf = tb }, .N = c.vocab, .K = H };
+            } else try packer.one(lmh);
+            const sh = if ((opts.load_mtp and c.mtp != null) or opts.build_shortlist)
+                try shortlist.build(gpa, device, opts.io, opts.dir, lmh, lm_priv, &packer, temp_heads)
+            else
+                shortlist.Result{ .head = lm_priv.sliceRows(0, @min(32768, c.vocab)) };
+            defer if (sh.temp_buf) |tb| tb.deinit();
+            m.head = .{
+                .tok_emb = tok_emb,
+                .read_logit = frl,
+                .read_sc = frd,
+                .norm = fnorm,
+                .lm_head = lm_priv,
+                .draft_head = sh.head,
+                .short_to_vocab = sh.lut_buf,
+            };
+        }
 
         if (opts.load_mtp and c.mtp != null) {
             const ne = try packer.copyPrivate(try src.get("mtp_norm_e.weight", .bf16, &.{H}));
             const nh = try packer.copyPrivate(try src.get("mtp_norm_h.weight", .bf16, &.{H}));
-            const ml = try src.get("mtp_linear.weight", .bf16, &.{ H, 2 * H });
+            const ml_w: DenseWeight = if (opts.sioq) |sq|
+                try sq.getLinear("mtp_linear.weight", H, 2 * H)
+            else
+                try packer.one(try src.get("mtp_linear.weight", .bf16, &.{ H, 2 * H }));
             const man = try packer.copyPrivate(try src.get("mtp_layers.0.attention_norm.weight", .bf16, &.{H}));
-            const mdsa = try loadDsa(&c, "mtp_layers.0", true, src, &packer);
+            const mdsa = try loadDsa(&c, "mtp_layers.0", true, src, &packer, opts.sioq);
             const mfn = try packer.copyPrivate(try src.get("mtp_layers.0.ffn_norm.weight", .bf16, &.{H}));
             const mmoe = try loadMoe(&c, "mtp_layers.0", false, c.mtp.?.shortcut_moe, src, device, queue, &packer, opts);
             const mnorm = try packer.copyPrivate(try src.get("mtp_norm.weight", .bf16, &.{H}));
             m.mtp = .{
                 .norm_e = ne,
                 .norm_h = nh,
-                .linear = try packer.one(ml),
+                .linear = ml_w,
                 .attn_norm = man,
                 .dsa = mdsa,
                 .ffn_norm = mfn,
@@ -480,7 +600,11 @@ pub const Model = struct {
 
         try packer.flush(queue);
         src.flushed(true);
-        if (opts.lbf11_k) |lk| {
+        if (opts.sioq) |sq| {
+            m.has_sioq = sq.has_quant_linear;
+            m.sioq_max_k = sq.max_k;
+            m.sioq_max_n = sq.max_n;
+        } else if (opts.lbf11_k) |lk| {
             try lbf11_pack.packModel(gpa, device, queue, lk, &m);
             if (m.head.lm_head.lbf11 == null or m.head.draft_head.lbf11 == null) return error.MissingPackedHead;
             m.head.lm_head.w = m.head.norm;
@@ -488,7 +612,7 @@ pub const Model = struct {
             m.head.draft_head.w = m.head.norm;
             m.head.draft_head.raw_freed = true;
         }
-        m.owns_all_weights = opts.private_experts;
+        m.owns_all_weights = opts.private_experts and (opts.sioq == null);
         return m;
     }
 

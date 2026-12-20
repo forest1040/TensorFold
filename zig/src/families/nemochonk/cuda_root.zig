@@ -3,6 +3,8 @@ pub const config = @import("config.zig");
 pub const kernel_types = @import("cuda/kernel_types.zig");
 pub const kernels = @import("cuda/kernels.zig");
 pub const shards = @import("cuda/shards.zig");
+pub const cuda_sioq = @import("cuda/cuda_sioq.zig");
+pub const tp = @import("cuda/tp.zig");
 pub const weight_types = @import("cuda/weight_types.zig");
 pub const weights_lbf11 = @import("cuda/weights_lbf11.zig");
 pub const weights = @import("cuda/weights.zig");
@@ -22,11 +24,19 @@ pub const dflash2 = @import("cuda/dflash2.zig");
 pub const snapshot = @import("cuda/snapshot.zig");
 pub const backend = @import("cuda/backend.zig");
 
+const std = @import("std");
+
 test {
     _ = config;
     _ = taps;
     _ = dflash2_config;
     _ = @import("cuda/backend_helpers.zig");
+    _ = @import("cuda/kernels_dense.zig");
+    _ = cuda_sioq;
+    _ = tp;
+    std.testing.refAllDecls(layer);
+    std.testing.refAllDecls(forward);
+    std.testing.refAllDecls(backend);
 }
 
 test "nemochonk cuda backend facts analyze cleanly" {

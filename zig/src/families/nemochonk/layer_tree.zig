@@ -2,6 +2,7 @@
 const mtl = @import("metal");
 const weights = @import("weights.zig");
 const kernels = @import("kernels.zig");
+const DsaArena = @import("state.zig").DsaArena;
 const layer = @import("layer.zig");
 const conc = @import("layer_concurrent.zig");
 
@@ -9,13 +10,7 @@ const Ctx = layer.Ctx;
 const Ref = kernels.Ref;
 
 pub fn encodeDsaProjTo(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, dst: Ref, rows: u32, stride: u32) void {
-    x.k.denseEx(e, x.sc.ref("x_mixer"), x.sc.ref("x_mixer_aux"), x.auxMode(rows), d.qkv_fused, dst, false, false, .{
-        .K = x.c.hidden,
-        .N = stride,
-        .rows = rows,
-        .x_stride = x.c.hidden,
-        .y_stride = stride,
-    }, null);
+    layer.encodeDsaProjTo(x, e, d, dst, rows, stride);
 }
 
 /// Concurrent Speculative Tree GDP + WideWriteRead + Latent Shortcut MoE (rows <= 16, arbitrary parent[i] < i).
@@ -74,13 +69,13 @@ pub fn runGdpMoeTreeConcurrent(
     layer.sync(e);
 
     // Wave 5: GDP wo || MoE combine_norm
-    k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
+    layer.denseMat(x, e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
         .K = c.gdpOutDim(),
         .N = H,
         .rows = rows,
         .x_stride = c.gdpOutDim(),
         .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    });
     layer.stepRoutedStage(x, e, m, rows, &stage);
     layer.sync(e);
 
@@ -114,8 +109,7 @@ pub fn runDsaMoeTreeConcurrent(
     x: Ctx,
     e: mtl.ComputeEncoder,
     d: *const weights.Dsa,
-    kv_cache: mtl.Buffer,
-    ix_cache: mtl.Buffer,
+    arena: DsaArena,
     qkv_all: Ref,
     q_off: u32,
     anc_mask: Ref,
@@ -177,7 +171,7 @@ pub fn runDsaMoeTreeConcurrent(
 
     // Wave 2: MoE routeTopkPlan (+ ix_wq_b if sparse) — ZERO speculative KV cache writes!
     if (d.indexer) |*ix| if (sparse_active) {
-        k.dense(e, sc.ref("ix_qn"), ix.wq_b, sc.ref("ix_q"), false, .{
+        layer.denseMatWv(x, e, sc.ref("ix_qn"), ix.wq_b, sc.ref("ix_q"), false, .{
             .K = H,
             .N = c.ix_heads * c.ix_dim,
             .rows = rows,
@@ -203,16 +197,16 @@ pub fn runDsaMoeTreeConcurrent(
             .ix_heads = c.ix_heads,
             .ix_w_scale = c.ixWeightScale(),
         };
-        k.dsaIxScores(e, sc.ref("ix_q"), sc.ref("ix_w"), .{ .buf = ix_cache }, ix_mrows, sc.ref("ix_scores"), prefix_len, true, ia);
+        k.dsaIxScores(e, sc.ref("ix_q"), sc.ref("ix_w"), .{ .buf = arena.ix }, arena.ixScaleRef(), ix_mrows, sc.ref("ix_scores"), prefix_len, true, ia);
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
-        k.dsaIxTopk(e, sc.ref("ix_scores"), ix_mrows, sc.ref("topk_idx"), ia);
+        k.dsaIxTopk(e, sc.ref("ix_scores"), ix_mrows, sc.ref("topk_idx"), prefix_len, sc.dsaTopkScratch(), ia);
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
     }
 
     // Wave 3: Tree MQA Split (attends committed BF16 KV + live ancestors via anc_mask) || routed MoE
-    k.dsaTreeMqaSplit(e, qkv_all, .{ .buf = kv_cache }, sc.ref("topk_idx"), anc_mask, sc.ref("dsa_partial"), ta);
+    k.dsaTreeMqaSplit(e, qkv_all, .{ .buf = arena.kv }, sc.ref("topk_idx"), anc_mask, sc.ref("dsa_partial"), ta);
     layer.stepRoutedStage(x, e, m, rows, &stage);
     layer.sync(e);
 
@@ -222,13 +216,13 @@ pub fn runDsaMoeTreeConcurrent(
     layer.sync(e);
 
     // Wave 5: DSA wo || routed MoE
-    k.denseWv(e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
+    layer.denseMatWv(x, e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
         .K = q_dim,
         .N = H,
         .rows = rows,
         .x_stride = q_dim,
         .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    });
     layer.stepRoutedStage(x, e, m, rows, &stage);
     layer.sync(e);
 
@@ -265,8 +259,7 @@ pub fn runDsaTree(
     x: Ctx,
     e: mtl.ComputeEncoder,
     d: *const weights.Dsa,
-    kv_cache: mtl.Buffer,
-    ix_cache: mtl.Buffer,
+    arena: DsaArena,
     qkv_all: Ref,
     q_off: u32,
     anc_mask: Ref,
@@ -319,7 +312,7 @@ pub fn runDsaTree(
     };
     layer.sync(e);
     if (d.indexer) |*ix| if (sparse_active) {
-        k.dense(e, sc.ref("ix_qn"), ix.wq_b, sc.ref("ix_q"), false, .{
+        layer.denseMatWv(x, e, sc.ref("ix_qn"), ix.wq_b, sc.ref("ix_q"), false, .{
             .K = H,
             .N = c.ix_heads * c.ix_dim,
             .rows = rows,
@@ -340,22 +333,22 @@ pub fn runDsaTree(
             .ix_heads = c.ix_heads,
             .ix_w_scale = c.ixWeightScale(),
         };
-        k.dsaIxScores(e, sc.ref("ix_q"), sc.ref("ix_w"), .{ .buf = ix_cache }, ix_mrows, sc.ref("ix_scores"), prefix_len, true, ia);
+        k.dsaIxScores(e, sc.ref("ix_q"), sc.ref("ix_w"), .{ .buf = arena.ix }, arena.ixScaleRef(), ix_mrows, sc.ref("ix_scores"), prefix_len, true, ia);
         layer.sync(e);
-        k.dsaIxTopk(e, sc.ref("ix_scores"), ix_mrows, sc.ref("topk_idx"), ia);
+        k.dsaIxTopk(e, sc.ref("ix_scores"), ix_mrows, sc.ref("topk_idx"), prefix_len, sc.dsaTopkScratch(), ia);
         layer.sync(e);
     };
-    k.dsaTreeMqaSplit(e, qkv_all, .{ .buf = kv_cache }, sc.ref("topk_idx"), anc_mask, sc.ref("dsa_partial"), ta);
+    k.dsaTreeMqaSplit(e, qkv_all, .{ .buf = arena.kv }, sc.ref("topk_idx"), anc_mask, sc.ref("dsa_partial"), ta);
     layer.sync(e);
     k.dsaTreeMqaMerge(e, sc.ref("dsa_partial"), sc.ref("dsa_y"), ta);
     layer.sync(e);
-    k.denseWv(e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
+    layer.denseMatWv(x, e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
         .K = q_dim,
         .N = H,
         .rows = rows,
         .x_stride = q_dim,
         .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    });
 }
 
 pub fn encodeGdpTreeCore(x: Ctx, e: mtl.ComputeEncoder, gdp_idx: u32, g: *const weights.Gdp) void {

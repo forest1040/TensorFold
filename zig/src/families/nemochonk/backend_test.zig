@@ -70,6 +70,7 @@ test "nemochonk metal backend entry points analyze cleanly" {
     _ = &backend_prefill.flushKept;
     _ = &backend.Metal.backend;
     _ = &backend_tree.draft;
+    _ = &backend_tree.growSioqLinearChain;
     _ = &backend_tree.verifyTree;
 }
 
@@ -79,4 +80,27 @@ test "nemochonk mapped-expert NAX dispatches stay within 128-thread kernel limit
     try t.expect(std.mem.indexOf(u8, src, "dispatchIndirect(sc.xp_ind, 48, mtl.Size.of(128, 1, 1))") != null);
     try t.expect(std.mem.indexOf(u8, src, "dispatchIndirect(sc.xp_ind, 32, mtl.Size.of(256, 1, 1))") == null);
     try t.expect(std.mem.indexOf(u8, src, "dispatchIndirect(sc.xp_ind, 48, mtl.Size.of(256, 1, 1))") == null);
+}
+
+test "nemochonk metal sioq MTP-3 uses linear chain drafting and caps drafts to 3" {
+    const sioq_mtp = backend.Metal.modelFactsEx(3072, 4, 32, true, true);
+    try t.expect(sioq_mtp.mtp);
+    try t.expect(sioq_mtp.speculate);
+    try t.expect(sioq_mtp.plain_guard);
+    try t.expect(!sioq_mtp.head_trees);
+    try t.expect(!sioq_mtp.shared_trees);
+    try t.expectEqual(@as(u32, backend_tree.sioq_max_drafts), sioq_mtp.drafts);
+    try t.expectEqual(@as(u32, 3), sioq_mtp.drafts);
+
+    const bf16_mtp = backend.Metal.modelFactsEx(3072, 4, 32, true, false);
+    try t.expect(!bf16_mtp.plain_guard);
+    try t.expectEqual(@as(u32, 15), bf16_mtp.drafts);
+
+    try t.expect(backend_tree.usesLinearMtp(true));
+    try t.expect(!backend_tree.usesLinearMtp(false));
+    try t.expectEqual(@as(u32, 3), backend_tree.sioqDraftDepth(15, 100));
+    try t.expectEqual(@as(u32, 3), backend_tree.sioqDraftDepth(3, 100));
+    try t.expectEqual(@as(u32, 2), backend_tree.sioqDraftDepth(3, 2));
+    try t.expectEqual(@as(u32, 0), backend_tree.sioqDraftDepth(3, 0));
+    try t.expectEqual(@as(u32, 0), backend_tree.sioqDraftDepth(0, 100));
 }
