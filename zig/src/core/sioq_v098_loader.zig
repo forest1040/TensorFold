@@ -556,6 +556,8 @@ pub const HI_FLAG_SCALE_SHARED: u32 = 1 << 1;
 pub const HI_FLAG_DOWN_SPLIT_ALIGNED: u32 = 1 << 2;
 pub const HI_FLAG_HAS_LAYER_MAP: u32 = 1 << 3;
 pub const HI_FLAG_HAS_EXPERT_CRC32: u32 = 1 << 4;
+pub const HI_FLAG_SHARED_SOURCE: u32 = 1 << 5;
+pub const HI_FLAG_KNOWN_MASK: u32 = (1 << 6) - 1;
 
 pub const HiCompanionKind = enum(u16) {
     full_replace = 0,
@@ -625,7 +627,55 @@ comptime {
     if (@sizeOf(ExpertSensHeader) != 64) @compileError("ExpertSensHeader must be 64 bytes");
 }
 
+fn rangesOverlap(a0: u64, a1: u64, b0: u64, b1: u64) bool {
+    return a0 < b1 and b0 < a1;
+}
+
+fn validateTableBounds(offset: u64, bytes: u64, file_bytes: u64) LoaderError!u64 {
+    if (offset < @sizeOf(HiCompanionHeader) or (offset & 63) != 0 or
+        offset > file_bytes or bytes > file_bytes - offset)
+    {
+        return error.InvalidArg;
+    }
+    return offset + bytes;
+}
+
+fn validateLayerMap(table: []const u8, num_model_layers: u32, num_moe_layers: u32) LoaderError!void {
+    var seen_stack: [64]u64 = @splat(0);
+    var moe_count: u32 = 0;
+    var i: u32 = 0;
+    while (i < num_model_layers) : (i += 1) {
+        const off = @as(usize, i) * 4;
+        const val = std.mem.readInt(i32, table[off..][0..4], .little);
+        if (val == -1) continue;
+        if (val < 0 or @as(u32, @intCast(val)) >= num_moe_layers) return error.InvalidArg;
+        const idx: u32 = @intCast(val);
+        if (num_moe_layers <= 4096) {
+            const word = idx >> 6;
+            const bit = @as(u64, 1) << @intCast(idx & 63);
+            if ((seen_stack[word] & bit) != 0) return error.InvalidArg;
+            seen_stack[word] |= bit;
+        } else {
+            var j: u32 = 0;
+            while (j < i) : (j += 1) {
+                const prev = std.mem.readInt(i32, table[@as(usize, j) * 4 ..][0..4], .little);
+                if (prev == val) return error.InvalidArg;
+            }
+        }
+        moe_count += 1;
+    }
+    if (moe_count != num_moe_layers) return error.InvalidArg;
+}
+
 pub fn validateHiCompanion(buf: []const u8, expected_sha: ?[32]u8) LoaderError!HiCompanionHeader {
+    return validateHiCompanionEx(buf, expected_sha, null);
+}
+
+pub fn validateHiCompanionEx(
+    buf: []const u8,
+    expected_weights_sha: ?[32]u8,
+    expected_source_sha: ?[32]u8,
+) LoaderError!HiCompanionHeader {
     if (buf.len < @sizeOf(HiCompanionHeader)) return error.InvalidArg;
     var hdr: HiCompanionHeader = undefined;
     @memcpy(std.mem.asBytes(&hdr), buf[0..@sizeOf(HiCompanionHeader)]);
@@ -638,21 +688,63 @@ pub fn validateHiCompanion(buf: []const u8, expected_sha: ?[32]u8) LoaderError!H
     hdr.header_crc32 = stored;
     if (hdr.file_bytes != buf.len) return error.InvalidArg;
     if (hdr.payload_align_bytes < HI_ALIGN_UNIVERSAL or (hdr.payload_align_bytes & (hdr.payload_align_bytes - 1)) != 0) return error.InvalidArg;
+    if ((hdr.flags & ~HI_FLAG_KNOWN_MASK) != 0) return error.Unsupported;
     if (hdr.companion_kind > @backingInt(HiCompanionKind.rm13_halfbit)) return error.Unsupported;
+    if (!isValidLayoutAbi(hdr.layout_abi)) return error.Unsupported;
+    if (!scaleModeIsValid(hdr.scale_mode)) return error.Unsupported;
+    if (!rotationIsValid(hdr.rotation)) return error.Unsupported;
     _ = std.enums.fromInt(Tier, hdr.hot_tier) orelse return error.Unsupported;
     _ = std.enums.fromInt(Tier, hdr.cold_tier) orelse return error.Unsupported;
     if (hdr.num_model_layers == 0 or hdr.num_moe_layers == 0 or hdr.num_moe_layers > hdr.num_model_layers or hdr.num_experts == 0 or hdr.hidden_dim == 0 or hdr.moe_inter_dim == 0 or hdr.sub_n_cols == 0 or hdr.sub_n_cols > hdr.moe_inter_dim) return error.InvalidArg;
+    if ((hdr.flags & HI_FLAG_HAS_LAYER_MAP) == 0) {
+        const span = std.math.add(u64, hdr.first_moe_layer, hdr.num_moe_layers) catch return error.Overflow;
+        if (span > hdr.num_model_layers) return error.InvalidArg;
+    }
     var acc: u8 = 0;
     for (hdr.target_weights_sha256) |b| acc |= b;
     if (acc == 0) return error.InvalidArg;
-    if (expected_sha) |es| {
+    if ((hdr.flags & HI_FLAG_SHARED_SOURCE) != 0) {
+        if (hdr.companion_kind != @backingInt(HiCompanionKind.full_replace)) return error.Unsupported;
+        if (expected_source_sha) |ss| {
+            var sacc: u8 = 0;
+            for (ss) |b| sacc |= b;
+            if (sacc == 0) return error.InvalidArg;
+            if (!std.mem.eql(u8, &hdr.target_weights_sha256, &ss)) return error.KeyMismatch;
+        } else if (expected_weights_sha) |ws| {
+            if (!std.mem.eql(u8, &hdr.target_weights_sha256, &ws)) return error.KeyMismatch;
+        }
+    } else if (expected_weights_sha) |es| {
         if (!std.mem.eql(u8, &hdr.target_weights_sha256, &es)) return error.InvalidArg;
     }
-    if (hdr.expert_stride == 0 or (hdr.expert_stride & (@as(u64, hdr.payload_align_bytes) - 1)) != 0) return error.InvalidArg;
+    const align_mask = @as(u64, hdr.payload_align_bytes) - 1;
+    if (hdr.expert_stride == 0 or (hdr.expert_stride & align_mask) != 0) return error.InvalidArg;
     if (hdr.up_bytes > hdr.expert_stride or hdr.dn_bytes > hdr.expert_stride - hdr.up_bytes) return error.InvalidArg;
-    if (hdr.payload_offset < @sizeOf(HiCompanionHeader) or (hdr.payload_offset & (@as(u64, hdr.payload_align_bytes) - 1)) != 0 or hdr.payload_offset > hdr.file_bytes) return error.InvalidArg;
-    const total_records: u64 = @as(u64, hdr.num_moe_layers) * @as(u64, hdr.num_experts);
-    if (total_records > (hdr.file_bytes - hdr.payload_offset) / hdr.expert_stride) return error.InvalidArg;
+    if (hdr.payload_offset < @sizeOf(HiCompanionHeader) or (hdr.payload_offset & align_mask) != 0 or hdr.payload_offset > hdr.file_bytes) return error.InvalidArg;
+    const total_records = std.math.mul(u64, hdr.num_moe_layers, hdr.num_experts) catch return error.Overflow;
+    if (total_records == 0 or total_records > (hdr.file_bytes - hdr.payload_offset) / hdr.expert_stride) return error.InvalidArg;
+    const payload_end = hdr.payload_offset + total_records * hdr.expert_stride;
+    var lm_end: u64 = 0;
+    const has_lm = (hdr.flags & HI_FLAG_HAS_LAYER_MAP) != 0;
+    if (has_lm) {
+        const lm_bytes = std.math.mul(u64, hdr.num_model_layers, 4) catch return error.Overflow;
+        lm_end = try validateTableBounds(hdr.layer_map_offset, lm_bytes, hdr.file_bytes);
+        if (rangesOverlap(hdr.layer_map_offset, lm_end, hdr.payload_offset, payload_end)) return error.InvalidArg;
+        try validateLayerMap(buf[@intCast(hdr.layer_map_offset)..@intCast(lm_end)], hdr.num_model_layers, hdr.num_moe_layers);
+    }
+    if ((hdr.flags & HI_FLAG_HAS_EXPERT_CRC32) != 0) {
+        const crc_bytes = std.math.mul(u64, total_records, 4) catch return error.Overflow;
+        const crc_end = try validateTableBounds(hdr.expert_crc_offset, crc_bytes, hdr.file_bytes);
+        if (rangesOverlap(hdr.expert_crc_offset, crc_end, hdr.payload_offset, payload_end)) return error.InvalidArg;
+        if (has_lm and rangesOverlap(hdr.expert_crc_offset, crc_end, hdr.layer_map_offset, lm_end)) return error.InvalidArg;
+        const rec_len = hdr.up_bytes + hdr.dn_bytes;
+        var idx: u64 = 0;
+        while (idx < total_records) : (idx += 1) {
+            const rec_off = hdr.payload_offset + idx * hdr.expert_stride;
+            const crc_off = hdr.expert_crc_offset + idx * 4;
+            const stored_crc = std.mem.readInt(u32, buf[@intCast(crc_off)..][0..4], .little);
+            if (crc32c(buf[@intCast(rec_off)..@intCast(rec_off + rec_len)], 0) != stored_crc) return error.BadCrc;
+        }
+    }
     return hdr;
 }
 
@@ -1228,6 +1320,344 @@ pub const LoadTiming = struct {
     transfer_ns: u64,
 };
 
+fn mulU64(a: u64, b: u64) LoaderError!u64 {
+    return std.math.mul(u64, a, b) catch error.Overflow;
+}
+
+fn addU64(a: u64, b: u64) LoaderError!u64 {
+    return std.math.add(u64, a, b) catch error.Overflow;
+}
+
+fn hi4SuperBytes(d: TensorDesc) LoaderError!u64 {
+    if (d.scale_mode == @backingInt(ScaleMode.hi4_row_u4) or d.scale_mode == @backingInt(ScaleMode.hi_row_f16)) {
+        return mulU64(d.rows, 2);
+    }
+    if (d.cols < 128 or (d.cols & 127) != 0) return error.InvalidArg;
+    return mulU64(try mulU64(d.rows, d.cols >> 7), 2);
+}
+
+fn validateNative(d: TensorDesc, elem_bytes: u64) LoaderError!void {
+    if (d.rows == 0 or d.cols == 0) return error.InvalidArg;
+    if (d.scale_mode != @backingInt(ScaleMode.none)) return error.Unsupported;
+    const need = try mulU64(try mulU64(d.rows, d.cols), elem_bytes);
+    if (d.data_bytes != need or d.scale_bytes != 0 or d.aux_bytes != 0) return error.InvalidArg;
+}
+
+fn validateMxfp4(d: TensorDesc) LoaderError!void {
+    const r: u64 = d.rows;
+    const c: u64 = d.cols;
+    if (r == 0 or c == 0 or (c & 31) != 0) return error.InvalidArg;
+    const codes = try mulU64(r, c >> 1);
+    const need_sc: u64 = switch (d.scale_mode) {
+        @backingInt(ScaleMode.ue8m0_raw) => try mulU64(r, c >> 5),
+        @backingInt(ScaleMode.tile128_fp16) => blk: {
+            if (r < 128 or c < 128 or (r & 127) != 0 or (c & 127) != 0) return error.InvalidArg;
+            break :blk try mulU64(try mulU64(r >> 7, c >> 7), 2);
+        },
+        else => return error.Unsupported,
+    };
+    if (d.data_bytes != codes or d.scale_bytes != need_sc or d.aux_bytes != 0) return error.InvalidArg;
+}
+
+fn validateTrellisDescriptor(d: TensorDesc) LoaderError!void {
+    if (d.tier == @backingInt(Tier.trellis_i8) and !codebookIsTrellis(d.codebook)) return error.Unsupported;
+    if ((d.tier == @backingInt(Tier.trellis_i8) or d.tier == @backingInt(Tier.slab_trellis_i8)) and
+        (d.scale_mode == @backingInt(ScaleMode.trellis_g128_f16) or
+            d.scale_mode == @backingInt(ScaleMode.trellis_row_u4_g128)))
+    {
+        if (d.rows == 0 or d.cols == 0 or (d.cols & 127) != 0) return error.InvalidArg;
+        const nb: u64 = @as(u64, d.cols >> 7);
+        const need_sc = if (d.scale_mode == @backingInt(ScaleMode.trellis_g128_f16))
+            try mulU64(try mulU64(d.rows, nb), 2)
+        else
+            try addU64(try mulU64(d.rows, 2), try mulU64(d.rows, (nb + 1) >> 1));
+        if (d.scale_bytes != need_sc) return error.InvalidArg;
+    }
+    if (d.tier == @backingInt(Tier.slab_trellis_i8)) {
+        if (d.rows == 0 or d.cols == 0 or (d.rows & 127) != 0 or (d.cols & 127) != 0 or
+            (d.state_bits != 12 and d.state_bits != 16)) return error.InvalidArg;
+        if (d.scale_mode == @backingInt(ScaleMode.tile128_fp16)) {
+            const need_sc = try mulU64(try mulU64(d.rows >> 7, d.cols >> 7), 2);
+            if (d.scale_bytes != need_sc) return error.InvalidArg;
+        } else if (d.scale_mode != @backingInt(ScaleMode.trellis_g128_f16) and
+            d.scale_mode != @backingInt(ScaleMode.trellis_row_u4_g128))
+        {
+            return error.Unsupported;
+        }
+    }
+}
+
+fn validateTierSizes(d: TensorDesc, known_aux_mask: u32) LoaderError!void {
+    const r: u64 = d.rows;
+    const c: u64 = d.cols;
+    const tier = std.enums.fromInt(Tier, d.tier) orelse return error.Unsupported;
+    switch (tier) {
+        .native_bf16, .native_fp16 => try validateNative(d, 2),
+        .native_fp32 => try validateNative(d, 4),
+        .fp8_e4m3 => {
+            if (r == 0 or c == 0) return error.InvalidArg;
+            const codes = try mulU64(r, c);
+            const need_sc: u64 = switch (d.scale_mode) {
+                @backingInt(ScaleMode.none) => 0,
+                @backingInt(ScaleMode.ue8m0_raw) => blk: {
+                    if ((c & 31) != 0) return error.InvalidArg;
+                    break :blk try mulU64(r, c >> 5);
+                },
+                @backingInt(ScaleMode.tile128_fp16) => blk: {
+                    if (r < 128 or c < 128 or (r & 127) != 0 or (c & 127) != 0) return error.InvalidArg;
+                    break :blk try mulU64(try mulU64(r >> 7, c >> 7), 2);
+                },
+                else => return error.Unsupported,
+            };
+            if (d.data_bytes != codes or d.scale_bytes != need_sc or d.aux_bytes != 0) return error.InvalidArg;
+        },
+        .mxfp4, .draft_mxfp4 => try validateMxfp4(d),
+        .nvfp4 => {
+            if (r == 0 or c == 0 or (c & 15) != 0) return error.InvalidArg;
+            if (d.scale_mode != @backingInt(ScaleMode.g16_e4m3_tensor)) return error.Unsupported;
+            const n_exp: u64 = if (d.num_experts > 1) d.num_experts else 1;
+            const codes = try mulU64(r, c >> 1);
+            const scales = try addU64(try mulU64(n_exp, 4), try mulU64(r, c >> 4));
+            if (d.data_bytes != codes or d.scale_bytes != scales or d.aux_bytes != 0) return error.InvalidArg;
+        },
+        .trellis_i8 => {
+            if (r == 0 or c == 0 or (r & 31) != 0 or (c & 127) != 0) return error.InvalidArg;
+            const grp_b = ring128GroupBytes(d.rate_q4);
+            if (grp_b == 0) return error.Unsupported;
+            const codes = try mulU64(try mulU64(r >> 5, c >> 7), grp_b);
+            const sc_ok = switch (d.scale_mode) {
+                @backingInt(ScaleMode.none) => d.scale_bytes == 0,
+                @backingInt(ScaleMode.tile128_fp16) => blk: {
+                    if ((r & 127) != 0) return error.InvalidArg;
+                    break :blk d.scale_bytes == try mulU64(try mulU64(r >> 7, c >> 7), 2);
+                },
+                @backingInt(ScaleMode.trellis_g128_f16), @backingInt(ScaleMode.trellis_row_u4_g128) => true,
+                else => return error.Unsupported,
+            };
+            if (d.data_bytes != codes or !sc_ok or d.aux_bytes != 0) return error.InvalidArg;
+        },
+        .engram_tans_fp8 => return error.Unsupported,
+        .i8_head => {
+            if (r == 0 or c == 0 or (c & 31) != 0) return error.InvalidArg;
+            if (d.scale_mode != @backingInt(ScaleMode.g32_fp16_i8head)) return error.Unsupported;
+            const codes = try mulU64(r, c);
+            const scales = try mulU64(try mulU64(r, c >> 5), 2);
+            if (d.data_bytes != codes or d.scale_bytes != scales or
+                (d.aux_bytes != 0 and d.aux_bytes != try mulU64(r, 4))) return error.InvalidArg;
+        },
+        .mixed_expert_bank => {
+            if (r == 0 or c == 0 or d.num_experts == 0 or d.data_bytes == 0) return error.InvalidArg;
+        },
+        .slab_trellis_i8 => {
+            if (r == 0 or c == 0 or (r & 127) != 0 or (c & 127) != 0) return error.InvalidArg;
+        },
+        .fp4_head => {
+            if (r == 0 or c == 0 or (c & 31) != 0) return error.InvalidArg;
+            const codes = try mulU64(r, c >> 1);
+            const scales = try mulU64(try mulU64(r, c >> 5), 2);
+            if (d.data_bytes != codes or d.scale_bytes != scales or
+                (d.aux_bytes != 0 and d.aux_bytes != try mulU64(r, 4))) return error.InvalidArg;
+        },
+        .hi8 => {
+            if (r == 0 or c == 0) return error.InvalidArg;
+            if (c > INT8_K_MAX) return error.Overflow;
+            const codes = try mulU64(r, c);
+            const ok = switch (d.scale_mode) {
+                @backingInt(ScaleMode.hi_row_f16) => blk: {
+                    if ((c & 127) != 0) return error.InvalidArg;
+                    break :blk d.scale_bytes == try mulU64(r, 2);
+                },
+                @backingInt(ScaleMode.hi_g128_f16) => blk: {
+                    if ((c & 127) != 0) return error.InvalidArg;
+                    break :blk d.scale_bytes == try mulU64(try mulU64(r, c >> 7), 2);
+                },
+                @backingInt(ScaleMode.g32_fp16_a8) => blk: {
+                    if ((c & 31) != 0) return error.InvalidArg;
+                    const row_f32 = try mulU64(r, 4);
+                    const blk_f16 = try mulU64(try mulU64(r, c >> 5), 2);
+                    break :blk d.scale_bytes == row_f32 or d.scale_bytes == blk_f16;
+                },
+                else => return error.Unsupported,
+            };
+            if (d.data_bytes != codes or !ok) return error.InvalidArg;
+        },
+        .fp6_e2m3, .fp6_e3m2 => {
+            if (r == 0 or c == 0 or (c & 31) != 0) return error.InvalidArg;
+            const codes = try mulU64(try mulU64(r, c >> 2), 3);
+            const scales = try mulU64(r, c >> 5);
+            if (d.data_bytes != codes or d.scale_bytes != scales) return error.InvalidArg;
+        },
+        .affine_q8_g64, .affine_q4_g64, .affine_q6_g64 => {
+            if (r == 0 or c == 0 or (c & 63) != 0) return error.InvalidArg;
+            const codes = switch (tier) {
+                .affine_q8_g64 => try mulU64(r, c),
+                .affine_q4_g64 => try mulU64(r, c >> 1),
+                else => try mulU64(try mulU64(r, c >> 2), 3),
+            };
+            const ng = try mulU64(r, c >> 6);
+            const ng2 = try mulU64(ng, 2);
+            const ng4 = try mulU64(ng, 4);
+            const split_sb = d.aux_bytes == ng2 and d.scale_bytes == ng2;
+            const packed_sb = d.scale_bytes == ng4 and d.aux_bytes == 0;
+            if (d.data_bytes != codes or (!packed_sb and !split_sb)) return error.InvalidArg;
+        },
+        .hi6 => {
+            if (r == 0 or c == 0 or (c & 127) != 0 or
+                (d.act_mode != @backingInt(ActMode.i8_rot) and d.act_mode != @backingInt(ActMode.i8_blk128)))
+            {
+                return error.InvalidArg;
+            }
+            if (c > INT8_K_MAX) return error.Overflow;
+            const codes = try mulU64(try mulU64(r, c >> 2), 3);
+            if (d.scale_mode == @backingInt(ScaleMode.hi6_lut64_g128)) {
+                if (d.act_mode != @backingInt(ActMode.i8_blk128)) return error.InvalidArg;
+                const blk_sc = try mulU64(try mulU64(r, c >> 7), 2);
+                if (d.data_bytes != codes or d.scale_bytes != try addU64(64, blk_sc) or d.aux_bytes != 0) {
+                    return error.InvalidArg;
+                }
+            } else {
+                const need_sc = switch (d.scale_mode) {
+                    @backingInt(ScaleMode.hi_row_f16) => try mulU64(r, 2),
+                    @backingInt(ScaleMode.hi_g128_f16) => try mulU64(try mulU64(r, c >> 7), 2),
+                    else => return error.InvalidArg,
+                };
+                if (d.data_bytes != codes or d.scale_bytes != need_sc) return error.InvalidArg;
+            }
+        },
+        .hi4 => {
+            if (r == 0 or c == 0 or (c & 127) != 0 or
+                (d.act_mode != @backingInt(ActMode.i8_rot) and d.act_mode != @backingInt(ActMode.i8_blk128)))
+            {
+                return error.InvalidArg;
+            }
+            if (c > INT8_K_MAX) return error.Overflow;
+            if (d.scale_mode != @backingInt(ScaleMode.hi4_g128_u4) and
+                d.scale_mode != @backingInt(ScaleMode.hi4_row_u4) and
+                d.scale_mode != @backingInt(ScaleMode.hi_row_f16)) return error.InvalidArg;
+            const codes = try mulU64(r, c >> 1);
+            const sub = try mulU64(r, c >> 5);
+            const sup = try hi4SuperBytes(d);
+            const packed_v9 = d.scale_bytes == try addU64(sup, sub) and d.aux_bytes == 0;
+            const split_v8 = d.scale_bytes == sub and d.aux_bytes == sup;
+            if (d.data_bytes != codes or (!packed_v9 and !split_v8)) return error.InvalidArg;
+        },
+        .hsq4 => {
+            if (r == 0 or c == 0 or (c & 127) != 0 or
+                (d.act_mode != @backingInt(ActMode.i8_rot) and d.act_mode != @backingInt(ActMode.i8_blk128)))
+            {
+                return error.InvalidArg;
+            }
+            if (c > INT8_K_MAX) return error.Overflow;
+            if (d.scale_mode != @backingInt(ScaleMode.hsq4_row_u2_g8) and
+                d.scale_mode != @backingInt(ScaleMode.hsq4_row_u4_g16)) return error.InvalidArg;
+            const codes = try mulU64(r, c >> 1);
+            const scales = try addU64(try mulU64(r, 2), try mulU64(r, c >> 5));
+            if (d.data_bytes != codes or d.scale_bytes != scales) return error.InvalidArg;
+        },
+        .prq_i8, .prq_fp4 => {
+            if (r == 0 or c == 0 or (c & 7) != 0) return error.InvalidArg;
+            if (tier == .prq_i8 and c > INT8_K_MAX) return error.Overflow;
+            const seeds = try mulU64(try mulU64(r, c >> 3), 2);
+            if (d.data_bytes != seeds or d.scale_bytes != try mulU64(r, 2)) return error.InvalidArg;
+        },
+        .l0_bf16_top3 => {
+            if (r == 0 or c == 0 or d.scale_mode != @backingInt(ScaleMode.l0_top3_exp) or
+                d.data_bytes < try mulU64(r, c) or d.scale_bytes < 4) return error.InvalidArg;
+        },
+        .aux_blob => {
+            if (d.data_bytes == 0) return error.InvalidArg;
+            const sub = d.auxSubtype();
+            const is_known = sub > 0 and sub < 32 and (known_aux_mask & (@as(u32, 1) << @intCast(sub))) != 0;
+            if (!is_known and d.auxIsRequired()) return error.Unsupported;
+        },
+    }
+}
+
+fn validateScalePayloads(d: TensorDesc, sc: []const u8, aux: []const u8) LoaderError!void {
+    var ok = true;
+    if (d.tier == @backingInt(Tier.fp6_e2m3) or d.tier == @backingInt(Tier.fp6_e3m2)) {
+        ok = scaleBufferIsFinite(.ue8m0, sc);
+    } else if ((d.tier == @backingInt(Tier.mxfp4) or d.tier == @backingInt(Tier.draft_mxfp4) or
+        d.tier == @backingInt(Tier.fp8_e4m3)) and d.scale_bytes > 0)
+    {
+        if (d.scale_mode == @backingInt(ScaleMode.ue8m0_raw)) {
+            ok = scaleBufferIsFinite(.ue8m0, sc);
+        } else if (d.scale_mode == @backingInt(ScaleMode.tile128_fp16)) {
+            ok = scaleBufferIsFinite(.fp16, sc);
+        }
+    } else if (d.tier == @backingInt(Tier.nvfp4)) {
+        const hdr_bytes: usize = @intCast((if (d.num_experts > 1) @as(u64, d.num_experts) else 1) * 4);
+        ok = scaleBufferIsFinite(.fp32, sc[0..hdr_bytes]) and scaleBufferIsFinite(.e4m3, sc[hdr_bytes..]);
+    } else if (d.tier == @backingInt(Tier.hi6)) {
+        if (d.scale_mode == @backingInt(ScaleMode.hi6_lut64_g128)) {
+            for (sc[0..64]) |b| {
+                if (b == 0x80) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) ok = scaleBufferIsFinite(.fp16, sc[64..]);
+        } else {
+            ok = scaleBufferIsFinite(.fp16, sc);
+        }
+    } else if (d.tier == @backingInt(Tier.fp4_head) or d.tier == @backingInt(Tier.i8_head) or
+        d.tier == @backingInt(Tier.prq_i8) or d.tier == @backingInt(Tier.prq_fp4))
+    {
+        ok = scaleBufferIsFinite(.fp16, sc);
+    } else if (d.tier == @backingInt(Tier.hi8)) {
+        if (d.scale_mode == @backingInt(ScaleMode.hi_row_f16) or d.scale_mode == @backingInt(ScaleMode.hi_g128_f16)) {
+            ok = scaleBufferIsFinite(.fp16, sc);
+        } else if (d.scale_mode == @backingInt(ScaleMode.g32_fp16_a8)) {
+            const dt: ScaleDtype = if (d.scale_bytes == @as(u64, d.rows) * 4 and d.cols != 64) .fp32 else .fp16;
+            ok = scaleBufferIsFinite(dt, sc);
+        }
+    } else if (d.tier == @backingInt(Tier.affine_q4_g64) or d.tier == @backingInt(Tier.affine_q6_g64) or
+        d.tier == @backingInt(Tier.affine_q8_g64))
+    {
+        ok = scaleBufferIsFinite(.fp16, sc) and (aux.len == 0 or scaleBufferIsFinite(.fp16, aux));
+    } else if (d.tier == @backingInt(Tier.hi4)) {
+        const sup_len: usize = @intCast(try hi4SuperBytes(d));
+        ok = scaleBufferIsFinite(.fp16, if (d.aux_bytes == sup_len) aux[0..sup_len] else sc[0..sup_len]);
+    } else if (d.tier == @backingInt(Tier.hsq4)) {
+        ok = scaleBufferIsFinite(.fp16, sc[0..@intCast(@as(u64, d.rows) * 2)]);
+    } else if ((d.tier == @backingInt(Tier.trellis_i8) or d.tier == @backingInt(Tier.slab_trellis_i8)) and
+        d.scale_bytes > 0)
+    {
+        if (d.scale_mode == @backingInt(ScaleMode.trellis_g128_f16) or
+            d.scale_mode == @backingInt(ScaleMode.tile128_fp16))
+        {
+            ok = scaleBufferIsFinite(.fp16, sc);
+        } else if (d.scale_mode == @backingInt(ScaleMode.trellis_row_u4_g128)) {
+            ok = scaleBufferIsFinite(.fp16, sc[0..@intCast(@as(u64, d.rows) * 2)]);
+        }
+    }
+    if (!ok) return error.InvalidArg;
+}
+
+fn validateUniqueTensorNames(descs: []const TensorDesc) LoaderError!void {
+    if (descs.len <= 2048) {
+        var table: [4096]u32 = @splat(0);
+        for (descs, 0..) |*d, i| {
+            const name = d.nameSlice();
+            const h = std.hash.Wyhash.hash(0, name);
+            var slot: usize = @intCast(h & (table.len - 1));
+            while (table[slot] != 0) {
+                const prev_idx = table[slot] - 1;
+                if (std.mem.eql(u8, descs[prev_idx].nameSlice(), name)) return error.InvalidArg;
+                slot = (slot + 1) & (table.len - 1);
+            }
+            table[slot] = @intCast(i + 1);
+        }
+    } else {
+        for (descs, 0..) |*d, i| {
+            const name = d.nameSlice();
+            for (descs[0..i]) |*prev| {
+                if (std.mem.eql(u8, prev.nameSlice(), name)) return error.InvalidArg;
+            }
+        }
+    }
+}
+
 pub const SioqLoader = struct {
     header: FileHeader,
     payload_align: u32,
@@ -1293,16 +1723,18 @@ pub const SioqLoader = struct {
             abiDefaultAlign(hdr0.layout_abi);
         if (eff_align != 64 and eff_align != 4096 and eff_align != 16384) return error.InvalidArg;
 
-        const table_bytes = @as(u64, hdr0.tensor_count) * @sizeOf(TensorDesc);
+        const table_bytes = try mulU64(hdr0.tensor_count, @sizeOf(TensorDesc));
         if (hdr0.tensor_table_offset > loader.shards[0].?.mem.len or
-            table_bytes > loader.shards[0].?.mem.len - hdr0.tensor_table_offset)
+            table_bytes > loader.shards[0].?.mem.len - hdr0.tensor_table_offset or
+            (hdr0.tensor_table_offset & (@alignOf(TensorDesc) - 1)) != 0)
         {
             return error.InvalidArg;
         }
 
         loader.header = hdr0;
         loader.payload_align = eff_align;
-        loader.policy = selectMemoryPolicy(@fromBackingInt(@intCast(hdr0.layout_abi)), zero_copy_opt_in);
+        const abi0: LayoutAbi = std.enums.fromInt(LayoutAbi, hdr0.layout_abi) orelse return error.InvalidArg;
+        loader.policy = selectMemoryPolicy(abi0, zero_copy_opt_in);
         if (hdr0.tensor_count > 0) {
             const raw_ptr: [*]const u8 = loader.shards[0].?.mem.ptr + @as(usize, @intCast(hdr0.tensor_table_offset));
             const desc_ptr: [*]const TensorDesc = @ptrCast(@alignCast(raw_ptr));
@@ -1314,16 +1746,33 @@ pub const SioqLoader = struct {
             loader.shards[s] = try mapShard(dir_path, s);
             loader.shard_count = s + 1;
             const hdrs = try validateShardHeader(loader.shards[s].?.mem, s);
+            if ((hdrs.abi_flags & ~AbiFlags.KNOWN_MASK) != 0) return error.Unsupported;
+            const eff_align_s = if (hdrs.payload_align_bytes != 0)
+                hdrs.payload_align_bytes
+            else
+                abiDefaultAlign(hdrs.layout_abi);
             if (hdrs.shard_count != hdr0.shard_count or
+                hdrs.profile != hdr0.profile or
                 hdrs.version_major != hdr0.version_major or
                 hdrs.version_minor != hdr0.version_minor or
                 hdrs.flags != hdr0.flags or
-                hdrs.layout_abi != hdr0.layout_abi)
+                hdrs.layout_abi != hdr0.layout_abi or
+                hdrs.abi_flags != hdr0.abi_flags or
+                hdrs.tile_m != hdr0.tile_m or
+                hdrs.tile_n != hdr0.tile_n or
+                hdrs.tile_k != hdr0.tile_k or
+                eff_align_s != eff_align or
+                !std.mem.eql(u8, &hdrs.source_sha256, &hdr0.source_sha256) or
+                !std.mem.eql(u8, &hdrs.weights_sha256, &hdr0.weights_sha256) or
+                !std.mem.eql(u8, &hdrs.drafter_target_sha256, &hdr0.drafter_target_sha256) or
+                ((hdr0.flags & HdrFlags.HAS_KV_PROFILE) != 0 and
+                    !std.mem.eql(u8, hdrs.reserved[0..16], hdr0.reserved[0..16])))
             {
                 return error.InvalidArg;
             }
         }
 
+        try validateUniqueTensorNames(loader.descs);
         for (loader.descs) |d| {
             if (!tierSupportedByVersionMinor(d.tier, max_version_major, max_version_minor) or
                 !tierSupportedByVersionMinor(d.tier, hdr0.version_major, hdr0.version_minor) or
@@ -1347,43 +1796,7 @@ pub const SioqLoader = struct {
             if (d.act_mode == @backingInt(ActMode.i8_blk128) and (d.cols == 0 or (d.cols & 127) != 0)) {
                 return error.InvalidArg;
             }
-            if (d.tier == @backingInt(Tier.trellis_i8) and
-                !codebookIsTrellis(d.codebook))
-            {
-                return error.Unsupported;
-            }
-            if ((d.tier == @backingInt(Tier.trellis_i8) or d.tier == @backingInt(Tier.slab_trellis_i8)) and
-                (d.scale_mode == @backingInt(ScaleMode.trellis_g128_f16) or
-                    d.scale_mode == @backingInt(ScaleMode.trellis_row_u4_g128)))
-            {
-                if (d.rows == 0 or d.cols == 0 or (d.cols & 127) != 0) return error.InvalidArg;
-                const nb: u64 = @as(u64, d.cols >> 7);
-                const need_sc: u64 = if (d.scale_mode == @backingInt(ScaleMode.trellis_g128_f16)) blk: {
-                    const tmp = std.math.mul(u64, @as(u64, d.rows), nb) catch return error.Overflow;
-                    break :blk std.math.mul(u64, tmp, 2) catch return error.Overflow;
-                } else blk: {
-                    const sup_b = std.math.mul(u64, @as(u64, d.rows), 2) catch return error.Overflow;
-                    const sub_b = std.math.mul(u64, @as(u64, d.rows), (nb + 1) >> 1) catch return error.Overflow;
-                    break :blk std.math.add(u64, sup_b, sub_b) catch return error.Overflow;
-                };
-                if (d.scale_bytes != need_sc) return error.InvalidArg;
-            }
-            if (d.tier == @backingInt(Tier.slab_trellis_i8)) {
-                if (d.rows == 0 or d.cols == 0 or (d.rows & 127) != 0 or (d.cols & 127) != 0 or
-                    (d.state_bits != 12 and d.state_bits != 16))
-                {
-                    return error.InvalidArg;
-                }
-                if (d.scale_mode == @backingInt(ScaleMode.tile128_fp16)) {
-                    const tiles = std.math.mul(u64, @as(u64, d.rows >> 7), @as(u64, d.cols >> 7)) catch return error.Overflow;
-                    const need_sc = std.math.mul(u64, tiles, 2) catch return error.Overflow;
-                    if (d.scale_bytes != need_sc) return error.InvalidArg;
-                } else if (d.scale_mode != @backingInt(ScaleMode.trellis_g128_f16) and
-                    d.scale_mode != @backingInt(ScaleMode.trellis_row_u4_g128))
-                {
-                    return error.Unsupported;
-                }
-            }
+            try validateTrellisDescriptor(d);
             if (max_version_major <= VERSION_MAJOR_V8 and
                 (d.act_mode == @backingInt(ActMode.i8_blk128) or
                     codebookIsTrellis(d.codebook) or
@@ -1397,252 +1810,37 @@ pub const SioqLoader = struct {
                 return error.Unsupported;
             }
             if (d.shard_index >= loader.shard_count) return error.InvalidArg;
-            if (d.tier == @backingInt(Tier.fp4_head)) {
-                if (d.rows == 0 or d.cols == 0 or (d.cols & 31) != 0) return error.InvalidArg;
-                const need_codes: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 1);
-                const need_scales: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 5) * 2;
-                if (d.data_bytes != need_codes or d.scale_bytes != need_scales or
-                    (d.aux_bytes != 0 and d.aux_bytes != @as(u64, d.rows) * 4))
-                {
-                    return error.InvalidArg;
-                }
-            }
-            if (d.tier == @backingInt(Tier.hi8)) {
-                if (d.rows == 0 or d.cols == 0) return error.InvalidArg;
-                if (d.cols > INT8_K_MAX) return error.Overflow;
-                const need_codes = std.math.mul(u64, @as(u64, d.rows), @as(u64, d.cols)) catch return error.Overflow;
-                var scale_ok = false;
-                if (d.scale_mode == @backingInt(ScaleMode.hi_row_f16)) {
-                    if ((d.cols & 127) != 0) return error.InvalidArg;
-                    const need_scales = std.math.mul(u64, @as(u64, d.rows), 2) catch return error.Overflow;
-                    scale_ok = (d.scale_bytes == need_scales);
-                } else if (d.scale_mode == @backingInt(ScaleMode.hi_g128_f16)) {
-                    if ((d.cols & 127) != 0) return error.InvalidArg;
-                    const blks = std.math.mul(u64, @as(u64, d.rows), @as(u64, d.cols >> 7)) catch return error.Overflow;
-                    const need_scales = std.math.mul(u64, blks, 2) catch return error.Overflow;
-                    scale_ok = (d.scale_bytes == need_scales);
-                } else if (d.scale_mode == @backingInt(ScaleMode.g32_fp16_a8)) {
-                    if ((d.cols & 31) != 0) return error.InvalidArg;
-                    const row_f32 = std.math.mul(u64, @as(u64, d.rows), 4) catch return error.Overflow;
-                    const blks = std.math.mul(u64, @as(u64, d.rows), @as(u64, d.cols >> 5)) catch return error.Overflow;
-                    const blk_f16 = std.math.mul(u64, blks, 2) catch return error.Overflow;
-                    scale_ok = (d.scale_bytes == row_f32 or d.scale_bytes == blk_f16);
-                } else {
-                    return error.Unsupported;
-                }
-                if (d.data_bytes != need_codes or !scale_ok) return error.InvalidArg;
-            }
-            if (d.tier == @backingInt(Tier.fp6_e2m3) or d.tier == @backingInt(Tier.fp6_e3m2)) {
-                if (d.rows == 0 or d.cols == 0 or (d.cols & 31) != 0) return error.InvalidArg;
-                const need_codes: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 2) * 3;
-                const need_scales: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 5);
-                if (d.data_bytes != need_codes or d.scale_bytes != need_scales) return error.InvalidArg;
-            }
-            if (d.tier == @backingInt(Tier.affine_q8_g64)) {
-                if (d.rows == 0 or d.cols == 0 or (d.cols & 63) != 0) return error.InvalidArg;
-                const need_codes: u64 = @as(u64, d.rows) * @as(u64, d.cols);
-                const n_groups: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 6);
-                const split_sb = (d.aux_bytes == n_groups * 2 and d.scale_bytes == n_groups * 2);
-                const packed_sb = (d.scale_bytes == n_groups * 4 and d.aux_bytes == 0);
-                if (d.data_bytes != need_codes or (!packed_sb and !split_sb)) return error.InvalidArg;
-            }
-            if (d.tier == @backingInt(Tier.affine_q4_g64)) {
-                if (d.rows == 0 or d.cols == 0 or (d.cols & 63) != 0) return error.InvalidArg;
-                const need_codes: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 1);
-                const n_groups: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 6);
-                const split_sb = (d.aux_bytes == n_groups * 2 and d.scale_bytes == n_groups * 2);
-                const packed_sb = (d.scale_bytes == n_groups * 4 and d.aux_bytes == 0);
-                if (d.data_bytes != need_codes or (!packed_sb and !split_sb)) return error.InvalidArg;
-            }
-            if (d.tier == @backingInt(Tier.affine_q6_g64)) {
-                if (d.rows == 0 or d.cols == 0 or (d.cols & 63) != 0) return error.InvalidArg;
-                const need_codes: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 2) * 3;
-                const n_groups: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 6);
-                const split_sb = (d.aux_bytes == n_groups * 2 and d.scale_bytes == n_groups * 2);
-                const packed_sb = (d.scale_bytes == n_groups * 4 and d.aux_bytes == 0);
-                if (d.data_bytes != need_codes or (!packed_sb and !split_sb)) return error.InvalidArg;
-            }
-            if (d.tier == @backingInt(Tier.hi6)) {
-                if (d.rows == 0 or d.cols == 0 or (d.cols & 127) != 0 or
-                    (d.act_mode != @backingInt(ActMode.i8_rot) and d.act_mode != @backingInt(ActMode.i8_blk128)))
-                {
-                    return error.InvalidArg;
-                }
-                if (d.cols > INT8_K_MAX) return error.Overflow;
-                const need_codes: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 2) * 3;
-                if (d.scale_mode == @backingInt(ScaleMode.hi6_lut64_g128)) {
-                    if (d.act_mode != @backingInt(ActMode.i8_blk128)) return error.InvalidArg;
-                    const need_blk_sc: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 7) * 2;
-                    if (d.data_bytes != need_codes or d.scale_bytes != 64 + need_blk_sc or d.aux_bytes != 0) {
-                        return error.InvalidArg;
-                    }
-                } else {
-                    const need_scales: u64 = if (d.scale_mode == @backingInt(ScaleMode.hi_row_f16))
-                        @as(u64, d.rows) * 2
-                    else if (d.scale_mode == @backingInt(ScaleMode.hi_g128_f16))
-                        @as(u64, d.rows) * @as(u64, d.cols >> 7) * 2
-                    else
-                        return error.InvalidArg;
-                    if (d.data_bytes != need_codes or d.scale_bytes != need_scales) return error.InvalidArg;
-                }
-            }
-            if (d.tier == @backingInt(Tier.hi4)) {
-                if (d.rows == 0 or d.cols == 0 or (d.cols & 127) != 0 or
-                    (d.act_mode != @backingInt(ActMode.i8_rot) and d.act_mode != @backingInt(ActMode.i8_blk128)))
-                {
-                    return error.InvalidArg;
-                }
-                if (d.cols > INT8_K_MAX) return error.Overflow;
-                if (d.scale_mode != @backingInt(ScaleMode.hi4_g128_u4) and
-                    d.scale_mode != @backingInt(ScaleMode.hi4_row_u4) and
-                    d.scale_mode != @backingInt(ScaleMode.hi_row_f16))
-                {
-                    return error.InvalidArg;
-                }
-                const need_codes: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 1);
-                const need_sub: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 5);
-                const need_super: u64 = if (d.scale_mode == @backingInt(ScaleMode.hi4_row_u4) or
-                    d.scale_mode == @backingInt(ScaleMode.hi_row_f16))
-                    @as(u64, d.rows) * 2
-                else
-                    @as(u64, d.rows) * @as(u64, d.cols >> 7) * 2;
-                const packed_v9 = (d.scale_bytes == need_super + need_sub and d.aux_bytes == 0);
-                const split_v8 = (d.scale_bytes == need_sub and d.aux_bytes == need_super);
-                if (d.data_bytes != need_codes or (!packed_v9 and !split_v8)) return error.InvalidArg;
-            }
-            if (d.tier == @backingInt(Tier.hsq4)) {
-                if (d.rows == 0 or d.cols == 0 or (d.cols & 127) != 0 or
-                    (d.act_mode != @backingInt(ActMode.i8_rot) and d.act_mode != @backingInt(ActMode.i8_blk128)))
-                {
-                    return error.InvalidArg;
-                }
-                if (d.cols > INT8_K_MAX) return error.Overflow;
-                if (d.scale_mode != @backingInt(ScaleMode.hsq4_row_u2_g8) and
-                    d.scale_mode != @backingInt(ScaleMode.hsq4_row_u4_g16))
-                {
-                    return error.InvalidArg;
-                }
-                const need_codes: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 1);
-                const need_scales: u64 = @as(u64, d.rows) * 2 + @as(u64, d.rows) * @as(u64, d.cols >> 5);
-                if (d.data_bytes != need_codes or d.scale_bytes != need_scales) return error.InvalidArg;
-            }
-            if (d.tier == @backingInt(Tier.prq_i8) or d.tier == @backingInt(Tier.prq_fp4)) {
-                if (d.rows == 0 or d.cols == 0 or (d.cols & 7) != 0) return error.InvalidArg;
-                if (d.tier == @backingInt(Tier.prq_i8) and d.cols > INT8_K_MAX) return error.Overflow;
-                const need_seeds: u64 = @as(u64, d.rows) * @as(u64, d.cols >> 3) * 2;
-                const need_scales: u64 = @as(u64, d.rows) * 2;
-                if (d.data_bytes != need_seeds or d.scale_bytes != need_scales) return error.InvalidArg;
-            }
-            if (d.tier == @backingInt(Tier.l0_bf16_top3)) {
-                if (d.rows == 0 or d.cols == 0 or
-                    d.scale_mode != @backingInt(ScaleMode.l0_top3_exp) or
-                    d.data_bytes < @as(u64, d.rows) * @as(u64, d.cols) or
-                    d.scale_bytes < 4)
-                {
-                    return error.InvalidArg;
-                }
-            }
-            if (d.tier == @backingInt(Tier.aux_blob)) {
-                if (d.data_bytes == 0) return error.InvalidArg;
-                const sub = d.auxSubtype();
-                const is_known = sub > 0 and sub < 32 and (known_aux_mask & (@as(u32, 1) << @intCast(sub))) != 0;
-                if (!is_known and d.auxIsRequired()) return error.Unsupported;
-            }
+            try validateTierSizes(d, known_aux_mask);
             const sh_mem = loader.shards[d.shard_index].?.mem;
             const sh_len: u64 = sh_mem.len;
             try validateRange(d.data_offset, d.data_bytes, sh_len, eff_align);
             try validateRange(d.scale_offset, d.scale_bytes, sh_len, eff_align);
             try validateRange(d.aux_offset, d.aux_bytes, sh_len, eff_align);
 
-            // v0.9.8 fail-closed scale finiteness & HI6_LUT64 LUT symmetry checks (exact C <-> Zig parity)
-            {
-                const sc_slice: []const u8 = if (d.scale_bytes > 0)
-                    sh_mem[@intCast(d.scale_offset)..@intCast(d.scale_offset + d.scale_bytes)]
-                else
-                    &.{};
-                const aux_slice: []const u8 = if (d.aux_bytes > 0)
-                    sh_mem[@intCast(d.aux_offset)..@intCast(d.aux_offset + d.aux_bytes)]
-                else
-                    &.{};
-                var payload_ok = true;
-                if (d.tier == @backingInt(Tier.fp6_e2m3) or d.tier == @backingInt(Tier.fp6_e3m2)) {
-                    payload_ok = scaleBufferIsFinite(.ue8m0, sc_slice);
-                } else if ((d.tier == @backingInt(Tier.mxfp4) or d.tier == @backingInt(Tier.fp8_e4m3)) and
-                    d.scale_mode == @backingInt(ScaleMode.ue8m0_raw) and d.scale_bytes > 0)
-                {
-                    payload_ok = scaleBufferIsFinite(.ue8m0, sc_slice);
-                } else if (d.tier == @backingInt(Tier.hi6)) {
-                    if (d.scale_mode == @backingInt(ScaleMode.hi6_lut64_g128)) {
-                        for (sc_slice[0..64]) |b| {
-                            if (b == 0x80) {
-                                payload_ok = false;
-                                break;
-                            }
-                        }
-                        if (payload_ok) {
-                            payload_ok = scaleBufferIsFinite(.fp16, sc_slice[64..]);
-                        }
-                    } else {
-                        payload_ok = scaleBufferIsFinite(.fp16, sc_slice);
-                    }
-                } else if (d.tier == @backingInt(Tier.fp4_head) or
-                    d.tier == @backingInt(Tier.prq_i8) or
-                    d.tier == @backingInt(Tier.prq_fp4))
-                {
-                    payload_ok = scaleBufferIsFinite(.fp16, sc_slice);
-                } else if (d.tier == @backingInt(Tier.hi8)) {
-                    if (d.scale_mode == @backingInt(ScaleMode.hi_row_f16) or
-                        d.scale_mode == @backingInt(ScaleMode.hi_g128_f16))
-                    {
-                        payload_ok = scaleBufferIsFinite(.fp16, sc_slice);
-                    } else if (d.scale_mode == @backingInt(ScaleMode.g32_fp16_a8)) {
-                        if (d.scale_bytes == @as(u64, d.rows) * 4 and d.cols != 64) {
-                            payload_ok = scaleBufferIsFinite(.fp32, sc_slice);
-                        } else {
-                            payload_ok = scaleBufferIsFinite(.fp16, sc_slice);
-                        }
-                    }
-                } else if (d.tier == @backingInt(Tier.affine_q4_g64) or
-                    d.tier == @backingInt(Tier.affine_q6_g64) or
-                    d.tier == @backingInt(Tier.affine_q8_g64))
-                {
-                    payload_ok = scaleBufferIsFinite(.fp16, sc_slice);
-                    if (payload_ok and aux_slice.len > 0) {
-                        payload_ok = scaleBufferIsFinite(.fp16, aux_slice);
-                    }
-                } else if (d.tier == @backingInt(Tier.hi4)) {
-                    const need_super: usize = @intCast(if (d.scale_mode == @backingInt(ScaleMode.hi4_row_u4) or
-                        d.scale_mode == @backingInt(ScaleMode.hi_row_f16))
-                        @as(u64, d.rows) * 2
-                    else
-                        @as(u64, d.rows) * @as(u64, d.cols >> 7) * 2);
-                    const sup_slice = if (d.aux_bytes == need_super) aux_slice[0..need_super] else sc_slice[0..need_super];
-                    payload_ok = scaleBufferIsFinite(.fp16, sup_slice);
-                } else if (d.tier == @backingInt(Tier.hsq4)) {
-                    payload_ok = scaleBufferIsFinite(.fp16, sc_slice[0..@intCast(@as(u64, d.rows) * 2)]);
-                } else if ((d.tier == @backingInt(Tier.trellis_i8) or d.tier == @backingInt(Tier.slab_trellis_i8)) and
-                    d.scale_bytes > 0)
-                {
-                    if (d.scale_mode == @backingInt(ScaleMode.trellis_g128_f16)) {
-                        payload_ok = scaleBufferIsFinite(.fp16, sc_slice);
-                    } else if (d.scale_mode == @backingInt(ScaleMode.trellis_row_u4_g128)) {
-                        payload_ok = scaleBufferIsFinite(.fp16, sc_slice[0..@intCast(@as(u64, d.rows) * 2)]);
-                    }
-                }
-                if (!payload_ok) return error.InvalidArg;
-            }
+            const sc_slice: []const u8 = if (d.scale_bytes > 0)
+                sh_mem[@intCast(d.scale_offset)..@intCast(d.scale_offset + d.scale_bytes)]
+            else
+                &.{};
+            const aux_slice: []const u8 = if (d.aux_bytes > 0)
+                sh_mem[@intCast(d.aux_offset)..@intCast(d.aux_offset + d.aux_bytes)]
+            else
+                &.{};
+            try validateScalePayloads(d, sc_slice, aux_slice);
 
             if (d.tier == @backingInt(Tier.slab_trellis_i8)) {
                 const num_slabs: u32 = d.rows >> 7;
-                const need_aux: u64 = @as(u64, num_slabs) * @sizeOf(SlabDesc);
-                if (d.aux_bytes != need_aux) return error.InvalidArg;
+                const need_aux = try mulU64(num_slabs, @sizeOf(SlabDesc));
+                if (d.aux_bytes != need_aux or (d.aux_offset & (@alignOf(SlabDesc) - 1)) != 0) return error.InvalidArg;
                 const aux_ptr = sh_mem.ptr + @as(usize, @intCast(d.aux_offset));
                 const slab_ptr: [*]const SlabDesc = @ptrCast(@alignCast(aux_ptr));
                 try validateSlabDescs(slab_ptr[0..num_slabs], d.rows, d.cols, d.data_bytes);
             }
             if (d.tier == @backingInt(Tier.mixed_expert_bank)) {
-                const need_aux: u64 = @as(u64, d.num_experts) * @sizeOf(ExpertTierEntry);
-                if (d.num_experts == 0 or d.aux_bytes < need_aux) return error.InvalidArg;
+                const need_aux = try mulU64(d.num_experts, @sizeOf(ExpertTierEntry));
+                if (d.rows == 0 or d.num_experts == 0 or (d.rows % d.num_experts) != 0 or
+                    d.aux_bytes < need_aux or
+                    (d.aux_offset & (@alignOf(ExpertTierEntry) - 1)) != 0) return error.InvalidArg;
+                const r_per_exp = d.rows / d.num_experts;
                 const aux_ptr = sh_mem.ptr + @as(usize, @intCast(d.aux_offset));
                 const entries: [*]const ExpertTierEntry = @ptrCast(@alignCast(aux_ptr));
                 var e: u32 = 0;
@@ -1651,6 +1849,10 @@ pub const SioqLoader = struct {
                     if (!tierSupportedByVersionMinor(ent.sub_tier, max_version_major, max_version_minor) or
                         !tierSupportedByVersionMinor(ent.sub_tier, hdr0.version_major, hdr0.version_minor) or
                         (hdr0.version_major <= VERSION_MAJOR_V7 and ent.sub_tier > TIER_MAX_V7) or
+                        ent.sub_tier == @backingInt(Tier.mixed_expert_bank) or
+                        ent.sub_tier == @backingInt(Tier.slab_trellis_i8) or
+                        ent.sub_tier == @backingInt(Tier.aux_blob) or
+                        ent.sub_tier == @backingInt(Tier.engram_tans_fp8) or
                         !codebookIsValid(ent.codebook) or
                         (ent.sub_tier == @backingInt(Tier.trellis_i8) and !codebookIsTrellis(ent.codebook)))
                     {
@@ -1665,6 +1867,23 @@ pub const SioqLoader = struct {
                     {
                         return error.InvalidArg;
                     }
+                    var sub_desc = d;
+                    sub_desc.tier = ent.sub_tier;
+                    sub_desc.codebook = ent.codebook;
+                    sub_desc.rate_q4 = ent.rate_q4;
+                    sub_desc.rows = r_per_exp;
+                    sub_desc.cols = d.cols;
+                    sub_desc.num_experts = 1;
+                    sub_desc.data_bytes = ent.data_bytes;
+                    sub_desc.scale_bytes = ent.scale_bytes;
+                    sub_desc.aux_bytes = 0;
+                    try validateTrellisDescriptor(sub_desc);
+                    try validateTierSizes(sub_desc, 0);
+                    const ent_sc: []const u8 = if (ent.scale_bytes > 0)
+                        sc_slice[@intCast(ent.scale_rel_off)..@intCast(@as(u64, ent.scale_rel_off) + @as(u64, ent.scale_bytes))]
+                    else
+                        &.{};
+                    try validateScalePayloads(sub_desc, ent_sc, &.{});
                 }
             }
             if (d.tier == @backingInt(Tier.aux_blob) and
@@ -1985,18 +2204,21 @@ fn validateShardHeader(mem: []const u8, expected_idx: u32) LoaderError!FileHeade
 }
 
 fn mapShard(dir_path: []const u8, shard_idx: u32) LoaderError!ShardMapping {
+    if (std.mem.indexOfScalar(u8, dir_path, 0) != null) return error.InvalidArg;
     var path_buf: [1024]u8 = undefined;
     const s = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/model-{d:0>5}.sioq", .{ dir_path, shard_idx }) catch
         return error.InvalidArg;
     path_buf[s.len] = 0;
     const path: [:0]const u8 = path_buf[0..s.len :0];
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    var flags: std.c.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true };
+    if (@hasField(std.c.O, "CLOEXEC")) flags.CLOEXEC = true;
+    const fd = std.c.open(path.ptr, flags, @as(std.c.mode_t, 0));
     if (fd < 0) return error.IoError;
     defer _ = std.c.close(fd);
 
     const fsize_u64 = fdStatSize(fd) orelse return error.BadMagic;
     if (fsize_u64 < @sizeOf(FileHeader)) return error.BadMagic;
-    const fsize: usize = @intCast(fsize_u64);
+    const fsize = std.math.cast(usize, fsize_u64) orelse return error.Overflow;
 
     const mapped = posix.mmap(
         null,
@@ -2246,6 +2468,52 @@ test "sioq_loader v0.9.2 SIOQHI01 companion validation" {
     try std.testing.expectError(error.InvalidArg, validateHiCompanion(buf, bad_sha));
     buf[16] ^= 0xFF;
     try std.testing.expectError(error.BadCrc, validateHiCompanion(buf, sha));
+    buf[16] ^= 0xFF;
+
+    // Shared-source flag: FULL_REPLACE + matching non-zero source_sha256 -> PASS
+    const src_sha: [32]u8 = @splat(0x5A);
+    const other_weights_sha: [32]u8 = @splat(0x33);
+    hdr = std.mem.zeroes(HiCompanionHeader);
+    hdr.magic = HI_COMPANION_MAGIC;
+    hdr.version_major = HI_HEADER_VERSION;
+    hdr.header_bytes = @sizeOf(HiCompanionHeader);
+    hdr.layout_abi = @backingInt(LayoutAbi.nv_sm12x);
+    hdr.payload_align_bytes = HI_ALIGN_UNIVERSAL;
+    hdr.cold_tier = @backingInt(Tier.nvfp4);
+    hdr.hot_tier = @backingInt(Tier.mxfp4);
+    hdr.companion_kind = @backingInt(HiCompanionKind.full_replace);
+    hdr.flags = HI_FLAG_SEALED | HI_FLAG_SHARED_SOURCE;
+    hdr.num_model_layers = 4;
+    hdr.num_moe_layers = 2;
+    hdr.first_moe_layer = 2;
+    hdr.num_experts = 4;
+    hdr.hidden_dim = 2048;
+    hdr.moe_inter_dim = 512;
+    hdr.sub_n_cols = 512;
+    hdr.file_bytes = fsz;
+    hdr.payload_offset = 65536;
+    hdr.up_bytes = 32768;
+    hdr.dn_bytes = 32768;
+    hdr.expert_stride = 65536;
+    hdr.target_weights_sha256 = src_sha;
+    hdr.header_crc32 = crc32c(std.mem.asBytes(&hdr), 0);
+    @memcpy(buf[0..@sizeOf(HiCompanionHeader)], std.mem.asBytes(&hdr));
+    const parsed_ss = try validateHiCompanionEx(buf, other_weights_sha, src_sha);
+    try std.testing.expect((parsed_ss.flags & HI_FLAG_SHARED_SOURCE) != 0);
+    try std.testing.expectError(error.KeyMismatch, validateHiCompanion(buf, other_weights_sha));
+    _ = try validateHiCompanion(buf, src_sha);
+    const zero_sha: [32]u8 = @splat(0);
+    var bad_src_sha: [32]u8 = src_sha;
+    bad_src_sha[0] ^= 0xFF;
+    try std.testing.expectError(error.InvalidArg, validateHiCompanionEx(buf, other_weights_sha, zero_sha));
+    try std.testing.expectError(error.KeyMismatch, validateHiCompanionEx(buf, other_weights_sha, bad_src_sha));
+    for ([_]HiCompanionKind{ .refinement_plane, .neuron_subslab, .rm13_halfbit }) |k| {
+        hdr.companion_kind = @backingInt(k);
+        hdr.header_crc32 = 0;
+        hdr.header_crc32 = crc32c(std.mem.asBytes(&hdr), 0);
+        @memcpy(buf[0..@sizeOf(HiCompanionHeader)], std.mem.asBytes(&hdr));
+        try std.testing.expectError(error.Unsupported, validateHiCompanionEx(buf, other_weights_sha, src_sha));
+    }
 }
 
 // =========================================================================
@@ -2561,4 +2829,179 @@ test "sioq_loader v0.9.8 HI6_LUT64, SLAB_TRELLIS_I8, PLE_ENC_I8_ROW, KvIntactPla
     try std.testing.expect(!plan.isPinned(32703));
     try std.testing.expect(plan.isPinned(32704));
     try std.testing.expectEqual(@as(u32, 80), plan.pinnedCount());
+}
+
+test "sioq_loader fail-closed dense tiers, mixed bank, duplicate names, shard ABI, NUL path, and HI01 metadata" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [256]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const buf = try t.allocator.alloc(u8, 65536);
+    defer t.allocator.free(buf);
+    @memset(buf, 0);
+
+    var hdr: FileHeader = std.mem.zeroes(FileHeader);
+    hdr.magic = MAGIC_V6;
+    hdr.version_major = VERSION_MAJOR_V9;
+    hdr.version_minor = VERSION_MINOR;
+    hdr.header_bytes = @sizeOf(FileHeader);
+    hdr.shard_index = 0;
+    hdr.shard_count = 1;
+    hdr.tensor_count = 1;
+    hdr.tensor_table_offset = 8192;
+    hdr.payload_offset = 16384;
+    hdr.layout_abi = @backingInt(LayoutAbi.nv_sm12x);
+    hdr.payload_align_bytes = 4096;
+    hdr.source_sha256 = @splat(0x44);
+    hdr.weights_sha256 = @splat(0x22);
+    hdr.header_crc32 = crc32c(std.mem.asBytes(&hdr), 0);
+
+    // Truncated native_bf16 and sub-128 MXFP4 tile128_fp16 refused.
+    var d: TensorDesc = std.mem.zeroes(TensorDesc);
+    d.tier = @backingInt(Tier.native_bf16);
+    d.scale_mode = @backingInt(ScaleMode.none);
+    d.rows = 128;
+    d.cols = 128;
+    d.data_bytes = 1;
+    try t.expectError(error.InvalidArg, validateTierSizes(d, 0));
+
+    d.tier = @backingInt(Tier.mxfp4);
+    d.scale_mode = @backingInt(ScaleMode.tile128_fp16);
+    d.cols = 32;
+    d.data_bytes = 128 * 16;
+    d.scale_bytes = 0;
+    try t.expectError(error.InvalidArg, validateTierSizes(d, 0));
+
+    d.tier = @backingInt(Tier.engram_tans_fp8);
+    d.scale_mode = @backingInt(ScaleMode.none);
+    try t.expectError(error.Unsupported, validateTierSizes(d, 0));
+
+    // Mixed expert bank with 0-byte native_bf16 expert refused.
+    var mb: TensorDesc = std.mem.zeroes(TensorDesc);
+    @memcpy(mb.name[0..4], "mb.0");
+    mb.tier = @backingInt(Tier.mixed_expert_bank);
+    mb.scale_mode = @backingInt(ScaleMode.none);
+    mb.rows = 128;
+    mb.cols = 128;
+    mb.num_experts = 1;
+    mb.data_offset = 16384;
+    mb.data_bytes = 1;
+    mb.aux_offset = 12288;
+    mb.aux_bytes = @sizeOf(ExpertTierEntry);
+    var e0: ExpertTierEntry = std.mem.zeroes(ExpertTierEntry);
+    e0.sub_tier = @backingInt(Tier.native_bf16);
+    @memcpy(buf[0..256], std.mem.asBytes(&hdr));
+    @memcpy(buf[8192 .. 8192 + 256], std.mem.asBytes(&mb));
+    @memcpy(buf[12288 .. 12288 + @sizeOf(ExpertTierEntry)], std.mem.asBytes(&e0));
+    {
+        const f = try tmp.dir.createFile(t.io, "model-00000.sioq", .{ .truncate = true });
+        defer f.close(t.io);
+        try f.writeStreamingAll(t.io, buf);
+    }
+    try t.expectError(error.InvalidArg, SioqLoader.open(dir_path));
+
+    // Embedded NUL path refused.
+    var nul_buf: [300]u8 = undefined;
+    @memcpy(nul_buf[0..dir_path.len], dir_path);
+    const suf = "\x00/ignored";
+    @memcpy(nul_buf[dir_path.len .. dir_path.len + suf.len], suf);
+    try t.expectError(error.InvalidArg, SioqLoader.open(nul_buf[0 .. dir_path.len + suf.len]));
+
+    // Duplicate tensor names refused.
+    var t0: TensorDesc = std.mem.zeroes(TensorDesc);
+    @memcpy(t0.name[0..3], "w.0");
+    t0.tier = @backingInt(Tier.native_bf16);
+    t0.rows = 2;
+    t0.cols = 2;
+    t0.data_offset = 16384;
+    t0.data_bytes = 8;
+    var t1 = t0;
+    hdr.tensor_count = 2;
+    hdr.header_crc32 = 0;
+    hdr.header_crc32 = crc32c(std.mem.asBytes(&hdr), 0);
+    @memcpy(buf[0..256], std.mem.asBytes(&hdr));
+    @memcpy(buf[8192 .. 8192 + 256], std.mem.asBytes(&t0));
+    @memcpy(buf[8192 + 256 .. 8192 + 512], std.mem.asBytes(&t1));
+    {
+        const f = try tmp.dir.createFile(t.io, "model-00000.sioq", .{ .truncate = true });
+        defer f.close(t.io);
+        try f.writeStreamingAll(t.io, buf);
+    }
+    try t.expectError(error.InvalidArg, SioqLoader.open(dir_path));
+    @memcpy(t1.name[0..3], "w.1");
+    @memcpy(buf[8192 + 256 .. 8192 + 512], std.mem.asBytes(&t1));
+    hdr.shard_count = 2;
+    hdr.header_crc32 = 0;
+    hdr.header_crc32 = crc32c(std.mem.asBytes(&hdr), 0);
+    @memcpy(buf[0..256], std.mem.asBytes(&hdr));
+    {
+        const f = try tmp.dir.createFile(t.io, "model-00000.sioq", .{ .truncate = true });
+        defer f.close(t.io);
+        try f.writeStreamingAll(t.io, buf);
+    }
+
+    // Later-shard tile_m mismatch and unknown abi_flags refused.
+    var hdr1 = hdr;
+    hdr1.shard_index = 1;
+    hdr1.tensor_count = 0;
+    hdr1.tile_m = 128;
+    hdr1.header_crc32 = 0;
+    hdr1.header_crc32 = crc32c(std.mem.asBytes(&hdr1), 0);
+    var b1: [16384]u8 = @splat(0);
+    @memcpy(b1[0..256], std.mem.asBytes(&hdr1));
+    {
+        const f = try tmp.dir.createFile(t.io, "model-00001.sioq", .{ .truncate = true });
+        defer f.close(t.io);
+        try f.writeStreamingAll(t.io, &b1);
+    }
+    try t.expectError(error.InvalidArg, SioqLoader.open(dir_path));
+    hdr1.tile_m = 0;
+    hdr1.abi_flags = 1 << 15;
+    hdr1.header_crc32 = 0;
+    hdr1.header_crc32 = crc32c(std.mem.asBytes(&hdr1), 0);
+    @memcpy(b1[0..256], std.mem.asBytes(&hdr1));
+    {
+        const f = try tmp.dir.createFile(t.io, "model-00001.sioq", .{ .truncate = true });
+        defer f.close(t.io);
+        try f.writeStreamingAll(t.io, &b1);
+    }
+    try t.expectError(error.Unsupported, SioqLoader.open(dir_path));
+
+    // SIOQHI01 invalid layout_abi / scale_mode / rotation / unknown flag refused.
+    const hi_sz: usize = 65536 + 2 * 2 * 65536;
+    const hbuf = try t.allocator.alloc(u8, hi_sz);
+    defer t.allocator.free(hbuf);
+    @memset(hbuf, 0);
+    const sha: [32]u8 = @splat(0x55);
+    var hh: HiCompanionHeader = std.mem.zeroes(HiCompanionHeader);
+    hh.magic = HI_COMPANION_MAGIC;
+    hh.version_major = HI_HEADER_VERSION;
+    hh.header_bytes = @sizeOf(HiCompanionHeader);
+    hh.layout_abi = @backingInt(LayoutAbi.nv_sm12x);
+    hh.payload_align_bytes = HI_ALIGN_UNIVERSAL;
+    hh.cold_tier = @backingInt(Tier.nvfp4);
+    hh.hot_tier = @backingInt(Tier.mxfp4);
+    hh.flags = HI_FLAG_SEALED;
+    hh.num_model_layers = 4;
+    hh.num_moe_layers = 2;
+    hh.num_experts = 2;
+    hh.hidden_dim = 2048;
+    hh.moe_inter_dim = 512;
+    hh.sub_n_cols = 512;
+    hh.file_bytes = hi_sz;
+    hh.payload_offset = 65536;
+    hh.up_bytes = 32768;
+    hh.dn_bytes = 32768;
+    hh.expert_stride = 65536;
+    hh.target_weights_sha256 = sha;
+    inline for (.{ "flags", "layout_abi", "scale_mode", "rotation" }) |fld| {
+        var bad_h = hh;
+        @field(bad_h, fld) = if (comptime std.mem.eql(u8, fld, "flags")) HI_FLAG_SEALED | (1 << 6) else 0xffff;
+        bad_h.header_crc32 = 0;
+        bad_h.header_crc32 = crc32c(std.mem.asBytes(&bad_h), 0);
+        @memcpy(hbuf[0..256], std.mem.asBytes(&bad_h));
+        try t.expectError(error.Unsupported, validateHiCompanion(hbuf, sha));
+    }
 }

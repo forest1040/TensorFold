@@ -92,7 +92,6 @@ pub const Pipelines = struct {
     pub fn deinit(p: *Pipelines) void {
         if (p.score_nax) |sn| sn.deinit();
         p.score.deinit();
-        if (p.score_nax) |sn| sn.deinit();
         p.dec.deinit();
         p.dec_r1.deinit();
         p.dec_segs.deinit();

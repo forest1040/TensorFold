@@ -58,8 +58,8 @@ pub fn Ops(comptime G: type) type {
         fn projectTwo(o: *Self, a: Model.Matrix, b: Model.Matrix, x: Tensor) ![2]Tensor {
             if (comptime @hasDecl(G, "projectPair")) {
                 const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
-                const eligible = ((a.exl3_halves != 0 and b.exl3_halves != 0) or (a.sioq_hi_id != 0 and b.sioq_hi_id != 0)) and o.trace == null;
-                const pair_rows_ok = if (a.sioq_hi_id != 0) x.rows <= most else x.rows <= most and x.rows <= 16;
+                const eligible = ((a.exl3_halves != 0 and b.exl3_halves != 0) or (a.sioqHiId() != 0 and b.sioqHiId() != 0)) and o.trace == null;
+                const pair_rows_ok = if (a.sioqHiId() != 0) x.rows <= most else x.rows <= most and x.rows <= 16;
                 if (eligible and x.rows != 0 and pair_rows_ok and x.kind == .bf16 and x.width == a.params.k and x.width == b.params.k) {
                     const mark = o.scratch.used;
                     const ya = try o.take(x.rows, @intCast(a.params.n));
@@ -74,7 +74,7 @@ pub fn Ops(comptime G: type) type {
             if (x.rows == 0 or x.width != matrix.params.k or x.kind != .bf16) return o.refuse(matrix, x);
             const y = try o.take(x.rows, @intCast(matrix.params.n));
             const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
-            const unsliced = (comptime G.kind == .cuda) and (matrix.sioq_hi_id != 0 or (matrix.params.format == .bf16 and x.rows >= 16));
+            const unsliced = (comptime G.kind == .cuda) and matrix.sioqHiId() != 0;
             if (x.rows <= most or unsliced) {
                 try o.gpu.project(matrix, x, y);
                 return y;

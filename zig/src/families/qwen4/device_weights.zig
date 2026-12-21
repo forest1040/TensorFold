@@ -44,6 +44,7 @@ pub fn Placed(comptime B: type) type {
     return struct {
         const Self = @This();
         const FitqName = if (@hasDecl(B, "supports_fitq") and B.supports_fitq) ?[]const u8 else void;
+        const SioqId = if (@hasDecl(B, "supports_sioq") and B.supports_sioq) u32 else void;
         pub const Matrix = struct {
             weight: B.Buffer,
             scales: B.Buffer,
@@ -52,9 +53,12 @@ pub fn Placed(comptime B: type) type {
             exl3_halves: u16 = 0,
             exl3_codebook: exl3.Codebook = .mul1,
             fitq_name: FitqName = if (FitqName == void) {} else null,
-            sioq_hi_id: u32 = 0,
+            sioq_hi_id: SioqId = if (SioqId == void) {} else 0,
             pub fn isFitq(w: @This()) bool {
                 return if (FitqName == void) false else w.fitq_name != null;
+            }
+            pub fn sioqHiId(w: @This()) u32 {
+                return if (SioqId == void) 0 else w.sioq_hi_id;
             }
         };
         a: std.mem.Allocator,
@@ -271,34 +275,36 @@ pub fn Placed(comptime B: type) type {
                 });
                 return;
             }
-            if (self.sioq_hi) |hi_idx| {
-                if (hi_idx.lookup(name, n, k)) |hi_id| {
-                    if (self.dry) return;
-                    const p_hi: wo.Params = .{ .rows = 1, .n = @intCast(n), .k = @intCast(k), .format = .bf16, .group = 64, .scale_kind = .bf16, .global_scale = 1 };
-                    try self.matrices.put(mem, try mem.dupe(u8, name), .{
-                        .weight = self.dummy,
-                        .scales = self.dummy,
-                        .biases = self.dummy,
-                        .params = p_hi,
-                        .sioq_hi_id = hi_id,
-                    });
-                    return;
+            if (comptime SioqId != void) {
+                if (self.sioq_hi) |hi_idx| {
+                    if (hi_idx.lookup(name, n, k)) |hi_id| {
+                        if (self.dry) return;
+                        const p_hi: wo.Params = .{ .rows = 1, .n = @intCast(n), .k = @intCast(k), .format = .bf16, .group = 64, .scale_kind = .bf16, .global_scale = 1 };
+                        try self.matrices.put(mem, try mem.dupe(u8, name), .{
+                            .weight = self.dummy,
+                            .scales = self.dummy,
+                            .biases = self.dummy,
+                            .params = p_hi,
+                            .sioq_hi_id = hi_id,
+                        });
+                        return;
+                    }
                 }
-            }
-            if (self.reader.sioq) |*sq| {
-                var wbuf: [320]u8 = undefined;
-                const wname = std.fmt.bufPrint(&wbuf, "{s}.weight", .{name}) catch name;
-                if (sq.quantDescId(name) orelse sq.quantDescId(wname)) |id| {
-                    if (self.dry) return;
-                    const p_sq: wo.Params = .{ .rows = 1, .n = @intCast(n), .k = @intCast(k), .format = .bf16, .group = 64, .scale_kind = .bf16, .global_scale = 1 };
-                    try self.matrices.put(mem, try mem.dupe(u8, name), .{
-                        .weight = self.dummy,
-                        .scales = self.dummy,
-                        .biases = self.dummy,
-                        .params = p_sq,
-                        .sioq_hi_id = id,
-                    });
-                    return;
+                if (self.reader.sioq) |*sq| {
+                    var wbuf: [320]u8 = undefined;
+                    const wname = std.fmt.bufPrint(&wbuf, "{s}.weight", .{name}) catch name;
+                    if (sq.quantDescId(name) orelse sq.quantDescId(wname)) |id| {
+                        if (self.dry) return;
+                        const p_sq: wo.Params = .{ .rows = 1, .n = @intCast(n), .k = @intCast(k), .format = .bf16, .group = 64, .scale_kind = .bf16, .global_scale = 1 };
+                        try self.matrices.put(mem, try mem.dupe(u8, name), .{
+                            .weight = self.dummy,
+                            .scales = self.dummy,
+                            .biases = self.dummy,
+                            .params = p_sq,
+                            .sioq_hi_id = id,
+                        });
+                        return;
+                    }
                 }
             }
             const scale = switch (recipe.format) {

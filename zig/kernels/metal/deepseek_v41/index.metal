@@ -485,26 +485,34 @@ inline void tf_ix_dec_row(const device uchar* Q, const device uchar* QS, const d
       }
       p[q] = float(h);
 #else
-      float acc = 0.0f;
-      if (aligned) {
-        const device uint* ikw = (const device uint*)(ik + 16u * q);
-        UNR for (uint w = 0u; w < 4u; ++w) {
-          const uint v = ikw[w];
-          const uint b0 = 32u * q + 8u * w;
-          acc += float(qh[b0 + 0u]) * float(tf_ix_lut[(v >>  0u) & 0xFu]);
-          acc += float(qh[b0 + 1u]) * float(tf_ix_lut[(v >>  4u) & 0xFu]);
-          acc += float(qh[b0 + 2u]) * float(tf_ix_lut[(v >>  8u) & 0xFu]);
-          acc += float(qh[b0 + 3u]) * float(tf_ix_lut[(v >> 12u) & 0xFu]);
-          acc += float(qh[b0 + 4u]) * float(tf_ix_lut[(v >> 16u) & 0xFu]);
-          acc += float(qh[b0 + 5u]) * float(tf_ix_lut[(v >> 20u) & 0xFu]);
-          acc += float(qh[b0 + 6u]) * float(tf_ix_lut[(v >> 24u) & 0xFu]);
-          acc += float(qh[b0 + 7u]) * float(tf_ix_lut[(v >> 28u) & 0xFu]);
-        }
-      } else {
+      const uchar qsb = QS[qs_at + lane * 4u + q];
+      if (__builtin_expect(qsb < 3u || qsb > 243u, 0)) {
+        float acc = 0.0f;
         for (uint i = 32u * q; i < 32u * q + 32u; ++i)
-          acc += float(qh[i]) * float(tf_ix_lut[(ik[i >> 1] >> (4u * (i & 1u))) & 0xFu]);
+          acc += (float(qh[i]) * qsv[q]) * float(tf_ix_lut[(ik[i >> 1] >> (4u * (i & 1u))) & 0xFu]);
+        p[q] = acc;
+      } else {
+        float acc = 0.0f;
+        if (aligned) {
+          const device uint* ikw = (const device uint*)(ik + 16u * q);
+          UNR for (uint w = 0u; w < 4u; ++w) {
+            const uint v = ikw[w];
+            const uint b0 = 32u * q + 8u * w;
+            acc += float(qh[b0 + 0u]) * float(tf_ix_lut[(v >>  0u) & 0xFu]);
+            acc += float(qh[b0 + 1u]) * float(tf_ix_lut[(v >>  4u) & 0xFu]);
+            acc += float(qh[b0 + 2u]) * float(tf_ix_lut[(v >>  8u) & 0xFu]);
+            acc += float(qh[b0 + 3u]) * float(tf_ix_lut[(v >> 12u) & 0xFu]);
+            acc += float(qh[b0 + 4u]) * float(tf_ix_lut[(v >> 16u) & 0xFu]);
+            acc += float(qh[b0 + 5u]) * float(tf_ix_lut[(v >> 20u) & 0xFu]);
+            acc += float(qh[b0 + 6u]) * float(tf_ix_lut[(v >> 24u) & 0xFu]);
+            acc += float(qh[b0 + 7u]) * float(tf_ix_lut[(v >> 28u) & 0xFu]);
+          }
+        } else {
+          for (uint i = 32u * q; i < 32u * q + 32u; ++i)
+            acc += float(qh[i]) * float(tf_ix_lut[(ik[i >> 1] >> (4u * (i & 1u))) & 0xFu]);
+        }
+        p[q] = acc * qsv[q];
       }
-      p[q] = acc * qsv[q];
 #endif
     }
     const float prod = ((p[0] * tf_ix_e8m0(ks[0])) + (p[1] * tf_ix_e8m0(ks[1]))) + ((p[2] * tf_ix_e8m0(ks[2])) + (p[3] * tf_ix_e8m0(ks[3])));

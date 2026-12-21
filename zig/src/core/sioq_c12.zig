@@ -41,10 +41,25 @@ pub const Header = struct {
     esc_exps: []const u8,
 };
 
-pub fn maxBytes(n_elems: usize) usize {
+fn checkedFixedPrefix(n_elems: usize, n_blocks: usize) Error!usize {
+    const d4 = std.math.mul(usize, n_blocks, 16) catch return error.Overflow;
+    var acc: usize = 16;
+    acc = std.math.add(usize, acc, n_blocks) catch return error.Overflow;
+    acc = std.math.add(usize, acc, d4) catch return error.Overflow;
+    acc = std.math.add(usize, acc, n_elems) catch return error.Overflow;
+    return std.math.add(usize, acc, 4) catch return error.Overflow;
+}
+
+fn blockCount(n_elems: usize) Error!usize {
+    const padded = std.math.add(usize, n_elems, 31) catch return error.Overflow;
+    return padded / 32;
+}
+
+pub fn maxBytes(n_elems: usize) Error!usize {
     if (n_elems == 0) return 20;
-    const n_blocks = (n_elems + 31) / 32;
-    return 16 + n_blocks + (n_blocks * 16) + n_elems + 4 + n_elems;
+    const n_blocks = ((n_elems - 1) / 32) + 1;
+    const prefix = try checkedFixedPrefix(n_elems, n_blocks);
+    return std.math.add(usize, prefix, n_elems) catch return error.Overflow;
 }
 
 pub fn isMagic(blob: []const u8) bool {
@@ -60,8 +75,8 @@ pub fn parse(blob: []const u8) Error!Header {
     if (magic != MAGIC or version != VERSION or flags != FLAGS) return error.BadMagic;
     const n_elems = std.math.cast(usize, ne64) orelse return error.InvalidArg;
     if (n_elems == 0) return error.InvalidArg;
-    const n_blocks = (n_elems + 31) / 32;
-    const fixed_prefix = 16 + n_blocks + (n_blocks * 16) + n_elems + 4;
+    const n_blocks = try blockCount(n_elems);
+    const fixed_prefix = try checkedFixedPrefix(n_elems, n_blocks);
     if (blob.len < fixed_prefix) return error.Truncated;
 
     const base_exp = blob[16 .. 16 + n_blocks];
@@ -72,7 +87,7 @@ pub fn parse(blob: []const u8) Error!Header {
     const esc_cnt_off = sm_off + n_elems;
     const esc_count: usize = std.mem.readInt(u32, blob[esc_cnt_off..][0..4], .little);
     const esc_off = esc_cnt_off + 4;
-    if (esc_off + esc_count > blob.len) return error.Truncated;
+    if (esc_count > blob.len - esc_off) return error.Truncated;
 
     return .{
         .n_elems = n_elems,
@@ -87,8 +102,8 @@ pub fn parse(blob: []const u8) Error!Header {
 pub fn encode(bf16_in: []const u16, out_blob: []u8) Error!usize {
     const n_elems = bf16_in.len;
     if (n_elems == 0) return error.InvalidArg;
-    const n_blocks = (n_elems + 31) / 32;
-    const fixed_prefix = 16 + n_blocks + (n_blocks * 16) + n_elems + 4;
+    const n_blocks = try blockCount(n_elems);
+    const fixed_prefix = try checkedFixedPrefix(n_elems, n_blocks);
     if (out_blob.len < fixed_prefix) return error.Overflow;
 
     std.mem.writeInt(u32, out_blob[0..4], MAGIC, .little);
@@ -157,9 +172,10 @@ pub fn decode(blob: []const u8, out_bf16: []u16) Error!void {
         for (0..lim) |i| {
             const byte_d = d4_blk[i >> 1];
             const nib: u8 = if ((i & 1) != 0) (byte_d >> 4) else (byte_d & 0x0F);
-            const exp: u8 = if (nib <= 13)
-                max_e -% nib
-            else if (nib == 14)
+            const exp: u8 = if (nib <= 13) blk: {
+                if (nib > max_e) return error.InvalidArg;
+                break :blk max_e - nib;
+            } else if (nib == 14)
                 0
             else blk: {
                 if (esc_pos >= h.esc_exps.len) return error.InvalidArg;
@@ -180,11 +196,13 @@ pub fn decodeRowSlice(blob: []const u8, cols: usize, row_lo: usize, row_len: usi
     if (cols == 0 or (cols % 32) != 0) return error.InvalidArg;
     if ((h.n_elems % cols) != 0) return error.InvalidArg;
     const total_rows = h.n_elems / cols;
-    if (row_lo + row_len > total_rows or out_bf16.len != row_len * cols) return error.InvalidArg;
+    const row_end = std.math.add(usize, row_lo, row_len) catch return error.Overflow;
+    const need_out = std.math.mul(usize, row_len, cols) catch return error.Overflow;
+    if (row_end > total_rows or out_bf16.len != need_out) return error.InvalidArg;
 
     const bpr = cols / 32;
     const b_start = row_lo * bpr;
-    const b_end = (row_lo + row_len) * bpr;
+    const b_end = row_end * bpr;
 
     // Count escapes in blocks [0 .. b_start) to locate the starting escape offset in O(b_start).
     var esc_pos: usize = 0;
@@ -204,9 +222,10 @@ pub fn decodeRowSlice(blob: []const u8, cols: usize, row_lo: usize, row_len: usi
         for (0..32) |i| {
             const byte_d = d4_blk[i >> 1];
             const nib: u8 = if ((i & 1) != 0) (byte_d >> 4) else (byte_d & 0x0F);
-            const exp: u8 = if (nib <= 13)
-                max_e -% nib
-            else if (nib == 14)
+            const exp: u8 = if (nib <= 13) blk: {
+                if (nib > max_e) return error.InvalidArg;
+                break :blk max_e - nib;
+            } else if (nib == 14)
                 0
             else blk: {
                 if (esc_pos >= h.esc_exps.len) return error.InvalidArg;
@@ -223,7 +242,8 @@ pub fn decodeRowSlice(blob: []const u8, cols: usize, row_lo: usize, row_len: usi
 /// Precompute per-row escape prefix offsets (`out_row_esc[r]` = starting index in `esc_exps` for row `r`).
 pub fn buildRowEscOffsets(blob: []const u8, rows: usize, cols: usize, out_row_esc: []u32) Error!void {
     const h = try parse(blob);
-    if (cols == 0 or (cols % 32) != 0 or rows * cols != h.n_elems or out_row_esc.len != rows) return error.InvalidArg;
+    const total = std.math.mul(usize, rows, cols) catch return error.Overflow;
+    if (cols == 0 or (cols % 32) != 0 or total != h.n_elems or out_row_esc.len != rows) return error.InvalidArg;
     const bpr = cols / 32;
     var esc_pos: u32 = 0;
     for (0..rows) |r| {
@@ -246,7 +266,7 @@ test "sioq_c12: exhaustive 65536/65536 0-ULP BF16 roundtrip" {
     defer a.free(all);
     for (all, 0..) |*v, i| v.* = @intCast(i);
 
-    const blob = try a.alloc(u8, maxBytes(all.len));
+    const blob = try a.alloc(u8, try maxBytes(all.len));
     defer a.free(blob);
     const used = try encode(all, blob);
 
@@ -283,7 +303,7 @@ test "sioq_c12: realistic LLM BF16 weights compress to ~12.25 bpw with 0-ULP exa
         const bits: u32 = @bitCast(val);
         v.* = @truncate(bits >> 16);
     }
-    const blob = try a.alloc(u8, maxBytes(n_elems));
+    const blob = try a.alloc(u8, try maxBytes(n_elems));
     defer a.free(blob);
     const used = try encode(src, blob);
     const bpw = @as(f64, @floatFromInt(used)) * 8.0 / @as(f64, @floatFromInt(n_elems));
@@ -293,4 +313,22 @@ test "sioq_c12: realistic LLM BF16 weights compress to ~12.25 bpw with 0-ULP exa
     defer a.free(dec);
     try decode(blob[0..used], dec);
     try std.testing.expectEqualSlices(u16, src, dec);
+}
+
+test "sioq_c12: rejects exponent delta underflow and maxBytes overflow" {
+    try std.testing.expectError(error.Overflow, maxBytes(std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(usize, 20), try maxBytes(0));
+    try std.testing.expectEqual(@as(usize, 16 + 1 + 16 + 32 + 4 + 32), try maxBytes(32));
+
+    var blob: [16 + 1 + 16 + 32 + 4]u8 = @splat(0);
+    std.mem.writeInt(u32, blob[0..4], MAGIC, .little);
+    std.mem.writeInt(u16, blob[4..6], VERSION, .little);
+    std.mem.writeInt(u16, blob[6..8], FLAGS, .little);
+    std.mem.writeInt(u64, blob[8..16], 32, .little);
+    blob[16] = 0; // base_exp[0]
+    blob[17] = 0x01; // nib 0 = 1 > base_exp 0
+
+    var out: [32]u16 = @splat(0);
+    try std.testing.expectError(error.InvalidArg, decode(&blob, &out));
+    try std.testing.expectError(error.InvalidArg, decodeRowSlice(&blob, 32, 0, 1, &out));
 }

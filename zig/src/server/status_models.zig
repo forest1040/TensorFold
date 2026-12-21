@@ -73,10 +73,8 @@ pub fn models(srv: *Server, conn: *Conn, a: Allocator) !void {
 fn modelsBody(srv: *Server, a: Allocator) !json.Value {
     const o = try json.newObject(a);
     try o.put(a, "object", .{ .string = "list" });
-    const ids = if (srv.switch_sched) |sc|
-        try sc.listModelIds(a)
-    else if (srv.switch_state) |sw|
-        model_switch.modelIds(sw)
+    const ids = if (srv.switch_state) |sw|
+        if (srv.switch_sched) |sc| try sc.listModelIds(a) else model_switch.modelIds(sw)
     else
         srv.config.model_ids;
     try o.put(a, "data", .{ .array = try entries(srv, a, ids) });

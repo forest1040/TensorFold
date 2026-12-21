@@ -329,11 +329,11 @@ pub fn Gpu(comptime C: type) type {
                 const exl3 = if (g.exl3) |*v| v else return error.Qwen4RoutedLayer;
                 return exl3.project(g.backend.stream, w, x, y);
             }
-            if (Sioq != void and w.sioq_hi_id != 0) {
+            if (Sioq != void and w.sioqHiId() != 0) {
                 const sq = if (g.sioq) |*v| v else return error.Qwen4RoutedLayer;
-                return sq.projectDenseById(g.backend.stream, w.sioq_hi_id, x, y);
+                return sq.projectDenseById(g.backend.stream, w.sioqHiId(), x, y);
             }
-            if (Sioq != void and w.sioq_hi_id == 0 and w.exl3_halves == 0 and w.params.format == .bf16 and x.kind == .bf16 and y.kind == .bf16 and x.rows >= 16) {
+            if (Sioq != void and w.sioqHiId() == 0 and w.exl3_halves == 0 and w.params.format == .bf16 and x.kind == .bf16 and y.kind == .bf16 and x.rows >= 16) {
                 if (g.sioq) |*sq| {
                     const use_tc = if (std.c.getenv("TF_QWEN4_CUDA_BF16_TC")) |env_raw|
                         !std.mem.eql(u8, std.mem.trim(u8, std.mem.span(env_raw), " \t\r\n"), "0")
@@ -402,7 +402,7 @@ pub fn Gpu(comptime C: type) type {
         }
         fn hcnWeight(w: Model.Matrix) bool {
             const p = w.params;
-            return w.exl3_halves == 0 and w.sioq_hi_id == 0 and p.group == 64 and (p.format == .bf16 or (p.format == .mlx8 and p.scale_kind == .bf16));
+            return w.exl3_halves == 0 and w.sioqHiId() == 0 and p.group == 64 and (p.format == .bf16 or (p.format == .mlx8 and p.scale_kind == .bf16));
         }
         pub fn canHcnDownAct(g: *const Self, w: Model.Matrix, normed: Tensor, streams: usize) bool {
             return HcnRows.canDownAct(g.hcn_downact != null, projection_rows, w, normed, streams);
@@ -418,7 +418,7 @@ pub fn Gpu(comptime C: type) type {
         }
         pub fn supportsFusedArgmax(g: *const Self, w: Model.Matrix) bool {
             if (w.isFitq()) return false;
-            if (w.sioq_hi_id != 0) return false;
+            if (w.sioqHiId() != 0) return false;
             const proj = g.projection orelse return false;
             return proj.supportsFusedArgmax(w.params);
         }

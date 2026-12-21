@@ -112,7 +112,7 @@ pub fn Ops(comptime E: type, comptime K: type) type {
             }
             if (comptime has_quant) if (use_quant) {
                 const head_m = e.model.head;
-                const head_sioq = (comptime @hasField(@TypeOf(head_m), "sioq_hi_id")) and head_m.sioq_hi_id != 0;
+                const head_sioq = head_m.sioqHiId() != 0;
                 const head_exl3 = (comptime @hasField(@TypeOf(head_m), "exl3_halves")) and head_m.exl3_halves != 0;
                 if (!head_sioq and !head_exl3 and head_m.params.format == .bf16 and head_m.params.n == c.vocab and head_m.params.k == c.hidden) {
                     o.head_quant = try k.quantizeHead(head_m.weight, c.vocab, c.hidden, c.depth(), c.topk);

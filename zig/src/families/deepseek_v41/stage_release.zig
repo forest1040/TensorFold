@@ -277,7 +277,7 @@ test "release images: INT8-g32 and lossless SC12 stage with 0-ULP roundtrip" {
 
     var bf16_src: [4 * 64]u16 = undefined;
     for (&bf16_src, 0..) |*v, i| v.* = @intCast(0x3C00 + (i * 19) % 512);
-    const c12_buf = try a.alloc(u8, c12.maxBytes(bf16_src.len));
+    const c12_buf = try a.alloc(u8, try c12.maxBytes(bf16_src.len));
     defer a.free(c12_buf);
     const c12_len = try c12.encode(&bf16_src, c12_buf);
 
