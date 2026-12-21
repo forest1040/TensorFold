@@ -64,11 +64,16 @@ pub fn supported(device: mtl.Device, d: limits.MetalLaunch) bool {
     if (std.mem.startsWith(u8, d.name, "lane projection ") and std.mem.indexOf(u8, d.name, " reg ") != null)
         return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (std.mem.startsWith(u8, d.name, "qwen27 bytes ")) return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
+    if (std.mem.eql(u8, d.name, "Metal SiOQ k_sioq_hi6_lut64_prefill")) return device.tensorUnits();
     return !std.mem.startsWith(u8, d.name, "qwen27 q8 ") or @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
 }
 
 fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comptime assemble: bool) !Launch {
     const fun = d.name[std.mem.lastIndexOfScalar(u8, d.name, ' ').? + 1 ..];
+    if (std.mem.startsWith(u8, d.name, "Metal SiOQ ")) {
+        if (!assemble) return undefined;
+        return .{ .decl = d, .function = fun, .here = sources.core_sioq_hi6_lut64, .pre_m5 = sources.core_sioq_hi6_lut64 };
+    }
     if (std.mem.startsWith(u8, d.name, "Metal FITQ ")) {
         if (!assemble) return undefined;
         return .{ .decl = d, .function = fun, .here = sources.core_fitq_rot_gemv, .pre_m5 = sources.core_fitq_rot_gemv, .language = .{ 3, 2 }, .math_functions = .precise };

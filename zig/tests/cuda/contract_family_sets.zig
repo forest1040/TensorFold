@@ -86,6 +86,7 @@ pub const Sets = struct {
     exl3_mul1_rot: *@import("contract_exl3_mul1_rot.zig").Set,
     exl3_mul1_prompt: *@import("contract_exl3_mul1_prompt.zig").Set,
     ling: *@import("contract_ling.zig").Set,
+    sioq_v098: *@import("contract_sioq_v098.zig").Set,
 
     pub fn init(gpu: check.Gpu, s: cuda.Stream, controls: cuda.Module, a: std.mem.Allocator, list: *std.ArrayList(g.Kernel), affine4: *cuda.qlinear.Affine4Kernels, cap: u32) !Sets {
         const bf16_experts = try @import("contract_experts_bf16.zig").Set.init(gpu, s, a, list);
@@ -274,6 +275,8 @@ pub const Sets = struct {
         errdefer exl3_mul1_prompt.deinit();
         const ling = try @import("contract_ling.zig").Set.init(gpu, s, a, list);
         errdefer ling.deinit();
+        const sioq_v098 = try @import("contract_sioq_v098.zig").Set.init(gpu, s, a, list);
+        errdefer sioq_v098.deinit();
         return .{
             .gpa = gpu.gpa,
             .bf16_experts = bf16_experts,
@@ -351,10 +354,12 @@ pub const Sets = struct {
             .exl3_mul1_prompt = exl3_mul1_prompt,
             .flashnext_scale_idx = flashnext_scale_idx,
             .ling = ling,
+            .sioq_v098 = sioq_v098,
         };
     }
 
     pub fn deinit(sets: Sets) void {
+        sets.sioq_v098.deinit();
         sets.exl3_mul1_prompt.deinit();
         sets.exl3_mul1_rot.deinit();
         sets.exl3_mul1_k8.deinit();

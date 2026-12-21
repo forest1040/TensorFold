@@ -316,6 +316,15 @@ pub const kernels = [_]Kernel{
     .{ .name = "fitq_fuse", .flags = &.{"-O3"}, .min_sm = 80 }, // FITQ fused norm/SiLU activation producers
     .{ .name = "fitq_moe", .flags = &.{"-O3"}, .min_sm = 80 }, // FITQ uniform routed-expert kernels and plan split
     .{ .name = "fitq_mix", .flags = &.{"-O3"}, .min_sm = 80 }, // FITQ compact 1D mixed-code routed-expert kernels
+    .{ .name = "sioq_hi6_decode", .flags = &.{"-O3"}, .min_sm = 80, .arch_specific = true }, // SiOQ v0.9.8 HI6 decode
+    .{ .name = "sioq_hi6_prefill", .flags = &.{"-O3"}, .min_sm = 80, .arch_specific = true }, // SiOQ v0.9.8 HI6 prefill
+    .{ .name = "sioq_hi6_quant", .flags = &.{"-O3"}, .min_sm = 80 }, // SiOQ v0.9.8 FWHT-128/wide INT8 quantizers
+    .{ .name = "sioq_hi6_reset", .flags = &.{"-O3"}, .min_sm = 80 }, // SiOQ v0.9.8 canonical ReSET nvfp4r decode
+    .{ .name = "sioq_hsq4_legacy", .flags = &.{"-O3"}, .min_sm = 70 }, // SiOQ v0.9.8 legacy HSQ4_GAUSS_G16 ABI
+    .{ .name = "sioq_hsq4_decode", .flags = &.{"-O3"}, .min_sm = 70 }, // SiOQ v0.9.8 HSQ4_GAUSS_G16 decode
+    .{ .name = "sioq_hsq4_prefill", .flags = &.{"-O3"}, .min_sm = 70 }, // SiOQ v0.9.8 HSQ4_GAUSS_G16 prefill
+    .{ .name = "sioq_hsq4_quant", .flags = &.{"-O3"}, .min_sm = 70 }, // SiOQ v0.9.8 HSQ4 quant/cast/bcast
+    .{ .name = "sioq_hsq4_moe", .flags = &.{"-O3"}, .min_sm = 70 }, // SiOQ v0.9.8 routed HSQ4 MoE
 };
 
 /// Production CUDA images constructed beside the main catalog by cuda.zig.
