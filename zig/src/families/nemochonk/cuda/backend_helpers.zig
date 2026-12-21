@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const lanes = @import("lanes");
 const State = @import("state.zig").State;
+const vision = @import("vision.zig");
 
 pub const window: u32 = 16;
 
@@ -17,6 +18,7 @@ pub const Slot = struct {
     held_parents: [16]i32 = @splat(-1),
     held_count: u32 = 0,
     held_is_tree: bool = false,
+    vis: vision.SlotState = .{},
 };
 
 // Calibrated verify window costs (ms) for bit-exact LBF11 BF16 + native MXFP4 with CUDA Graphs.
@@ -68,6 +70,11 @@ pub fn copyVerifyRows(
             try dst.copyFrom(j * H * 2, slot_base_ptr + @as(usize, row_idx) * H * 2, H * 2, stream.handle);
         }
     }
+}
+
+pub fn copyHeldSlots(slots: []const Slot, slot: usize, out: []u32) !void {
+    if (out.len > slots[slot].held_count) return error.TooFewDrafts;
+    @memcpy(out, slots[slot].held[0..out.len]);
 }
 
 pub fn dupeHeldTree(rec: *const Slot, gpa: std.mem.Allocator) !?lanes.stream.Held {

@@ -45,6 +45,23 @@ pub fn bindRefs(e: mtl.ComputeEncoder, refs: anytype) void {
     inline for (refs, 0..) |r, idx| e.setBuffer(r.buf, r.off, idx);
 }
 
+const RoundScratch = @import("round.zig").Scratch;
+const sioq_k = @import("sioq.zig");
+
+/// Dispatches either a SiOQ v0.9.8 (`HI6_LUT64` / `HI6_G128`) projection or the existing BF16/LBF11 dense path.
+pub inline fn denseMat(x: Ctx, e: mtl.ComputeEncoder, x_in: Ref, x_aux: ?Ref, x_mode: kernels.XMode, w: kernels.DenseWeight, y: Ref, out_f32: bool, out_wv: bool, a: kernels.DenseArgs) void {
+    if (w.sioq) |mat| {
+        const sq_sc = &(x.sc.sioq_sc orelse @panic("nemochonk: SIOQ scratch not initialized"));
+        sioq_k.encodeSioq(&x.k.sioq, sq_sc, e, mat, x_in, y, out_f32, a);
+        return;
+    }
+    x.k.denseEx(e, x_in, x_aux, x_mode, w, y, out_f32, out_wv, a, x.sc.ref("lbf11_xp"));
+}
+
+pub inline fn denseMatWv(x: Ctx, e: mtl.ComputeEncoder, x_in: Ref, w: kernels.DenseWeight, y: Ref, out_f32: bool, a: kernels.DenseArgs) void {
+    denseMat(x, e, x_in, null, .bf16, w, y, out_f32, false, a);
+}
+
 pub fn denseUnpack(k: *const kernels.Kernels, e: mtl.ComputeEncoder, x_ref: Ref, w: kernels.DenseWeight, y_ref: Ref, out_f32: bool, a: kernels.DenseArgs, xp_wv: ?Ref, unpack_buf: Ref) void {
     if (a.rows >= 17 and w.raw_freed) {
         if (w.lbf11) |lw| {
@@ -66,6 +83,23 @@ pub fn encodeGdpProj(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp) void 
     const sc = x.sc;
     const H = c.hidden;
     const stride = c.gdpQkvgDbDim();
+    if (g.qkvg_sioq) |sp| {
+        const parts = [_]struct { w: kernels.DenseWeight, n: u32 }{
+            .{ .w = sp.wq, .n = c.gdpQDim() },
+            .{ .w = sp.wk, .n = c.gdpKDim() },
+            .{ .w = sp.wv, .n = c.gdpVDim() },
+            .{ .w = sp.wg, .n = c.gdpOutDim() },
+            .{ .w = sp.wd, .n = c.gdp_heads },
+            .{ .w = sp.wb, .n = c.gdp_heads * c.gdp_householder },
+        };
+        var off: usize = 0;
+        for (parts, 0..) |pt, i| {
+            if (i > 0) sync(e);
+            denseMatWv(x, e, sc.ref("x_mixer"), pt.w, sc.ref("qkvg").at(off * 2), false, .{ .K = H, .N = pt.n, .rows = sc.rows, .x_stride = H, .y_stride = stride });
+            off += pt.n;
+        }
+        return;
+    }
 
     const da = kernels.DenseArgs{ .K = H, .N = stride, .rows = sc.rows, .x_stride = H, .y_stride = stride };
     if (sc.rows >= 17 and g.qkvg_fused.raw_freed) {
@@ -227,24 +261,43 @@ pub fn runGdp(x: Ctx, e: mtl.ComputeEncoder, gdp_idx: u32, g: *const weights.Gdp
     }
     sync(e);
 
-    k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
+    denseMat(x, e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
         .K = c.gdpOutDim(),
         .N = H,
         .rows = sc.rows,
         .x_stride = c.gdpOutDim(),
         .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    });
 }
 
-pub fn encodeDsaProj(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, rows: u32, stride: u32) void {
+pub fn encodeDsaProjTo(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, dst: Ref, rows: u32, stride: u32) void {
     const H = x.c.hidden;
-    x.k.denseEx(e, x.sc.ref("x_mixer"), x.sc.ref("x_mixer_aux"), x.auxMode(rows), d.qkv_fused, x.sc.ref("dsa_qkv"), false, false, .{
+    if (d.qkv_sioq) |sp| {
+        const qd = x.c.attn_heads * x.c.head_dim;
+        const kvd = x.c.kv_heads * x.c.head_dim;
+        const xin = x.sc.ref("x_mixer");
+        denseMatWv(x, e, xin, sp.wq, dst, false, .{ .K = H, .N = qd, .rows = rows, .x_stride = H, .y_stride = stride });
+        sync(e);
+        denseMatWv(x, e, xin, sp.wk, dst.at(@as(usize, qd) * 2), false, .{ .K = H, .N = kvd, .rows = rows, .x_stride = H, .y_stride = stride });
+        sync(e);
+        denseMatWv(x, e, xin, sp.wv, dst.at(@as(usize, qd + kvd) * 2), false, .{ .K = H, .N = kvd, .rows = rows, .x_stride = H, .y_stride = stride });
+        if (sp.ix_wk) |iw| {
+            sync(e);
+            denseMatWv(x, e, xin, iw, dst.at(@as(usize, qd + 2 * kvd) * 2), false, .{ .K = H, .N = x.c.ix_dim, .rows = rows, .x_stride = H, .y_stride = stride });
+        }
+        return;
+    }
+    x.k.denseEx(e, x.sc.ref("x_mixer"), x.sc.ref("x_mixer_aux"), x.auxMode(rows), d.qkv_fused, dst, false, false, .{
         .K = H,
         .N = stride,
         .rows = rows,
         .x_stride = H,
         .y_stride = stride,
     }, null);
+}
+
+pub fn encodeDsaProj(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, rows: u32, stride: u32) void {
+    encodeDsaProjTo(x, e, d, x.sc.ref("dsa_qkv"), rows, stride);
 }
 
 pub fn runDsa(
@@ -291,13 +344,13 @@ pub fn runDsa(
             .y_stride = H,
             .eps = c.ix_norm_eps,
         });
-        k.denseWv(e, sc.ref("x_mixer"), ix.weights_proj, sc.ref("ix_w"), false, .{
+        denseMatWv(x, e, sc.ref("x_mixer"), ix.weights_proj, sc.ref("ix_w"), false, .{
             .K = H,
             .N = c.ix_heads,
             .rows = rows,
             .x_stride = H,
             .y_stride = c.ix_heads,
-        }, null);
+        });
     };
     sync(e);
 
@@ -305,13 +358,13 @@ pub fn runDsa(
     const ln_b = if (d.indexer) |*ix| ix.k_norm_b else sc.ref("dsa_qkv");
     k.dsaKvIxWrite(e, sc.ref("dsa_qkv"), .{ .buf = kv_cache }, ln_w, ln_b, .{ .buf = ix_cache }, mrows, dsa_args);
     if (d.indexer) |*ix| if (sparse_active) {
-        k.denseWv(e, sc.ref("ix_qn"), ix.wq_b, sc.ref("ix_q"), false, .{
+        denseMatWv(x, e, sc.ref("ix_qn"), ix.wq_b, sc.ref("ix_q"), false, .{
             .K = H,
             .N = c.ix_heads * c.ix_dim,
             .rows = rows,
             .x_stride = H,
             .y_stride = c.ix_heads * c.ix_dim,
-        }, null);
+        });
     };
     sync(e);
 
@@ -341,13 +394,13 @@ pub fn runDsa(
     }
     sync(e);
 
-    k.denseWv(e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
+    denseMatWv(x, e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
         .K = q_dim,
         .N = H,
         .rows = rows,
         .x_stride = q_dim,
         .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    });
 }
 
 pub fn runDenseFfn(x: Ctx, e: mtl.ComputeEncoder, df: *const weights.DenseFfn, rows: u32) void {
@@ -356,22 +409,22 @@ pub fn runDenseFfn(x: Ctx, e: mtl.ComputeEncoder, df: *const weights.DenseFfn, r
     const sc = x.sc;
     const wv_act = (rows >= 6 and rows <= 16 and df.w1.lbf11 != null and df.w2.lbf11 != null and
         k.lbf11ChainWv(c.hidden, c.dense_inter, c.hidden, rows));
-    k.denseEx(e, sc.ref("x_ffn"), sc.ref("x_ffn_aux"), x.auxMode(rows), df.w1, sc.ref("dense_act"), false, wv_act, .{
+    denseMat(x, e, sc.ref("x_ffn"), sc.ref("x_ffn_aux"), x.auxMode(rows), df.w1, sc.ref("dense_act"), false, wv_act, .{
         .K = c.hidden,
         .N = c.dense_inter,
         .rows = rows,
         .x_stride = c.hidden,
         .y_stride = c.dense_inter,
         .clamp_scale = c.clamp_scale,
-    }, x.sc.ref("lbf11_xp"));
+    });
     sync(e);
-    k.denseEx(e, sc.ref("dense_act"), sc.ref("dense_act"), if (wv_act) .wv else .bf16, df.w2, sc.ref("f_out"), false, false, .{
+    denseMat(x, e, sc.ref("dense_act"), sc.ref("dense_act"), if (wv_act) .wv else .bf16, df.w2, sc.ref("f_out"), false, false, .{
         .K = c.dense_inter,
         .N = c.hidden,
         .rows = rows,
         .x_stride = c.dense_inter,
         .y_stride = c.hidden,
-    }, x.sc.ref("lbf11_xp"));
+    });
 }
 
 // --- MoE individual stage helpers (cleanly composable for both standalone & concurrent Mixer||MoE schedules!) ---

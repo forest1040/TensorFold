@@ -76,13 +76,13 @@ pub fn runGdpMoeConcurrent(
         e.dispatchGroups(mtl.Size.of(ca.h_num, ca.rows, 1), mtl.Size.of(32, 1, 1));
         layer.sync(e);
 
-        k.denseWv(e, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{
+        layer.denseMatWv(x, e, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{
             .K = c.gdpOutDim(),
             .N = H,
             .rows = rows,
             .x_stride = c.gdpOutDim(),
             .y_stride = H,
-        }, sc.ref("lbf11_xp"));
+        });
         layer.sync(e);
 
         k.wideWriteRead(e, sc.ref("streams"), sc.ref("m_out"), null, attn_conn.write_logit, attn_conn.ret_logit, ffn_conn.read_logit, ffn_norm, sc.ref("x_ffn"), null, null, null, wide_args);
@@ -111,13 +111,13 @@ pub fn runGdpMoeConcurrent(
             } else {
                 k.gdpOnorm2d(e, sc.ref("gdp_u"), sc.ref("gdp_head_ss"), g.o_norm, sc.ref("gdp_y"), rows, c.norm_eps, wv_y);
                 layer.sync(e);
-                k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
+                layer.denseMat(x, e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
                     .K = c.gdpOutDim(),
                     .N = H,
                     .rows = rows,
                     .x_stride = c.gdpOutDim(),
                     .y_stride = H,
-                }, sc.ref("lbf11_xp"));
+                });
                 layer.stepRoutedStage(x, e, m, rows, &stage);
                 layer.sync(e);
             }
@@ -140,13 +140,13 @@ pub fn runGdpMoeConcurrent(
             layer.encodeMoeTopk(x, e, m, rows);
             layer.sync(e);
 
-            k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
+            layer.denseMat(x, e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
                 .K = c.gdpOutDim(),
                 .N = H,
                 .rows = rows,
                 .x_stride = c.gdpOutDim(),
                 .y_stride = H,
-            }, sc.ref("lbf11_xp"));
+            });
             layer.stepRoutedStage(x, e, m, rows, &stage);
             layer.sync(e);
         }
@@ -199,13 +199,13 @@ pub fn runGdpMoeConcurrent(
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
 
-        k.denseWv(e, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{
+        layer.denseMatWv(x, e, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{
             .K = c.gdpOutDim(),
             .N = H,
             .rows = rows,
             .x_stride = c.gdpOutDim(),
             .y_stride = H,
-        }, sc.ref("lbf11_xp"));
+        });
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
 
@@ -282,13 +282,13 @@ pub fn runDsaMoeConcurrent(
             .y_stride = H,
             .eps = c.ix_norm_eps,
         });
-        k.denseWv(e, sc.ref("x_mixer"), ix.weights_proj, sc.ref("ix_w"), false, .{
+        layer.denseMatWv(x, e, sc.ref("x_mixer"), ix.weights_proj, sc.ref("ix_w"), false, .{
             .K = H,
             .N = c.ix_heads,
             .rows = rows,
             .x_stride = H,
             .y_stride = c.ix_heads,
-        }, null);
+        });
     };
     layer.encodeMoeGateDown(x, e, m, rows);
     layer.sync(e);
@@ -298,13 +298,13 @@ pub fn runDsaMoeConcurrent(
     const ln_b = if (d.indexer) |*ix| ix.k_norm_b else sc.ref("dsa_qkv");
     k.dsaKvIxWrite(e, sc.ref("dsa_qkv"), .{ .buf = kv_cache }, ln_w, ln_b, .{ .buf = ix_cache }, mrows, dsa_args);
     if (d.indexer) |*ix| if (sparse_active) {
-        k.denseWv(e, sc.ref("ix_qn"), ix.wq_b, sc.ref("ix_q"), false, .{
+        layer.denseMatWv(x, e, sc.ref("ix_qn"), ix.wq_b, sc.ref("ix_q"), false, .{
             .K = H,
             .N = c.ix_heads * c.ix_dim,
             .rows = rows,
             .x_stride = H,
             .y_stride = c.ix_heads * c.ix_dim,
-        }, null);
+        });
     };
     layer.encodeMoeTopk(x, e, m, rows);
     layer.sync(e);
@@ -354,13 +354,13 @@ pub fn runDsaMoeConcurrent(
     }
 
     // DSA wo(dsa_y -> m_out) || next routed MoE stage (xp_w2_nax on prefill!)
-    k.denseWv(e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
+    layer.denseMatWv(x, e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
         .K = q_dim,
         .N = H,
         .rows = rows,
         .x_stride = q_dim,
         .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    });
     layer.stepRoutedStage(x, e, m, rows, &stage);
     layer.sync(e);
 

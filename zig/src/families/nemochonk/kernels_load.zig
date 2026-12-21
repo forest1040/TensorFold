@@ -169,10 +169,12 @@ pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {
     k.dsa_tree_commit_kv = try mtl.Pipeline.init(device, lib, "nc_dsa_tree_commit_kv", false);
 
     k.vis = try VisionPipelines.init(device, lib);
+    k.sioq = try @import("sioq.zig").Pipelines.init(device, lib);
     return k;
 }
 
 pub fn deinit(k: *Kernels) void {
+    k.sioq.deinit();
     k.vis.deinit();
     k.lbf11.deinit();
     for (0..3) |i| k.bf16_lmhead_tree[i].deinit();

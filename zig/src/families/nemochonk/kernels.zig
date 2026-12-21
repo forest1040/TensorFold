@@ -5,6 +5,7 @@ const abi = @import("kernels_abi.zig");
 const loader = @import("kernels_load.zig");
 const lbf = @import("kernels_lbf11.zig");
 const prefill_k = @import("kernels_prefill.zig");
+const sioq_k = @import("sioq.zig");
 pub const Lbf11SampleArgs = lbf.Lbf11SampleArgs;
 
 pub const Ref = abi.Ref;
@@ -142,11 +143,11 @@ pub const Kernels = struct {
     dsa_tree_mqa_merge: mtl.Pipeline,
     dsa_tree_commit_kv: mtl.Pipeline,
     vis: loader.VisionPipelines,
+    sioq: sioq_k.Pipelines,
 
     pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {
         return loader.init(device, lib);
     }
-
     pub fn deinit(k: *Kernels) void {
         loader.deinit(k);
     }

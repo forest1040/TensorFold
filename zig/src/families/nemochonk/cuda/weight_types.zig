@@ -14,6 +14,7 @@ const DenseWeight = kernels.DenseWeight;
 pub const LoadOptions = struct {
     load_mtp: bool = true,
     build_shortlist: bool = false,
+    load_vision: bool = false,
 };
 
 pub const WideConn = struct {
@@ -51,8 +52,18 @@ pub fn precomputeReadSc(v: [3]f32) [3]f32 {
     return out;
 }
 
+pub const GdpSplit = struct {
+    wq: DenseWeight,
+    wk: DenseWeight,
+    wv: DenseWeight,
+    wg: DenseWeight,
+    wd: DenseWeight,
+    wb: DenseWeight,
+};
+
 pub const Gdp = struct {
     qkvg_fused: DenseWeight,
+    qkvg_sioq: ?GdpSplit = null,
     wo: DenseWeight,
     conv_q: Ref,
     conv_k: Ref,
@@ -71,8 +82,16 @@ pub const Indexer = struct {
     weights_proj: DenseWeight,
 };
 
+pub const DsaSplit = struct {
+    wq: DenseWeight,
+    wk: DenseWeight,
+    wv: DenseWeight,
+    ix_wk: ?DenseWeight = null,
+};
+
 pub const Dsa = struct {
     qkv_fused: DenseWeight,
+    qkv_sioq: ?DsaSplit = null,
     wo: DenseWeight,
     indexer: ?Indexer = null,
 };
@@ -87,6 +106,7 @@ pub const Moe = struct {
     shortcut_rd: [3]f32 = .{ 0, 0, 0 },
     shortcut_norm: Ref,
     gate_down_fused: DenseWeight,
+    gate_sioq: bool = false,
     gate: DenseWeight,
     router_biases: Ref,
     down_proj: DenseWeight,

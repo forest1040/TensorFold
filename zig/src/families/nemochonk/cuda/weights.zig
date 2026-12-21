@@ -6,6 +6,9 @@ const kernels = @import("kernels.zig");
 const shards_mod = @import("shards.zig");
 const wt = @import("weight_types.zig");
 const lbf11_mod = @import("weights_lbf11.zig");
+const sioq_mod = @import("cuda_sioq.zig");
+const vision = @import("vision.zig");
+const weights_sioq = @import("weights_sioq.zig");
 
 const Driver = cuda.Driver;
 const Stream = cuda.Stream;
@@ -384,8 +387,15 @@ pub const Model = struct {
     ready: usize = 0,
     head: Head = undefined,
     mtp: ?Mtp = null,
+    vision: ?vision.VisionWeights = null,
     owned: Owned,
+    sioq_pack: ?sioq_mod.StagedPack = null,
+    has_sioq: bool = false,
+    sioq_max_k: u32 = 0,
+    sioq_max_n: u32 = 0,
     total_vram_bytes: u64 = 0,
+
+    pub const loadSioq = weights_sioq.load;
 
     pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, stream: Stream, k: *const kernels.Kernels, c: Config, shards: *const Shards, opts: LoadOptions) !Model {
         var m = Model{
@@ -573,6 +583,8 @@ pub const Model = struct {
                 blk.ffn.moe.experts_lo.free();
             }
         }
+        if (m.vision) |*v| m.gpa.free(v.layers);
+        if (m.sioq_pack) |*sp| sp.deinit();
         m.owned.deinit();
         m.gpa.free(m.blocks);
     }

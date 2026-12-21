@@ -183,6 +183,9 @@ pub const Scratch = struct {
     mtp_alt_ids: mtl.Buffer, // [16, 4] u32 (Shared)
     mtp_alt_probs: mtl.Buffer, // [16, 4] f32 (Shared)
 
+    /// Optional SiOQ v0.9.8 activation/output scratch (allocated only for SIOQ0001 packs).
+    sioq_sc: ?@import("sioq.zig").Scratch = null,
+
     pub fn init(device: mtl.Device, c: *const Config, rows_max: u32, max_ctx: u32) !Scratch {
         const R: usize = rows_max;
         const H: usize = c.hidden;
@@ -211,6 +214,7 @@ pub const Scratch = struct {
         s.is_tree = false;
         s.tree_slot = 0;
         s.tree_prefix_len = 0;
+        s.sioq_sc = null;
 
         const shared_specs = .{
             .{ "ids", R * 4 },
@@ -316,10 +320,19 @@ pub const Scratch = struct {
         return .{ .buf = @field(s, field) };
     }
 
+    pub fn initSioq(s: *Scratch, device: mtl.Device, c: *const Config, max_k_override: u32, max_n_override: u32) !void {
+        if (s.sioq_sc != null) return;
+        const max_dim = @max(c.dense_inter, @max(c.hidden, @max(c.moe_inter, @max(c.dsaOutDim(), c.gdpOutDim()))));
+        const max_k = @max(max_dim, max_k_override);
+        const max_n = @max(max_dim, max_n_override);
+        s.sioq_sc = try @import("sioq.zig").Scratch.init(device, s.rows_max, max_k, max_n, s.logits_rows_max, c.vocab);
+    }
+
     pub fn buffers(s: *const Scratch, out: *std.ArrayList(mtl.Buffer), a: std.mem.Allocator) !void {
         inline for (@typeInfo(Scratch).@"struct".field_names, @typeInfo(Scratch).@"struct".field_types) |f, T| {
             if (T == mtl.Buffer) try out.append(a, @field(s, f));
         }
+        if (s.sioq_sc) |*sq| try sq.appendBuffers(out, a);
     }
 
     pub fn loadMeta(s: *Scratch, state: *const State, segs: []const Segment) !u32 {
@@ -413,6 +426,7 @@ pub const Scratch = struct {
     }
 
     pub fn deinit(s: *Scratch) void {
+        if (s.sioq_sc) |*sq| sq.deinit();
         inline for (@typeInfo(Scratch).@"struct".field_names, @typeInfo(Scratch).@"struct".field_types) |f, T| {
             if (T == mtl.Buffer) @field(s, f).deinit();
         }

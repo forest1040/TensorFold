@@ -1,4 +1,5 @@
 // Native TensorFold CUDA SM12.1 backend for Mistral 5 Nano (NemoChonk).
+pub const sioq = @import("cuda_sioq.zig");
 pub const config = @import("../config.zig");
 pub const kernel_types = @import("kernel_types.zig");
 pub const kernels = @import("kernels.zig");
@@ -18,13 +19,25 @@ pub const dflash2_weights = @import("dflash2_weights.zig");
 pub const dflash2_state = @import("dflash2_state.zig");
 pub const dflash2_forward = @import("dflash2_forward.zig");
 pub const dflash2 = @import("dflash2.zig");
+pub const vision = @import("vision.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const backend = @import("backend.zig");
 
 test {
     _ = config;
+    _ = sioq;
     _ = taps;
     _ = dflash2_config;
     _ = dflash2_kernels;
     _ = dflash2_state;
+    _ = vision;
+    // Force full semantic type-checking of NemoChonk CUDA SiOQ loader/forward/serve wiring on host.
+    _ = &weights.Model.loadSioq;
+    _ = &vision.loadFromSioq;
+    _ = &vision.encodeSlotImages;
+    _ = &vision.scatterSpans;
+    _ = &dflash2.Drafter.init;
+    _ = &layer.runGdp;
+    _ = &layer.runDsa;
+    _ = &layer.runMoeRouted;
 }

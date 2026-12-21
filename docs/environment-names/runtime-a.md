@@ -345,6 +345,7 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_NCCL_LIB` | release, tool, test | loads |
 | `TF_NEMOCHONK_DFLASH2_LBF11_NAX` | release, tool, test | other |
 | `TF_NEMOCHONK_DFLASH2_RAW_TAP` | release, tool, test | other |
+| `TF_NEMOCHONK_SIOQ_TREE_MTP` | release, tool, test | other |
 | `TF_NEMOCHONK_DFLASH2_SHORTLIST` | release, tool, test | other |
 | `TF_NEMOCHONK_DFLASH2_TREE` | release, tool, test | other |
 | `TF_NEMOCHONK_GRAPHS` | test | other |

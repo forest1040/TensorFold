@@ -25,6 +25,9 @@ pub const kimi_deps = [_][]const u8{
 /// NemoChonk (Mistral 5 Nano) kernels: one metallib, sharing nc_common.h.
 pub const nemochonk_dir = "zig/kernels/metal/nemochonk";
 pub const nemochonk_headers = [_][]const u8{ "nc_common.h", "dense_common.h", "experts_common.h", "gdp_common.h", "lbf11_common.h" };
+pub const nemochonk_deps = [_][]const u8{
+    "zig/kernels/metal/core/sioq_hi6_lut64.metal",
+};
 pub const nemochonk_kernels = [_][]const u8{
     "wide_res.metal",
     "wide_res_fast.metal",
@@ -51,6 +54,8 @@ pub const nemochonk_kernels = [_][]const u8{
     "dflash2.metal",
     "dflash2_lbf11.metal",
     "vision.metal",
+    "nc_sioq.metal",
+    "nc_sioq_mxfp4.metal",
 };
 
 /// Muse Glimmer 1.5 kernels: one metallib, sharing mg_common.h.
