@@ -14,6 +14,8 @@ pub fn Gpu(comptime C: type) type {
     const Fitq = if (@hasDecl(C, "fitq")) @import("cuda_fitq_weights.zig").Weights(C) else void;
     const SafetensorsMoe = if (@hasDecl(C, "experts") and @hasDecl(C, "grouped") and @hasDecl(C, "modelopt")) @import("cuda_safetensors_experts.zig").Experts(C) else void;
     const Norms = if (@hasDecl(C, "norms")) C.norms.Norms else void;
+    const Sioq = if (@hasDecl(C, "sioq_hi6_lut64")) @import("cuda_sioq.zig").Runtime(C) else void;
+    const sioq_h = @import("cuda_gpu_sioq.zig");
     const Projection = core.weight_only_cuda_adapter(core.weight_only, C);
     const Activation = core.hc_activation_cuda_adapter(core.hc_activation, C);
     const Pointwise = core.hc_pointwise_cuda_adapter(core.hc_pointwise, C);
@@ -37,6 +39,7 @@ pub fn Gpu(comptime C: type) type {
         exl3: ?Exl3 = null,
         fitq: ?Fitq = null,
         safetensors_moe: ?SafetensorsMoe = null,
+        sioq: ?Sioq = null,
         backend: *B,
         c: *const cfg.Config,
         rounding: core.hc_pointwise.Rounding,
@@ -146,6 +149,15 @@ pub fn Gpu(comptime C: type) type {
             if (Exl3 == void) return error.Qwen4RoutedLayer;
             g.exl3 = try Exl3.load(a, reader, g, matrices, rows, p);
         }
+        pub fn usesSioq(_: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+            return sioq_h.usesSioq(Sioq, io, dir);
+        }
+        pub fn sioqBytes(b: *B, store: *const @import("sioq_reader.zig").Store, p: *cfg.Problem) !usize {
+            return sioq_h.sioqBytes(Sioq, b, store, p);
+        }
+        pub fn loadSioq(g: *Self, a: std.mem.Allocator, store: *const @import("sioq_reader.zig").Store, rows: usize, p: *cfg.Problem) !void {
+            return sioq_h.loadSioq(Sioq, g, a, store, rows, p);
+        }
         pub fn usesSafetensorsMoe(reader: *const @import("reader.zig").Reader, c: *const cfg.Config) bool {
             return reader.checkpoint.fitq == null and SafetensorsMoe != void and SafetensorsMoe.matches(reader, c);
         }
@@ -188,6 +200,8 @@ pub fn Gpu(comptime C: type) type {
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Tfp6 != void) if (g.tfp6) |*v|
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
+            if (Sioq != void) if (g.sioq) |*v|
+                return v.expertsForward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Routed == void) return error.Qwen4RoutedLayer;
             try g.experts.?.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
         }
@@ -199,6 +213,7 @@ pub fn Gpu(comptime C: type) type {
             if (SafetensorsMoe != void) if (g.safetensors_moe) |*e| e.deinit();
             if (Exl3 != void) if (g.exl3) |*e| e.deinit();
             if (Fitq != void) if (g.fitq) |*e| e.deinit();
+            if (Sioq != void) if (g.sioq) |*e| e.deinit();
             if (Norms != void) if (g.norms) |*n| n.unload();
             inline for (.{ "lexical", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.module.unload();
             if (g.attention) |*k| {
@@ -227,26 +242,15 @@ pub fn Gpu(comptime C: type) type {
         }
         pub fn submit(_: *Self) !void {}
         pub fn profileNow(_: *Self) f64 {
-            const c = @import("sys").c;
-            var ts: c.timespec = undefined;
-            if (c.clock_gettime(c.CLOCK.MONOTONIC, &ts) != 0) return 0;
-            return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) * 1e-9;
+            return sioq_h.profileNow();
         }
         /// TF_QWEN4_PROFILE only: a timing event where a part's launches begin.
         pub fn profileStart(g: *Self) !void {
-            if (g.marks == null) {
-                var start = try C.Event.init(g.backend.driver, true);
-                errdefer start.deinit();
-                g.marks = .{ start, try C.Event.init(g.backend.driver, true) };
-            }
-            try g.marks.?[0].record(g.backend.stream);
+            return sioq_h.profileStart(C, g);
         }
         /// TF_QWEN4_PROFILE only: the part's stream seconds, after waiting for its last launch.
         pub fn profileCut(g: *Self) !f64 {
-            const m = g.marks orelse return error.Qwen4ProfileStart;
-            try m[1].record(g.backend.stream);
-            try m[1].synchronize();
-            return @as(f64, try C.Event.elapsedMs(m[0], m[1])) * 1e-3;
+            return sioq_h.profileCut(C, g);
         }
         pub fn discard(_: *Self) void {}
         fn view(comptime V: type, t: *const Tensor) !V {
@@ -257,12 +261,7 @@ pub fn Gpu(comptime C: type) type {
         }
         /// Place a contiguous projection in a strided column range with one device copy.
         pub fn copyPacked(g: *Self, out: Tensor, col: usize, y: Tensor) !void {
-            const b = g.backend;
-            try b.enter();
-            if (out.buffer.d != b.driver or y.buffer.d != b.driver) return error.Qwen4DeviceContext;
-            const copy = try @import("cuda_packed_copy.zig").packedCopy(C.abi.Memcpy2D, out, col, y);
-            if (g.copy_cols != null) return g.copyCols(out, col, y);
-            try b.driver.check(b.driver.api.cuMemcpy2DAsync_v2(&copy, b.stream.handle), "qwen4 projection pack");
+            return sioq_h.copyPacked(C, g, out, col, y);
         }
         /// Group two compatible EXL3 projections. A refusal queues no work.
         pub fn pairedExperts(g: *Self, arena: *Scratch, layer: usize, l: *const Model.Layer, x: Tensor, logits: Tensor) !?Tensor {
@@ -307,6 +306,10 @@ pub fn Gpu(comptime C: type) type {
                 const exl3 = if (g.exl3) |*v| v else return error.Qwen4RoutedLayer;
                 return exl3.project(g.backend.stream, w, x, y);
             }
+            if (Sioq != void and w.sioqHiId() != 0) {
+                const sq = if (g.sioq) |*v| v else return error.Qwen4RoutedLayer;
+                return sq.projectDenseById(g.backend.stream, w.sioqHiId(), x, y);
+            }
             if (x.rows > projection_rows) return error.Qwen4ProjectionShape;
             const input = try view(Projection.View, &x);
             const weight = raw(Projection.View, &w.weight);
@@ -326,19 +329,7 @@ pub fn Gpu(comptime C: type) type {
         }
         /// Copy all projected columns in one launch or fall back to row copies.
         pub fn packColumns(g: *Self, y: Tensor, out: Tensor, col: usize) !bool {
-            if (!g.projection.?.fast_enabled) return false;
-            const f = g.pack_columns orelse return false;
-            if (y.kind != .bf16 or out.kind != .bf16 or y.rows == 0 or y.rows != out.rows or y.width == 0 or col > out.width or y.width > out.width - col) return error.Qwen4ProjectionShape;
-            const from = try g.range(y.buffer, y.offset, try y.bytes());
-            const to = try g.range(out.buffer, out.offset, try out.bytes());
-            var args: C.Args = .{};
-            args.add(@as(u64, @intCast(from.address)));
-            args.add(@as(u64, @intCast(to.address)));
-            args.add(@as(c_int, @intCast(y.width)));
-            args.add(@as(c_int, @intCast(out.width)));
-            args.add(@as(c_int, @intCast(col)));
-            try C.launch.launch(f, .{ .grid = .{ .x = @intCast((y.width + 255) / 256), .y = @intCast(y.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
-            return true;
+            return sioq_h.packColumns(C, g, y, out, col);
         }
         const HcnRows = @import("cuda_hcn_rows.zig");
         const HcnPair = HcnRows.Pair(C);
@@ -371,7 +362,7 @@ pub fn Gpu(comptime C: type) type {
             return HcnRows.launchUpMix(C, g.hcn_k256.?, g.backend.stream, w, low, normed, mixed);
         }
         pub fn supportsFusedArgmax(g: *const Self, w: Model.Matrix) bool {
-            if (w.isFitq()) return false;
+            if (w.isFitq() or w.sioqHiId() != 0) return false;
             const proj = g.projection orelse return false;
             return proj.supportsFusedArgmax(w.params);
         }
@@ -465,7 +456,7 @@ pub fn Gpu(comptime C: type) type {
                 try g.hc.?.encode(g.backend.stream, .act, .{ .rows = chunk, .width = gate.width }, &.{ try view(Hc.View, &gs), try view(Hc.View, &us), try view(Hc.View, &ys) });
             }
         }
-        fn range(g: *Self, b: C.DeviceBuffer, offset: usize, len: usize) !core.weight_only.Range {
+        pub fn range(g: *Self, b: C.DeviceBuffer, offset: usize, len: usize) !core.weight_only.Range {
             if (b.d != g.backend.driver) return error.Qwen4DeviceContext;
             if (offset > b.len or len > b.len - offset) return error.Qwen4StateRange;
             return .{ .address = try std.math.add(usize, @intCast(b.ptr), offset), .len = len };

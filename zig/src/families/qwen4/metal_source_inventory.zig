@@ -115,6 +115,12 @@ pub fn generate(a: std.mem.Allocator) ![]const Entry {
     try addOptions(a, &list, .{ .name = "safetensors-moe", .text = @import("metal_safetensors_moe_kernels.zig").source, .precise = true });
     try add(a, &list, "moe-exl3-router-fused", @import("metal_fused_router.zig").source);
     try add(a, &list, "lm-head-argmax-p2", @import("metal_lm_head_argmax.zig").source);
+    const sioq_src = @import("metal_sioq_sources.zig");
+    try add(a, &list, "sioq-hi-base", sioq_src.hi_metal_source);
+    try add(a, &list, "sioq-hi-nax", sioq_src.hi_nax_metal_source);
+    try add(a, &list, "sioq-hi-v098", sioq_src.hi_v098_decode_metal_source);
+    try add(a, &list, "sioq-pop25-moe", sioq_src.moe_metal_source);
+    try add(a, &list, "sioq-pop25-moe-nax", sioq_src.moe_nax_metal_source);
     return list.toOwnedSlice(a);
 }
 
