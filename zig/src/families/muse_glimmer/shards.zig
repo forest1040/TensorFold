@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const st = @import("core_bridge").safetensors;
 const config = @import("config.zig");
 const store = @import("store.zig");
+const sioq_w = @import("sioq_weights.zig");
 
 const copy_align: usize = 256;
 
@@ -82,6 +83,7 @@ pub const Shards = struct {
     include_vision: bool = false,
     files: std.ArrayList(File) = .empty,
     where: std.StringHashMapUnmanaged(u32) = .empty,
+    sioq_store: ?sioq_w.SioqStore = null,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8) !Shards {
         return openOpts(gpa, io, device, dir, false);
@@ -98,6 +100,11 @@ pub const Shards = struct {
         const a = s.arena.allocator();
         s.dir = try a.dupe(u8, dir);
         s.cfg = try config.Config.loadFromDir(a, io, dir);
+        if (sioq_w.dirHasSioq(io, a, dir)) {
+            s.sioq_store = try sioq_w.SioqStore.open(gpa, device, dir);
+            s.cfg.quant = .sioq;
+            return s;
+        }
 
         const idx_path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
         const index_text: ?[]u8 = std.Io.Dir.cwd().readFileAlloc(io, idx_path, a, .limited(st.index.max_bytes)) catch |err| switch (err) {
@@ -250,7 +257,13 @@ pub const Shards = struct {
     }
 
     pub fn source(s: *Shards) store.Source {
+        if (s.sioq_store) |*sq| return sq.source();
         return .{ .ptr = s, .getFn = getFn };
+    }
+
+    pub fn sioqStore(s: *Shards) ?*sioq_w.SioqStore {
+        if (s.sioq_store) |*sq| return sq;
+        return null;
     }
 
     fn getFn(ptr: *anyopaque, name: []const u8, dtype: ?store.DType, shape: []const u32, optional: bool) anyerror!?store.Tensor {
@@ -318,6 +331,10 @@ pub const Shards = struct {
     }
 
     pub fn buffers(s: *const Shards, out: *std.ArrayList(mtl.Buffer), a: std.mem.Allocator) !void {
+        if (s.sioq_store) |*sq| {
+            try sq.appendBuffers(a, out);
+            return;
+        }
         for (s.files.items) |f| {
             if (f.buffer) |b| try out.append(a, b);
             if (f.trellis_buf) |b| try out.append(a, b);
@@ -326,12 +343,14 @@ pub const Shards = struct {
     }
 
     pub fn totalMappedBytes(s: *const Shards) u64 {
+        if (s.sioq_store) |*sq| return sq.total_bytes;
         var total: u64 = 0;
         for (s.files.items) |f| total += f.loaded_bytes;
         return total;
     }
 
     pub fn deinit(s: *Shards) void {
+        if (s.sioq_store) |*sq| sq.deinit();
         for (s.files.items) |*f| {
             if (f.trellis_buf) |b| b.deinit();
             if (f.buffer) |b| b.deinit();

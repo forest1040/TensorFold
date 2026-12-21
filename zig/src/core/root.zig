@@ -335,3 +335,4 @@ pub const solospec = @import("solospec/root.zig");
 pub const gumbel_verify = @import("gumbel_verify/root.zig");
 pub const swarm_router = @import("swarm_router/root.zig");
 pub const session_affinity = @import("session_affinity/root.zig");
+pub const sioq_v098 = @import("sioq_v098.zig");

@@ -267,6 +267,12 @@ pub fn packQ8(
             if (cb.failure() != null) return error.MuseGlimmerGpuFailed;
             try exl3_dflash.packExl3LmHead(device, queue, pipes.q4_quant.?, em, V, H, out.lmh_wp.?, out.lmh_sp.?);
         },
+        .sioq => {
+            enc.end();
+            cb.commit();
+            cb.wait();
+            return error.DFlash2UnsupportedSioqLmHead;
+        },
     }
     return out;
 }

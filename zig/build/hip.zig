@@ -243,6 +243,10 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     const native_host_tests = b.addRunArtifact(b.addTest(.{ .root_module = host.native }));
     test_step.dependOn(&native_host_tests.step);
     b.step("test-native-hip-host", "Native HIP family offers and flags without a device").dependOn(&native_host_tests.step);
+    const mg_hip_mod = b.createModule(.{ .root_source_file = b.path("zig/src/families/muse_glimmer/hip_sioq.zig"), .target = b.graph.host, .optimize = .Debug, .link_libc = true, .imports = &.{ .{ .name = "core", .module = host.native.import_table.get("core").? }, .{ .name = "hip", .module = host.hip } } });
+    const mg_hip_host = b.addRunArtifact(b.addTest(.{ .root_module = mg_hip_mod }));
+    b.step("test-muse-glimmer-hip-host", "Muse-Glimmer HIP SiOQ v0.9.8 host tests without devices").dependOn(&mg_hip_host.step);
+    test_step.dependOn(&mg_hip_host.step);
     // the GPU programs compile on any host against stub kernels, so `test` catches what only they reach
     test_step.dependOn(&checksExe(b, b.graph.host, .Debug, host).step);
     test_step.dependOn(&clefExe(b, b.graph.host, .Debug, host).step);

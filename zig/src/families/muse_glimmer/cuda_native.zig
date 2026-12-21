@@ -14,10 +14,11 @@ const df2_mod = @import("cuda_dflash2.zig");
 const fwd = @import("cuda_forward.zig");
 const be = @import("cuda_backend.zig");
 const snap = @import("cuda_snapshot.zig");
+const sioq_mod = @import("cuda_sioq.zig");
 
 pub const model_type = cfg_mod.model_type;
 pub const cuda_also_model_types: []const []const u8 = &.{cfg_mod.text_type};
-pub const formats: []const []const u8 = &.{ "bf16", "fp16", "fractional-q4" };
+pub const formats: []const []const u8 = &.{ "bf16", "fp16", "fractional-q4", "sioq" };
 pub const default_context: i64 = 32768;
 pub const max_segments: u32 = 1;
 pub const prompt_rows: u32 = @intCast(be.prompt_rows);
@@ -65,6 +66,7 @@ const Owned = struct {
     lin: linear.LinearRunner,
     cvec: cvec_mod.ControlVector,
     drafter: ?*df2_mod.Drafter = null,
+    sioq_runner: ?sioq_mod.Runner = null,
     kv: kv_mod.KvCache,
     engine: fwd.Engine,
     served: be.MuseGlimmer,
@@ -150,6 +152,14 @@ pub fn open(
     errdefer own.kv.deinit();
     own.engine = try fwd.Engine.init(gpa, ctx.d, own.stream, &own.ops, &own.weights, &own.kv, &own.lin, chunk_rows);
     errdefer own.engine.deinit();
+    own.sioq_runner = null;
+    if (own.weights.has_sioq) {
+        const max_k = @max(own.weights.sioq_max_k, @as(u32, @intCast(own.weights.config.intermediate)));
+        const max_n = @max(own.weights.sioq_max_n, @as(u32, @intCast(own.weights.config.intermediate)));
+        own.sioq_runner = try sioq_mod.Runner.init(ctx.d, @intCast(chunk_rows), max_k, max_n, @intCast(@min(chunk_rows, layout.max_logit_rows)), @intCast(own.weights.config.vocab), (try ctx.d.capability(ctx.device)) == 70);
+    }
+    errdefer if (own.sioq_runner) |*sr| sr.deinit();
+    if (own.sioq_runner) |*sr| own.engine.sioq = sr;
     if (q4_ptr) |q4p| {
         try own.engine.attachTurbo(q4p, true);
     }
@@ -225,6 +235,7 @@ fn release(ptr: *anyopaque) void {
     const own: *Owned = @ptrCast(@alignCast(ptr));
     own.served.deinit();
     own.engine.deinit();
+    if (own.sioq_runner) |*sr| sr.deinit();
     own.kv.deinit();
     if (own.drafter) |dr| dr.deinit();
     own.cvec.deinit();
@@ -241,7 +252,8 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BuiltWithoutKernels => "Muse-Glimmer-1.5-30B on CUDA requires compiled Muse-Glimmer kernel fatbins (-Dnvcc or -Dfatbins)",
         error.CapturedKernels => "Muse-Glimmer-1.5-30B runs on its own CUDA kernels: unset TENSORFOLD_CUDA_KERNELS",
         error.VisionNotEnabled => "Muse-Glimmer-1.5-30B on CUDA is text-only: serve without --vision or image inputs",
-        error.UnsupportedDtype => "Muse-Glimmer-1.5-30B on CUDA requires verbatim BF16, FP16, or Meta packed fractional_q4 checkpoints",
+        error.UnsupportedDtype => "Muse-Glimmer-1.5-30B on CUDA requires verbatim BF16, FP16, Meta packed fractional_q4, or SiOQ v0.9.8 checkpoints",
+        error.UnsupportedSioqArch, error.UnsupportedSioqAbi, error.UnsupportedSioqTier, error.UnsupportedSioqActMode, error.UnsupportedSioqRotation, error.UnsupportedSioqTensor, error.InvalidSioqLut, error.InvalidSioqScale, error.InvalidSioqRotSeed, error.MissingSioqWeights => "Muse-Glimmer-1.5-30B CUDA SiOQ v0.9.8 validation failed (unsupported arch/ABI/tier/mode or invalid LUT/scale/seed)",
         error.BadControlVector => "TF_MUSE_GLIMMER_CVEC: invalid GGUF v3 controlvector file, scale, or layer range",
         error.NotDFlash2, error.BadDrafterConfig, error.MissingMaskToken, error.MissingTapIds, error.BadTapIds, error.UnsupportedDrafterGeometry, error.UnsupportedDrafterBlock, error.DrafterTargetMismatch, error.DrafterTapOutOfRange => "--drafter: checkpoint does not match a supported Muse-Glimmer-1.5 DFlash-2 assistant",
         error.UnsupportedModelType, error.BadConfig, error.InvalidConfig, error.LayerPattern, error.UnsupportedRope, error.HeadDim, error.GroupSize, error.TooManyLayers, error.UnsupportedActivation, error.Unsupported => "checkpoint config.json does not match a supported Muse-Glimmer-1.5-30B geometry",
