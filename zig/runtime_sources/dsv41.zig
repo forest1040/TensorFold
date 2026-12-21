@@ -19,6 +19,7 @@ pub fn add(s: *Set, device: mtl.Device) !void {
     if (expertUnits(device)) try s.rawFrom("deepseek-v41", "expert-mma-units", &.{ ks.experts_kimi, ks.experts, ks.xmma, ks.xunits }, try xm.source(s.a, "", &.{}, true));
     if (device.tensorUnits()) try s.raw("deepseek-v41", "csa2_nax", ks.csa2_nax);
     try s.raw("deepseek-v41", "tfq6", ks.tfq6);
+    try s.raw("deepseek-v41", "sioq_dynamoe", ks.sioq_dynamoe);
     for ([_][2]u32{ .{ 256, 8 }, .{ 128, 4 } }) |shape|
         try s.rawFrom("deepseek-v41", "route", &.{ks.route}, try @import("../src/families/deepseek_v41/metal/pipelines.zig").routeSource(s.a, shape[0], shape[1]));
 }
