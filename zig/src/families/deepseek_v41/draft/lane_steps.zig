@@ -1,6 +1,7 @@
 //! Backend.prefill_step over a target's begin / piece / finish (Options.steps): the lane host's rounds between steps.
 const lanes = @import("lanes");
 const ln = @import("lanes.zig");
+const first_mask = @import("lanes_first.zig");
 const Stream = lanes.Stream;
 
 /// A prompt step: begun on the first call, a piece of the step's rows while more are left, else `finish` on the rest.
@@ -20,7 +21,9 @@ pub fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
         s.fill_at.store(@intCast(st.len), .monotonic);
         return false;
     }
-    try x.finished(st, ids, try x.target.finish(st.slot, ids, s.sampling, ids.len));
+    try x.target.firstMask(st.slot, try first_mask.take(x, st, s));
+    const pick = if (s.logprobs) |k| try x.target.scoredPrompt(st.slot, ids, s.sampling, ids.len, k, &st.first_row, true) else try x.target.finish(st.slot, ids, s.sampling, ids.len);
+    try x.finished(st, ids, pick);
     s.fill_at.store(@intCast(ids.len), .monotonic);
     return true;
 }
