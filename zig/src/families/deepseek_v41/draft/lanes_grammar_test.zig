@@ -406,3 +406,66 @@ test "grammar_budget binds inside max_new: drafted, undrafted, trees and four at
         }
     }
 }
+
+/// The cases through `Options.steps = true` (lane_steps.prefillStep) via `e.fillStream`, `step_rows` rows a step.
+fn runStepped(cases: []const Case, slots: u32, step_rows: u32) !Run {
+    const t = try twin.Twin.init(gpa, .{}, slots + 1);
+    defer t.deinit();
+    const d = try twin.Drafter.init(gpa, t, slots + 1);
+    defer d.deinit();
+    var j: Joining = .{ .t = t, .pass = d.pass() };
+    var c = try servedCosts(gpa);
+    defer c.deinit(gpa);
+    const x = try ln.Lanes.init(gpa, j.target(), d.pass(), c, .{ .shape = d.shape, .slots = slots, .steps = true, .step_rows = step_rows });
+    defer x.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var cfg = try lanes.Config.init(gpa, try x.model(arena.allocator(), 64), 16, 15);
+    defer cfg.deinit(gpa);
+    var clock: lanes.fake.FixedClock = .{};
+    var e = lanes.Engine.init(gpa, &cfg, x.backend(), clock.clock());
+    defer e.deinit();
+    x.attach(&e);
+    try std.testing.expect(e.fills());
+    const gs = try gpa.alloc(Steps, cases.len);
+    defer gpa.free(gs);
+    const cons = try gpa.alloc(grammar.Constraint, cases.len);
+    defer gpa.free(cons);
+    const streams = try gpa.alloc(lanes.Stream, cases.len);
+    defer gpa.free(streams);
+    for (cases, gs, cons, streams) |cs, *g, *k, *s| {
+        g.* = .{ .length = cs.length, .r = cs.r };
+        k.* = .init(g.rules(), Steps.words, null);
+        s.* = try lanes.Stream.init(gpa, .{ .id = "s", .prompt = cs.prompt, .max_new = maxNew(cs), .sampling = cs.sampling, .drafts = cs.drafts, .grammar = k });
+    }
+    defer for (streams) |*s| s.deinit(gpa);
+    for (streams) |*s| {
+        var first = true;
+        while (!try e.fillStream(s, first)) first = false;
+    }
+    while (e.activeCount() > 0) try e.step();
+    const out = try gpa.alloc([]u32, cases.len);
+    for (out, streams) |*o, *s| {
+        try std.testing.expectEqualStrings("", s.problem);
+        try std.testing.expect(s.reason == .stop);
+        o.* = try gpa.dupe(u32, s.emitted());
+    }
+    return .{ .out = out, .drafted = e.drafted };
+}
+
+test "stepped prefill under a grammar: firstMask is applied before finish, so replies equal their masked serial decode" {
+    for ([_]?lanes.Sampling{ null, warm }) |smp| {
+        const cases = [_]Case{ .{ .prompt = &p1, .length = 40, .sampling = smp }, .{ .prompt = &p2, .length = 33, .r = 1, .sampling = smp }, .{ .prompt = &p3, .length = 52, .r = 2, .sampling = smp }, .{ .prompt = &p2, .length = 24, .r = 2, .sampling = smp } };
+        const four = try runStepped(&cases, 4, 4);
+        defer four.deinit();
+        try std.testing.expect(four.drafted > 0);
+        for (cases, four.out) |cs, got| {
+            const want = try serial(cs);
+            defer gpa.free(want);
+            try std.testing.expectEqualSlices(u32, want, got);
+            const solo = try runStepped(&.{cs}, 1, 4);
+            defer solo.deinit();
+            try std.testing.expectEqualSlices(u32, want, solo.out[0]);
+        }
+    }
+}

@@ -121,3 +121,23 @@ test "DeepSeek prompt rows: steps and the phase wrapper do not advertise them, w
     var timed: @import("phases_timed.zig").TimedTarget = .{ .inner = target.rowsTarget(), .p = undefined, .gpa = a, .io = std.testing.io };
     try std.testing.expect(timed.target().vtable.prompt_rows == null);
 }
+
+test "DeepSeek logprobs: prefillStep finish captures the first row" {
+    var target: Target = .{};
+    var pass: @import("draft/drive.zig").NoDraft = .{};
+    var prices = try @import("draft/costs.zig").defaults(a, 64);
+    defer prices.deinit(a);
+    const x = try @import("draft/lanes.zig").Lanes.init(a, target.target(), pass.pass(), prices, .{ .shape = .{}, .slots = 1, .steps = true, .step_rows = 2 });
+    defer x.deinit();
+    var stream = try lanes.Stream.init(a, .{ .id = "stepped", .prompt = &.{ 3, 2, 1, 4 }, .max_new = 2, .logprobs = 3 });
+    defer stream.deinit(a);
+    const b = x.backend();
+    var steps: usize = 0;
+    while (!try b.vtable.prefill_step.?(b.ptr, &stream, 2)) steps += 1;
+    try std.testing.expect(steps >= 1);
+    const row = try b.firstRow(&stream);
+    try std.testing.expectEqual(@as(u32, 17), row.token);
+    try std.testing.expectEqual(@as(f32, -1.25), row.logprob);
+    try std.testing.expectEqual(@as(usize, 1), target.finishes);
+    b.vtable.release(b.ptr, &stream);
+}
