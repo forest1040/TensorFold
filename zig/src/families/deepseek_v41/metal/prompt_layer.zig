@@ -536,12 +536,20 @@ fn compress(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, ratio:
     const IXD = c.index_dim;
     try half(x, e, latn, w, "ix_wk", x.at(s.ik, from, 2 * IXD), n, D, IXD, false);
     try g.rope(gp, e, latn, x.at(s.latr, from, 2 * D), cpos, table, n, 1, D, @intCast(x.tables.positions));
+    e.barrier();
+    g.rmsnorm(gp, e, x.at(s.ik, from, 2 * IXD), w.ix_k_norm.?, x.at(s.ikn, from, 2 * IXD), n, IXD, c.eps);
+    const keys = kv.keysRef(region);
     if (kv.q5Enabled()) {
         const mu: ?Ref = if (x.kv_mean) |km| .{ .buf = km, .off = @as(usize, w.layer) * D * 4 } else null;
         cp.q5Pack(&x.p.compress, e, x.at(s.latr, from, 2 * D), kv.poolRef(region), whole(region.sink.?), dest, mu, n, D, kv.q5_sink_rows);
     } else {
         cp.fp4rt(&x.p.compress, e, x.at(s.latr, from, 2 * D), kv.poolRef(region), dest, n, D);
     }
+    e.barrier();
+    try g.rope(gp, e, x.at(s.ikn, from, 2 * IXD), x.at(s.ikr, from, 2 * IXD), cpos, table, n, 1, IXD, @intCast(x.tables.positions));
+    e.barrier();
+    cp.fp4pack(&x.p.compress, e, x.at(s.ikr, from, 2 * IXD), keys, keys, n, .{ .blocks = IXD / 32, .in_stride = IXD, .code_row = 68, .scale_row = 68, .scale_off = IXD / 2, .dest = dest });
+    e.barrier();
 }
 
 /// The selection of rows [o, b): FP4 queries and weights, then scores, candidates and the top-512 a few rows at a time.
