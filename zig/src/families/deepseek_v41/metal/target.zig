@@ -221,15 +221,14 @@ pub const Target = struct {
 
     fn skipDraftFn(ptr: *anyopaque, slot: u32, path: []const u32) bool {
         const t = self(ptr);
-        if (!t.soft.cfg.enabled or slot >= t.slots.len) return false;
+        if (slot >= t.slots.len) return false;
         const s = &t.slots[slot];
-        return t.soft.shouldSkipDraft(&s.soft, t.env.c, if (s.open and path.len > 0) path[path.len - 1] else null);
+        return s.soft.shouldSkipDraft(t.env.c, if (s.open and path.len > 0) path[path.len - 1] else null);
     }
 
     fn armAllowedFn(ptr: *anyopaque, slot: u32) bool {
         const t = self(ptr);
-        if (!t.soft.cfg.enabled or slot >= t.slots.len) return true;
-        return t.soft.armAllowed(&t.slots[slot].soft);
+        return slot >= t.slots.len or t.slots[slot].soft.armAllowed();
     }
 
     fn warmFn(ptr: *anyopaque, items: []const iface.Warm) void {
@@ -379,8 +378,7 @@ pub const Target = struct {
         s.open = false;
         s.rows = 0;
         s.hit_on = false;
-        t.soft.reloadHotFile();
-        s.soft.reset();
+        t.soft.beginPrompt(&s.soft);
         t.pr.?.forget(&s.tail);
         t.stats.prompts += 1;
         const at: u32 = if (hit) |h| @intCast(if (h.aliased) h.kv_len else h.len) else 0;
@@ -452,7 +450,7 @@ pub const Target = struct {
         s.base = n;
         s.live = true;
         s.whole = true;
-        if (t.soft.cfg.enabled) {
+        if (s.soft.cfg.enabled) {
             const slot_idx: u32 = @intCast((@intFromPtr(s) - @intFromPtr(t.slots.ptr)) / @sizeOf(Slot));
             t.soft.observePromptEnd(&s.soft, slot_idx, c, t.env.model.top.embed, s.hist.items, logits, choice);
         }
@@ -647,7 +645,6 @@ pub const Target = struct {
             s.whole = true;
             t.stats.windows += 1;
             t.stats.rows += n;
-            try logprob.windowRows(lg, r0, V, g, out[0..n]);
             r0 += n;
         }
         if (n_tasks == 1) {
@@ -655,20 +652,14 @@ pub const Target = struct {
         } else if (n_tasks > 1) {
             try picks.keyedBatch(tasks[0..n_tasks], t.pick_vals, t.pick_ids);
         }
-        if (t.soft.cfg.enabled) {
-            var sr0: usize = 0;
-            for (group, choices) |g, out| {
-                const s = &t.slots[g.slot];
-                const n = g.tokens.len;
-                if (n == 1 and t.soft.cfg.close_gap != null) {
-                    const words: usize = if (g.masks.len > 0) g.masks.len else 0;
-                    const row_mask: []const u32 = if (words > 0) g.masks[0..words] else &.{};
-                    const at = s.soft.kept.after(c, g.tokens[0]); // the engine may have forced another token than the last choice
-                    out[0] = t.soft.maybeEarlyClose(c, at.on, at.steps, lg[sr0 * V ..][0..V], row_mask, out[0]);
-                }
-                t.soft.observeWindowSegment(&s.soft, g.slot, c, t.env.model.top.embed, g.tokens, lg[sr0 * V ..][0 .. n * V], out[0..n]);
-                sr0 += n;
-            }
+        r0 = 0;
+        for (group, choices) |g, out| {
+            const ss = &t.slots[g.slot].soft;
+            const n = g.tokens.len;
+            t.soft.observeWindowSegment(ss, g.slot, c, t.env.model.top.embed, g.tokens, lg[r0 * V ..][0 .. n * V], g.masks, out[0..n]);
+            ss.markStops(g.stops);
+            try logprob.windowRows(lg, r0, V, g, out[0..n]); // the rows' final choices: drawn, then the early exit's
+            r0 += n;
         }
         t.stats.launches += 1;
         if (rec) |*r| {

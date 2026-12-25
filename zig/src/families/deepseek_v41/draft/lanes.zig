@@ -396,7 +396,8 @@ pub const Lanes = struct {
                 }
                 if (any_emc) seg_emc = emc_arr;
             }
-            g.* = .{ .slot = st.slot, .start = st.len, .tokens = tokens, .parents = parents, .draws = w.positions, .sampling = w.stream.sampling, .masks = w.masks, .logprobs = w.stream.logprobs, .logrows = o.rows, .emc = seg_emc };
+            g.* = .{ .slot = st.slot, .start = st.len, .tokens = tokens, .parents = parents, .draws = w.positions, .sampling = w.stream.sampling, .masks = w.masks, .logprobs = w.stream.logprobs, .logrows = o.rows, .stops = try a.alloc(bool, tokens.len), .emc = seg_emc };
+            @memset(g.stops, false);
             c.* = o.sampled;
             @memcpy(o.drafts, tokens[1..]);
             if (x.policy.depth.set.hybrid.enabled) st.hybrid.recordWindow(tokens.len, parents, st.mtp_n);
@@ -405,6 +406,7 @@ pub const Lanes = struct {
         var began: ?i96 = null;
         if (x.autoskip == 1 and !x.autoskip_measured) began = std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds;
         try x.target.window(segs, choices);
+        for (out, segs) |*o, g| o.stops = g.stops;
         const win_ms: f64 = if (began) |start| @as(f64, @floatFromInt(std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds - start)) / 1_000_000.0 else 0.0;
         try @import("lanes_autoskip.zig").observe(x, windows, segs, choices, win_ms);
         for (windows) |w| {
@@ -535,9 +537,10 @@ pub const Lanes = struct {
         var n: usize = 0;
         for (requests) |r| {
             const st = try x.get(r.stream);
+            r.stream.hold_copies = x.target.skipDraft(st.slot, r.rows orelse &.{});
             const carried = r.depth > 0 and !wide and @import("lane_copy_skip.zig").carries(x, r.stream);
             x.copy_skips += @intFromBool(carried);
-            const asks_now = r.depth > 0 and !wide and !carried and !x.target.skipDraft(st.slot, r.rows orelse &.{}) and !st.autoskip.takeSkip(x.autoskip, requests.len);
+            const asks_now = r.depth > 0 and !wide and !carried and !r.stream.hold_copies and !st.autoskip.takeSkip(x.autoskip, requests.len);
             var at = st.len;
             if (r.rows) |path| {
                 if (r.start != st.base) return error.PositionMismatch;

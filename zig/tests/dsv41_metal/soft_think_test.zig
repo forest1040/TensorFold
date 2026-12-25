@@ -1,11 +1,15 @@
-//! Soft thinking on the Metal target: tree, chain and forced windows embed the same rows softly, bit for bit.
+//! Soft thinking on the Metal target: tree, chain, forced and drafted windows give the same rows and replies.
 const std = @import("std");
 const pkg = @import("dsv41_metal");
 const host = @import("dsv41");
 const fs = @import("fixture_serve.zig");
 const ff = @import("fixture_fwd.zig");
+const serve_test = @import("serve_test.zig");
 
 const iface = host.iface;
+const lanes = host.lanes;
+const Ask = serve_test.Ask;
+const Knobs = @FieldType(@FieldType(pkg.target.Target, "soft"), "cfg");
 const testing = std.testing;
 const gpa = testing.allocator;
 const io = testing.io;
@@ -136,6 +140,28 @@ test "dsv41 metal soft think: tree windows == their kept path as a chain, in and
     }
 }
 
+test "dsv41 metal soft think: a tree's rows leave thinking early as their kept path does as a chain" {
+    const p = try prompt();
+    defer gpa.free(p);
+    const knobs: Knobs = .{ .enabled = true, .alpha = 0.7, .mode = .dynamic, .margin_max = 1e6, .close_gap = 1e6, .close_min_steps = 2 };
+    for ([_][]const u32{ &.{ 0, 1, 2 }, &.{ 0, 3, 4 } }) |path| {
+        const ma = try openWith(1, false, knobs);
+        defer fs.close(ma);
+        const mb = try openWith(1, false, knobs);
+        defer fs.close(mb);
+        var a = try Drive.start(ma, p);
+        var b = try Drive.start(mb, p);
+        const first = [_]u32{ a.out[0], 20, 21, 22, 23 };
+        try a.step(&first, &.{ -1, 0, 1, 0, 3 }, path);
+        try b.step(&.{ first[0], first[path[1]], first[path[2]] }, null, &.{ 0, 1, 2 });
+        // one thinking token at row 0, two and more on both branches
+        try testing.expect(a.out[0] != close_id and std.mem.allEqual(u32, a.out[1..5], close_id));
+        for (path, 0..) |r, i| try testing.expectEqual(b.out[i], a.out[r]);
+        try testing.expect(!a.state().next.on);
+        try testing.expectEqual(b.state().next, a.state().next);
+    }
+}
+
 test "dsv41 metal soft think: a tree right after a soft window embeds its own tokens, not that window's mixture" {
     const p = try prompt();
     defer gpa.free(p);
@@ -198,4 +224,116 @@ test "dsv41 metal soft think: a 40-row window == the same rows eight at a time" 
     }
     try testing.expectEqual(b.state().kept, a.state().kept);
     try testing.expectEqual(b.state().pending.rep_id, a.state().pending.rep_id);
+}
+
+/// The tiny model with drafts, serving soft thinking under `knobs`.
+fn openWith(slots: u32, drafts: bool, knobs: Knobs) !*pkg.serve.Metal {
+    const m = try fs.open(gpa, io, seed, .{ .slots = slots, .drafts = drafts });
+    errdefer fs.close(m);
+    const t = m.t;
+    @constCast(t.env.c).think_close = close_id;
+    t.soft = try @TypeOf(t.soft).initWithKnobs(t.env.device, t.env.c, t.env.model.top.embed, slots, knobs);
+    return m;
+}
+
+test "dsv41 metal soft think: drafted == draft:false through LaneHost, greedy and sampled, chains and trees" {
+    const p = try prompt();
+    defer gpa.free(p);
+    const q = try prompt();
+    defer gpa.free(q);
+    for (q[0 .. q.len - 2], 0..) |*id, i| id.* = @intCast(20 + i % 5); // a context that copies
+    const hot: host.api.Sampling = .{ .seed = 77, .temperature = 0.7, .top_k = 0, .top_p = 1.0 };
+    const asks = [_]Ask{ .{ .prompt = p, .max = 72 }, .{ .prompt = q, .max = 72 }, .{ .prompt = q, .max = 72, .sampling = hot } };
+    var plain_asks = asks;
+    for (&plain_asks) |*k| k.drafts = false;
+    const all: f32 = 1e6; // any row with this gap closes thinking at the first step the minimum allows
+    const cases = [_]Knobs{
+        .{ .enabled = true, .alpha = 0.7, .mode = .segment, .close_gap = all, .close_min_steps = 30 },
+        .{ .enabled = true, .alpha = 0.7, .mode = .dynamic, .margin_max = 0.4 },
+        .{ .enabled = true, .alpha = 0.7, .mode = .dynamic, .margin_max = 0.05, .close_gap = all, .close_min_steps = 41 },
+    };
+    for (cases, 0..) |knobs, at| for ([_]u32{ 0, 2 }) |siblings| {
+        const m = try openWith(1, true, knobs);
+        var md = m.model();
+        if (siblings > 0) md.trees = .{ .siblings = siblings, .sib_rows = 4, .dup = .{ .ms = 0.0, .rows = true } };
+        const s = try serve_test.Served.open(gpa, io, md, ".", null);
+        defer serve_test.Served.close(s);
+        var none: u64 = 0;
+        var plain: [asks.len][]u32 = undefined;
+        try serve_test.serve(s.engine(), &plain_asks, false, &plain, &none);
+        defer serve_test.freeAll(&plain);
+        const soft = m.t.soft.total_soft_injections;
+        var drafted: u64 = 0;
+        var got: [asks.len][]u32 = undefined;
+        try serve_test.serve(s.engine(), &asks, false, &got, &drafted);
+        defer serve_test.freeAll(&got);
+        const bad = serve_test.same(&plain, &got);
+        const again = m.t.soft.total_soft_injections - soft;
+        serve_test.say(bad == 0, "soft think case {d}, {d} siblings: {d} of {d} drafted replies differ; {d} soft steps plain, {d} drafted, {d} drafted rows, {d} windows cut back", .{ at, siblings, bad, asks.len, soft, again, drafted, m.t.stats.rewinds });
+        try testing.expectEqual(@as(usize, 0), bad);
+        try testing.expectEqual(soft, again);
+        try testing.expect(soft > 0 and none == 0 and drafted > 0);
+        if (knobs.close_gap != null) for (got) |r| try testing.expect(std.mem.indexOfScalar(u32, r, close_id) != null);
+    };
+}
+
+test "dsv41 metal soft think: a logprob row is its token's, drawn or closed early, in every window shape" {
+    const p = try prompt();
+    defer gpa.free(p);
+    const hot: lanes.Sampling = .{ .seed = 5, .temperature = 1.5 };
+    for ([_]?f32{ null, 1e6 }) |gap| {
+        const m = try openWith(1, false, .{ .enabled = true, .alpha = 0.7, .close_gap = gap, .close_min_steps = 0 });
+        defer fs.close(m);
+        const tg = m.t.target();
+        const first = try tg.prefill(0, p, hot, p.len);
+        var at: u64 = p.len;
+        var drawn: usize = 0;
+        for ([_]usize{ 1, 6, 1 }) |n| {
+            const toks = [_]u32{ first, 20, 21, 22, 23, 24 };
+            var draws: [6]u64 = undefined;
+            for (&draws, 0..) |*d, r| d.* = at + 1 + r;
+            var out: [6]u32 = undefined;
+            var rows: [6]lanes.logprob.Row = undefined;
+            var outs = [_][]u32{out[0..n]};
+            try tg.window(&.{.{ .slot = 0, .start = at, .tokens = toks[0..n], .parents = null, .draws = draws[0..n], .sampling = hot, .logprobs = 5, .logrows = rows[0..n] }}, &outs);
+            const V: usize = m.t.env.c.vocab;
+            const lg = m.t.b.logitsOf(m.t.env.c, @intCast(n));
+            for (out[0..n], rows[0..n], 0..) |tok, row, r| {
+                const l = lg[r * V ..][0..V];
+                try testing.expectEqual(tok, row.token);
+                try testing.expectEqual(lanes.logprob.f32Row(l, tok, 5).logprob, row.logprob);
+                drawn += @intFromBool(tok != std.mem.findMax(f32, l));
+            }
+            if (gap != null and at == p.len) try testing.expectEqual(@as(u32, close_id), out[0]);
+            at += n;
+        }
+        try testing.expect(drawn > 0); // some choice is not the best token, so a greedy row would show
+    }
+}
+
+test "dsv41 metal soft think: knobs that change at another prompt's start leave a running reply as it was" {
+    const p = try prompt();
+    defer gpa.free(p);
+    const on: Knobs = .{ .enabled = true, .alpha = 0.7, .mode = .dynamic, .margin_max = 1e6 };
+    const ma = try openWith(2, false, on);
+    defer fs.close(ma);
+    const mb = try openWith(2, false, on);
+    defer fs.close(mb);
+    var a = try Drive.start(ma, p);
+    var b = try Drive.start(mb, p);
+    for (0..9) |i| {
+        // what the hot file's next read would leave: off, then on with another mixture
+        if (i == 3 or i == 6) {
+            ma.t.soft.cfg = if (i == 3) .{} else .{ .enabled = true, .alpha = 0.1, .mode = .segment };
+            _ = try ma.t.target().prefill(1, p, null, p.len);
+            try testing.expectEqual(i == 6, ma.t.slots[1].soft.next.on);
+            try testing.expectEqual(b.state().shouldSkipDraft(mb.t.env.c, null), ma.t.target().skipDraft(0, &.{}));
+            ma.t.target().release(1);
+        }
+        try a.step(&.{a.out[0]}, null, &.{0});
+        try b.step(&.{b.out[0]}, null, &.{0});
+        try testing.expectEqual(b.out[0], a.out[0]);
+        try testing.expectEqualSlices(u16, b.row(0), a.row(0));
+    }
+    try testing.expectEqual(@as(u64, 9), a.state().soft_steps);
 }

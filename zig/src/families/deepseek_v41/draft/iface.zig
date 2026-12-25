@@ -27,6 +27,7 @@ pub const Segment = struct {
     masks: []const u32 = &.{}, // structured output: each row's allowed bits (rows x words, grammar.zig); empty: none
     logprobs: ?u8 = null,
     logrows: []lanes.logprob.Row = &.{},
+    stops: []bool = &.{}, // all false; the target sets a row no draft may follow (lanes backend Verified.stops)
     emc: ?[]const EmcProposal = null,
 };
 

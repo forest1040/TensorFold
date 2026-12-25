@@ -92,7 +92,7 @@ pub fn close(e: *Engine, round: *const Open, comptime independent: bool, comptim
     const paths = try a.alloc([]const u32, plans.len);
     for (plans, windows, out, outcomes, paths) |p, w, o, *oc, *path| {
         const tokens = try win.tokens(e, w, o);
-        oc.* = try e.conclude(p.stream, p, o.sampled, o.rows, tokens, try win.rowParents(e, w), w.positions);
+        oc.* = try e.conclude(p.stream, p, o.sampled, o.rows, o.stops, tokens, try win.rowParents(e, w), w.positions);
         path.* = oc.path;
         const rows: u32 = @intCast(w.rows());
         p.stream.min_rows = if (p.stream.min_rows == 0) rows else @min(p.stream.min_rows, rows);

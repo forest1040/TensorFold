@@ -60,7 +60,10 @@ pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*r
     defer pool.pop();
     var hook: Hook = .{ .t = t, .group = group, .pieces = pieces[0..runs.len], .look_up = look_up, .flat = flat_engram };
     var model = e.model;
-    model.head_screen_query = if (t.soft.cfg.enabled) null else screenQueryForGroup(group);
+    const soft = for (group) |g| {
+        if (t.slots[g.slot].soft.cfg.enabled) break true; // a mixture reads every ordinary token's logit
+    } else false;
+    model.head_screen_query = if (soft) null else screenQueryForGroup(group);
     try forward.runTimed(&x, e.queue, model, &t.b, .{ .ctx = &hook, .rows = if (look_up != null) Hook.rows else null, .then = if (t.behind != null and group.len > 0) Hook.then else null }, rec);
 }
 

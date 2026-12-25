@@ -47,126 +47,99 @@ pub const Knobs = struct {
     /// Optional uncertainty trigger: apply soft mixture only when `H(p_topk) >= entropy_min` (nats).
     entropy_min: ?f32 = null,
     /// Optional early-exit control for 2x2 factorial experiments: inside `<think>` after `close_min_steps`,
-    /// promote `</think>` if `(top1_logit - logit[think_close]) <= close_gap`.
+    /// promote `</think>` if `(top1_logit - logit[think_close]) <= close_gap`, whatever sampling drew.
     close_gap: ?f32 = null,
     close_min_steps: u32 = 32,
     /// `true`: Metal GPU kernel (`tf_dsv41_soft_embed`, mode=1); `false`: CPU `f64` reference (`mixCpuF64`, mode=2).
     use_gpu: bool = true,
 
-    fn parseBool(raw_c: ?[*:0]const u8, default: bool) bool {
-        const raw = raw_c orelse return default;
-        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (s.len == 0) return default;
-        if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "no")) return false;
+    fn boolean(s: []const u8) bool {
+        for ([_][]const u8{ "0", "false", "off", "no" }) |x| if (std.ascii.eqlIgnoreCase(s, x)) return false;
         return true;
     }
 
-    fn parseOptF32(raw_c: ?[*:0]const u8) ?f32 {
-        const raw = raw_c orelse return null;
-        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (s.len == 0 or std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "off")) return null;
+    fn float(s: []const u8) ?f32 {
         const v = std.fmt.parseFloat(f32, s) catch return null;
         return if (std.math.isFinite(v)) v else null;
     }
 
-    fn parseU32(raw_c: ?[*:0]const u8, default: u32) u32 {
-        const raw = raw_c orelse return default;
-        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (s.len == 0) return default;
-        return std.fmt.parseInt(u32, s, 10) catch default;
+    /// An optional threshold: `none` or `off` unsets it, and what is no number leaves it.
+    fn threshold(old: ?f32, s: []const u8) ?f32 {
+        if (std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "off")) return null;
+        return float(s) orelse old;
     }
 
+    /// One variable's text into its knob, from the environment and the hot file alike; blank text leaves the knob.
+    fn set(k: *Knobs, key: []const u8, text: []const u8) void {
+        const s = std.mem.trim(u8, text, " \t\r\n");
+        if (s.len == 0) return;
+        const is = struct {
+            fn is(a: []const u8, b: []const u8) bool {
+                return std.mem.eql(u8, a, b);
+            }
+        }.is;
+        if (is(key, "TF_DSV41_SOFT_THINK")) {
+            k.enabled = boolean(s);
+        } else if (is(key, "TF_DSV41_SOFT_K")) {
+            k.k = @intCast(std.math.clamp(std.fmt.parseInt(u32, s, 10) catch k.k, 1, max_k));
+        } else if (is(key, "TF_DSV41_SOFT_ALPHA")) {
+            k.alpha = std.math.clamp(float(s) orelse k.alpha, 0.0, 1.0);
+        } else if (is(key, "TF_DSV41_SOFT_TEMP")) {
+            const v = float(s) orelse k.temp;
+            if (v > 1e-4) k.temp = v;
+        } else if (is(key, "TF_DSV41_SOFT_RMS")) {
+            k.rms_mode = if (std.ascii.eqlIgnoreCase(s, "pre")) .pre else if (std.ascii.eqlIgnoreCase(s, "post")) .post else .none;
+        } else if (is(key, "TF_DSV41_SOFT_MODE")) {
+            k.mode = if (std.ascii.eqlIgnoreCase(s, "plain")) .plain else if (std.ascii.eqlIgnoreCase(s, "dynamic")) .dynamic else .segment;
+        } else if (is(key, "TF_DSV41_SOFT_MARGIN_MAX")) {
+            k.margin_max = threshold(k.margin_max, s);
+        } else if (is(key, "TF_DSV41_SOFT_ENTROPY_MIN")) {
+            k.entropy_min = threshold(k.entropy_min, s);
+        } else if (is(key, "TF_DSV41_THINK_CLOSE_GAP")) {
+            k.close_gap = threshold(k.close_gap, s);
+        } else if (is(key, "TF_DSV41_THINK_CLOSE_MIN_STEPS")) {
+            k.close_min_steps = std.fmt.parseInt(u32, s, 10) catch k.close_min_steps;
+        } else if (is(key, "TF_DSV41_SOFT_GPU")) {
+            k.use_gpu = boolean(s);
+        }
+    }
+
+    /// The environment's knobs, before `resolved`.
     pub fn fromEnv() Knobs {
         var out: Knobs = .{};
-        out.enabled = parseBool(std.c.getenv("TF_DSV41_SOFT_THINK"), false);
-        const k_raw = parseU32(std.c.getenv("TF_DSV41_SOFT_K"), 8);
-        out.k = @max(@as(u32, 1), @min(k_raw, @as(u32, max_k)));
-        if (parseOptF32(std.c.getenv("TF_DSV41_SOFT_ALPHA"))) |a| {
-            out.alpha = std.math.clamp(a, 0.0, 1.0);
-        }
-        if (parseOptF32(std.c.getenv("TF_DSV41_SOFT_TEMP"))) |t| {
-            if (t > 1e-4) out.temp = t;
-        }
-        if (std.c.getenv("TF_DSV41_SOFT_RMS")) |raw| {
-            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-            if (std.ascii.eqlIgnoreCase(s, "pre")) {
-                out.rms_mode = .pre;
-            } else if (std.ascii.eqlIgnoreCase(s, "post")) {
-                out.rms_mode = .post;
-            } else {
-                out.rms_mode = .none;
-            }
-        }
-        if (std.c.getenv("TF_DSV41_SOFT_MODE")) |raw| {
-            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-            if (std.ascii.eqlIgnoreCase(s, "plain")) {
-                out.mode = .plain;
-            } else if (std.ascii.eqlIgnoreCase(s, "dynamic")) {
-                out.mode = .dynamic;
-            } else {
-                out.mode = .segment;
-            }
-        }
-        out.margin_max = parseOptF32(std.c.getenv("TF_DSV41_SOFT_MARGIN_MAX"));
-        out.entropy_min = parseOptF32(std.c.getenv("TF_DSV41_SOFT_ENTROPY_MIN"));
-        if (out.mode == .dynamic and out.margin_max == null and out.entropy_min == null) {
-            out.margin_max = 2.0;
-        }
-        out.close_gap = parseOptF32(std.c.getenv("TF_DSV41_THINK_CLOSE_GAP"));
-        out.close_min_steps = parseU32(std.c.getenv("TF_DSV41_THINK_CLOSE_MIN_STEPS"), 32);
-        out.use_gpu = parseBool(std.c.getenv("TF_DSV41_SOFT_GPU"), true);
+        inline for (.{
+            .{ "TF_DSV41_SOFT_THINK", std.c.getenv("TF_DSV41_SOFT_THINK") },
+            .{ "TF_DSV41_SOFT_K", std.c.getenv("TF_DSV41_SOFT_K") },
+            .{ "TF_DSV41_SOFT_ALPHA", std.c.getenv("TF_DSV41_SOFT_ALPHA") },
+            .{ "TF_DSV41_SOFT_TEMP", std.c.getenv("TF_DSV41_SOFT_TEMP") },
+            .{ "TF_DSV41_SOFT_RMS", std.c.getenv("TF_DSV41_SOFT_RMS") },
+            .{ "TF_DSV41_SOFT_MODE", std.c.getenv("TF_DSV41_SOFT_MODE") },
+            .{ "TF_DSV41_SOFT_MARGIN_MAX", std.c.getenv("TF_DSV41_SOFT_MARGIN_MAX") },
+            .{ "TF_DSV41_SOFT_ENTROPY_MIN", std.c.getenv("TF_DSV41_SOFT_ENTROPY_MIN") },
+            .{ "TF_DSV41_THINK_CLOSE_GAP", std.c.getenv("TF_DSV41_THINK_CLOSE_GAP") },
+            .{ "TF_DSV41_THINK_CLOSE_MIN_STEPS", std.c.getenv("TF_DSV41_THINK_CLOSE_MIN_STEPS") },
+            .{ "TF_DSV41_SOFT_GPU", std.c.getenv("TF_DSV41_SOFT_GPU") },
+        }) |v| if (v[1]) |text| out.set(v[0], std.mem.span(text));
         return out;
     }
 
+    /// `base` with the hot file's `NAME=value` lines over it: a name the file leaves out keeps `base`'s value.
     pub fn fromKeyValues(base: Knobs, text: []const u8) Knobs {
         var out = base;
-        out.margin_max = null;
-        out.entropy_min = null;
-        out.close_gap = null;
         var it = std.mem.tokenizeAny(u8, text, "\r\n");
         while (it.next()) |line_raw| {
             const line = std.mem.trim(u8, line_raw, " \t");
             if (line.len == 0 or line[0] == '#') continue;
             const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-            const key = std.mem.trim(u8, line[0..eq], " \t");
-            const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
-            if (std.mem.eql(u8, key, "TF_DSV41_SOFT_THINK")) {
-                out.enabled = !(std.mem.eql(u8, val, "0") or std.ascii.eqlIgnoreCase(val, "false") or std.ascii.eqlIgnoreCase(val, "off"));
-            } else if (std.mem.eql(u8, key, "TF_DSV41_SOFT_K")) {
-                if (std.fmt.parseInt(u32, val, 10)) |v| out.k = @max(@as(u32, 1), @min(v, @as(u32, max_k))) else |_| {}
-            } else if (std.mem.eql(u8, key, "TF_DSV41_SOFT_ALPHA")) {
-                if (std.fmt.parseFloat(f32, val)) |v| {
-                    if (std.math.isFinite(v)) out.alpha = std.math.clamp(v, 0.0, 1.0);
-                } else |_| {}
-            } else if (std.mem.eql(u8, key, "TF_DSV41_SOFT_TEMP")) {
-                if (std.fmt.parseFloat(f32, val)) |v| {
-                    if (std.math.isFinite(v) and v > 1e-4) out.temp = v;
-                } else |_| {}
-            } else if (std.mem.eql(u8, key, "TF_DSV41_SOFT_RMS")) {
-                if (std.ascii.eqlIgnoreCase(val, "pre")) out.rms_mode = .pre else if (std.ascii.eqlIgnoreCase(val, "post")) out.rms_mode = .post else out.rms_mode = .none;
-            } else if (std.mem.eql(u8, key, "TF_DSV41_SOFT_MODE")) {
-                if (std.ascii.eqlIgnoreCase(val, "plain")) out.mode = .plain else if (std.ascii.eqlIgnoreCase(val, "dynamic")) out.mode = .dynamic else out.mode = .segment;
-            } else if (std.mem.eql(u8, key, "TF_DSV41_SOFT_MARGIN_MAX")) {
-                if (std.fmt.parseFloat(f32, val)) |v| {
-                    if (std.math.isFinite(v)) out.margin_max = v;
-                } else |_| {}
-            } else if (std.mem.eql(u8, key, "TF_DSV41_SOFT_ENTROPY_MIN")) {
-                if (std.fmt.parseFloat(f32, val)) |v| {
-                    if (std.math.isFinite(v)) out.entropy_min = v;
-                } else |_| {}
-            } else if (std.mem.eql(u8, key, "TF_DSV41_THINK_CLOSE_GAP")) {
-                if (std.fmt.parseFloat(f32, val)) |v| {
-                    if (std.math.isFinite(v)) out.close_gap = v;
-                } else |_| {}
-            } else if (std.mem.eql(u8, key, "TF_DSV41_THINK_CLOSE_MIN_STEPS")) {
-                if (std.fmt.parseInt(u32, val, 10)) |v| out.close_min_steps = v else |_| {}
-            } else if (std.mem.eql(u8, key, "TF_DSV41_SOFT_GPU")) {
-                out.use_gpu = !(std.mem.eql(u8, val, "0") or std.ascii.eqlIgnoreCase(val, "false") or std.ascii.eqlIgnoreCase(val, "off"));
-            }
+            out.set(std.mem.trim(u8, line[0..eq], " \t"), line[eq + 1 ..]);
         }
-        if (out.mode == .dynamic and out.margin_max == null and out.entropy_min == null) {
-            out.margin_max = 2.0;
-        }
+        return out;
+    }
+
+    /// As requests run them: dynamic switching without a trigger of its own takes the top-2 margin at 2.
+    pub fn resolved(k: Knobs) Knobs {
+        var out = k;
+        if (k.mode == .dynamic and k.margin_max == null and k.entropy_min == null) out.margin_max = 2.0;
         return out;
     }
 };
@@ -626,6 +599,8 @@ pub const Think = struct {
 
 /// One slot's thinking state and mixtures: its last window's by row (a chain's or a tree's), and what its keep left.
 pub const SlotState = struct {
+    /// the request's knobs, as they stood when its prompt began
+    cfg: Knobs = .{},
     /// after the kept tokens: the next window's row 0 continues it with its real token, forced or chosen
     kept: Think = .{},
     /// `kept` and the choice after it, which the engine may still replace
@@ -642,14 +617,68 @@ pub const SlotState = struct {
     choices: [max_rows]u32 = @splat(0),
     specs: [max_rows]RowSpec = @splat(.{}),
 
-    pub fn reset(s: *SlotState) void {
-        s.* = .{};
+    /// A window's rows, each under its parent row (null: a chain), continue the kept state with their real tokens.
+    pub fn beginWindow(ss: *SlotState, c: *const Config, tokens: []const u32, parents: ?[]const i32) void {
+        if (!ss.cfg.enabled) return;
+        std.debug.assert(tokens.len > 0 and tokens.len <= max_rows);
+        ss.rows[0] = ss.kept.after(c, tokens[0]);
+        for (tokens[1..], 1..) |tok, r| {
+            const p: usize = if (parents) |ps| @intCast(ps[r]) else r - 1;
+            ss.rows[r] = ss.rows[p].after(c, tok);
+        }
+        ss.n_rows = tokens.len;
+    }
+
+    /// Row `row`'s early exit: `</think>` for `choice` when its logit is within `close_gap` of the best allowed one.
+    pub fn earlyClose(ss: *const SlotState, c: *const Config, row: usize, logits: []const f32, mask: []const u32, choice: u32) u32 {
+        const gap = ss.cfg.close_gap orelse return choice;
+        const at = ss.rows[row];
+        if (!ss.cfg.enabled or !at.on or at.steps < ss.cfg.close_min_steps) return choice;
+        const id = c.think_close;
+        if (choice == id or id >= logits.len or choice >= logits.len) return choice;
+        if (!allowed(mask, id)) return choice;
+        const close = logits[id];
+        // the choice is one of the allowed, so most rows end here without the scan
+        if (!std.math.isFinite(close) or !(logits[choice] - close <= gap)) return choice;
+        for (logits, 0..) |x, i| if (x - close > gap and allowed(mask, i)) return choice;
+        return id;
+    }
+
+    /// Whether structured output's `mask` (empty: none) lets a row choose `id`.
+    fn allowed(mask: []const u32, id: usize) bool {
+        return mask.len == 0 or (id / 32 < mask.len and mask[id / 32] >> @intCast(id % 32) & 1 == 1);
+    }
+
+    /// The last window's rows whose choice the next window embeds as a mixture: a draft after one ran without it.
+    pub fn markStops(ss: *const SlotState, stops: []bool) void {
+        if (!ss.cfg.enabled or stops.len == 0) return;
+        for (stops, ss.specs[0..stops.len]) |*stop, sp| stop.* = sp.mode != 0;
+    }
+
+    /// Whether `slot` must not draft with DSpark; `last`: the open window's last kept row (null: its keep has run).
+    pub fn shouldSkipDraft(ss: *const SlotState, c: *const Config, last: ?usize) bool {
+        if (!ss.cfg.enabled) return false;
+        const open = if (last) |r| r < ss.n_rows else false;
+        const next = if (open) ss.rows[last.?].after(c, ss.choices[last.?]) else ss.next;
+        const soft = (if (open) ss.specs[last.?].mode else ss.pending.mode) != 0;
+        return switch (ss.cfg.mode) {
+            .plain, .segment => next.on or soft,
+            .dynamic => soft,
+        };
+    }
+
+    /// Query whether `Early` behind-the-verify speculative drafter chaining is allowed on `slot`.
+    pub fn armAllowed(ss: *const SlotState) bool {
+        if (!ss.cfg.enabled) return true;
+        return !ss.next.on and ss.pending.mode == 0;
     }
 };
 
 /// Target-owned Soft Thinking runtime state (inert when `!cfg.enabled`).
 pub const Runtime = struct {
+    /// the knobs the next prompt takes: the hot file's over the environment's
     cfg: Knobs = .{},
+    env: Knobs = .{},
     pipe: ?mtl.Pipeline = null,
     buf: ?mtl.Buffer = null,
     specs_off: usize = 0,
@@ -665,15 +694,18 @@ pub const Runtime = struct {
     total_soft_injections: u64 = 0,
 
     pub fn init(device: mtl.Device, c: *const Config, embed_ref: Ref, slots: u32) !Runtime {
-        const cfg = Knobs.fromEnv();
+        const env = Knobs.fromEnv();
         const hot = std.c.getenv("TF_DSV41_SOFT_HOT_FILE");
-        if (!cfg.enabled and hot == null) return .{ .cfg = cfg };
-        var boot_cfg = cfg;
-        if (hot != null) boot_cfg.enabled = true;
-        var rt = try initWithKnobsFull(device, c, embed_ref, slots, boot_cfg, hot != null);
-        rt.cfg = cfg;
+        if (!env.enabled and hot == null) return .{};
+        var rt = try initWithKnobsFull(device, c, embed_ref, slots, env.resolved(), hot != null);
+        rt.env = env;
         rt.hot_file = hot;
         rt.reloadHotFile();
+        const k = rt.cfg;
+        std.log.info(
+            "dsv41 soft_think: {s} (mode={s}, k={d}, alpha={d:.3}, temp={d:.3}, rms={s}, mean_rms={d:.5}, gpu={}, hot file {s})",
+            .{ if (k.enabled) "enabled" else "off", @tagName(k.mode), k.k, k.alpha, k.temp, @tagName(k.rms_mode), rt.mean_rms, k.use_gpu, if (hot != null) "read at each prompt" else "none" },
+        );
         return rt;
     }
 
@@ -706,11 +738,6 @@ pub const Runtime = struct {
             }
         }
 
-        std.log.info(
-            "dsv41 soft_think: enabled (mode={s}, k={d}, alpha={d:.3}, temp={d:.3}, rms={s}, mean_rms={d:.5}, gpu={})",
-            .{ @tagName(cfg.mode), cfg.k, cfg.alpha, cfg.temp, @tagName(cfg.rms_mode), mean_rms, cfg.use_gpu },
-        );
-
         return .{
             .cfg = cfg,
             .pipe = pipe,
@@ -735,8 +762,13 @@ pub const Runtime = struct {
         defer _ = std.c.fclose(fp);
         var buf: [1024]u8 = undefined;
         const n = std.c.fread(&buf, 1, buf.len, fp);
-        const base: Knobs = .{ .enabled = false };
-        rt.cfg = Knobs.fromKeyValues(base, buf[0..n]);
+        rt.cfg = Knobs.fromKeyValues(rt.env, buf[0..n]).resolved();
+    }
+
+    /// A prompt begins on `ss`'s slot: it takes the knobs of now to its end, whatever later prompts read.
+    pub fn beginPrompt(rt: *Runtime, ss: *SlotState) void {
+        rt.reloadHotFile();
+        ss.* = .{ .cfg = rt.cfg };
     }
 
     fn specsSlice(rt: *const Runtime) []RowSpec {
@@ -758,34 +790,9 @@ pub const Runtime = struct {
         return @alignCast(std.mem.bytesAsSlice(u16, bytes));
     }
 
-    /// Optional 2x2 early-exit rule: promotes `think_close` if within `close_gap` of `choice`'s logit.
-    pub fn maybeEarlyClose(
-        rt: *const Runtime,
-        c: *const Config,
-        in_think: bool,
-        think_steps: u32,
-        logits: []const f32,
-        mask: []const u32,
-        choice: u32,
-    ) u32 {
-        const gap = rt.cfg.close_gap orelse return choice;
-        if (!rt.cfg.enabled or !in_think or think_steps < rt.cfg.close_min_steps) return choice;
-        if (choice == c.think_close or c.think_close >= logits.len or choice >= logits.len) return choice;
-        if (mask.len > 0) {
-            const word = c.think_close / 32;
-            const bit: u5 = @intCast(c.think_close % 32);
-            if (word >= mask.len or (mask[word] & (@as(u32, 1) << bit)) == 0) return choice;
-        }
-        const top_l = logits[choice];
-        const close_l = logits[c.think_close];
-        if (std.math.isFinite(top_l) and std.math.isFinite(close_l) and (top_l - close_l) <= gap) {
-            return c.think_close;
-        }
-        return choice;
-    }
-
     fn buildRowSpec(
         rt: *const Runtime,
+        cfg: Knobs,
         slot_idx: u32,
         row_idx: u32,
         c: *const Config,
@@ -793,29 +800,29 @@ pub const Runtime = struct {
         logits: []const f32,
         rep_id: u32,
     ) RowSpec {
-        if (!rt.cfg.enabled or !isOrdinaryToken(c, rep_id)) {
+        if (!cfg.enabled or !isOrdinaryToken(c, rep_id)) {
             return .{ .mode = 0, .rep_id = rep_id };
         }
-        if (!rt.cfg.use_gpu) {
+        if (!cfg.use_gpu) {
             const cpu_slot: usize = @as(usize, slot_idx) * cpu_seats + row_idx;
             if (cpu_slot < rt.cpu_row_Cap) {
                 const dst = rt.cpuVecRow(cpu_slot);
-                if (mixCpuF64(logits, embedSlice(c, embed_ref), c, rt.cfg, rep_id, rt.mean_rms, dst)) {
+                if (mixCpuF64(logits, embedSlice(c, embed_ref), c, cfg, rep_id, rt.mean_rms, dst)) {
                     return .{ .mode = 2, .rep_id = rep_id, .cpu_slot = @intCast(cpu_slot) };
                 }
             }
             return .{ .mode = 0, .rep_id = rep_id };
         }
-        const tk = selectTopKOrdinary(logits, c, rt.cfg.k, rt.cfg.temp);
-        if (!passesUncertaintyGate(rt.cfg, &tk)) {
+        const tk = selectTopKOrdinary(logits, c, cfg.k, cfg.temp);
+        if (!passesUncertaintyGate(cfg, &tk)) {
             return .{ .mode = 0, .rep_id = rep_id };
         }
         var sp: RowSpec = .{
             .mode = 1,
             .rep_id = rep_id,
             .k = tk.k,
-            .rms_mode = @intFromEnum(rt.cfg.rms_mode),
-            .alpha = rt.cfg.alpha,
+            .rms_mode = @intFromEnum(cfg.rms_mode),
+            .alpha = cfg.alpha,
             .target_rms = rt.mean_rms,
         };
         @memcpy(sp.ids[0..tk.k], tk.ids[0..tk.k]);
@@ -834,8 +841,7 @@ pub const Runtime = struct {
         logits: []const f32,
         choice: u32,
     ) void {
-        ss.reset();
-        if (!rt.cfg.enabled) return;
+        if (!ss.cfg.enabled) return;
         ss.rows[0] = .{ .on = promptEndsInOpenThink(c, prompt_ids) };
         ss.n_rows = 1;
         rt.observeRow(ss, slot_idx, c, embed_ref, 0, logits, choice);
@@ -848,9 +854,9 @@ pub const Runtime = struct {
         rt.staged = 0;
     }
 
-    /// The launch's next `ids.len` rows run on `ss`'s slot: the first is soft when it is the choice `pending` mixes for.
+    /// The launch's next `ids.len` rows run on `ss`'s slot: the first is soft when it is `pending`'s choice.
     pub fn stageRun(rt: *Runtime, ss: *SlotState, ids: []const u32) void {
-        if (!rt.cfg.enabled or rt.pipe == null or rt.buf == null) return;
+        if (rt.pipe == null or rt.buf == null) return;
         const specs = rt.specsSlice()[rt.staged..][0..ids.len];
         for (specs, ids) |*sp, id| sp.* = .{ .rep_id = id };
         rt.staged += ids.len;
@@ -872,18 +878,6 @@ pub const Runtime = struct {
         for (group) |g| rt.stageRun(&slots[g.slot].soft, g.tokens);
     }
 
-    /// A window's rows, each under its parent row (null: a chain), continue the kept state with their real tokens.
-    pub fn beginWindow(rt: *const Runtime, ss: *SlotState, c: *const Config, tokens: []const u32, parents: ?[]const i32) void {
-        if (!rt.cfg.enabled) return;
-        std.debug.assert(tokens.len > 0 and tokens.len <= max_rows);
-        ss.rows[0] = ss.kept.after(c, tokens[0]);
-        for (tokens[1..], 1..) |tok, r| {
-            const p: usize = if (parents) |ps| @intCast(ps[r]) else r - 1;
-            ss.rows[r] = ss.rows[p].after(c, tok);
-        }
-        ss.n_rows = tokens.len;
-    }
-
     /// Row `row` chose `choice` from `logits`: its mixture is the next window's row 0 when this row is the last kept.
     pub fn observeRow(
         rt: *const Runtime,
@@ -895,13 +889,13 @@ pub const Runtime = struct {
         logits: []const f32,
         choice: u32,
     ) void {
-        if (!rt.cfg.enabled) return;
+        if (!ss.cfg.enabled) return;
         ss.choices[row] = choice;
         const soft = ss.rows[row].after(c, choice).on and isOrdinaryToken(c, choice);
-        ss.specs[row] = if (soft) rt.buildRowSpec(slot_idx, @intCast(row), c, embed_ref, logits, choice) else .{ .rep_id = choice };
+        ss.specs[row] = if (soft) rt.buildRowSpec(ss.cfg, slot_idx, @intCast(row), c, embed_ref, logits, choice) else .{ .rep_id = choice };
     }
 
-    /// After `windowGroup` picks `out[0..n]` for segment `g`: every row counts as kept until `keep` says otherwise.
+    /// After `windowGroup` picks `choices` for a chain: the early exit row by row, then every row kept until `keep`.
     pub fn observeWindowSegment(
         rt: *Runtime,
         ss: *SlotState,
@@ -910,18 +904,24 @@ pub const Runtime = struct {
         embed_ref: Ref,
         seg_tokens: []const u32,
         seg_logits: []const f32,
-        choices: []const u32,
+        masks: []const u32,
+        choices: []u32,
     ) void {
-        if (!rt.cfg.enabled) return;
+        if (!ss.cfg.enabled) return;
         const V: usize = c.vocab;
-        rt.beginWindow(ss, c, seg_tokens, null);
-        for (choices[0..seg_tokens.len], 0..) |ch, r| rt.observeRow(ss, slot_idx, c, embed_ref, r, seg_logits[r * V ..][0..V], ch);
+        const words = masks.len / seg_tokens.len;
+        ss.beginWindow(c, seg_tokens, null);
+        for (choices[0..seg_tokens.len], 0..) |*ch, r| {
+            const logits = seg_logits[r * V ..][0..V];
+            ch.* = ss.earlyClose(c, r, logits, masks[r * words ..][0..words], ch.*);
+            rt.observeRow(ss, slot_idx, c, embed_ref, r, logits, ch.*);
+        }
         rt.keepTo(ss, c, seg_tokens.len - 1);
     }
 
     /// The last window's kept rows end at `last`: the slot takes that row's state, choice and mixture.
     pub fn keepTo(rt: *Runtime, ss: *SlotState, c: *const Config, last: usize) void {
-        if (!rt.cfg.enabled or last >= ss.n_rows) return;
+        if (!ss.cfg.enabled or last >= ss.n_rows) return;
         if (ss.injected) {
             ss.injected = false;
             ss.soft_steps += 1;
@@ -935,24 +935,6 @@ pub const Runtime = struct {
         const seat = @as(usize, ss.pending.cpu_slot) / cpu_seats * cpu_seats + max_rows;
         @memcpy(rt.cpuVecRow(seat), rt.cpuVecRow(ss.pending.cpu_slot));
         ss.pending.cpu_slot = @intCast(seat);
-    }
-
-    /// Whether `slot` must not draft with DSpark; `last`: the open window's last kept row (null: its keep has run).
-    pub fn shouldSkipDraft(rt: *const Runtime, ss: *const SlotState, c: *const Config, last: ?usize) bool {
-        if (!rt.cfg.enabled) return false;
-        const open = if (last) |r| r < ss.n_rows else false;
-        const next = if (open) ss.rows[last.?].after(c, ss.choices[last.?]) else ss.next;
-        const soft = (if (open) ss.specs[last.?].mode else ss.pending.mode) != 0;
-        return switch (rt.cfg.mode) {
-            .plain, .segment => next.on or soft,
-            .dynamic => soft,
-        };
-    }
-
-    /// Query whether `Early` behind-the-verify speculative drafter chaining is allowed on `slot`.
-    pub fn armAllowed(rt: *const Runtime, ss: *const SlotState) bool {
-        if (!rt.cfg.enabled) return true;
-        return !ss.next.on and ss.pending.mode == 0;
     }
 };
 
@@ -1069,7 +1051,7 @@ test "soft_think Test 1 & 2 & 3: ordinary vocab exclusion, alpha=0 bit-exact, k=
         knobs_a0.rms_mode = .none;
         var rt_a0 = try Runtime.initWithKnobs(device, &sc, .{ .buf = embed_buf, .off = 0 }, 1, knobs_a0);
         defer rt_a0.deinit();
-        specs[0] = rt_a0.buildRowSpec(0, 0, &sc, .{ .buf = embed_buf, .off = 0 }, &logits, 5);
+        specs[0] = rt_a0.buildRowSpec(knobs_a0, 0, 0, &sc, .{ .buf = embed_buf, .off = 0 }, &logits, 5);
         // Row 1: k=1 greedy bit-exact via GPU kernel
         var knobs_k1 = knobs;
         knobs_k1.k = 1;
@@ -1077,11 +1059,11 @@ test "soft_think Test 1 & 2 & 3: ordinary vocab exclusion, alpha=0 bit-exact, k=
         knobs_k1.rms_mode = .none;
         var rt_k1 = try Runtime.initWithKnobs(device, &sc, .{ .buf = embed_buf, .off = 0 }, 1, knobs_k1);
         defer rt_k1.deinit();
-        specs[1] = rt_k1.buildRowSpec(0, 0, &sc, .{ .buf = embed_buf, .off = 0 }, &logits, 5);
+        specs[1] = rt_k1.buildRowSpec(knobs_k1, 0, 0, &sc, .{ .buf = embed_buf, .off = 0 }, &logits, 5);
         // Row 2: full soft mixture + RMS mode `rm`
-        specs[2] = rt.buildRowSpec(0, 0, &sc, .{ .buf = embed_buf, .off = 0 }, &logits, 5);
+        specs[2] = rt.buildRowSpec(knobs, 0, 0, &sc, .{ .buf = embed_buf, .off = 0 }, &logits, 5);
         // Row 3: special token `think_close=31` -> discrete mode=0
-        specs[3] = rt.buildRowSpec(0, 0, &sc, .{ .buf = embed_buf, .off = 0 }, &logits, 31);
+        specs[3] = rt.buildRowSpec(knobs, 0, 0, &sc, .{ .buf = embed_buf, .off = 0 }, &logits, 31);
         try std.testing.expectEqual(@as(u32, 0), specs[3].mode);
 
         const launch: Launch = .{
@@ -1144,15 +1126,16 @@ test "soft_think Test 4 & 6: <think>..</think> boundary, draft rejection rollbac
     defer std.testing.allocator.free(lg);
     @memset(lg, 0.0);
     var rt: Runtime = .{ .cfg = .{ .enabled = true, .mode = .dynamic } };
-    var ss: SlotState = .{ .kept = .{ .on = true, .steps = 4 } };
+    var ss: SlotState = .{ .cfg = rt.cfg, .kept = .{ .on = true, .steps = 4 } };
+    var picks = [_]u32{ 11, 21, 22 };
 
     // Provisional m=3 crosses think_close -> thinking is over
-    rt.observeWindowSegment(&ss, 0, &c, undefined, &.{ 10, c.think_close, 20 }, lg, &.{ 11, 21, 22 });
+    rt.observeWindowSegment(&ss, 0, &c, undefined, &.{ 10, c.think_close, 20 }, lg, &.{}, &picks);
     try std.testing.expect(!ss.next.on);
     try std.testing.expectEqual(@as(u32, 0), ss.pending.mode);
 
     // Rewind to kept m=1 (d1=think_close was rejected!) -> still thinking, row 0's mixture pending!
-    try std.testing.expect(rt.shouldSkipDraft(&ss, &c, 0));
+    try std.testing.expect(ss.shouldSkipDraft(&c, 0));
     rt.keepTo(&ss, &c, 0);
     try std.testing.expect(ss.next.on);
     try std.testing.expect(ss.pending.mode != 0);

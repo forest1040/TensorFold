@@ -34,6 +34,16 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_DSV41_SLOT_DRAFTS` | tool, test | other |
 | `TF_DSV41_SLOT_DRAFT_GROUP` | tool, test | other |
 | `TF_DSV41_SMALL` | tool, test | other |
+| `TF_DSV41_SOFT_ALPHA` | release, tool, test | other |
+| `TF_DSV41_SOFT_ENTROPY_MIN` | release, tool, test | other |
+| `TF_DSV41_SOFT_GPU` | release, tool, test | other |
+| `TF_DSV41_SOFT_HOT_FILE` | release, tool, test | loads |
+| `TF_DSV41_SOFT_K` | release, tool, test | other |
+| `TF_DSV41_SOFT_MARGIN_MAX` | release, tool, test | other |
+| `TF_DSV41_SOFT_MODE` | release, tool, test | other |
+| `TF_DSV41_SOFT_RMS` | release, tool, test | other |
+| `TF_DSV41_SOFT_TEMP` | release, tool, test | other |
+| `TF_DSV41_SOFT_THINK` | release, tool, test | other |
 | `TF_DSV41_SPEC_DRAFT` | tool, test | other |
 | `TF_DSV41_SPEC_NUCLEUS` | tool, test | other |
 | `TF_DSV41_STAGE_LINK` | tool, test | loads |
@@ -43,6 +53,8 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_DSV41_STREAM_RB` | tool, test | other |
 | `TF_DSV41_SYNC_EACH` | tool, test | other |
 | `TF_DSV41_TAIL_JOIN` | tool, test | other |
+| `TF_DSV41_THINK_CLOSE_GAP` | release, tool, test | other |
+| `TF_DSV41_THINK_CLOSE_MIN_STEPS` | release, tool, test | other |
 | `TF_DSV41_TOOL_GRAMMAR` | release, tool, test | other |
 | `TF_DSV41_TRACE_TOKENS` | tool, test | writes-content |
 | `TF_DSV41_TREE` | tool, test | other |

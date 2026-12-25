@@ -128,6 +128,7 @@ test {
     _ = @import("adaptive_depth_test.zig");
     _ = @import("json_copy_test.zig");
     _ = @import("shared_copy_test.zig");
+    _ = @import("stop_rows_test.zig");
     _ = @import("path_b_admit_test.zig");
     _ = @import("drafted_grammar_test.zig");
     _ = @import("drafted_mask_hook_test.zig");

@@ -208,14 +208,16 @@ pub const Tree = struct {
                 const words: usize = if (o.masks.len > 0 and o.rows > 0) o.masks.len / o.rows else 0;
                 for (ch.rows[0..ch.n], 0..) |row, i| {
                     const row_mask: []const u32 = if (words > 0) o.masks[@as(usize, row) * words ..][0..words] else &.{};
-                    const got = try picks.chooseMasked(t, lg[(r0 + i) * V ..][0..V], row_mask, o.draws[row], o.sampling);
+                    const logits = lg[(r0 + i) * V ..][0..V];
+                    const slot = trees[w[0]];
+                    const ss = &t.slots[slot].soft;
+                    const got = ss.earlyClose(c, row, logits, row_mask, try picks.chooseMasked(t, logits, row_mask, o.draws[row], o.sampling));
                     // a row run again in front of a branch must choose as it did on its own chain
                     if (o.done[row] and o.out[row] != got) return error.BranchUnstable;
                     if (o.home[row] == w[1]) {
                         o.out[row] = got;
                         o.done[row] = true;
-                        const slot = trees[w[0]];
-                        t.soft.observeRow(&t.slots[slot].soft, slot, c, t.env.model.top.embed, row, lg[(r0 + i) * V ..][0..V], got);
+                        t.soft.observeRow(ss, slot, c, t.env.model.top.embed, row, logits, got);
                     }
                 }
                 if (ch.shadow) |j| {
@@ -231,6 +233,7 @@ pub const Tree = struct {
             }
         }
         for (trees[0..n]) |slot| tr.finish(t, slot);
+        for (segs) |g| if (branched(g)) t.slots[g.slot].soft.markStops(g.stops);
     }
 
     /// One tree's checks, chains and shadows (synced to its slot), and its main chain's ids on the slot.
@@ -263,7 +266,7 @@ pub const Tree = struct {
         for (o.chains[1..o.n_chains]) |ch| tr.sync(c, &tr.shadows.items[ch.shadow.?], &s.kv, g.slot, phys_start);
         try s.hist.appendSlice(t.a, o.chains[0].ids[0..o.chains[0].n]);
         s.high = @max(s.high, s.hist.items.len);
-        t.soft.beginWindow(&s.soft, c, g.tokens, g.parents);
+        s.soft.beginWindow(c, g.tokens, g.parents);
     }
 
     /// A shadow for one of `slot`'s chains no pending tree holds: its own first, a free one, another slot's, a new one.

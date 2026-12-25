@@ -265,6 +265,7 @@ pub const Stream = struct {
     draft_chances: std.ArrayList(f64) = .empty, // last full head prices, retained through zero-row rounds
     draft_chances_cut: ?usize = null, // first chance a cut left unknown (null: measured); a chances hook marks it
     copy_width: ?u32 = null,
+    hold_copies: bool = false, // the next window keeps one row whatever it copies (Verified.stops): plan no copy
     pub fn init(gpa: Allocator, spec: Spec) !Stream {
         const init_think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0));
         var s: Stream = .{

@@ -56,6 +56,18 @@ pub fn acceptPath(gpa: Allocator, tokens: []const u32, parents: []const i32, pic
     return path.toOwnedSlice(gpa);
 }
 
+/// `path` through its first row in `stops` (Verified.stops): the draft after that row matched, but ran as a draft.
+pub fn stopPath(path: []u32, stops: []const bool) []u32 {
+    if (stops.len > 0) for (path, 1..) |r, n| if (stops[r]) return path[0..n];
+    return path;
+}
+
+/// The rows a forced window keeps: all, or through the first row in `stops` that drew the forced token after it.
+pub fn forcedRows(forced: []const u32, picks: []const u32, stops: []const bool) usize {
+    if (stops.len > 0) for (forced, picks[0..forced.len], stops[0..forced.len], 1..) |t, p, stop, n| if (stop and p == t) return n;
+    return forced.len + 1;
+}
+
 /// The target's pick at an accepted row's parent: the reply's token, never the draft's proposal.
 pub fn targetPick(picks: []const u32, parents: []const i32, row: u32) u32 {
     return picks[@intCast(parents[@intCast(row)])];

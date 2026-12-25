@@ -245,7 +245,7 @@ pub const Engine = struct {
         if (!try @import("outgrown.zig").one(e, s, plan, &windows, &out)) return .{ .rows = 0, .keep = 0, .got = &.{} };
         const tokens = try win.tokens(e, windows[0], out[0]);
         const parents = try win.rowParents(e, windows[0]);
-        const o = try e.conclude(s, plan, out[0].sampled, out[0].rows, tokens, parents, windows[0].positions);
+        const o = try e.conclude(s, plan, out[0].sampled, out[0].rows, out[0].stops, tokens, parents, windows[0].positions);
         if (e.cfg.priced_windows) @import("window_price.zig").observe(e, s, rows - 1, o.path.len -| 1, o.cut == null);
         if (o.path.len < rows or plan.parents != null or e.backend.keep_full_lone) try e.backend.keep(&windows, &.{o.path});
         const held_levels = s.held_levels;
@@ -300,18 +300,20 @@ pub const Engine = struct {
     }
 
     /// Commit the target-sampled path (after the thinking budget's cut), each token with its path row's logprob row.
-    pub fn conclude(e: *Engine, s: *Stream, p: Plan, sampled: []const u32, rows_lp: []const LogRow, tokens: []const u32, parents: []const i32, positions: []const u64) !Outcome {
+    pub fn conclude(e: *Engine, s: *Stream, p: Plan, sampled: []const u32, rows_lp: []const LogRow, stops: []const bool, tokens: []const u32, parents: []const i32, positions: []const u64) !Outcome {
         const a = e.arena.allocator();
         const rows = tokens.len;
         var path: []u32 = undefined;
         var committed: std.ArrayList(u32) = .empty;
         if (p.kind == .forced) {
-            path = try a.alloc(u32, rows);
+            path = try a.alloc(u32, accept.forcedRows(p.forced, sampled, stops));
             for (path, 0..) |*r, i| r.* = @intCast(i);
-            try committed.appendSlice(a, p.forced);
-            try committed.append(a, s.popForce() orelse sampled[rows - 1]);
+            const back = p.forced[@min(path.len, p.forced.len)..]; // forced again from the row that stops
+            try s.force.insertSlice(e.gpa, 0, back);
+            try committed.appendSlice(a, p.forced[0 .. p.forced.len - back.len]);
+            if (path.len == rows) try committed.append(a, s.popForce() orelse sampled[rows - 1]);
         } else {
-            path = try accept.acceptPath(a, tokens, parents, sampled);
+            path = accept.stopPath(try accept.acceptPath(a, tokens, parents, sampled), stops);
             for (path[1..]) |r| try committed.append(a, accept.targetPick(sampled, parents, r));
             try committed.append(a, sampled[path[path.len - 1]]);
             if (s.proposer) |pr| pr.round(@intCast(rows), @intCast(path.len - 1));
