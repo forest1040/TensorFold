@@ -620,13 +620,17 @@ pub const Target = struct {
             s.whole = true;
             t.stats.windows += 1;
             t.stats.rows += n;
-            try logprob.windowRows(lg, r0, V, g, out[0..n]);
             r0 += n;
         }
         if (n_tasks == 1) {
             tasks[0].out.* = try pick.chooseMasked(t, tasks[0].row, tasks[0].mask, tasks[0].draw, tasks[0].s);
         } else if (n_tasks > 1) {
             try picks.keyedBatch(tasks[0..n_tasks], t.pick_vals, t.pick_ids);
+        }
+        r0 = 0;
+        for (group, choices) |g, out| {
+            try logprob.windowRows(lg, r0, V, g, out[0..g.tokens.len]);
+            r0 += g.tokens.len;
         }
         t.stats.launches += 1;
         if (rec) |*r| {

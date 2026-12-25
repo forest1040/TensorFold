@@ -7,6 +7,7 @@ const snapshots = @import("snapshots.zig");
 const pipelines = @import("pipelines.zig");
 const picks = @import("pick.zig");
 const target_ = @import("target.zig");
+const logprob = @import("target_logprob.zig");
 const round_prof = @import("round_prof.zig");
 
 const iface = host.iface;
@@ -47,6 +48,8 @@ pub const Open = struct {
     sampling: ?host.lanes.Sampling = null,
     masks: []const u32 = &.{},
     out: []u32 = &.{},
+    logprobs: ?u8 = null,
+    logrows: []host.lanes.logprob.Row = &.{},
 
     /// Chains of the tree: one from row 0, one from each row that is not its parent's first child.
     fn split(o: *Open, g: iface.Segment) !void {
@@ -212,6 +215,7 @@ pub const Tree = struct {
                     if (o.home[row] == w[1]) {
                         o.out[row] = got;
                         o.done[row] = true;
+                        if (o.logprobs) |k| logprob.fill(lg, r0 + i, V, &.{got}, k, o.logrows[row..][0..1]);
                     }
                 }
                 if (ch.shadow) |j| {
@@ -241,6 +245,7 @@ pub const Tree = struct {
         if (phys_start != s.hist.items.len) return error.PositionMismatch;
         if (out.len < g.tokens.len or phys_start + g.tokens.len > s.kv.limit) return error.BadRows;
         if (g.masks.len > 0 and (g.tokens.len == 0 or g.masks.len % g.tokens.len != 0)) return error.InvalidGrammarMasks;
+        if (g.logrows.len != (if (g.logprobs != null) g.tokens.len else 0)) return error.LogprobRow;
         for (g.tokens) |id| if (id >= c.vocab) return error.BadToken;
         const o = &tr.open[g.slot];
         o.* = .{};
@@ -253,6 +258,8 @@ pub const Tree = struct {
         o.sampling = g.sampling;
         o.masks = g.masks;
         o.out = out;
+        o.logprobs = g.logprobs;
+        o.logrows = g.logrows;
         @memset(o.done[0..o.rows], false);
         if (s.open) t.commitTaps(s, s.rows); // a window never kept keeps all its rows
         s.whole = false;
