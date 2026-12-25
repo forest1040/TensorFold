@@ -123,6 +123,7 @@ pub const Target = struct {
             t.front = try tail_target.FrontState.init(a, client, opt.front_timing);
         } else {
             t.pr = try prompt.Prompt.initWith(env.device, c, opt.prompt, opt.limit, env.p.tfq6 != null);
+            if (t.pr) |*p| p.initAne(a, env.device, env.queue, c, env.model.layers);
         }
         errdefer if (t.pr) |*p| p.deinit();
         errdefer if (t.front) |fs| fs.deinit();
@@ -180,7 +181,10 @@ pub const Target = struct {
     }
     fn ownBuffers(t: *const Target, out: *std.ArrayList(mtl.Buffer)) !void {
         try out.appendSlice(t.a, &.{ t.b.buf, t.env.s.buf, t.env.tables.window, t.env.tables.compressed });
-        if (t.pr) |p| try out.appendSlice(t.a, &.{ p.s.buf, p.b.buf });
+        if (t.pr) |p| {
+            try out.appendSlice(t.a, &.{ p.s.buf, p.b.buf });
+            if (p.ane) |sh| try sh.appendBuffers(t.a, out);
+        }
         if (t.soft.buf) |sb| try out.append(t.a, sb);
         try pooled.appendBuffers(t, out);
         for (t.slots) |*s| try s.appendBuffers(t.a, out);

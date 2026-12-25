@@ -17,6 +17,7 @@ const pp = @import("prompt_prof.zig");
 const pc = @import("prompt_chunk.zig");
 const pe = @import("prompt_engram.zig");
 const lora_ = @import("lora.zig");
+const ane_shared = @import("ane_shared.zig");
 const Chunk = pc.Chunk;
 
 const Config = host.config.Config;
@@ -121,6 +122,8 @@ pub const Prompt = struct {
     stage_hits: u64 = 0,
     /// each set's Engram row ids of every layer ([rows][cols], one hash pass a chunk), then the hashes' scratch
     ix: []i64 = &.{},
+    /// optional Stage D Apple Neural Engine parallel Shared Expert runner (`TF_DSV41_ANE_SHARED=1`)
+    ane: ?*ane_shared.SharedAne = null,
 
     pub fn init(device: mtl.Device, c: *const Config, o: Opts, limit: u32) !Prompt {
         return initWith(device, c, o, limit, false);
@@ -146,7 +149,13 @@ pub const Prompt = struct {
         return .{ .o = o, .d = d, .s = s, .b = b, .ix = ix };
     }
 
+    pub fn initAne(p: *Prompt, a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, c: *const Config, layers: []const weights.Layer) void {
+        if (p.ane != null) return;
+        p.ane = ane_shared.SharedAne.open(a, device, queue, c, layers, p.o.chunk);
+    }
+
     pub fn deinit(p: *Prompt) void {
+        if (p.ane) |sh| sh.close();
         p.s.deinit();
         p.b.deinit();
         std.heap.page_allocator.free(p.ix);
@@ -199,6 +208,17 @@ pub const Prompt = struct {
             defer pool.pop();
             const te = now();
             const filled = p.prof.prep_ns;
+            const ane_active = if (p.ane) |sh| sh.isActive() else false;
+            var carry_snap: [32]?[]u8 = @splat(null);
+            if (ane_active) {
+                for (0..@min(p.d, 32)) |li| {
+                    if (slot.regions[li].carry) |cb| {
+                        const bytes = 4 * @as(usize, env.c.head_dim) * 4;
+                        carry_snap[li] = std.heap.page_allocator.dupe(u8, cb.contents()[0..bytes]) catch null;
+                    }
+                }
+            }
+            defer for (&carry_snap) |*cs| if (cs.*) |buf| std.heap.page_allocator.free(buf);
             var ch = try p.encoderChunk(env, slot, tail, a, b, cur, late);
             p.prof.enc_ns += (now() - te) - (p.prof.prep_ns - filled);
             var ahead: anyerror!void = {};
@@ -216,6 +236,16 @@ pub const Prompt = struct {
             const ran = ch.wait();
             p.prof.stall_ns += now() - t0;
             try ran;
+            if (p.ane) |sh| if (sh.checkAndDisableOnFailure()) {
+                for (0..@min(p.d, 32)) |li| {
+                    if (carry_snap[li]) |saved| if (slot.regions[li].carry) |cb| {
+                        @memcpy(cb.contents()[0..saved.len], saved);
+                    };
+                }
+                var retry_ch = try p.encoderChunk(env, slot, tail, a, b, cur, null);
+                try retry_ch.wait();
+                ch = retry_ch;
+            };
             if (env.model.dynamoe) |dm| dm.stepAndCommit(env.model.layers, true);
             p.prof.gpu_s += ch.gpuSeconds();
             p.prof.enc_late_s += ch.lateSeconds();
@@ -473,6 +503,15 @@ pub const Prompt = struct {
         if (done) |_| ch.close() else |_| ch.abandon();
         try done;
         try ch.wait();
+        if (p.ane) |sh| if (sh.checkAndDisableOnFailure()) {
+            var retry_ch: Chunk = .{};
+            retry_ch.open(env.queue);
+            const retry_done = p.decoderPass(env, slot, tail, &retry_ch, a, b, wmin);
+            if (retry_done) |_| retry_ch.close() else |_| retry_ch.abandon();
+            try retry_done;
+            try retry_ch.wait();
+            ch = retry_ch;
+        };
         p.prof.dec_gpu_s += ch.gpuSeconds();
         p.prof.dec_late_s += ch.lateSeconds();
     }
@@ -566,7 +605,7 @@ pub const Prompt = struct {
     }
 
     fn px(p: *const Prompt, env: Env, slot: *const kv.Slot, a: u32, b: u32) pl.Px {
-        return .{ .c = env.c, .p = env.p, .s = &p.s, .slot = slot, .tables = env.tables, .a = a, .b = b, .expert_loop = p.o.expert_loop, .lora = env.lora, .lora_on = env.lora_on, .dynamoe = env.model.dynamoe, .kv_mean = env.model.kv_mean };
+        return .{ .c = env.c, .p = env.p, .s = &p.s, .slot = slot, .tables = env.tables, .a = a, .b = b, .expert_loop = p.o.expert_loop, .lora = env.lora, .lora_on = env.lora_on, .dynamoe = env.model.dynamoe, .kv_mean = env.model.kv_mean, .ane = p.ane, .queue = env.queue };
     }
 
     fn io(p: *const Prompt, at: usize) pl.Io {

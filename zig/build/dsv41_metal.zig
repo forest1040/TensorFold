@@ -401,4 +401,14 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
     const sgmm_run = b.addRunArtifact(b.addTest(.{ .root_module = sgmm_mod }));
     sgmm_run.has_side_effects = true;
     b.step("test-dsv41-csa2-sgmm", "DeepSeek-V4.1 Metal: pure Metal 3.2 simdgroup_matrix sparse CSA2 GPU parity and benchmark").dependOn(&sgmm_run.step);
+    const ane_bench_mod = b.createModule(.{
+        .root_source_file = b.path("zig/tests/dsv41_metal/ane_bench_real.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "dsv41_metal", .module = quick.pkg }, .{ .name = "metal", .module = metal }, .{ .name = "dsv41", .module = quick.host } },
+    });
+    const ane_bench_run = b.addRunArtifact(b.addTest(.{ .root_module = ane_bench_mod }));
+    ane_bench_run.has_side_effects = true;
+    b.step("bench-dsv41-ane-real", "DeepSeek-V4.1 Metal vs ANE Stage C microbenchmark, accuracy and 1-layer overlap (TF_DSV41_REAL)").dependOn(&ane_bench_run.step);
 }
