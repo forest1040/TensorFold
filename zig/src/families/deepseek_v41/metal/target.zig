@@ -27,6 +27,7 @@ const pool_bufs = @import("pool_bufs.zig");
 const pooled = @import("target_pool.zig");
 const tail_target = @import("tail_target.zig");
 const lora_ = @import("lora.zig");
+const soft_think = @import("soft_think.zig");
 const iface = host.iface;
 const lanes = host.lanes;
 const Config = host.config.Config;
@@ -106,6 +107,8 @@ pub const Target = struct {
     /// the row a scored prompt writes once its choice is taken (null: no row asked for)
     prompt_row: ?*Row = null,
     prompt_k: u8 = 0,
+    /// LatentLoop Soft Thinking runtime (inert unless `TF_DSV41_SOFT_THINK=1`)
+    soft: soft_think.Runtime = .{},
     pub fn init(a: Allocator, env: Env, opt: Options) !*Target {
         const c = env.c;
         if (opt.slots == 0 or opt.limit == 0 or opt.limit > env.tables.positions) return error.BadOptions;
@@ -154,6 +157,8 @@ pub const Target = struct {
             made += 1;
         }
         t.slots = slots;
+        t.soft = try soft_think.Runtime.init(env.device, c, env.model.top.embed, opt.slots);
+        errdefer t.soft.deinit();
         if (env.vision) |v| t.tower = vt.Tower.init(a, env.device, env.queue, v.kit, v.w);
         t.joinResident() catch {};
         return t;
@@ -176,6 +181,7 @@ pub const Target = struct {
     fn ownBuffers(t: *const Target, out: *std.ArrayList(mtl.Buffer)) !void {
         try out.appendSlice(t.a, &.{ t.b.buf, t.env.s.buf, t.env.tables.window, t.env.tables.compressed });
         if (t.pr) |p| try out.appendSlice(t.a, &.{ p.s.buf, p.b.buf });
+        if (t.soft.buf) |sb| try out.append(t.a, sb);
         try pooled.appendBuffers(t, out);
         for (t.slots) |*s| try s.appendBuffers(t.a, out);
     }
@@ -194,6 +200,7 @@ pub const Target = struct {
         t.cache.deinit();
         if (t.pr) |*p| p.deinit();
         if (t.front) |fs| fs.deinit();
+        t.soft.deinit();
         t.b.deinit();
         t.a.free(t.pick_vals);
         t.a.free(t.pick_ids);
@@ -209,8 +216,25 @@ pub const Target = struct {
         return c.dspark_targets.len * c.hidden;
     }
 
-    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .lora = loraFn, .admit = pooled.admit, .warm = warmFn, .first_mask = firstMask, .scored_prompt = scoredPrompt, .prompt_rows = promptRows };
+    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .lora = loraFn, .admit = pooled.admit, .warm = warmFn, .first_mask = firstMask, .scored_prompt = scoredPrompt, .prompt_rows = promptRows, .skip_draft = skipDraftFn, .arm_allowed = armAllowedFn };
     const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn, .lora = loraFn };
+
+    fn skipDraftFn(ptr: *anyopaque, slot: u32, kept_rows: u32) bool {
+        const t = self(ptr);
+        if (!t.soft.cfg.enabled or slot >= t.slots.len) return false;
+        const s = &t.slots[slot];
+        const open_toks: ?[]const u32 = if (s.open and s.base + s.rows <= s.hist.items.len)
+            s.hist.items[@intCast(s.base)..][0..s.rows]
+        else
+            null;
+        return t.soft.shouldSkipDraft(&s.soft, t.env.c, open_toks, kept_rows);
+    }
+
+    fn armAllowedFn(ptr: *anyopaque, slot: u32) bool {
+        const t = self(ptr);
+        if (!t.soft.cfg.enabled or slot >= t.slots.len) return true;
+        return t.soft.armAllowed(&t.slots[slot].soft);
+    }
 
     fn warmFn(ptr: *anyopaque, items: []const iface.Warm) void {
         const t = self(ptr);
@@ -359,6 +383,8 @@ pub const Target = struct {
         s.open = false;
         s.rows = 0;
         s.hit_on = false;
+        t.soft.reloadHotFile();
+        s.soft.reset();
         t.pr.?.forget(&s.tail);
         t.stats.prompts += 1;
         const at: u32 = if (hit) |h| @intCast(if (h.aliased) h.kv_len else h.len) else 0;
@@ -430,6 +456,10 @@ pub const Target = struct {
         s.base = n;
         s.live = true;
         s.whole = true;
+        if (t.soft.cfg.enabled) {
+            const slot_idx: u32 = @intCast((@intFromPtr(s) - @intFromPtr(t.slots.ptr)) / @sizeOf(Slot));
+            t.soft.observePromptEnd(&s.soft, slot_idx, c, t.env.model.top.embed, s.hist.items, logits, choice);
+        }
         // a thinking prompt is kept short of its <think> instead (keepPoints)
         const save_ok = t.cache.on() and !s.prompt_rows_mode;
         if (save_ok and s.resumed < n and !endsWithThink(c, s.hist.items)) t.cache.save(c, &s.kv, s.hist.items, s.ring, logits, t.slotAdapterTag(s)) catch {};
@@ -589,6 +619,7 @@ pub const Target = struct {
             try s.hist.appendSlice(t.a, g.tokens);
             s.high = @max(s.high, s.hist.items.len);
         }
+        t.soft.prepareLaunch(t.slots, group);
         t.launch(group, if (rec) |*r| r else null) catch |e| return t.fail(e);
         const lg = t.b.logitsOf(c, total);
         var tasks: [R]picks.RowTask = undefined;
@@ -627,6 +658,20 @@ pub const Target = struct {
             tasks[0].out.* = try pick.chooseMasked(t, tasks[0].row, tasks[0].mask, tasks[0].draw, tasks[0].s);
         } else if (n_tasks > 1) {
             try picks.keyedBatch(tasks[0..n_tasks], t.pick_vals, t.pick_ids);
+        }
+        if (t.soft.cfg.enabled) {
+            var sr0: usize = 0;
+            for (group, choices) |g, out| {
+                const s = &t.slots[g.slot];
+                const n = g.tokens.len;
+                if (n == 1 and t.soft.cfg.close_gap != null) {
+                    const words: usize = if (g.masks.len > 0) g.masks.len else 0;
+                    const row_mask: []const u32 = if (words > 0) g.masks[0..words] else &.{};
+                    out[0] = t.soft.maybeEarlyClose(c, s.soft.in_think, s.soft.think_steps, lg[sr0 * V ..][0..V], row_mask, out[0]);
+                }
+                t.soft.observeWindowSegment(&s.soft, g.slot, c, t.env.model.top.embed, g.tokens, lg[sr0 * V ..][0 .. n * V], out[0..n]);
+                sr0 += n;
+            }
         }
         t.stats.launches += 1;
         if (rec) |*r| {
@@ -667,6 +712,9 @@ pub const Target = struct {
         if (path.len == 0 or path.len > s.rows) return error.NotAPath;
         s.open = false;
         const m: u32 = @intCast(path.len);
+        if (t.soft.cfg.enabled and s.base + s.rows <= s.hist.items.len) {
+            t.soft.applyKeptPrefix(&s.soft, t.env.c, s.hist.items[@intCast(s.base)..][0..s.rows], m);
+        }
         t.commitTaps(s, m);
         if (m == s.rows) return;
         const len = s.base + m;
@@ -726,7 +774,7 @@ pub const Target = struct {
         s.live = false;
         if (s.open) t.commitTaps(s, s.rows);
         s.open = false;
-        const save_ok = t.cache.on() and !s.prompt_rows_mode;
+        const save_ok = t.cache.on() and !s.prompt_rows_mode and !s.soft.had_soft_step;
         if (s.whole and save_ok) t.cache.save(t.env.c, &s.kv, s.hist.items, s.ring, null, t.slotAdapterTag(s)) catch {};
     }
 

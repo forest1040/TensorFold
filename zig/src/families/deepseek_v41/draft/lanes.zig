@@ -429,6 +429,7 @@ pub const Lanes = struct {
         if (x.plainRound(windows)) return; // the plain switch: no pass runs for a round this wide
         for (windows, segs) |w, g| {
             const st = x.get(w.stream) catch continue;
+            if (!x.target.armAllowed(st.slot)) continue;
             if (!dsparkRound(st, w, g.parents) or !sp.wouldWant(st.slot) or st.autoskip.blocks(x.autoskip, windows.len)) continue;
             // keyed rows: the sampler's device choice (vsample.choose); a nucleus row's statistics stay on the host
             const sampled = if (w.stream.sampling) |smp| smp.temperature > 0 else false;
@@ -471,6 +472,7 @@ pub const Lanes = struct {
         var n: usize = 0;
         for (windows, segs, choices) |w, g, c| {
             const st = try x.get(w.stream);
+            if (!x.target.armAllowed(st.slot)) continue;
             if ((!dsparkRound(st, w, g.parents) and !dsparkTreeRound(st, w, g.parents)) or st.autoskip.blocks(x.autoskip, windows.len)) continue;
             const ts = dspark.adaptiveScale(x.draft_temp_scale, x.draft_temp_adapt, st.conf_ema);
             if (g.parents) |ps| {
@@ -535,7 +537,8 @@ pub const Lanes = struct {
             const st = try x.get(r.stream);
             const carried = r.depth > 0 and !wide and @import("lane_copy_skip.zig").carries(x, r.stream);
             x.copy_skips += @intFromBool(carried);
-            const asks_now = r.depth > 0 and !wide and !carried and !st.autoskip.takeSkip(x.autoskip, requests.len);
+            const kept_n: u32 = if (r.rows) |p| @intCast(p.len) else 0;
+            const asks_now = r.depth > 0 and !wide and !carried and !x.target.skipDraft(st.slot, kept_n) and !st.autoskip.takeSkip(x.autoskip, requests.len);
             var at = st.len;
             if (r.rows) |path| {
                 if (r.start != st.base) return error.PositionMismatch;

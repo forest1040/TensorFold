@@ -251,6 +251,9 @@ pub fn prefetchRows(pieces: []const Piece, l: Lookup) void {
 
 /// The tokens' embedding rows into all four streams of streams[0], and the one-hot pre mix.
 pub fn encodeEmbed(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs) !void {
+    if (x.soft_embed) |se| {
+        return se.encode(e, m.top.embed, b.ids, b.streams[0], b.pres[0], x.rows, x.c.hidden, x.c.vocab);
+    }
     try g.embed(&x.p.glue, e, m.top.embed, b.ids, b.streams[0], b.pres[0], x.rows, x.c.hidden, x.c.vocab);
 }
 

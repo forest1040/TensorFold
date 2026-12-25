@@ -47,6 +47,8 @@ pub const Slot = struct {
     lora_on: bool = false,
     /// first-token grammar allowed bitmask (`Target.first_mask`), consumed by `endPrompt`; empty = unconstrained
     first_mask: []const u32 = &.{},
+    /// LatentLoop Soft Thinking per-slot state (inert when `TF_DSV41_SOFT_THINK=0`)
+    soft: @import("soft_think.zig").SlotState = .{},
 
     pub fn deinit(s: *Slot, a: std.mem.Allocator) void {
         s.kv.deinit();

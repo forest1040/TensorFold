@@ -8,6 +8,7 @@ pub const csa2_nax = @import("metal/csa2_nax.zig");
 
 test {
     _ = @import("metal/target_logprob.zig");
+    _ = @import("metal/soft_think.zig");
 }
 
 pub const host = impl.host;

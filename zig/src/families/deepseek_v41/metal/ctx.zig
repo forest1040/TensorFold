@@ -105,6 +105,8 @@ pub const Ctx = struct {
     kv_gather: ?*KvGatherState = null,
     /// P8 (inkspeed bd00817): true strictly for 8-bit DSpark drafter block passes (never 4-bit target decode)
     is_dspark: bool = false,
+    /// Optional LatentLoop Soft Thinking launch descriptor (`null` = untouched discrete `g.embed`)
+    soft_embed: ?*const @import("soft_think.zig").Launch = null,
 
     /// Total rows of the launch.
     pub fn total(x: *const Ctx) u32 {
