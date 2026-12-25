@@ -77,7 +77,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
   activations. `TF_QWEN4_EXPERT_BLOCKS_CHECK=1` logs how many 16-bit words differ and refuses nothing.
 - `TF_DSV41_SOFT_THINK` (`1`, or set in the file `TF_DSV41_SOFT_HOT_FILE` names): DeepSeek-V4.1 on Metal feeds a
   mixture of the likeliest tokens' embeddings after each thinking token instead of the chosen token's own, and
-  `TF_DSV41_THINK_CLOSE_GAP` can end thinking early. Drafted and undrafted replies stay equal to each other.
+  `TF_DSV41_THINK_CLOSE_GAP` can end thinking early. Drafted and undrafted replies stay equal to each other, except
+  with `TF_DSV41_SOFT_MODE=speculative`: there only `TF_DSV41_SOFT_SPEC_METRIC=exact` keeps them equal.
 
 ## Variables
 

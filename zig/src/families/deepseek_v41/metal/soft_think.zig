@@ -37,15 +37,24 @@ pub const SwitchMode = enum(u8) {
     speculative = 3,
 };
 
+pub const MarginRange = struct { lo: f32, hi: f32 };
+pub const StepRange = struct { start: u32, end: u32 };
+
 pub const Knobs = struct {
     enabled: bool = false,
     k: u32 = 8,
     alpha: f32 = 0.5,
     temp: f32 = 1.0,
     rms_mode: RmsMode = .none,
+    /// Mixture weights in steps of 1/`levels`, a token under half a step left out; null: as the softmax gives them.
+    levels: ?u32 = null,
     mode: SwitchMode = .segment,
     /// Optional uncertainty trigger: apply soft mixture only when `(top1_logit - top2_logit) <= margin_max`.
     margin_max: ?f32 = null,
+    /// Optional continuous margin ramp `lo,hi`: full `alpha` at `margin <= lo`, linearly decaying to `0` at `margin >= hi`.
+    margin_range: ?MarginRange = null,
+    /// Optional thinking-step decay `start,end`: full `alpha` through `start`, linearly decaying to `0` at `end`.
+    step_decay: ?StepRange = null,
     /// Optional uncertainty trigger: apply soft mixture only when `H(p_topk) >= entropy_min` (nats).
     entropy_min: ?f32 = null,
     /// Optional early-exit control for 2x2 factorial experiments: inside `<think>` after `close_min_steps`,
@@ -77,6 +86,24 @@ pub const Knobs = struct {
         return float(s) orelse old;
     }
 
+    fn marginRange(old: ?MarginRange, s: []const u8) ?MarginRange {
+        if (std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "off")) return null;
+        const sep = std.mem.indexOfAny(u8, s, ",:") orelse return old;
+        const lo = float(std.mem.trim(u8, s[0..sep], " \t")) orelse return old;
+        const hi = float(std.mem.trim(u8, s[sep + 1 ..], " \t")) orelse return old;
+        if (lo < 0.0 or hi < lo) return old;
+        return .{ .lo = lo, .hi = hi };
+    }
+
+    fn stepRange(old: ?StepRange, s: []const u8) ?StepRange {
+        if (std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "off")) return null;
+        const sep = std.mem.indexOfAny(u8, s, ",-:") orelse return old;
+        const st = std.fmt.parseInt(u32, std.mem.trim(u8, s[0..sep], " \t"), 10) catch return old;
+        const en = std.fmt.parseInt(u32, std.mem.trim(u8, s[sep + 1 ..], " \t"), 10) catch return old;
+        if (en < st) return old;
+        return .{ .start = st, .end = en };
+    }
+
     /// One variable's text into its knob, from the environment and the hot file alike; blank text leaves the knob.
     fn set(k: *Knobs, key: []const u8, text: []const u8) void {
         const s = std.mem.trim(u8, text, " \t\r\n");
@@ -97,6 +124,9 @@ pub const Knobs = struct {
             if (v > 1e-4) k.temp = v;
         } else if (is(key, "TF_DSV41_SOFT_RMS")) {
             k.rms_mode = if (std.ascii.eqlIgnoreCase(s, "pre")) .pre else if (std.ascii.eqlIgnoreCase(s, "post")) .post else .none;
+        } else if (is(key, "TF_DSV41_SOFT_LEVELS")) {
+            const off = std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "off");
+            k.levels = if (off) null else if (std.fmt.parseInt(u32, s, 10)) |n| std.math.clamp(n, 1, 64) else |_| k.levels;
         } else if (is(key, "TF_DSV41_SOFT_MODE")) {
             k.mode = if (std.ascii.eqlIgnoreCase(s, "plain"))
                 .plain
@@ -108,6 +138,10 @@ pub const Knobs = struct {
                 .segment;
         } else if (is(key, "TF_DSV41_SOFT_MARGIN_MAX")) {
             k.margin_max = threshold(k.margin_max, s);
+        } else if (is(key, "TF_DSV41_SOFT_MARGIN_RANGE")) {
+            k.margin_range = marginRange(k.margin_range, s);
+        } else if (is(key, "TF_DSV41_SOFT_STEP_DECAY")) {
+            k.step_decay = stepRange(k.step_decay, s);
         } else if (is(key, "TF_DSV41_SOFT_ENTROPY_MIN")) {
             k.entropy_min = threshold(k.entropy_min, s);
         } else if (is(key, "TF_DSV41_THINK_CLOSE_GAP")) {
@@ -138,8 +172,11 @@ pub const Knobs = struct {
             .{ "TF_DSV41_SOFT_ALPHA", std.c.getenv("TF_DSV41_SOFT_ALPHA") },
             .{ "TF_DSV41_SOFT_TEMP", std.c.getenv("TF_DSV41_SOFT_TEMP") },
             .{ "TF_DSV41_SOFT_RMS", std.c.getenv("TF_DSV41_SOFT_RMS") },
+            .{ "TF_DSV41_SOFT_LEVELS", std.c.getenv("TF_DSV41_SOFT_LEVELS") },
             .{ "TF_DSV41_SOFT_MODE", std.c.getenv("TF_DSV41_SOFT_MODE") },
             .{ "TF_DSV41_SOFT_MARGIN_MAX", std.c.getenv("TF_DSV41_SOFT_MARGIN_MAX") },
+            .{ "TF_DSV41_SOFT_MARGIN_RANGE", std.c.getenv("TF_DSV41_SOFT_MARGIN_RANGE") },
+            .{ "TF_DSV41_SOFT_STEP_DECAY", std.c.getenv("TF_DSV41_SOFT_STEP_DECAY") },
             .{ "TF_DSV41_SOFT_ENTROPY_MIN", std.c.getenv("TF_DSV41_SOFT_ENTROPY_MIN") },
             .{ "TF_DSV41_THINK_CLOSE_GAP", std.c.getenv("TF_DSV41_THINK_CLOSE_GAP") },
             .{ "TF_DSV41_THINK_CLOSE_MIN_STEPS", std.c.getenv("TF_DSV41_THINK_CLOSE_MIN_STEPS") },
@@ -170,7 +207,41 @@ pub const Knobs = struct {
     pub fn resolved(k: Knobs) Knobs {
         var out = k;
         if (k.mode == .dynamic and k.margin_max == null and k.entropy_min == null) out.margin_max = 2.0;
+        // drafts can equal the target's mixtures only in steps, which the CPU reference mixer does not take
+        if (k.mode == .speculative and k.spec_metric == .exact and k.levels == null) out.levels = 4;
+        if (out.levels != null) out.use_gpu = true;
         return out;
+    }
+
+    pub fn hasAdaptiveAlpha(k: Knobs) bool {
+        return k.margin_range != null or k.step_decay != null;
+    }
+
+    pub fn marginScale(k: Knobs, margin: f32) f32 {
+        const mr = k.margin_range orelse return 1.0;
+        if (!(margin > mr.lo)) return 1.0;
+        if (margin >= mr.hi) return 0.0;
+        return (mr.hi - margin) / (mr.hi - mr.lo);
+    }
+
+    pub fn stepScale(k: Knobs, steps: u32) f32 {
+        const sd = k.step_decay orelse return 1.0;
+        if (steps <= sd.start) return 1.0;
+        if (steps >= sd.end) return 0.0;
+        return @as(f32, @floatFromInt(sd.end - steps)) / @as(f32, @floatFromInt(sd.end - sd.start));
+    }
+
+    /// Effective per-row `alpha(margin, steps)` under continuous margin/step schedules and high-temperature guard;
+    /// returns `null` when the row snaps to pure discrete (`mode = 0`).
+    pub fn rowAlpha(k: Knobs, margin: f32, steps: u32, req_temp: f32) ?f32 {
+        if (!k.hasAdaptiveAlpha() and !(req_temp > 0.8)) return k.alpha;
+        if (req_temp > 1.0) return null;
+        const t_scale: f32 = if (req_temp > 0.8) std.math.clamp(0.8 / req_temp, 0.0, 1.0) else 1.0;
+        const w = k.marginScale(margin) * k.stepScale(steps) * t_scale;
+        if (w <= 0.0) return null;
+        if (k.alpha == 0.0) return 0.0;
+        const a = k.alpha * w;
+        return if (a < 0.02) null else a;
     }
 };
 
@@ -353,20 +424,35 @@ pub fn mixCpuF64(
     target_rms: f32,
     out_bf16: []u16,
 ) bool {
+    return mixCpuF64At(logits, embed_bf16, c, cfg, rep_id, target_rms, 0, 0.0, out_bf16);
+}
+
+pub fn mixCpuF64At(
+    logits: []const f32,
+    embed_bf16: []const u16,
+    c: *const Config,
+    cfg: Knobs,
+    rep_id: u32,
+    target_rms: f32,
+    steps: u32,
+    req_temp: f32,
+    out_bf16: []u16,
+) bool {
     const dim: usize = c.hidden;
     std.debug.assert(out_bf16.len == dim);
     if (!cfg.enabled or !isOrdinaryToken(c, rep_id)) return false;
 
     const tk = selectTopKOrdinary(logits, c, cfg.k, cfg.temp);
     if (!passesUncertaintyGate(cfg, &tk)) return false;
+    const eff_alpha = cfg.rowAlpha(tk.margin, steps, req_temp) orelse return false;
 
     const rep_row = embed_bf16[@as(usize, rep_id) * dim ..][0..dim];
     // Bit-exact fast paths for Regression Tests 1 & 2 (preserving even -0.0 bit patterns)
-    if (cfg.alpha == 0.0 and cfg.rms_mode != .post) {
+    if (eff_alpha == 0.0 and cfg.rms_mode != .post) {
         @memcpy(out_bf16, rep_row);
         return true;
     }
-    if (tk.k == 1 and cfg.alpha == 1.0 and cfg.rms_mode == .none and tk.ids[0] == rep_id) {
+    if (tk.k == 1 and eff_alpha == 1.0 and cfg.rms_mode == .none and tk.ids[0] == rep_id) {
         @memcpy(out_bf16, rep_row);
         return true;
     }
@@ -395,11 +481,11 @@ pub fn mixCpuF64(
         }
     }
 
-    const alpha64: f64 = @floatCast(cfg.alpha);
+    const alpha64: f64 = @floatCast(eff_alpha);
     const one_minus: f64 = 1.0 - alpha64;
-    if (cfg.alpha == 0.0) {
+    if (eff_alpha == 0.0) {
         for (0..dim) |i| z[i] = bf16ToF64(rep_row[i]);
-    } else if (cfg.alpha < 1.0) {
+    } else if (eff_alpha < 1.0) {
         for (0..dim) |i| {
             z[i] = one_minus * bf16ToF64(rep_row[i]) + alpha64 * z[i];
         }
@@ -631,6 +717,8 @@ pub const Think = struct {
 pub const SlotState = struct {
     /// the request's knobs, as they stood when its prompt began
     cfg: Knobs = .{},
+    /// active request's sampling temperature (`0` when greedy) for high-temperature soft dampening
+    req_temp: f32 = 0.0,
     /// after the kept tokens: the next window's row 0 continues it with its real token, forced or chosen
     kept: Think = .{},
     /// `kept` and the choice after it, which the engine may still replace
@@ -656,6 +744,8 @@ pub const SlotState = struct {
     draft_n: u32 = 0,
     draft_tokens: [max_rows]u32 = @splat(0),
     draft_specs: [max_rows]RowSpec = @splat(.{}),
+    /// the staged window is `draft_tokens` to its end, so its kept path ends at the first row that chose otherwise
+    drafted_window: bool = false,
     probe: spec.ProbeStats = .{},
 
     /// A window's rows, each under its parent row (null: a chain), continue the kept state with their real tokens.
@@ -720,15 +810,35 @@ pub const SlotState = struct {
         const open = if (last) |r| r < ss.n_rows else false;
         const next = if (open) ss.rows[last.?].after(c, ss.choices[last.?]) else ss.next;
         const soft = (if (open) ss.specs[last.?].mode else ss.pending.mode) != 0;
+        const active_think = next.on and ss.cfg.stepScale(next.steps + 1) > 0.0;
         return switch (ss.cfg.mode) {
-            .plain, .segment, .speculative => next.on or soft,
+            .plain, .segment, .speculative => active_think or soft,
             .dynamic => soft,
         };
     }
 
     /// Whether DSpark `propose` should extract Top-K Markov-adjusted `RowSpec`s for this slot's upcoming `<think>` block.
     pub fn wantsSpeculativeDraft(ss: *const SlotState) bool {
-        return ss.cfg.enabled and ss.cfg.mode == .speculative and (ss.next.on or ss.pending.mode != 0);
+        if (!ss.cfg.enabled or ss.cfg.mode != .speculative) return false;
+        if (ss.pending.mode != 0) return true;
+        return ss.next.on and ss.cfg.stepScale(ss.next.steps + 1) > 0.0;
+    }
+
+    /// Whether `tokens` (a decode segment starting from `ss.kept`) has any row that may build an ordinary soft mixture;
+    /// when false (non-thinking requests, `</think>` and post-`</think>` answers, or after `step_decay.end`), INT8
+    /// `lm_head` `screenQueryForGroup` stays active at full discrete speed.
+    pub fn needsFullHead(ss: *const SlotState, c: *const Config, tokens: []const u32) bool {
+        if (!ss.cfg.enabled) return false;
+        var th = ss.kept;
+        for (tokens) |tok| {
+            th = th.after(c, tok);
+            if (th.on and ss.cfg.stepScale(th.steps + 1) > 0.0) return true;
+        }
+        return false;
+    }
+
+    pub fn setSamplingTemp(ss: *SlotState, smp: ?host.lanes.Sampling) void {
+        ss.req_temp = if (smp) |sm| @floatCast(sm.temperature) else 0.0;
     }
 
     /// Record DSpark's `drafts` and candidate-derived `raw_specs` for the window starting at `(start, anchor)`.
@@ -761,6 +871,7 @@ pub const SlotState = struct {
     pub fn stageWindowSpecs(ss: *SlotState, seg_start: u64, ids: []const u32, is_tree: bool) bool {
         const n = @min(ids.len, max_rows);
         for (0..n) |r| ss.staged_specs[r] = .{ .mode = 0, .rep_id = ids[r] };
+        ss.drafted_window = false;
         if (n == 0 or !ss.cfg.enabled) return false;
         var any_soft = false;
         if (ss.pending.mode != 0 and ss.pending.rep_id == ids[0]) {
@@ -773,6 +884,7 @@ pub const SlotState = struct {
                 ss.staged_specs[r] = ss.draft_specs[r - 1];
                 if (ss.staged_specs[r].mode != 0) any_soft = true;
             }
+            ss.drafted_window = r == n;
         }
         return any_soft;
     }
@@ -960,6 +1072,21 @@ pub const Runtime = struct {
         logits: []const f32,
         rep_id: u32,
     ) RowSpec {
+        return rt.buildRowSpecAt(cfg, slot_idx, row_idx, c, embed_ref, logits, rep_id, 0, 0.0);
+    }
+
+    fn buildRowSpecAt(
+        rt: *const Runtime,
+        cfg: Knobs,
+        slot_idx: u32,
+        row_idx: u32,
+        c: *const Config,
+        embed_ref: Ref,
+        logits: []const f32,
+        rep_id: u32,
+        steps: u32,
+        req_temp: f32,
+    ) RowSpec {
         if (!cfg.enabled or !isOrdinaryToken(c, rep_id)) {
             return .{ .mode = 0, .rep_id = rep_id };
         }
@@ -967,7 +1094,7 @@ pub const Runtime = struct {
             const cpu_slot: usize = @as(usize, slot_idx) * cpu_seats + row_idx;
             if (cpu_slot < rt.cpu_row_Cap) {
                 const dst = rt.cpuVecRow(cpu_slot);
-                if (mixCpuF64(logits, embedSlice(c, embed_ref), c, cfg, rep_id, rt.mean_rms, dst)) {
+                if (mixCpuF64At(logits, embedSlice(c, embed_ref), c, cfg, rep_id, rt.mean_rms, steps, req_temp, dst)) {
                     return .{ .mode = 2, .rep_id = rep_id, .cpu_slot = @intCast(cpu_slot) };
                 }
             }
@@ -977,17 +1104,18 @@ pub const Runtime = struct {
         if (!passesUncertaintyGate(cfg, &tk)) {
             return .{ .mode = 0, .rep_id = rep_id };
         }
+        const eff_alpha = cfg.rowAlpha(tk.margin, steps, req_temp) orelse return .{ .mode = 0, .rep_id = rep_id };
         var sp: RowSpec = .{
             .mode = 1,
             .rep_id = rep_id,
             .k = tk.k,
-            .rms_mode = @intFromEnum(cfg.rms_mode),
-            .alpha = cfg.alpha,
+            .rms_mode = @backingInt(cfg.rms_mode),
+            .alpha = eff_alpha,
             .target_rms = rt.mean_rms,
         };
         @memcpy(sp.ids[0..tk.k], tk.ids[0..tk.k]);
         @memcpy(sp.weights[0..tk.k], tk.probs[0..tk.k]);
-        return sp;
+        return if (cfg.levels) |n| spec.stepped(sp, n) else sp;
     }
 
     /// Observe the first choice at the end of `endPrompt`.
@@ -1056,8 +1184,9 @@ pub const Runtime = struct {
     ) void {
         if (!ss.cfg.enabled) return;
         ss.choices[row] = choice;
-        const soft = ss.rows[row].after(c, choice).on and isOrdinaryToken(c, choice);
-        ss.specs[row] = if (soft) rt.buildRowSpec(ss.cfg, slot_idx, @intCast(row), c, embed_ref, logits, choice) else .{ .rep_id = choice };
+        const after = ss.rows[row].after(c, choice);
+        const soft = after.on and isOrdinaryToken(c, choice);
+        ss.specs[row] = if (soft) rt.buildRowSpecAt(ss.cfg, slot_idx, @intCast(row), c, embed_ref, logits, choice, after.steps, ss.req_temp) else .{ .rep_id = choice };
     }
 
     /// After `windowGroup` picks `choices` for a chain: the early exit row by row, then every row kept until `keep`.
@@ -1086,32 +1215,22 @@ pub const Runtime = struct {
             ss.last_was_chain_spec = true;
             const emb_opt: ?[]const u16 = if (rt.test_embed) |te| te else if (rt.buf != null and rt.dim > 0) embedSlice(c, embed_ref) else null;
             if (n > 1 and ss.rows[0].on) ss.probe.windows += 1;
-            for (0..n) |r| {
-                if (r + 1 >= n) {
-                    ss.stop_flags[r] = false;
-                    continue;
-                }
+            @memset(ss.stop_flags[0..n], false);
+            for (0..n - 1) |r| {
                 const want = &ss.specs[r];
                 const ran = &ss.staged_specs[r + 1];
-                const tok_match = (choices[r] == seg_tokens[r + 1]);
-                if (!tok_match) {
+                if (choices[r] != seg_tokens[r + 1]) {
                     if (want.mode != 0) ss.probe.recordRow(r, false, false, null);
-                    ss.stop_flags[r] = false;
+                    // a forced window keeps its rows whatever they chose; a drafted one ends here
+                    if (ss.drafted_window) break;
                     continue;
                 }
-                if (want.mode == 0 and ran.mode == 0) {
-                    ss.stop_flags[r] = false;
-                    continue;
-                }
-                if (want.mode != ran.mode) {
-                    if (want.mode != 0) ss.probe.recordRow(r, true, false, null);
-                    ss.stop_flags[r] = true;
-                    continue;
-                }
-                const ag = spec.computeAgreement(want, ran, emb_opt, c.hidden);
-                const pass = spec.passesSpecGate(ss.cfg.spec_metric, ss.cfg.spec_tau, ag);
-                ss.probe.recordRow(r, true, pass, ag);
-                ss.stop_flags[r] = !pass;
+                if (want.mode == 0 and ran.mode == 0) continue;
+                const v = spec.judge(ss.cfg, want, ran, emb_opt, c.hidden);
+                ss.probe.recordRow(r, true, v.pass, v.ag);
+                if (v.pass) continue;
+                ss.stop_flags[r] = true; // the kept path ends here: the rows after it ran on a mixture the target refused
+                break;
             }
             ss.draft_valid = false;
         }

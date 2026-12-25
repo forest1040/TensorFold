@@ -4,6 +4,7 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 
 | Name | Scope | Tags |
 | --- | --- | --- |
+| `TF_DSV41_ANE_BINARY_POINT` | tool, test | other |
 | `TF_DSV41_IX_NAX` | release, tool, test | other |
 | `TF_DSV41_LBF11` | release, tool, test | other |
 | `TF_DSV41_ROWS_CAP` | tool, test | other |
@@ -39,9 +40,17 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_DSV41_SOFT_GPU` | release, tool, test | other |
 | `TF_DSV41_SOFT_HOT_FILE` | release, tool, test | loads |
 | `TF_DSV41_SOFT_K` | release, tool, test | other |
+| `TF_DSV41_SOFT_LEVELS` | release, tool, test | other |
 | `TF_DSV41_SOFT_MARGIN_MAX` | release, tool, test | other |
+| `TF_DSV41_SOFT_MARGIN_RANGE` | release, tool, test | other |
 | `TF_DSV41_SOFT_MODE` | release, tool, test | other |
 | `TF_DSV41_SOFT_RMS` | release, tool, test | other |
+| `TF_DSV41_SOFT_SPEC_ANCHOR` | release, tool, test | other |
+| `TF_DSV41_SOFT_SPEC_EARLY` | release, tool, test | other |
+| `TF_DSV41_SOFT_SPEC_METRIC` | release, tool, test | other |
+| `TF_DSV41_SOFT_SPEC_PROBE` | release, tool, test | other |
+| `TF_DSV41_SOFT_SPEC_TAU` | release, tool, test | other |
+| `TF_DSV41_SOFT_STEP_DECAY` | release, tool, test | other |
 | `TF_DSV41_SOFT_TEMP` | release, tool, test | other |
 | `TF_DSV41_SOFT_THINK` | release, tool, test | other |
 | `TF_DSV41_SPEC_DRAFT` | tool, test | other |

@@ -17,11 +17,14 @@ pub const SpecMetric = enum(u8) {
     full_cos = 1,
     /// Sparse Total Variation distance `0.5 * sum_u |p(u) - p_hat(u)|` over Top-K ordinary mixtures.
     tv = 2,
+    /// The same mixture to the bit (`SOFT_LEVELS` steps): a drafted reply is the undrafted one, whatever was drafted.
+    exact = 3,
 
     pub fn parse(s: []const u8) ?SpecMetric {
         if (std.ascii.eqlIgnoreCase(s, "soft_cos") or std.ascii.eqlIgnoreCase(s, "soft")) return .soft_cos;
         if (std.ascii.eqlIgnoreCase(s, "full_cos") or std.ascii.eqlIgnoreCase(s, "full")) return .full_cos;
         if (std.ascii.eqlIgnoreCase(s, "tv")) return .tv;
+        if (std.ascii.eqlIgnoreCase(s, "exact")) return .exact;
         return null;
     }
 };
@@ -38,7 +41,65 @@ pub fn passesSpecGate(metric: SpecMetric, tau: f32, ag: Agreement) bool {
         .soft_cos => ag.soft_cos >= tau,
         .full_cos => ag.full_cos >= tau,
         .tv => ag.tv <= tau,
+        .exact => false, // `judge` compares the mixtures themselves
     };
+}
+
+/// `sp` in steps of 1/`levels`, ordered by weight and id: near mixtures mostly agree; its own token alone is discrete.
+pub fn stepped(sp: RowSpec, levels: u32) RowSpec {
+    if (sp.mode != 1) return sp;
+    var out = sp;
+    out.k = 0;
+    out.ids = @splat(0);
+    out.weights = @splat(0.0);
+    var steps: [soft.max_k]u32 = undefined;
+    var total: u32 = 0;
+    for (sp.ids[0..sp.k], sp.weights[0..sp.k]) |id, w| {
+        const n: u32 = @intFromFloat(@round(w * @as(f32, @floatFromInt(levels))));
+        if (n == 0) continue;
+        var at: usize = out.k;
+        while (at > 0 and (steps[at - 1] < n or (steps[at - 1] == n and out.ids[at - 1] > id))) : (at -= 1) {
+            steps[at] = steps[at - 1];
+            out.ids[at] = out.ids[at - 1];
+        }
+        steps[at] = n;
+        out.ids[at] = id;
+        out.k += 1;
+        total += n;
+    }
+    if (total == 0) { // too even for any step: the best token alone
+        out.k = 1;
+        out.ids[0] = sp.ids[0];
+        steps[0] = 1;
+        total = 1;
+    }
+    if (out.k == 1 and out.ids[0] == sp.rep_id) return .{ .rep_id = sp.rep_id };
+    for (out.weights[0..out.k], steps[0..out.k]) |*w, n| w.* = @as(f32, @floatFromInt(n)) / @as(f32, @floatFromInt(total));
+    return out;
+}
+
+fn same(a: *const RowSpec, b: *const RowSpec) bool {
+    if (a.mode != b.mode or a.rep_id != b.rep_id or a.mode > 1) return false;
+    return a.mode == 0 or (a.k == b.k and a.alpha == b.alpha and a.rms_mode == b.rms_mode and a.target_rms == b.target_rms and
+        std.mem.eql(u32, a.ids[0..a.k], b.ids[0..b.k]) and std.mem.eql(f32, a.weights[0..a.k], b.weights[0..b.k]));
+}
+
+pub const Verdict = struct { pass: bool, ag: ?Agreement = null };
+
+/// Whether a row that ran on the draft's mixture stands for one on the target's.
+pub fn judge(cfg: Knobs, want: *const RowSpec, ran: *const RowSpec, embed_opt: ?[]const u16, dim: usize) Verdict {
+    if (cfg.spec_metric == .exact) return .{ .pass = same(want, ran) };
+    const ag = agreement(want, ran, embed_opt, dim) orelse return .{ .pass = false };
+    if ((cfg.hasAdaptiveAlpha() or (want.mode == 1 and want.alpha < cfg.alpha) or (ran.mode == 1 and ran.alpha < cfg.alpha)) and cfg.spec_metric == .soft_cos and cfg.alpha > 1e-6) {
+        const aw: f32 = if (want.mode == 1) want.alpha else 0.0;
+        const ar: f32 = if (ran.mode == 1) ran.alpha else 0.0;
+        const a_max = @max(aw, ar);
+        const scale = std.math.clamp(a_max / cfg.alpha, 0.0, 1.0);
+        const gap = std.math.clamp(@abs(aw - ar) / cfg.alpha, 0.0, 1.0);
+        const eff_cos = 1.0 - scale * (1.0 - ag.soft_cos) - 0.25 * gap;
+        return .{ .pass = eff_cos >= cfg.spec_tau, .ag = ag };
+    }
+    return .{ .pass = passesSpecGate(cfg.spec_metric, cfg.spec_tau, ag), .ag = ag };
 }
 
 /// Build a DSpark draft `RowSpec` from Top-M Markov-adjusted candidates `(cand_ids, cand_z)` plus optional exact
@@ -51,6 +112,20 @@ pub fn buildDraftRowSpec(
     cand_z: []const f32,
     rep_id: u32,
     extra_rep_logit: ?f32,
+) RowSpec {
+    return buildDraftRowSpecAt(cfg, c, mean_rms, cand_ids, cand_z, rep_id, extra_rep_logit, 0, 0.0);
+}
+
+pub fn buildDraftRowSpecAt(
+    cfg: Knobs,
+    c: *const Config,
+    mean_rms: f32,
+    cand_ids: []const i32,
+    cand_z: []const f32,
+    rep_id: u32,
+    extra_rep_logit: ?f32,
+    steps: u32,
+    req_temp: f32,
 ) RowSpec {
     if (!cfg.enabled or !soft.isOrdinaryToken(c, rep_id)) {
         return .{ .mode = 0, .rep_id = rep_id };
@@ -140,18 +215,36 @@ pub fn buildDraftRowSpec(
     if (!soft.passesUncertaintyGate(cfg, &tk)) {
         return .{ .mode = 0, .rep_id = rep_id };
     }
+    const eff_alpha = cfg.rowAlpha(tk.margin, steps, req_temp) orelse return .{ .mode = 0, .rep_id = rep_id };
 
     var sp: RowSpec = .{
         .mode = 1,
         .rep_id = rep_id,
         .k = tk.k,
-        .rms_mode = @intFromEnum(cfg.rms_mode),
-        .alpha = cfg.alpha,
+        .rms_mode = @backingInt(cfg.rms_mode),
+        .alpha = eff_alpha,
         .target_rms = mean_rms,
     };
     @memcpy(sp.ids[0..tk.k], tk.ids[0..tk.k]);
     @memcpy(sp.weights[0..tk.k], tk.probs[0..tk.k]);
-    return sp;
+    return if (cfg.levels) |steps_per_one| stepped(sp, steps_per_one) else sp;
+}
+
+/// `sp` as a mixture: a discrete row is its own token at full weight. Null for a CPU row, whose weights are not kept.
+fn asMixture(sp: *const RowSpec) ?RowSpec {
+    if (sp.mode == 1) return sp.*;
+    if (sp.mode != 0) return null;
+    var out: RowSpec = .{ .mode = 1, .rep_id = sp.rep_id, .k = 1 };
+    out.ids[0] = sp.rep_id;
+    out.weights[0] = 1.0;
+    return out;
+}
+
+/// How near the mixture a row ran with is to the target's, either of them discrete; null when it cannot be told.
+pub fn agreement(want: *const RowSpec, ran: *const RowSpec, embed_opt: ?[]const u16, dim: usize) ?Agreement {
+    const w = asMixture(want) orelse return null;
+    const r = asMixture(ran) orelse return null;
+    return computeAgreement(&w, &r, embed_opt, dim);
 }
 
 /// Compute `soft_cos`, `full_cos`, sparse `tv`, and Top-K overlap between Target's `RowSpec` and DSpark's `RowSpec`.

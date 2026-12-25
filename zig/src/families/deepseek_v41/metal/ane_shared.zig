@@ -100,9 +100,19 @@ fn dequantFp8ToF16(f: weights.Fp8, out: []f16) !void {
 
 /// MIL program for DeepSeek-V4.1 Clamped-SwiGLU Shared Expert FFN over 128 spatial columns.
 pub fn clampedSwigluMil(a: std.mem.Allocator, h: usize, c: usize, s: usize, lim: f32, w1_off: usize, w2_off: usize) ![]u8 {
+    return clampedSwigluMilAt(a, h, c, s, lim, w1_off, w2_off, null);
+}
+
+/// MIL program for DeepSeek-V4.1 Clamped-SwiGLU Shared Expert FFN with optional explicit `ANEBinaryPoint` (`Q(32-B).B`, `B in 4..31`).
+pub fn clampedSwigluMilAt(a: std.mem.Allocator, h: usize, c: usize, s: usize, lim: f32, w1_off: usize, w2_off: usize, binary_point: ?u5) ![]u8 {
+    var attr_buf: [256]u8 = undefined;
+    const attr: []const u8 = if (binary_point) |bp|
+        try std.fmt.bufPrint(&attr_buf, "[ANEBinaryPoint = int32({d}), buildInfo = dict<string, string>({{{{\"coremlc-component-MIL\", \"3510.2.1\"}}, {{\"coremlc-version\", \"3505.4.1\"}}}})]", .{bp})
+    else
+        "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}})]";
     return std.fmt.allocPrint(a,
         \\program(1.3)
-        \\[buildInfo = dict<string, string>({{{{"coremlc-component-MIL", "3510.2.1"}}, {{"coremlc-version", "3505.4.1"}}}})]
+        \\{[attr]s}
         \\{{
         \\  func main<ios18>(tensor<fp16, [1, {[h]d}, 1, {[s]d}]> x) {{
         \\    tensor<fp16, [{[c2]d}, {[h]d}, 1, 1]> w1 = const()[name=string("w1"), val=tensor<fp16, [{[c2]d}, {[h]d}, 1, 1]>(BLOBFILE(path=string("@model_path/weights/weight.bin"), offset=uint64({[w1]d})))];
@@ -130,18 +140,20 @@ pub fn clampedSwigluMil(a: std.mem.Allocator, h: usize, c: usize, s: usize, lim:
         \\  }} -> (y);
         \\}}
         \\
-    , .{ .h = h, .s = s, .c = c, .c2 = 2 * c, .lim = lim, .w1 = w1_off, .w2 = w2_off });
+    , .{ .attr = attr, .h = h, .s = s, .c = c, .c2 = 2 * c, .lim = lim, .w1 = w1_off, .w2 = w2_off });
 }
 
 const BuildCtx = struct {
     c: *const Config,
     layers: []const weights.Layer,
+    binary_point: ?u5,
     scratch: [share_mod.build_threads]std.heap.ArenaAllocator,
 
-    fn init(c: *const Config, layers: []const weights.Layer) BuildCtx {
+    fn init(c: *const Config, layers: []const weights.Layer, binary_point: ?u5) BuildCtx {
         return .{
             .c = c,
             .layers = layers,
+            .binary_point = binary_point,
             .scratch = @splat(std.heap.ArenaAllocator.init(std.heap.page_allocator)),
         };
     }
@@ -172,7 +184,7 @@ fn makeLayerProgram(ctx_any: *anyopaque, thread: usize, layer_index: usize) !ane
     try dequantFp8ToF16(L.shared[2], w_gu[W * H ..]);
     try dequantFp8ToF16(L.shared[1], w_dn);
 
-    const mil = try clampedSwigluMil(a, H, W, width, ctx.c.swiglu_limit, blob.offsets[0], blob.offsets[1]);
+    const mil = try clampedSwigluMilAt(a, H, W, width, ctx.c.swiglu_limit, blob.offsets[0], blob.offsets[1], ctx.binary_point);
     defer a.free(mil);
     return ane.Program.init(mil, blob.bytes);
 }
@@ -184,6 +196,12 @@ pub fn requested() bool {
 pub fn configuredMinRows() u32 {
     const v = environment.read(u32, "TF_DSV41_ANE_MIN_ROWS", default_min_rows) catch default_min_rows;
     return @max(@as(u32, 32), v);
+}
+
+pub fn configuredBinaryPoint() ?u5 {
+    const v = environment.read(u32, "TF_DSV41_ANE_BINARY_POINT", 0) catch 0;
+    if (v < 4 or v > 31) return null;
+    return @intCast(v);
 }
 
 pub const SharedAne = struct {
@@ -245,7 +263,8 @@ pub const SharedAne = struct {
         const join_pipe = try mtl.Pipeline.init(device, lib, "dsv41_ane_join", false);
         errdefer join_pipe.deinit();
 
-        var bctx = BuildCtx.init(c, layers);
+        const bp = configuredBinaryPoint();
+        var bctx = BuildCtx.init(c, layers, bp);
         defer bctx.deinit();
         const shape: share_mod.Shape = .{
             .input = c.hidden,
@@ -273,8 +292,8 @@ pub const SharedAne = struct {
         const w_mib = @as(f64, @floatFromInt(share_mod.Share.bytes(shape))) / (1024.0 * 1024.0);
         const fp_mib = @as(f64, @floatFromInt(inner.footprint_growth orelse 0)) / (1024.0 * 1024.0);
         std.log.info(
-            "dsv41 ane: loaded {d}-layer Clamped-SwiGLU Shared Expert on Apple Neural Engine ({d} x 128-row slices, {d:.1} MiB FP16 weights, footprint +{d:.1} MiB, min_rows={d}, build={d:.2}s)",
-            .{ c.layers, slices, w_mib, fp_mib, min_rows, elapsed_s },
+            "dsv41 ane: loaded {d}-layer Clamped-SwiGLU Shared Expert on Apple Neural Engine ({d} x 128-row slices, {d:.1} MiB FP16 weights, footprint +{d:.1} MiB, min_rows={d}, bp={d}, build={d:.2}s)",
+            .{ c.layers, slices, w_mib, fp_mib, min_rows, @as(u32, bp orelse 16), elapsed_s },
         );
         return sh;
     }
@@ -411,4 +430,9 @@ test "dsv41 ane_shared: MIL clamping syntax and eligibility gates" {
     try std.testing.expect(std.mem.indexOf(u8, mil, "clip(alpha=lo, beta=hi, x=u0)") != null);
     try std.testing.expect(!requested());
     try std.testing.expectEqual(@as(u32, 128), configuredMinRows());
+    try std.testing.expectEqual(@as(?u5, null), configuredBinaryPoint());
+
+    const mil_bp20 = try clampedSwigluMilAt(a, 5120, 2304, 128, 10.0, 128, 47186048, 20);
+    defer a.free(mil_bp20);
+    try std.testing.expect(std.mem.indexOf(u8, mil_bp20, "[ANEBinaryPoint = int32(20), buildInfo = ") != null);
 }

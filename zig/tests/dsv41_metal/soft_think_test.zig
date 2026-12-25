@@ -277,6 +277,89 @@ test "dsv41 metal soft think: drafted == draft:false through LaneHost, greedy an
     };
 }
 
+/// Speculative soft thinking that keeps a draft only on the target's own mixture.
+const exact: Knobs = .{ .enabled = true, .alpha = 0.7, .rms_mode = .pre, .mode = .speculative, .spec_metric = .exact, .levels = 4 };
+
+test "dsv41 metal soft think: drafts on the target's own mixtures land in one window as one row at a time; others stop" {
+    const p = try prompt();
+    defer gpa.free(p);
+    const ma = try openWith(1, false, exact);
+    defer fs.close(ma);
+    var a = try Drive.start(ma, p);
+    const n = 6;
+    var toks: [n]u32 = undefined;
+    var picks: [n]u32 = undefined;
+    var specs: [n]@TypeOf(a.state().pending) = undefined;
+    var taps: [n][]u16 = undefined;
+    var mixed: usize = 0;
+    for (&toks, &picks, &specs, &taps) |*tok, *pick, *sp, *tap| {
+        tok.* = a.out[0];
+        try a.step(&.{tok.*}, null, &.{0});
+        pick.* = a.out[0];
+        sp.* = a.state().pending;
+        tap.* = try gpa.dupe(u16, a.row(0));
+        mixed += @intFromBool(sp.mode != 0);
+    }
+    defer for (taps) |x| gpa.free(x);
+    try testing.expect(mixed >= 3);
+    for ([_]?usize{ null, 2 }) |off| {
+        const mb = try openWith(1, false, exact);
+        defer fs.close(mb);
+        var b = try Drive.start(mb, p);
+        var drafted = specs;
+        if (off) |r| drafted[r].weights[0] += 0.25;
+        b.state().recordDraftSpecs(mb.t.env.c, b.at, toks[0], toks[1..], drafted[0 .. n - 1]);
+        var out: [n]u32 = undefined;
+        var outs = [_][]u32{&out};
+        var draws: [n]u64 = undefined;
+        for (&draws, 0..) |*d, r| d.* = b.at + 1 + r;
+        var stops: [n]bool = @splat(true);
+        try mb.t.target().window(&.{.{ .slot = 0, .start = b.at, .tokens = &toks, .parents = null, .draws = &draws, .sampling = null, .stops = &stops }}, &outs);
+        for (stops, 0..) |stop, r| try testing.expectEqual(off != null and r == off.?, stop);
+        for (0..if (off) |r| r + 1 else n) |r| {
+            try testing.expectEqual(picks[r], out[r]);
+            try testing.expectEqualSlices(u16, taps[r], b.row(@intCast(r)));
+        }
+    }
+}
+
+test "dsv41 metal soft think: speculative with the exact gate: drafted == draft:false, together == alone" {
+    const p = try prompt();
+    defer gpa.free(p);
+    const q = try prompt();
+    defer gpa.free(q);
+    for (q[0 .. q.len - 2], 0..) |*id, i| id.* = @intCast(20 + i % 5);
+    const hot: host.api.Sampling = .{ .seed = 77, .temperature = 0.7, .top_k = 0, .top_p = 1.0 };
+    const asks = [_]Ask{ .{ .prompt = p, .max = 72 }, .{ .prompt = q, .max = 72 }, .{ .prompt = q, .max = 72, .sampling = hot } };
+    var plain_asks = asks;
+    for (&plain_asks) |*k| k.drafts = false;
+    var closing = exact;
+    closing.close_gap = 1e6;
+    closing.close_min_steps = 30;
+    var fine = exact;
+    fine.levels = 16;
+    for ([_]Knobs{ exact, closing, fine }, 0..) |knobs, at| {
+        const m = try openWith(2, true, knobs);
+        const s = try serve_test.Served.open(gpa, io, m.model(), ".", null);
+        defer serve_test.Served.close(s);
+        var none: u64 = 0;
+        var plain: [asks.len][]u32 = undefined;
+        try serve_test.serve(s.engine(), &plain_asks, false, &plain, &none);
+        defer serve_test.freeAll(&plain);
+        const soft = m.t.soft.total_soft_injections;
+        for ([_]bool{ false, true }) |together| {
+            var drafted: u64 = 0;
+            var got: [asks.len][]u32 = undefined;
+            try serve_test.serve(s.engine(), &asks, together, &got, &drafted);
+            defer serve_test.freeAll(&got);
+            const bad = serve_test.same(&plain, &got);
+            serve_test.say(bad == 0, "exact speculative case {d}, together {}: {d} of {d} drafted replies differ; {d} soft steps plain, {d} drafted rows", .{ at, together, bad, asks.len, soft, drafted });
+            try testing.expectEqual(@as(usize, 0), bad);
+            try testing.expect(soft > 0 and none == 0 and drafted > 0);
+        }
+    }
+}
+
 test "dsv41 metal soft think: a logprob row is its token's, drawn or closed early, in every window shape" {
     const p = try prompt();
     defer gpa.free(p);

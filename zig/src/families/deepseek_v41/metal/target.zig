@@ -462,6 +462,7 @@ pub const Target = struct {
         s.live = true;
         s.whole = true;
         if (s.soft.cfg.enabled) {
+            s.soft.setSamplingTemp(smp);
             const slot_idx: u32 = @intCast((@intFromPtr(s) - @intFromPtr(t.slots.ptr)) / @sizeOf(Slot));
             t.soft.observePromptEnd(&s.soft, slot_idx, c, t.env.model.top.embed, s.hist.items, logits, choice);
         }
@@ -666,6 +667,7 @@ pub const Target = struct {
         r0 = 0;
         for (group, choices) |g, out| {
             const ss = &t.slots[g.slot].soft;
+            ss.setSamplingTemp(g.sampling);
             const n = g.tokens.len;
             t.soft.observeWindowSegment(ss, g.slot, c, t.env.model.top.embed, g.tokens, lg[r0 * V ..][0 .. n * V], g.masks, out[0..n]);
             ss.markStops(g.stops);

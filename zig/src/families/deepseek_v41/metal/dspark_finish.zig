@@ -119,10 +119,12 @@ fn recordSpecSoftForAsk(
     var raw_specs: [soft.max_rows]soft.RowSpec = undefined;
     var z_buf: [256]f32 = undefined;
     const kk = @min(k_cand, z_buf.len);
+    var think = ss.next;
 
     for (0..n) |i| {
         const prev: u32 = if (i == 0) a.anchor else drafts[i - 1];
         const rep_id = drafts[i];
+        think = think.after(x.c, rep_id);
         const row_cd = cand[i * k_cand ..][0..kk];
         const row_cv = base[i * k_cand ..][0..kk];
         host.dspark.markovZScaled(mk, row_cd, row_cv, prev, z_buf[0..kk], cal.alpha, cal.beta);
@@ -139,7 +141,8 @@ fn recordSpecSoftForAsk(
         else
             null;
 
-        raw_specs[i] = soft.spec.buildDraftRowSpec(ss.cfg, x.c, t.soft.mean_rms, row_cd, z_buf[0..kk], rep_id, extra_rep);
+        const step_idx: u32 = if (think.on) think.steps else 0;
+        raw_specs[i] = soft.spec.buildDraftRowSpecAt(ss.cfg, x.c, t.soft.mean_rms, row_cd, z_buf[0..kk], rep_id, extra_rep, step_idx, ss.req_temp);
     }
     ss.recordDraftSpecs(x.c, a.start, a.anchor, drafts[0..n], raw_specs[0..n]);
 }

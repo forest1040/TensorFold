@@ -185,6 +185,118 @@ test "soft_think state: a row that chose a mixed token stops the drafts after it
     try testing.expectEqualSlices(bool, &.{ false, false, false, false }, &stops);
 }
 
+/// Row `r` of `lg` gives `first` the weight `p` of a two-token mixture and `second` the rest.
+fn pair(lg: []f32, r: usize, first: u32, second: u32, p: f32) void {
+    const row = lg[r * c.vocab ..][0..c.vocab];
+    row[first] = 50.0;
+    row[second] = 50.0 + @log((1.0 - p) / p);
+}
+
+test "soft_think speculative: a row that ran discrete is kept while the target's mixture is near its token" {
+    const lg = try flat(4);
+    defer testing.allocator.free(lg);
+    pair(lg, 0, 51, 90, 0.95);
+    pair(lg, 1, 52, 91, 0.6);
+    pair(lg, 2, 53, 92, 0.95);
+    var rt = runtime(.speculative);
+    rt.cfg.k = 2;
+    rt.cfg.spec_tau = 0.8;
+    var ss = thinking(&rt, lg, 50);
+    // no drafter mixtures for this window: its rows after the first run on their tokens alone
+    try testing.expect(ss.stageWindowSpecs(4, &.{ 50, 51, 52, 53 }, false) and ss.staged_specs[1].mode == 0);
+    _ = window(&rt, &ss, &.{ 50, 51, 52, 53 }, lg, &.{ 51, 52, 53, 54 });
+    var stops: [4]bool = undefined;
+    ss.markStops(&stops);
+    try testing.expectEqualSlices(bool, &.{ false, true, false, false }, &stops);
+    // a gate nothing passes stops at the first
+    rt.cfg.spec_tau = 1.01;
+    ss = thinking(&rt, lg, 50);
+    _ = ss.stageWindowSpecs(4, &.{ 50, 51, 52, 53 }, false);
+    _ = window(&rt, &ss, &.{ 50, 51, 52, 53 }, lg, &.{ 51, 52, 53, 54 });
+    ss.markStops(&stops);
+    try testing.expectEqualSlices(bool, &.{ true, false, false, false }, &stops);
+}
+
+test "soft_think speculative: the probe counts the rows a window can keep, not those after its path ends" {
+    const lg = try flat(5);
+    defer testing.allocator.free(lg);
+    const drafts = [_]u32{ 51, 52, 53, 54 };
+    for (0..4) |r| pair(lg, r, drafts[r], 90, 0.9);
+    var rt = runtime(.speculative);
+    rt.cfg.k = 2;
+    rt.cfg.spec_tau = 0.8;
+    var specs: [4]soft.RowSpec = undefined;
+    for (&specs, drafts) |*sp, id| {
+        sp.* = .{ .mode = 1, .rep_id = id, .k = 2, .alpha = 0.5 };
+        sp.ids[0..2].* = .{ id, 90 };
+        sp.weights[0..2].* = .{ 0.9, 0.1 };
+    }
+    const toks = [_]u32{ 50, 51, 52, 53, 54 };
+    // row 1 chose another token than its draft, and rows 2 and 3 chose theirs again: one draft of the four lands
+    var ss = thinking(&rt, lg, 50);
+    ss.recordDraftSpecs(&c, 4, 50, &drafts, &specs);
+    _ = ss.stageWindowSpecs(4, &toks, false);
+    _ = window(&rt, &ss, &toks, lg, &.{ 51, 99, 53, 54, 60 });
+    try testing.expectEqual(@as(u64, 1), ss.probe.windows);
+    try testing.expectEqual(@as(u64, 2), ss.probe.drafted);
+    try testing.expectEqual(@as(u64, 1), ss.probe.vec_accepted);
+    // a refused mixture ends the path as well
+    ss = thinking(&rt, lg, 50);
+    specs[1].ids[1] = 95;
+    specs[1].weights[0..2].* = .{ 0.3, 0.7 };
+    ss.recordDraftSpecs(&c, 4, 50, &drafts, &specs);
+    _ = ss.stageWindowSpecs(4, &toks, false);
+    _ = window(&rt, &ss, &toks, lg, &.{ 51, 52, 53, 54, 60 });
+    try testing.expectEqual(@as(u64, 2), ss.probe.drafted);
+    try testing.expectEqual(@as(u64, 1), ss.probe.vec_accepted);
+    try testing.expectEqual(@as(u64, 1), ss.probe.vec_rejected);
+    // every draft lands
+    ss = thinking(&rt, lg, 50);
+    specs[1] = specs[0];
+    specs[1].rep_id = 52;
+    specs[1].ids[0] = 52;
+    ss.recordDraftSpecs(&c, 4, 50, &drafts, &specs);
+    _ = ss.stageWindowSpecs(4, &toks, false);
+    _ = window(&rt, &ss, &toks, lg, &.{ 51, 52, 53, 54, 60 });
+    try testing.expectEqual(@as(u64, 4), ss.probe.vec_accepted);
+}
+
+test "soft_think levels: near mixtures step to the same one, in one order, and a token alone is its discrete row" {
+    const stepped = soft.spec.stepped;
+    const mix = struct {
+        fn mix(ids: []const u32, weights: []const f32) soft.RowSpec {
+            var sp: soft.RowSpec = .{ .mode = 1, .rep_id = 7, .k = @intCast(ids.len), .alpha = 0.5, .rms_mode = 1, .target_rms = 0.1 };
+            @memcpy(sp.ids[0..ids.len], ids);
+            @memcpy(sp.weights[0..ids.len], weights);
+            return sp;
+        }
+    }.mix;
+    const a = stepped(mix(&.{ 7, 9, 3, 5 }, &.{ 0.52, 0.25, 0.2, 0.03 }), 4);
+    try testing.expectEqualSlices(u32, &.{ 7, 3, 9 }, a.ids[0..a.k]);
+    try testing.expectEqualSlices(f32, &.{ 0.5, 0.25, 0.25 }, a.weights[0..a.k]);
+    try testing.expectEqualDeep(a, stepped(mix(&.{ 7, 3, 9, 8 }, &.{ 0.47, 0.27, 0.22, 0.04 }), 4));
+    try testing.expectEqualDeep(a, stepped(a, 4));
+    try testing.expectEqual(@as(u32, 0), stepped(mix(&.{ 7, 9 }, &.{ 0.9, 0.1 }), 4).mode);
+    // another token alone is a mixture still, and weights too even for a step leave the best one
+    const other = stepped(mix(&.{ 9, 7 }, &.{ 0.9, 0.1 }), 4);
+    try testing.expect(other.mode == 1 and other.k == 1 and other.ids[0] == 9 and other.weights[0] == 1.0);
+    try testing.expectEqual(@as(u32, 0), stepped(mix(&.{ 7, 9, 3 }, &.{ 0.34, 0.33, 0.33 }), 1).mode);
+    // a drafter whose scores are a little off the target's row builds that row's own mixture
+    const lg = try flat(1);
+    defer testing.allocator.free(lg);
+    pair(lg, 0, 51, 90, 0.72);
+    var rt = runtime(.speculative);
+    rt.cfg.k = 2;
+    rt.cfg.levels = 4;
+    const want = thinking(&rt, lg, 51).pending;
+    try testing.expect(want.mode == 1 and want.weights[0] == 0.75);
+    try testing.expectEqualDeep(want, soft.spec.buildDraftRowSpec(rt.cfg, &c, rt.mean_rms, &.{ 90, 51 }, &.{ 3.0, 4.2 }, 51, null));
+    const k = soft.Knobs.fromKeyValues(.{ .enabled = true, .use_gpu = false }, "TF_DSV41_SOFT_MODE=speculative\nTF_DSV41_SOFT_SPEC_METRIC=exact\n");
+    try testing.expect(k.resolved().levels.? == 4 and k.resolved().use_gpu);
+    try testing.expectEqual(@as(?u32, 8), soft.Knobs.fromKeyValues(k, "TF_DSV41_SOFT_LEVELS=8").resolved().levels);
+    try testing.expectEqual(@as(?u32, null), (soft.Knobs{ .enabled = true, .mode = .speculative }).resolved().levels);
+}
+
 test "soft_think knobs: the hot file's names go over the environment's, and the rest stay" {
     const env: soft.Knobs = .{ .enabled = true, .k = 16, .alpha = 0.3, .close_gap = 0.5, .rms_mode = .post };
     try testing.expectEqualDeep(env, soft.Knobs.fromKeyValues(env, ""));
@@ -232,4 +344,57 @@ test "soft_think knobs: a hot file read at one prompt's start leaves the replies
     try testing.expect(b.cfg.enabled and b.cfg.alpha == 0.5 and b.next.on);
     _ = window(&rt, &a, &.{61}, lg, &.{62});
     try testing.expect(!a.next.on and a.pending.mode == 0 and a.cfg.alpha == 0.25);
+}
+
+test "soft_think Phase S5: needsFullHead zero-overhead outside <think>, continuous margin/step alpha, and smooth gate" {
+    const lg = try flat(3);
+    defer testing.allocator.free(lg);
+    var rt = runtime(.speculative);
+    rt.cfg = soft.Knobs.fromKeyValues(
+        rt.cfg,
+        "TF_DSV41_SOFT_MARGIN_RANGE=1.0,3.5\nTF_DSV41_SOFT_STEP_DECAY=4,8\nTF_DSV41_SOFT_SPEC_TAU=0.80\n",
+    ).resolved();
+    try testing.expectEqual(soft.MarginRange{ .lo = 1.0, .hi = 3.5 }, rt.cfg.margin_range.?);
+    try testing.expectEqual(soft.StepRange{ .start = 4, .end = 8 }, rt.cfg.step_decay.?);
+
+    // 1. Non-thinking slot and `</think>` window restore INT8 lm_head screen (`needsFullHead == false`)
+    var non_th: soft.SlotState = .{ .cfg = rt.cfg };
+    try testing.expect(!non_th.needsFullHead(&c, &.{ 50, 51, 52 }));
+    try testing.expect(non_th.needsFullHead(&c, &.{ 50, c.think_open, 52 }));
+
+    var ss = thinking(&rt, lg, 50);
+    try testing.expect(ss.needsFullHead(&c, &.{ 50, 51 }));
+    try testing.expect(!ss.needsFullHead(&c, &.{ c.think_close, 60, 61 }));
+
+    // 2. Continuous margin ramp: margin=1.0 -> full alpha 0.50; margin=2.25 -> 0.25; margin=3.6 -> discrete (mode=0)
+    try testing.expectApproxEqAbs(@as(f32, 0.50), rt.cfg.rowAlpha(1.0, 1, 0.0).?, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), rt.cfg.rowAlpha(2.25, 1, 0.0).?, 1e-5);
+    try testing.expectEqual(@as(?f32, null), rt.cfg.rowAlpha(3.6, 1, 0.0));
+    // Step decay: steps=6 is halfway between 4 and 8 -> 0.5 * 0.50 = 0.25; steps=8 -> null (pure discrete)
+    try testing.expectApproxEqAbs(@as(f32, 0.25), rt.cfg.rowAlpha(0.5, 6, 0.0).?, 1e-5);
+    try testing.expectEqual(@as(?f32, null), rt.cfg.rowAlpha(0.5, 8, 0.0));
+    // High-temperature dampening: temp=1.0 scales down by 0.8; temp=1.2 bypasses
+    try testing.expectApproxEqAbs(@as(f32, 0.40), rt.cfg.rowAlpha(0.5, 1, 1.0).?, 1e-5);
+    try testing.expectEqual(@as(?f32, null), rt.cfg.rowAlpha(0.5, 1, 1.2));
+
+    // 3. Smooth boundary judge: tiny residual mixture (`alpha=0.04`) vs snapped discrete (`mode=0`) passes smoothly,
+    //    whereas a genuine low-margin branch (`alpha=0.48`) vs overconfident discrete (`mode=0`) rejects!
+    var near_sp: soft.RowSpec = .{ .mode = 1, .rep_id = 51, .k = 2, .alpha = 0.04 };
+    near_sp.ids[0..2].* = .{ 51, 90 };
+    near_sp.weights[0..2].* = .{ 0.65, 0.35 };
+    const disc_sp: soft.RowSpec = .{ .mode = 0, .rep_id = 51 };
+    try testing.expect(soft.spec.judge(rt.cfg, &near_sp, &disc_sp, null, 64).pass);
+
+    var branch_sp = near_sp;
+    branch_sp.alpha = 0.48;
+    branch_sp.weights[0..2].* = .{ 0.45, 0.55 };
+    try testing.expect(!soft.spec.judge(rt.cfg, &branch_sp, &disc_sp, null, 64).pass);
+
+    // 4. Once `steps >= step_decay.end`, `needsFullHead`, `wantsSpeculativeDraft`, and `shouldHoldCopies` all return false
+    ss.kept = .{ .on = true, .steps = 7 };
+    ss.next = .{ .on = true, .steps = 8 };
+    ss.pending = .{ .mode = 0, .rep_id = 50 };
+    try testing.expect(!ss.needsFullHead(&c, &.{ 50, 51 }));
+    try testing.expect(!ss.wantsSpeculativeDraft());
+    try testing.expect(!ss.shouldHoldCopies(&c, null));
 }

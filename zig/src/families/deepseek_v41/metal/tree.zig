@@ -273,6 +273,7 @@ pub const Tree = struct {
         for (o.chains[1..o.n_chains]) |ch| tr.sync(c, &tr.shadows.items[ch.shadow.?], &s.kv, g.slot, phys_start);
         try s.hist.appendSlice(t.a, o.chains[0].ids[0..o.chains[0].n]);
         s.high = @max(s.high, s.hist.items.len);
+        s.soft.setSamplingTemp(g.sampling);
         s.soft.beginWindow(c, g.tokens, g.parents);
     }
 
