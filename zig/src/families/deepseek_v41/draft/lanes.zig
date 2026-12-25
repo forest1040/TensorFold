@@ -537,10 +537,11 @@ pub const Lanes = struct {
         var n: usize = 0;
         for (requests) |r| {
             const st = try x.get(r.stream);
-            r.stream.hold_copies = x.target.skipDraft(st.slot, r.rows orelse &.{});
+            const skip_dspark = x.target.skipDraft(st.slot, r.rows orelse &.{});
+            r.stream.hold_copies = skip_dspark or x.target.holdCopies(st.slot, r.rows orelse &.{});
             const carried = r.depth > 0 and !wide and @import("lane_copy_skip.zig").carries(x, r.stream);
             x.copy_skips += @intFromBool(carried);
-            const asks_now = r.depth > 0 and !wide and !carried and !r.stream.hold_copies and !st.autoskip.takeSkip(x.autoskip, requests.len);
+            const asks_now = r.depth > 0 and !wide and !carried and !skip_dspark and !st.autoskip.takeSkip(x.autoskip, requests.len);
             var at = st.len;
             if (r.rows) |path| {
                 if (r.start != st.base) return error.PositionMismatch;
@@ -622,8 +623,8 @@ pub const Lanes = struct {
                 st.n = @intCast(trimmed);
                 st.mtp_n = st.n;
             }
-            st.hybrid.extend(x.policy.depth.set.hybrid, stream.context.items, ask.anchor, &st.held, &st.conf, &st.n, d, x.policy.depth.calForConst(if (stream.sampling) |sm| sm.temperature > 0.0 else false));
-            if (markov) |m| if (!st.hybrid.last_from_ctx) try @import("lanes_siblings.zig").siblings(x.opts, a, st, m, p, ask);
+            if (!stream.hold_copies) st.hybrid.extend(x.policy.depth.set.hybrid, stream.context.items, ask.anchor, &st.held, &st.conf, &st.n, d, x.policy.depth.calForConst(if (stream.sampling) |sm| sm.temperature > 0.0 else false));
+            if (markov) |m| if (!st.hybrid.last_from_ctx and !stream.hold_copies) try @import("lanes_siblings.zig").siblings(x.opts, a, st, m, p, ask);
         }
         try @import("lanes_siblings.zig").warmDraftEnd(x.target, a, whose[0..n], asks[0..n]);
     }

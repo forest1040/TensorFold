@@ -17,7 +17,7 @@ pub const TimedTarget = struct {
         return .{ .ptr = t, .vtable = if (t.inner.vtable.scored_prompt != null) &scored_vtable else &vtable };
     }
 
-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .resumed = resumed, .first_mask = firstMask, .skip_draft = skipDraft, .arm_allowed = armAllowed };
+    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .resumed = resumed, .first_mask = firstMask, .skip_draft = skipDraft, .hold_copies = holdCopies, .arm_allowed = armAllowed };
 
     fn images(p: *anyopaque, slot: u32, list: []const lanes.stream.Image) anyerror!void {
         return self(p).inner.setImages(slot, list);
@@ -30,6 +30,10 @@ pub const TimedTarget = struct {
 
     fn skipDraft(p: *anyopaque, slot: u32, path: []const u32) bool {
         return self(p).inner.skipDraft(slot, path);
+    }
+
+    fn holdCopies(p: *anyopaque, slot: u32, path: []const u32) bool {
+        return self(p).inner.holdCopies(slot, path);
     }
 
     fn armAllowed(p: *anyopaque, slot: u32) bool {

@@ -2,6 +2,7 @@
 const std = @import("std");
 const host = @import("dsv41");
 const dspark = @import("dspark.zig");
+const soft = @import("soft_think.zig");
 
 const Pass = dspark.Pass;
 const Launch = dspark.Launch;
@@ -34,6 +35,7 @@ pub fn finish(x: *Pass, l: *const Launch, out: []Proposal) !void {
         const cv = base[j * n * k ..][0 .. n * k];
         for (hid[0 .. n * D], hf[j * n * D ..][0 .. n * D]) |*h, v| h.* = host.dspark.bf16(v);
         try host.dspark.chain(sa, mk, cd, cv, k, a.anchor, a.params, if (mk.conf != null) hid[0 .. n * D] else null, o.drafts[0..n], o.conf[0..n]);
+        recordSpecSoftForAsk(x, a, o.drafts[0..n], cd, cv, k, logits[j * n * V ..][0 .. n * V]);
         x.adapt.record(a.slot, l.n, x.opt.narrow, x.c.dspark_block, o.conf[0..n]);
         @memset(o.drafts[n..], o.drafts[n - 1]);
         @memset(o.conf[n..], 0);
@@ -49,6 +51,7 @@ fn finishGpu(x: *Pass, l: *const Launch, out: []Proposal, k: usize) !void {
     const drafts = m.o.drafts(l.rows);
     const conf = m.o.conf(l.rows);
     const gpu_cands = l.use_topk and m.topk > 0 and k == m.topk;
+    const spec_k: usize = if (l.use_topk and m.topk > 0) m.topk else @min(@as(usize, 128), @min(@as(usize, @import("markov.zig").max_topk), x.c.vocab));
     var cpu_cand: ?[]i32 = null;
     var cpu_base: ?[]f32 = null;
     defer if (cpu_cand) |b| x.a.free(b);
@@ -57,6 +60,13 @@ fn finishGpu(x: *Pass, l: *const Launch, out: []Proposal, k: usize) !void {
         if (o.drafts.len != B or o.conf.len != B) return error.BadOutput;
         @memcpy(o.drafts[0..n], drafts[j * n ..][0..n]);
         @memcpy(o.conf[0..n], conf[j * n ..][0..n]);
+        if (l.spec_soft and spec_k > 0) {
+            const V: usize = x.c.vocab;
+            const full_lg = x.b.logitsOf(x.c, l.rows)[j * n * V ..][0 .. n * V];
+            const scd = m.o.cand(l.rows, spec_k)[j * n * spec_k ..][0 .. n * spec_k];
+            const scv = m.o.base(l.rows, spec_k)[j * n * spec_k ..][0 .. n * spec_k];
+            recordSpecSoftForAsk(x, a, o.drafts[0..n], scd, scv, spec_k, full_lg);
+        }
         x.adapt.record(a.slot, l.n, x.opt.narrow, x.c.dspark_block, o.conf[0..n]);
         @memset(o.drafts[n..], o.drafts[n - 1]);
         @memset(o.conf[n..], 0);
@@ -86,4 +96,50 @@ fn copyCands(o: *Proposal, B: usize, k: usize, cd: []const i32, cv: []const f32)
         @memcpy(t[0..cv.len], cv);
         @memset(t[cv.len..], -std.math.inf(f32));
     }
+}
+
+fn recordSpecSoftForAsk(
+    x: *Pass,
+    a: dspark.Ask,
+    drafts: []const u32,
+    cand: []const i32,
+    base: []const f32,
+    k_cand: usize,
+    full_logits: []const f32,
+) void {
+    const t = x.soft_target orelse return;
+    if (a.slot >= t.slots.len or drafts.len == 0 or k_cand == 0) return;
+    const ss = &t.slots[a.slot].soft;
+    if (!ss.wantsSpeculativeDraft()) return;
+
+    const mk = x.markov();
+    const cal = host.dspark.proposalCalibration();
+    const V: usize = x.c.vocab;
+    const n = @min(drafts.len, soft.max_rows);
+    var raw_specs: [soft.max_rows]soft.RowSpec = undefined;
+    var z_buf: [256]f32 = undefined;
+    const kk = @min(k_cand, z_buf.len);
+
+    for (0..n) |i| {
+        const prev: u32 = if (i == 0) a.anchor else drafts[i - 1];
+        const rep_id = drafts[i];
+        const row_cd = cand[i * k_cand ..][0..kk];
+        const row_cv = base[i * k_cand ..][0..kk];
+        host.dspark.markovZScaled(mk, row_cd, row_cv, prev, z_buf[0..kk], cal.alpha, cal.beta);
+
+        var saw_rep = false;
+        for (row_cd) |cid| {
+            if (cid >= 0 and @as(u32, @intCast(cid)) == rep_id) {
+                saw_rep = true;
+                break;
+            }
+        }
+        const extra_rep: ?f32 = if (!saw_rep and rep_id < V)
+            cal.alpha * full_logits[i * V + rep_id] + cal.beta * mk.bias(prev, rep_id)
+        else
+            null;
+
+        raw_specs[i] = soft.spec.buildDraftRowSpec(ss.cfg, x.c, t.soft.mean_rms, row_cd, z_buf[0..kk], rep_id, extra_rep);
+    }
+    ss.recordDraftSpecs(x.c, a.start, a.anchor, drafts[0..n], raw_specs[0..n]);
 }

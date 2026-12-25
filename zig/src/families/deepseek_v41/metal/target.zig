@@ -220,7 +220,7 @@ pub const Target = struct {
         return c.dspark_targets.len * c.hidden;
     }
 
-    pub const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .lora = loraFn, .admit = pooled.admit, .warm = warmFn, .first_mask = firstMask, .scored_prompt = scoredPrompt, .prompt_rows = promptRows, .skip_draft = skipDraftFn, .arm_allowed = armAllowedFn };
+    pub const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .lora = loraFn, .admit = pooled.admit, .warm = warmFn, .first_mask = firstMask, .scored_prompt = scoredPrompt, .prompt_rows = promptRows, .skip_draft = skipDraftFn, .hold_copies = holdCopiesFn, .arm_allowed = armAllowedFn };
     const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn, .lora = loraFn };
 
     fn skipDraftFn(ptr: *anyopaque, slot: u32, path: []const u32) bool {
@@ -228,6 +228,13 @@ pub const Target = struct {
         if (slot >= t.slots.len) return false;
         const s = &t.slots[slot];
         return s.soft.shouldSkipDraft(t.env.c, if (s.open and path.len > 0) path[path.len - 1] else null);
+    }
+
+    fn holdCopiesFn(ptr: *anyopaque, slot: u32, path: []const u32) bool {
+        const t = self(ptr);
+        if (slot >= t.slots.len) return false;
+        const s = &t.slots[slot];
+        return s.soft.shouldHoldCopies(t.env.c, if (s.open and path.len > 0) path[path.len - 1] else null);
     }
 
     fn armAllowedFn(ptr: *anyopaque, slot: u32) bool {
@@ -762,6 +769,7 @@ pub const Target = struct {
         if (!s.live) return;
         t.tree.forget(slot);
         s.live = false;
+        t.soft.finishPrompt(&s.soft, slot);
         if (s.open) t.commitTaps(s, s.rows);
         s.open = false;
         const save_ok = t.cache.on() and !s.prompt_rows_mode and !s.soft.had_soft_step;

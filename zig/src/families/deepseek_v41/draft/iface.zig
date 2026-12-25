@@ -82,12 +82,19 @@ pub const Target = struct {
         history: ?*const fn (ptr: *anyopaque, slot: u32, start: u64, rows: u32) ?Taps = null,
         /// Optional LatentLoop hook: true when DSpark must not draft for `slot` after its open window keeps `path`.
         skip_draft: ?*const fn (ptr: *anyopaque, slot: u32, path: []const u32) bool = null,
+        /// Optional LatentLoop hook: true when non-DSpark copy drafters / tree siblings must stay off on `slot`.
+        hold_copies: ?*const fn (ptr: *anyopaque, slot: u32, path: []const u32) bool = null,
         /// Optional LatentLoop hook: false when behind-the-verify speculative drafter chaining is paused on `slot`.
         arm_allowed: ?*const fn (ptr: *anyopaque, slot: u32) bool = null,
     };
 
     pub fn skipDraft(t: Target, slot: u32, path: []const u32) bool {
         return if (t.vtable.skip_draft) |f| f(t.ptr, slot, path) else false;
+    }
+
+    pub fn holdCopies(t: Target, slot: u32, path: []const u32) bool {
+        if (t.vtable.hold_copies) |f| return f(t.ptr, slot, path);
+        return t.skipDraft(slot, path);
     }
 
     pub fn armAllowed(t: Target, slot: u32) bool {

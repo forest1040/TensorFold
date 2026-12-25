@@ -13,6 +13,7 @@ const mtl = @import("metal");
 const host = @import("dsv41");
 const pipelines = @import("pipelines.zig");
 const weights = @import("weights.zig");
+pub const spec = @import("soft_think_spec.zig");
 
 const Config = host.config.Config;
 const Ref = pipelines.glue.Ref;
@@ -33,6 +34,7 @@ pub const SwitchMode = enum(u8) {
     plain = 0,
     segment = 1,
     dynamic = 2,
+    speculative = 3,
 };
 
 pub const Knobs = struct {
@@ -52,6 +54,12 @@ pub const Knobs = struct {
     close_min_steps: u32 = 32,
     /// `true`: Metal GPU kernel (`tf_dsv41_soft_embed`, mode=1); `false`: CPU `f64` reference (`mixCpuF64`, mode=2).
     use_gpu: bool = true,
+    /// Speculative Soft Thinking (`mode == .speculative`) relaxed vector acceptance knobs.
+    spec_metric: spec.SpecMetric = .soft_cos,
+    spec_tau: f32 = 0.95,
+    spec_anchor: bool = true,
+    spec_early: bool = false,
+    spec_probe: bool = false,
 
     fn boolean(s: []const u8) bool {
         for ([_][]const u8{ "0", "false", "off", "no" }) |x| if (std.ascii.eqlIgnoreCase(s, x)) return false;
@@ -90,7 +98,14 @@ pub const Knobs = struct {
         } else if (is(key, "TF_DSV41_SOFT_RMS")) {
             k.rms_mode = if (std.ascii.eqlIgnoreCase(s, "pre")) .pre else if (std.ascii.eqlIgnoreCase(s, "post")) .post else .none;
         } else if (is(key, "TF_DSV41_SOFT_MODE")) {
-            k.mode = if (std.ascii.eqlIgnoreCase(s, "plain")) .plain else if (std.ascii.eqlIgnoreCase(s, "dynamic")) .dynamic else .segment;
+            k.mode = if (std.ascii.eqlIgnoreCase(s, "plain"))
+                .plain
+            else if (std.ascii.eqlIgnoreCase(s, "dynamic"))
+                .dynamic
+            else if (std.ascii.eqlIgnoreCase(s, "speculative") or std.ascii.eqlIgnoreCase(s, "spec"))
+                .speculative
+            else
+                .segment;
         } else if (is(key, "TF_DSV41_SOFT_MARGIN_MAX")) {
             k.margin_max = threshold(k.margin_max, s);
         } else if (is(key, "TF_DSV41_SOFT_ENTROPY_MIN")) {
@@ -101,6 +116,16 @@ pub const Knobs = struct {
             k.close_min_steps = std.fmt.parseInt(u32, s, 10) catch k.close_min_steps;
         } else if (is(key, "TF_DSV41_SOFT_GPU")) {
             k.use_gpu = boolean(s);
+        } else if (is(key, "TF_DSV41_SOFT_SPEC_METRIC")) {
+            if (spec.SpecMetric.parse(s)) |m| k.spec_metric = m;
+        } else if (is(key, "TF_DSV41_SOFT_SPEC_TAU")) {
+            if (float(s)) |v| k.spec_tau = v;
+        } else if (is(key, "TF_DSV41_SOFT_SPEC_ANCHOR")) {
+            k.spec_anchor = boolean(s);
+        } else if (is(key, "TF_DSV41_SOFT_SPEC_EARLY")) {
+            k.spec_early = boolean(s);
+        } else if (is(key, "TF_DSV41_SOFT_SPEC_PROBE")) {
+            k.spec_probe = boolean(s);
         }
     }
 
@@ -119,6 +144,11 @@ pub const Knobs = struct {
             .{ "TF_DSV41_THINK_CLOSE_GAP", std.c.getenv("TF_DSV41_THINK_CLOSE_GAP") },
             .{ "TF_DSV41_THINK_CLOSE_MIN_STEPS", std.c.getenv("TF_DSV41_THINK_CLOSE_MIN_STEPS") },
             .{ "TF_DSV41_SOFT_GPU", std.c.getenv("TF_DSV41_SOFT_GPU") },
+            .{ "TF_DSV41_SOFT_SPEC_METRIC", std.c.getenv("TF_DSV41_SOFT_SPEC_METRIC") },
+            .{ "TF_DSV41_SOFT_SPEC_TAU", std.c.getenv("TF_DSV41_SOFT_SPEC_TAU") },
+            .{ "TF_DSV41_SOFT_SPEC_ANCHOR", std.c.getenv("TF_DSV41_SOFT_SPEC_ANCHOR") },
+            .{ "TF_DSV41_SOFT_SPEC_EARLY", std.c.getenv("TF_DSV41_SOFT_SPEC_EARLY") },
+            .{ "TF_DSV41_SOFT_SPEC_PROBE", std.c.getenv("TF_DSV41_SOFT_SPEC_PROBE") },
         }) |v| if (v[1]) |text| out.set(v[0], std.mem.span(text));
         return out;
     }
@@ -616,11 +646,23 @@ pub const SlotState = struct {
     rows: [max_rows]Think = @splat(.{}),
     choices: [max_rows]u32 = @splat(0),
     specs: [max_rows]RowSpec = @splat(.{}),
+    /// Speculative Soft Thinking (`mode == .speculative`) draft and verify-window tracking.
+    staged_specs: [max_rows]RowSpec = @splat(.{}),
+    stop_flags: [max_rows]bool = @splat(false),
+    last_was_chain_spec: bool = false,
+    draft_valid: bool = false,
+    draft_start: u64 = 0,
+    draft_anchor: u32 = 0,
+    draft_n: u32 = 0,
+    draft_tokens: [max_rows]u32 = @splat(0),
+    draft_specs: [max_rows]RowSpec = @splat(.{}),
+    probe: spec.ProbeStats = .{},
 
     /// A window's rows, each under its parent row (null: a chain), continue the kept state with their real tokens.
     pub fn beginWindow(ss: *SlotState, c: *const Config, tokens: []const u32, parents: ?[]const i32) void {
         if (!ss.cfg.enabled) return;
         std.debug.assert(tokens.len > 0 and tokens.len <= max_rows);
+        ss.last_was_chain_spec = false;
         ss.rows[0] = ss.kept.after(c, tokens[0]);
         for (tokens[1..], 1..) |tok, r| {
             const p: usize = if (parents) |ps| @intCast(ps[r]) else r - 1;
@@ -652,6 +694,10 @@ pub const SlotState = struct {
     /// The last window's rows whose choice the next window embeds as a mixture: a draft after one ran without it.
     pub fn markStops(ss: *const SlotState, stops: []bool) void {
         if (!ss.cfg.enabled or stops.len == 0) return;
+        if (ss.cfg.mode == .speculative and ss.last_was_chain_spec) {
+            @memcpy(stops, ss.stop_flags[0..stops.len]);
+            return;
+        }
         for (stops, ss.specs[0..stops.len]) |*stop, sp| stop.* = sp.mode != 0;
     }
 
@@ -664,12 +710,77 @@ pub const SlotState = struct {
         return switch (ss.cfg.mode) {
             .plain, .segment => next.on or soft,
             .dynamic => soft,
+            .speculative => false,
         };
+    }
+
+    /// Whether non-DSpark verbatim copy-drafters / tree siblings must be suppressed so every draft carries a RowSpec.
+    pub fn shouldHoldCopies(ss: *const SlotState, c: *const Config, last: ?usize) bool {
+        if (!ss.cfg.enabled) return false;
+        const open = if (last) |r| r < ss.n_rows else false;
+        const next = if (open) ss.rows[last.?].after(c, ss.choices[last.?]) else ss.next;
+        const soft = (if (open) ss.specs[last.?].mode else ss.pending.mode) != 0;
+        return switch (ss.cfg.mode) {
+            .plain, .segment, .speculative => next.on or soft,
+            .dynamic => soft,
+        };
+    }
+
+    /// Whether DSpark `propose` should extract Top-K Markov-adjusted `RowSpec`s for this slot's upcoming `<think>` block.
+    pub fn wantsSpeculativeDraft(ss: *const SlotState) bool {
+        return ss.cfg.enabled and ss.cfg.mode == .speculative and (ss.next.on or ss.pending.mode != 0);
+    }
+
+    /// Record DSpark's `drafts` and candidate-derived `raw_specs` for the window starting at `(start, anchor)`.
+    pub fn recordDraftSpecs(
+        ss: *SlotState,
+        c: *const Config,
+        start: u64,
+        anchor: u32,
+        drafts: []const u32,
+        raw_specs: []const RowSpec,
+    ) void {
+        if (!ss.cfg.enabled or ss.cfg.mode != .speculative) return;
+        const n = @min(@min(drafts.len, raw_specs.len), max_rows);
+        ss.draft_valid = n > 0;
+        ss.draft_start = start;
+        ss.draft_anchor = anchor;
+        ss.draft_n = @intCast(n);
+        var think = ss.next;
+        for (0..n) |i| {
+            const tok = drafts[i];
+            ss.draft_tokens[i] = tok;
+            think = think.after(c, tok);
+            const allow_soft = think.on and isOrdinaryToken(c, tok);
+            ss.draft_specs[i] = if (allow_soft) raw_specs[i] else .{ .mode = 0, .rep_id = tok };
+        }
+    }
+
+    /// Stage the `RowSpec`s for an upcoming verify window `ids` at `seg_start` into `ss.staged_specs[0..ids.len]`.
+    /// Returns true when at least one row uses soft embedding (`mode != 0`).
+    pub fn stageWindowSpecs(ss: *SlotState, seg_start: u64, ids: []const u32, is_tree: bool) bool {
+        const n = @min(ids.len, max_rows);
+        for (0..n) |r| ss.staged_specs[r] = .{ .mode = 0, .rep_id = ids[r] };
+        if (n == 0 or !ss.cfg.enabled) return false;
+        var any_soft = false;
+        if (ss.pending.mode != 0 and ss.pending.rep_id == ids[0]) {
+            ss.staged_specs[0] = ss.pending;
+            any_soft = true;
+        }
+        if (ss.cfg.mode == .speculative and !is_tree and ss.draft_valid and seg_start == ss.draft_start and ids[0] == ss.draft_anchor) {
+            var r: usize = 1;
+            while (r < n and (r - 1) < ss.draft_n and ids[r] == ss.draft_tokens[r - 1]) : (r += 1) {
+                ss.staged_specs[r] = ss.draft_specs[r - 1];
+                if (ss.staged_specs[r].mode != 0) any_soft = true;
+            }
+        }
+        return any_soft;
     }
 
     /// Query whether `Early` behind-the-verify speculative drafter chaining is allowed on `slot`.
     pub fn armAllowed(ss: *const SlotState) bool {
         if (!ss.cfg.enabled) return true;
+        if (ss.cfg.mode == .speculative and ss.cfg.spec_early) return true;
         return !ss.next.on and ss.pending.mode == 0;
     }
 };
@@ -682,13 +793,17 @@ pub const Runtime = struct {
     pipe: ?mtl.Pipeline = null,
     buf: ?mtl.Buffer = null,
     specs_off: usize = 0,
+    dspark_specs_off: usize = 0,
     cpu_vecs_off: usize = 0,
     cpu_row_Cap: usize = 0,
     dim: u32 = 0,
     mean_rms: f32 = 0.0,
     hot_file: ?[*:0]const u8 = null,
+    test_embed: ?[]const u16 = null,
     /// the launch being built, when one of its rows is soft (`target_launch.run` clears it: never the next launch's)
     active_launch: ?Launch = null,
+    /// separate DSpark row-0 soft anchor launch descriptor (never races with Target's `specs_off`)
+    active_dspark_launch: ?Launch = null,
     /// rows staged for the launch being built
     staged: usize = 0,
     total_soft_injections: u64 = 0,
@@ -722,11 +837,12 @@ pub const Runtime = struct {
         errdefer pipe.deinit();
 
         const specs_bytes = std.mem.alignForward(usize, max_rows * @sizeOf(RowSpec), 256);
+        const total_specs_bytes = 2 * specs_bytes;
         const cpu_rows: usize = @max(@as(usize, slots), 1) * cpu_seats;
         const cpu_bytes = if (!cfg.use_gpu or force_full_alloc) cpu_rows * @as(usize, c.hidden) * 2 else 256;
-        const buf = try device.buffer(specs_bytes + cpu_bytes, mtl.ResourceOptions.shared);
+        const buf = try device.buffer(total_specs_bytes + cpu_bytes, mtl.ResourceOptions.shared);
         errdefer buf.deinit();
-        @memset(buf.contents()[0 .. specs_bytes + cpu_bytes], 0);
+        @memset(buf.contents()[0 .. total_specs_bytes + cpu_bytes], 0);
 
         var mean_rms: f32 = 0.0;
         if (cfg.rms_mode != .none or force_full_alloc) {
@@ -743,7 +859,8 @@ pub const Runtime = struct {
             .pipe = pipe,
             .buf = buf,
             .specs_off = 0,
-            .cpu_vecs_off = specs_bytes,
+            .dspark_specs_off = specs_bytes,
+            .cpu_vecs_off = total_specs_bytes,
             .cpu_row_Cap = cpu_rows,
             .dim = c.hidden,
             .mean_rms = mean_rms,
@@ -775,6 +892,49 @@ pub const Runtime = struct {
         const b = rt.buf.?;
         const bytes = (b.contents() + rt.specs_off)[0 .. max_rows * @sizeOf(RowSpec)];
         return @alignCast(std.mem.bytesAsSlice(RowSpec, bytes));
+    }
+
+    fn dsparkSpecsSlice(rt: *const Runtime) []RowSpec {
+        const b = rt.buf.?;
+        const bytes = (b.contents() + rt.dspark_specs_off)[0 .. max_rows * @sizeOf(RowSpec)];
+        return @alignCast(std.mem.bytesAsSlice(RowSpec, bytes));
+    }
+
+    /// Stage DSpark block rows `[anchor, noise x (block - 1)]` per ask so row 0 (`anchor`) uses `ss.pending` when active.
+    pub fn stageDsparkAnchors(rt: *Runtime, slots: anytype, asks: anytype, block: u32, noise_id: u32) bool {
+        rt.active_dspark_launch = null;
+        if (rt.pipe == null or rt.buf == null or block == 0) return false;
+        const total = asks.len * @as(usize, block);
+        if (total == 0 or total > max_rows) return false;
+        const specs = rt.dsparkSpecsSlice()[0..total];
+        var any_soft = false;
+        for (asks, 0..) |a, j| {
+            const base = j * @as(usize, block);
+            specs[base] = .{ .mode = 0, .rep_id = a.anchor };
+            for (1..block) |i| specs[base + i] = .{ .mode = 0, .rep_id = noise_id };
+            if (a.slot < slots.len) {
+                const ss = &slots[a.slot].soft;
+                if (ss.cfg.enabled and ss.cfg.mode == .speculative and ss.cfg.spec_anchor and ss.pending.mode != 0 and ss.pending.rep_id == a.anchor) {
+                    specs[base] = ss.pending;
+                    any_soft = true;
+                }
+            }
+        }
+        if (!any_soft) return false;
+        const b = rt.buf.?;
+        rt.active_dspark_launch = .{
+            .pipe = rt.pipe.?,
+            .specs = .{ .buf = b, .off = rt.dspark_specs_off },
+            .cpu_vecs = .{ .buf = b, .off = rt.cpu_vecs_off },
+        };
+        return true;
+    }
+
+    pub fn finishPrompt(rt: *const Runtime, ss: *SlotState, slot_idx: u32) void {
+        _ = rt;
+        if (ss.cfg.enabled and ss.cfg.spec_probe) {
+            ss.probe.emitStderr(slot_idx, ss.cfg);
+        }
     }
 
     fn cpuVecRow(rt: *const Runtime, cpu_slot: usize) []u16 {
@@ -856,12 +1016,17 @@ pub const Runtime = struct {
 
     /// The launch's next `ids.len` rows run on `ss`'s slot: the first is soft when it is `pending`'s choice.
     pub fn stageRun(rt: *Runtime, ss: *SlotState, ids: []const u32) void {
+        rt.stageRunSpec(ss, 0, ids, true);
+    }
+
+    /// Stage a chain or tree segment's rows (`is_tree=false` enables multi-row Draft-Soft staging in `.speculative`).
+    pub fn stageRunSpec(rt: *Runtime, ss: *SlotState, seg_start: u64, ids: []const u32, is_tree: bool) void {
+        const any_soft = ss.stageWindowSpecs(seg_start, ids, is_tree);
         if (rt.pipe == null or rt.buf == null) return;
         const specs = rt.specsSlice()[rt.staged..][0..ids.len];
-        for (specs, ids) |*sp, id| sp.* = .{ .rep_id = id };
+        @memcpy(specs, ss.staged_specs[0..ids.len]);
         rt.staged += ids.len;
-        if (ids.len == 0 or ss.pending.mode == 0 or ss.pending.rep_id != ids[0]) return;
-        specs[0] = ss.pending;
+        if (!any_soft) return;
         ss.injected = true;
         ss.had_soft_step = true;
         const b = rt.buf.?;
@@ -875,7 +1040,7 @@ pub const Runtime = struct {
     /// Before `target_launch.run`: stage the rows of `group`'s windows.
     pub fn prepareLaunch(rt: *Runtime, slots: anytype, group: []const host.iface.Segment) void {
         rt.beginLaunch();
-        for (group) |g| rt.stageRun(&slots[g.slot].soft, g.tokens);
+        for (group) |g| rt.stageRunSpec(&slots[g.slot].soft, g.start, g.tokens, false);
     }
 
     /// Row `row` chose `choice` from `logits`: its mixture is the next window's row 0 when this row is the last kept.
@@ -908,15 +1073,49 @@ pub const Runtime = struct {
         choices: []u32,
     ) void {
         if (!ss.cfg.enabled) return;
+        const n = seg_tokens.len;
         const V: usize = c.vocab;
-        const words = masks.len / seg_tokens.len;
+        const words = masks.len / n;
         ss.beginWindow(c, seg_tokens, null);
-        for (choices[0..seg_tokens.len], 0..) |*ch, r| {
+        for (choices[0..n], 0..) |*ch, r| {
             const logits = seg_logits[r * V ..][0..V];
             ch.* = ss.earlyClose(c, r, logits, masks[r * words ..][0..words], ch.*);
             rt.observeRow(ss, slot_idx, c, embed_ref, r, logits, ch.*);
         }
-        rt.keepTo(ss, c, seg_tokens.len - 1);
+        if (ss.cfg.mode == .speculative) {
+            ss.last_was_chain_spec = true;
+            const emb_opt: ?[]const u16 = if (rt.test_embed) |te| te else if (rt.buf != null and rt.dim > 0) embedSlice(c, embed_ref) else null;
+            if (n > 1 and ss.rows[0].on) ss.probe.windows += 1;
+            for (0..n) |r| {
+                if (r + 1 >= n) {
+                    ss.stop_flags[r] = false;
+                    continue;
+                }
+                const want = &ss.specs[r];
+                const ran = &ss.staged_specs[r + 1];
+                const tok_match = (choices[r] == seg_tokens[r + 1]);
+                if (!tok_match) {
+                    if (want.mode != 0) ss.probe.recordRow(r, false, false, null);
+                    ss.stop_flags[r] = false;
+                    continue;
+                }
+                if (want.mode == 0 and ran.mode == 0) {
+                    ss.stop_flags[r] = false;
+                    continue;
+                }
+                if (want.mode != ran.mode) {
+                    if (want.mode != 0) ss.probe.recordRow(r, true, false, null);
+                    ss.stop_flags[r] = true;
+                    continue;
+                }
+                const ag = spec.computeAgreement(want, ran, emb_opt, c.hidden);
+                const pass = spec.passesSpecGate(ss.cfg.spec_metric, ss.cfg.spec_tau, ag);
+                ss.probe.recordRow(r, true, pass, ag);
+                ss.stop_flags[r] = !pass;
+            }
+            ss.draft_valid = false;
+        }
+        rt.keepTo(ss, c, n - 1);
     }
 
     /// The last window's kept rows end at `last`: the slot takes that row's state, choice and mixture.

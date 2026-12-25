@@ -10,6 +10,7 @@ test {
     _ = @import("metal/target_logprob.zig");
     _ = @import("metal/soft_think.zig");
     _ = @import("metal/soft_think_state_test.zig");
+    _ = @import("metal/soft_think_spec.zig");
 }
 
 pub const host = impl.host;

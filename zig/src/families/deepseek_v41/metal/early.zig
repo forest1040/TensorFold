@@ -68,6 +68,8 @@ const Chain = struct {
     gpu: bool = false,
     /// whether this chain needs top-K GPU Markov filtering (greedy/raced stay on shared-w2 full-vocab)
     use_topk: bool = false,
+    /// whether any slot in this chain needs Top-128 candidate extraction for Speculative Soft Thinking
+    spec_soft: bool = false,
     /// the drafts its pass makes per slot
     block: u32 = 0,
     cb: mtl.CommandBuffer = undefined,
@@ -208,6 +210,11 @@ pub const Early = struct {
             const p = host.dspark.Params.ofScaled(g.sampling, 0, e.scaleFor(g.slot));
             gpu = gpu and x.drawsOnGpu(p);
             any_topk = any_topk or x.needsTopK(p);
+            if (x.soft_target) |t| {
+                if (g.slot < t.slots.len and t.slots[g.slot].soft.wantsSpeculativeDraft()) {
+                    ch.spec_soft = true;
+                }
+            }
             ch.slots[j] = .{ .slot = g.slot, .start = g.start, .rows = n, .r0 = total_rows, .taps = taps[j], .staged_temp = p.temperature };
             total_rows += n;
         }
@@ -318,7 +325,7 @@ pub const Early = struct {
             };
         }
         ce.barrier();
-        const l: dspark.Launch = .{ .rows = G * ch.block, .n = ch.block, .asks = &.{}, .gpu = ch.gpu, .use_topk = ch.use_topk };
+        const l: dspark.Launch = .{ .rows = G * ch.block, .n = ch.block, .asks = &.{}, .gpu = ch.gpu, .use_topk = ch.use_topk, .spec_soft = ch.spec_soft };
         const done = x.encodeAll(ce, &l);
         ce.end();
         try done;
@@ -400,7 +407,7 @@ pub const Early = struct {
                 asks_grp[idx] = ch.slots[idx].ask.?;
                 props_grp[idx] = out[k];
             }
-            const l: dspark.Launch = .{ .rows = @as(u32, @intCast(ch.n_slots)) * ch.block, .n = ch.block, .asks = asks_grp[0..ch.n_slots], .gpu = ch.gpu, .use_topk = ch.use_topk };
+            const l: dspark.Launch = .{ .rows = @as(u32, @intCast(ch.n_slots)) * ch.block, .n = ch.block, .asks = asks_grp[0..ch.n_slots], .gpu = ch.gpu, .use_topk = ch.use_topk, .spec_soft = ch.spec_soft };
             try e.x.finish(&l, props_grp[0..ch.n_slots]);
             e.noteProposals(asks_grp[0..ch.n_slots], props_grp[0..ch.n_slots]);
             e.stats.used += 1;
@@ -425,7 +432,7 @@ pub const Early = struct {
                 const idx = ch.ask_order[k];
                 props_grp[idx] = out[k];
             }
-            const l_full: dspark.Launch = .{ .rows = @as(u32, @intCast(ch.n_slots)) * ch.block, .n = ch.block, .asks = asks_grp[0..ch.n_slots], .gpu = ch.gpu, .use_topk = ch.use_topk };
+            const l_full: dspark.Launch = .{ .rows = @as(u32, @intCast(ch.n_slots)) * ch.block, .n = ch.block, .asks = asks_grp[0..ch.n_slots], .gpu = ch.gpu, .use_topk = ch.use_topk, .spec_soft = ch.spec_soft };
             try e.x.finish(&l_full, props_grp[0..ch.n_slots]);
             for (0..ch.n_asks) |k| {
                 const idx = ch.ask_order[k];

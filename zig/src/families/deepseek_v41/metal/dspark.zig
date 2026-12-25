@@ -55,6 +55,10 @@ pub const Launch = struct {
     gpu: bool = false,
     /// whether this launch needs top-K GPU Markov filtering (greedy/raced asks stay on shared-w2 full-vocab)
     use_topk: bool = false,
+    /// Speculative Soft Thinking: at least one ask needs Top-128 candidate extraction for Draft-Soft `RowSpec`s.
+    spec_soft: bool = false,
+    /// Speculative Soft Thinking: row 0 (`anchor`) soft embedding staged in `soft_target.soft.active_dspark_launch`.
+    spec_anchor: bool = false,
     at: [R]u32 = undefined,
 };
 
@@ -112,6 +116,8 @@ pub const Pass = struct {
     mk: ?mkv.Chain = null,
     /// TF_DSV41_DSPARK_FUSE_STAGES (default on; =0 disables): cross-stage combpost + next_attn_norm fusion across DSpark MTP stages.
     fuse_stages: bool = true,
+    /// Optional Target link for Speculative Soft Thinking (`Draft-Soft Batch Verify`) anchor & draft `RowSpec` staging.
+    soft_target: ?*@import("target.zig").Target = null,
 
     fn envBool(name: [*:0]const u8, default: bool) bool {
         const raw = std.c.getenv(name) orelse return default;
@@ -417,8 +423,18 @@ pub const Pass = struct {
         for (asks) |a| {
             l.gpu = l.gpu and x.drawsOnGpu(a.params);
             any_topk = any_topk or x.needsTopK(a.params);
+            if (x.soft_target) |t| {
+                if (a.slot < t.slots.len and t.slots[a.slot].soft.wantsSpeculativeDraft()) {
+                    l.spec_soft = true;
+                }
+            }
         }
         l.use_topk = l.gpu and x.mk != null and x.mk.?.topk > 0 and any_topk;
+        if (l.spec_soft) {
+            if (x.soft_target) |t| {
+                l.spec_anchor = t.soft.stageDsparkAnchors(t.slots, asks, n, x.c.dspark_noise_token);
+            }
+        }
         if (l.gpu) for (asks, 0..) |a, j| x.mk.?.writeAsk(j, a.params);
         if (x.hasQueued()) {
             const pool = mtl.objc.Pool.push();
@@ -452,7 +468,12 @@ pub const Pass = struct {
     }
 
     pub fn encodeEmbed(x: *const Pass, e: mtl.ComputeEncoder, l: *const Launch) !void {
-        const cx = x.ctx(l.rows);
+        var cx = x.ctx(l.rows);
+        if (l.spec_anchor) {
+            if (x.soft_target) |t| {
+                cx.soft_embed = if (t.soft.active_dspark_launch) |*dl| dl else null;
+            }
+        }
         try st.embed(&cx, e, x.top, &x.b);
     }
 
@@ -493,6 +514,11 @@ pub const Pass = struct {
             mkv.encodeTopK(&m.p, e, &m.t, &m.o, ctx_.cv(mkv.Ref, x.b.logits), ctx_.cv(mkv.Ref, x.b.hf), ctx_.cv(mkv.Ref, x.b.ids), x.c.vocab, x.c.hidden, l.rows / n, n, m.topk);
         } else {
             mkv.encode(&m.p, e, &m.t, &m.o, ctx_.cv(mkv.Ref, x.b.logits), ctx_.cv(mkv.Ref, x.b.hf), ctx_.cv(mkv.Ref, x.b.ids), x.c.vocab, x.c.hidden, l.rows / n, n);
+            if (l.spec_soft) {
+                const topk_w: u32 = @min(@as(u32, 128), @min(mkv.max_topk, x.c.vocab));
+                e.barrier();
+                mkv.encodeTopKSelect(&m.p, e, &m.o, ctx_.cv(mkv.Ref, x.b.logits), x.c.vocab, l.rows, topk_w);
+            }
         }
     }
 

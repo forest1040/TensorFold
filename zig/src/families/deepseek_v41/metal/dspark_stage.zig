@@ -464,6 +464,7 @@ fn ffnWith(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io: la
 
 /// The block's token ids into all four streams of streams[0] (the shared embedding), the pre mix one-hot.
 pub fn embed(x: *const Ctx, e: mtl.ComputeEncoder, top: *const weights.Top, b: *const forward.Bufs) !void {
+    if (x.soft_embed) |se| return se.encode(e, top.embed, b.ids, b.streams[0], b.pres[0], x.rows, x.c.hidden, x.c.vocab);
     try g.embed(&x.p.glue, e, top.embed, b.ids, b.streams[0], b.pres[0], x.rows, x.c.hidden, x.c.vocab);
 }
 

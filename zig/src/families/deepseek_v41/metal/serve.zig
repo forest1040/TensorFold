@@ -332,6 +332,7 @@ pub const Metal = struct {
         if (opt.drafts) if (parts.dspark) |w| {
             m.dp = try dspark.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, .{ .slots = opt.slots, .candidates = @min(candidates, e.c.vocab), .gpu_chain = opt.gpu_chain, .markov_topk = opt.markov_topk, .narrow = opt.narrow });
             errdefer m.dp.?.deinit();
+            m.dp.?.soft_target = m.t;
             m.ad = .{ .x = m.dp.?, .t = m.t };
             if (opt.early) m.early = try early_.Early.init(a, m.dp.?);
             m.ad.early = m.early;
@@ -474,6 +475,7 @@ pub const Metal = struct {
         .scored_prompt = radixScoredPrompt,
         .prompt_rows = radixPromptRows,
         .skip_draft = radixSkipDraft,
+        .hold_copies = radixHoldCopies,
         .arm_allowed = radixArmAllowed,
     };
 
@@ -751,6 +753,10 @@ pub const Metal = struct {
 
     fn radixSkipDraft(ctx: *anyopaque, slot: u32, path: []const u32) bool {
         return self(ctx).t.target().skipDraft(slot, path);
+    }
+
+    fn radixHoldCopies(ctx: *anyopaque, slot: u32, path: []const u32) bool {
+        return self(ctx).t.target().holdCopies(slot, path);
     }
 
     fn radixArmAllowed(ctx: *anyopaque, slot: u32) bool {
