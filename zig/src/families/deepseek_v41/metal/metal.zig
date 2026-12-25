@@ -65,10 +65,12 @@ pub const tail_input = @import("tail_input.zig");
 pub const tail_target = @import("tail_target.zig");
 pub const shared_nax_funnel = @import("shared_nax_funnel.zig");
 pub const sioq_dynamoe = @import("sioq_dynamoe.zig");
+pub const ane_shared = @import("ane_shared.zig");
 
 test {
     _ = fsr;
     _ = sioq_dynamoe;
+    _ = ane_shared;
     _ = @import("ssd_macro_test.zig");
     _ = @import("published_admission_test.zig");
     _ = @import("shared_nax_funnel_test.zig");

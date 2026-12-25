@@ -349,6 +349,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_ACCEPT_LOG` | tool, test | writes |
 | `TF_DSV41_ADMIT_CACHE_KEEP_GB` | tool, test | other |
 | `TF_DSV41_ADMIT_FREE_FLOOR_GIB` | tool, test | other |
+| `TF_DSV41_ANE_MIN_ROWS` | release, tool, test | other |
+| `TF_DSV41_ANE_SHARED` | release, tool, test | other, logs |
 | `TF_DSV41_AOT_GUARD` | tool, test | other |
 | `TF_DSV41_AOT_TRACE` | tool, test | writes |
 | `TF_DSV41_ARENA` | tool, test | other |

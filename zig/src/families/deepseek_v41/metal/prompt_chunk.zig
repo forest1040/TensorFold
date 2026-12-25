@@ -68,6 +68,29 @@ pub const Chunk = struct {
         ch.open(q);
     }
 
+    /// Retires the oldest `count` committed buffers so `n < cap` while keeping recent GPU/ANE buffers in flight.
+    pub fn retireOldest(ch: *Chunk, count: usize) !void {
+        const m = @min(count, ch.n);
+        if (m == 0) return;
+        for (ch.cbs[0..m]) |cb| cb.wait();
+        for (ch.cbs[0..m]) |cb| try submitted(cb);
+        for (ch.cbs[0..m], ch.at[0..m], 0..) |cb, at, k| {
+            ch.gpu_s += cb.gpuSeconds();
+            const ready = if (k == 0) at else @max(at, ch.cbs[k - 1].gpuEnd());
+            ch.late_s += @max(0, cb.gpuStart() - ready);
+        }
+        std.mem.copyForwards(mtl.CommandBuffer, ch.cbs[0 .. ch.n - m], ch.cbs[m..ch.n]);
+        std.mem.copyForwards(f64, ch.at[0 .. ch.n - m], ch.at[m..ch.n]);
+        ch.n -= m;
+    }
+
+    /// Closes the open buffer and opens the next one, retiring only the oldest half if `n == cap` to preserve pipeline overlap.
+    pub fn reopenKeepFlight(ch: *Chunk, q: mtl.Queue) !void {
+        ch.close();
+        if (ch.n == cap) try ch.retireOldest(cap / 2);
+        ch.open(q);
+    }
+
     /// Splits the open buffer when its constants reach the watermark; returns true if reopened.
     pub fn room(ch: *Chunk, q: mtl.Queue) !bool {
         if (!ch.live or ch.n == 0) return false;

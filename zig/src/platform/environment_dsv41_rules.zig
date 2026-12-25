@@ -176,4 +176,6 @@ pub const rules = [_]Rule{
     .{ .name = "TF_DSV41_ROUTER_NAX_32", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (opt-in 16x32x32 mem-fed NAX kernel for 384-expert router GEMM on M5+; default 0)" },
     .{ .name = "TF_DSV41_XBF_INACTIVE_SG_SKIP", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (opt-in per-SG inactive-row skip in NAX BF16 prefill routed experts; default 0)" },
     .{ .name = "TF_DSV41_KV_Q5_HADAMARD", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (strictly opt-in Hadamard Q5 compressed KV + Sink-4/Win-128 + SIQKVMN1 channel-mean centering; default 0)" },
+    .{ .name = "TF_DSV41_ANE_SHARED", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 offloads DeepSeek-V4.1 prefill Clamped-SwiGLU Shared Expert onto Apple Neural Engine in parallel with GPU routed experts; default 0)" },
+    .{ .name = "TF_DSV41_ANE_MIN_ROWS", .scope = .metal, .kind = .u32, .min = 32, .max = 16384, .forms = "32..16384 minimum prefill chunk rows for TF_DSV41_ANE_SHARED dispatch (default 128)" },
 };

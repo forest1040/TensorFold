@@ -10,6 +10,7 @@ const rope = @import("rope.zig");
 const ps = @import("prompt_scratch.zig");
 const lora_ = @import("lora.zig");
 const sioq_dynamoe = @import("sioq_dynamoe.zig");
+const ane_shared = @import("ane_shared.zig");
 
 const Ref = ctx_.Ref;
 const g = pipelines.glue;
@@ -134,6 +135,10 @@ pub const Px = struct {
     chunk: ?*@import("prompt_chunk.zig").Chunk = null,
     /// P10: cross-layer gathered compressed-KV reuse state (shared across layers in one prompt chunk/decoder pass)
     kv_gather: ?*ctx_.KvGatherState = null,
+    /// Optional Stage D Apple Neural Engine parallel Shared Expert runner (`TF_DSV41_ANE_SHARED=1`)
+    ane: ?*ane_shared.SharedAne = null,
+    /// Owning prompt queue for ANE command-buffer handoffs
+    queue: ?mtl.Queue = null,
 
     /// Position `pos`'s row of a buffer of `bytes` a row.
     pub fn at(x: *const Px, r: Ref, pos: u32, bytes: usize) Ref {
@@ -641,6 +646,11 @@ fn moe(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !v
     const W = c.expert_width;
     const K = c.topk;
     const hn2 = x.at(s.hn2, o, 2 * H);
+    if (x.ane) |sh| {
+        if (x.queue != null and sh.canRun(R, x.chunk != null, x.stage_prof != null, x.stop != .none, w.x3 != null, x.expert_loop, x.lora != null and x.lora_on)) {
+            return moeAne(x, e, w, o, sh, x.chunk.?, x.queue.?);
+        }
+    }
     try x.mv(e.*, hn2, w.gate_w, x.at(s.logits, o, 4 * c.experts), R, H, c.experts, true);
     g.route(x.p.route, e.*, .{ .logits = x.at(s.logits, o, 4 * c.experts), .bias = w.gate_b, .bias_vl = w.gate_bvl orelse w.gate_b, .image = x.at(s.image, o, 1), .picks = x.at(s.picks, o, 4 * K), .weights = x.at(s.wts, o, 4 * K) }, R, K, c.routed_scale);
     try cut(x, e, .route);
@@ -671,6 +681,56 @@ fn moe(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !v
     try x.proj(e.*, x.at(s.sactq, o, 2 * W), w.shared[1], x.at(s.sout, o, 2 * H), R, xm.Int8Op.shared);
     if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e.*, w.layer, .shared_w2, x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false, 0xFFFFFFFF, false);
     cl.join(x.p, e.*, x.at(s.yr, o, 4 * H), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), R * H);
+    try cut(x, e, .shared);
+}
+
+/// Opt-in Stage D Hybrid Prefill MoE (`TF_DSV41_ANE_SHARED=1`): dispatches the Shared Expert FFN onto the
+/// 32-core Apple Neural Engine while the GPU executes `gate_w + route + routed experts` concurrently.
+fn moeAne(
+    x: *const Px,
+    e: *mtl.ComputeEncoder,
+    w: *const weights.Layer,
+    o: u32,
+    sh: *ane_shared.SharedAne,
+    ch: *@import("prompt_chunk.zig").Chunk,
+    queue: mtl.Queue,
+) !void {
+    const c = x.c;
+    const s = x.s;
+    const R = x.b - o;
+    const H = c.hidden;
+    const K = c.topk;
+    const hn2 = x.at(s.hn2, o, 2 * H);
+    if (w.has_pop25_moe and x.dynamoe == null) return error.MissingDynaMoE;
+
+    // 1. Pack `hn2` into IOSurface FP16 planes and signal the ANE worker thread immediately.
+    const sig_out = try sh.submit(ch, e, queue, w.layer, hn2.buf, hn2.off, R, H);
+
+    // 2. Run router + routed experts on all GPU cores in parallel with ANE Shared Expert.
+    const run_hot_moe = !w.has_pop25_moe or (if (x.dynamoe) |dm| (dm.has_hi and dm.mode != .off) else true);
+    if (run_hot_moe) ex.use(e.*, w.backing());
+    try x.mv(e.*, hn2, w.gate_w, x.at(s.logits, o, 4 * c.experts), R, H, c.experts, true);
+    g.route(x.p.route, e.*, .{ .logits = x.at(s.logits, o, 4 * c.experts), .bias = w.gate_b, .bias_vl = w.gate_bvl orelse w.gate_b, .image = x.at(s.image, o, 1), .picks = x.at(s.picks, o, 4 * K), .weights = x.at(s.wts, o, 4 * K) }, R, K, c.routed_scale);
+    const xp = &x.p.xmma;
+    const i8_cfg = xm.int8Config(x.p.prefill_mode);
+    const use_i8 = i8_cfg.allow(xm.Int8Op.experts, R) and xp.xbf != null and xp.xi8 != null and (H % 128) == 0 and (c.expert_width % 128) == 0;
+    const use_bf16 = !use_i8 and x.p.prefill_mode != .exact and xp.xbf != null and (H % 64) == 0 and (c.expert_width % 64) == 0;
+    if (use_bf16 or use_i8 or w.tfq6 != null) {
+        try cl.actqRows(x.p, e.*, hn2, x.at(s.hq2, o, 2 * H), R, H);
+    }
+    const table: ex.Ref = .{ .buf = w.table };
+    if (w.tfq6) |*m| {
+        try expertsTfq6(x, e, o, m);
+    } else if (w.has_pop25_moe and x.dynamoe != null) {
+        try expertsPop25Mma(x, e, w, o, table, x.dynamoe.?);
+    } else {
+        try expertsMma(x, e, o, table);
+    }
+
+    // 3. Commit GPU routed experts, wait on ANE completion event, and fuse `yr + ane_plane -> mout`.
+    const yr = x.at(s.yr, o, 4 * H);
+    const mout = x.at(s.mout, o, 2 * H);
+    try sh.waitAndJoin(ch, e, queue, sig_out, yr.buf, yr.off, mout.buf, mout.off, R, H);
     try cut(x, e, .shared);
 }
 

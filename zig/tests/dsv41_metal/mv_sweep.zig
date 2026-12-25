@@ -21,6 +21,7 @@ fn vname(comptime v: V) [:0]const u8 {
 }
 
 const text = blk: {
+    @setEvalBranchQuota(100000);
     var s: []const u8 = sources.dsv41.mv[0..std.mem.indexOf(u8, sources.dsv41.mv, "#define TF_MV(").?];
     for (variants) |v| s = s ++ std.fmt.comptimePrint("template [[host_name(\"{s}\")]] [[kernel]] decltype(tf_dsv41_mv<bfloat, float, {d}, {d}, {d}>) tf_dsv41_mv<bfloat, float, {d}, {d}, {d}>;\n", .{ vname(v), v.rt, v.nb, v.u, v.rt, v.nb, v.u });
     break :blk s;
