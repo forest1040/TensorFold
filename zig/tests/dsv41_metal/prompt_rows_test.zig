@@ -66,9 +66,12 @@ fn ask(e: api.Engine, prompt: []const u32, max: u32, k: ?u8, drafts: bool) !Box 
 }
 
 fn askScored(e: api.Engine, prompt: []const u32, max: u32, k: ?u8, reply_k: ?u8, drafts: bool) !Box {
+    return askRequest(e, .{ .prompt = prompt, .max_tokens = max, .drafts = drafts, .prompt_logprobs = k, .logprobs = reply_k });
+}
+
+fn askRequest(e: api.Engine, r: api.Request) !Box {
     var b: Box = .{};
     errdefer b.deinit();
-    const r: api.Request = .{ .prompt = prompt, .max_tokens = max, .drafts = drafts, .prompt_logprobs = k, .logprobs = reply_k };
     next_id += 1;
     try e.submit(next_id, &r, .{ .ctx = &b, .event = Box.event });
     try b.wait();
@@ -85,6 +88,18 @@ fn referenceRow(m: *pkg.serve.Metal, ids: []const u32, at: usize, k: u8) !lanes.
     var r = lanes.logprob.f32Row(lg, ids[at + 1], k);
     for (lg) |x| r.rank += @intFromBool(x >= lg[ids[at + 1]]);
     return r;
+}
+
+/// The same rows, bit for bit.
+fn sameRows(want: []const api.LogprobRow, got: []const api.LogprobRow) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try testing.expectEqual(w.token, g.token);
+        try testing.expectEqual(w.count, g.count);
+        try testing.expectEqual(@as(u32, @bitCast(w.logprob)), @as(u32, @bitCast(g.logprob)));
+        try testing.expectEqualSlices(u32, w.ids[0..w.count], g.ids[0..g.count]);
+        try testing.expectEqualSlices(f32, w.logprobs[0..w.count], g.logprobs[0..g.count]);
+    }
 }
 
 fn firstToken(m: *pkg.serve.Metal, ids: []const u32) !u32 {
@@ -178,12 +193,30 @@ test "dsv41 metal prompt rows: a request scoring prompt and reply gets the reply
     defer both.deinit();
     try testing.expectEqual(p.len - 1, both.rows.items.len);
     try testing.expectEqualSlices(u32, want.tokens.items, both.tokens.items);
-    try testing.expectEqual(want.reply_rows.items.len, both.reply_rows.items.len);
-    for (want.reply_rows.items, both.reply_rows.items) |w, g| {
-        try testing.expectEqual(w.token, g.token);
-        try testing.expectEqual(w.count, g.count);
-        try testing.expectEqual(@as(u32, @bitCast(w.logprob)), @as(u32, @bitCast(g.logprob)));
-        try testing.expectEqualSlices(u32, w.ids[0..w.count], g.ids[0..g.count]);
-        try testing.expectEqualSlices(f32, w.logprobs[0..w.count], g.logprobs[0..g.count]);
+    try sameRows(want.reply_rows.items, both.reply_rows.items);
+}
+
+test "dsv41 metal prompt rows: a reply drafted in trees has the logprob rows of the undrafted reply" {
+    const hot: api.Sampling = .{ .seed = 4321, .temperature = 0.8, .top_k = 0, .top_p = 1.0 };
+    const m = try fs.open(gpa, io, seed, .{ .slots = 1 });
+    var md = m.model();
+    md.trees = .{ .siblings = 2, .sib_rows = 4, .dup = .{ .ms = 0.0, .rows = true } };
+    const s = try Served.open(gpa, io, md, ".", null);
+    defer Served.close(s);
+    for ([_]usize{ 160, 240 }, [_]u64{ 30, 31 }, [_]?api.Sampling{ null, hot }) |n, ids_seed, sampling| {
+        const p = try ff.ids(gpa, &fs.config(), n, ids_seed);
+        defer gpa.free(p);
+        var r: api.Request = .{ .prompt = p, .max_tokens = 96, .drafts = false, .sampling = sampling, .logprobs = 3 };
+        var want = try askRequest(s.engine(), r);
+        defer want.deinit();
+        r.drafts = true;
+        const trees = s.x.policy.trees;
+        var got = try askRequest(s.engine(), r);
+        defer got.deinit();
+        std.debug.print("dsv41 metal prompt rows: {d} tree rounds in a scored reply\n", .{s.x.policy.trees - trees});
+        try testing.expectEqualSlices(u32, want.tokens.items, got.tokens.items);
+        try testing.expectEqual(@as(usize, 96), got.reply_rows.items.len);
+        try sameRows(want.reply_rows.items, got.reply_rows.items);
     }
+    try testing.expect(s.x.policy.trees > 0);
 }

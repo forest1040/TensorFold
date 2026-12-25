@@ -6,6 +6,7 @@ const fs = @import("fixture_serve.zig");
 const ff = @import("fixture_fwd.zig");
 
 const iface = host.iface;
+const Row = host.lanes.logprob.Row;
 const testing = std.testing;
 const gpa = testing.allocator;
 const io = testing.io;
@@ -67,12 +68,15 @@ fn build(r: usize, w: []const u32) Tree {
     return t;
 }
 
+/// No row's token: a row the window left alone.
+const unset = std.math.maxInt(u32);
+
 fn tapsRow(tp: iface.Taps, row: u32) []const u16 {
     return @as([*]const u16, @ptrFromInt(tp.address))[@as(usize, row) * tp.stride ..][0..tp.stride];
 }
 
 /// One slot's reply in progress: its prompt, the serial reply, the tokens committed and this round's tree.
-const Lane = struct { prompt: []const u32, want: []u32 = &.{}, i: usize = 0, tree: Tree = .{}, draws: [16]u64 = undefined, out: [16]u32 = undefined };
+const Lane = struct { prompt: []const u32, want: []u32 = &.{}, i: usize = 0, tree: Tree = .{}, draws: [16]u64 = undefined, out: [16]u32 = undefined, rows: [16]Row = undefined };
 
 /// Serial replies, then tree rounds on `a` (every slot's tree in one call) and the kept chains on `b`, all compared.
 fn run(a: *pkg.serve.Metal, b: *pkg.serve.Metal, prompts: []const []const u32, n: usize, smp: ?host.lanes.Sampling, replies: [][]u32) !struct { rounds: usize, both: usize } {
@@ -101,7 +105,8 @@ fn run(a: *pkg.serve.Metal, b: *pkg.serve.Metal, prompts: []const []const u32, n
                 depth[x] = if (x == 0) 0 else depth[@intCast(l.tree.parents[x])] + 1;
                 l.draws[x] = start + depth[x] + 1;
             }
-            segs[m] = .{ .slot = @intCast(k), .start = start, .tokens = l.tree.tokens[0..l.tree.n], .parents = l.tree.parents[0..l.tree.n], .draws = l.draws[0..l.tree.n], .sampling = smp };
+            segs[m] = .{ .slot = @intCast(k), .start = start, .tokens = l.tree.tokens[0..l.tree.n], .parents = l.tree.parents[0..l.tree.n], .draws = l.draws[0..l.tree.n], .sampling = smp, .logprobs = 4, .logrows = l.rows[0..l.tree.n] };
+            l.rows = @splat(.{ .token = unset, .logprob = 0 });
             outs[m] = l.out[0..l.tree.n];
             who[m] = k;
             m += 1;
@@ -125,13 +130,21 @@ fn run(a: *pkg.serve.Metal, b: *pkg.serve.Metal, prompts: []const []const u32, n
                 break;
             }
             for (path[0..len], 0..) |row, j| try testing.expectEqual(l.want[l.i + 1 + j], l.out[row]);
+            for (l.out[0..tree.n], l.rows[0..tree.n]) |tok, row| try testing.expectEqual(tok, row.token);
             try ta.keep(@intCast(k), path[0..len]);
-            // the accepted path as a chain on `b`: the same choices and the same taps, bit for bit
+            // the accepted path as a chain on `b`: the same choices, logprob rows and taps, bit for bit
             var bout: [16]u32 = undefined;
+            var brows: [16]Row = undefined;
             var bouts = [_][]u32{bout[0..len]};
             const start: u64 = l.prompt.len + l.i;
-            try tb.window(&.{.{ .slot = @intCast(k), .start = start, .tokens = l.want[l.i..][0..len], .parents = null, .draws = l.draws[0..len], .sampling = smp }}, &bouts);
+            try tb.window(&.{.{ .slot = @intCast(k), .start = start, .tokens = l.want[l.i..][0..len], .parents = null, .draws = l.draws[0..len], .sampling = smp, .logprobs = 4, .logrows = brows[0..len] }}, &bouts);
             try testing.expectEqualSlices(u32, l.want[l.i + 1 ..][0..len], bout[0..len]);
+            for (path[0..len], brows[0..len]) |r_at, w| {
+                const g = l.rows[r_at];
+                try testing.expect(w.token == g.token and w.logprob == g.logprob and w.count == 4 and g.count == 4);
+                try testing.expectEqualSlices(u32, w.ids[0..4], g.ids[0..4]);
+                try testing.expectEqualSlices(f32, w.logprobs[0..4], g.logprobs[0..4]);
+            }
             const tpa = ta.taps(@intCast(k));
             const tpb = tb.taps(@intCast(k));
             const map = tpa.map orelse return error.NoTreeMap;
