@@ -247,7 +247,7 @@ pub const Tree = struct {
         if (g.slot >= t.slots.len) return error.NoSlot;
         for (segs, 0..) |x, j| if (j != i and x.slot == g.slot) return error.BadRows;
         const s = &t.slots[g.slot];
-        const phys_start = g.start + s.alias_delta;
+        const phys_start = s.physPos(g.start);
         if (!s.live) return error.SlotNotLive;
         if (phys_start != s.hist.items.len) return error.PositionMismatch;
         if (out.len < g.tokens.len or phys_start + g.tokens.len > s.kv.limit) return error.BadRows;

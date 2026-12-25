@@ -32,8 +32,10 @@ pub const Slot = struct {
     image_rows: ?vrows.Rows = null,
     /// the rows the last prompt took from kept state
     resumed: u32 = 0,
-    /// P9 visible-transcript alias splice delta: `s.hist.items.len - caller_ids.len` (`0` for non-aliased prompts).
-    alias_delta: u32 = 0,
+    /// P9 visible-transcript / canonical-BPE alias splice delta: `s.hist.items.len - caller_ids.len` (`0` for non-aliased prompts).
+    alias_delta: i64 = 0,
+    /// True when this slot restored a snapshot from an isolated Soft Thinking namespace (`adapter_tag != base_tag`).
+    resumed_from_soft: bool = false,
     /// a prompt begun in pieces (prompt_steps.zig) and not yet finished: its rows from `tail.end` are still to run
     filling: bool = false,
     /// a begun prompt's choice logits when a kept state held the whole prompt (its entry may go before `finish`)
@@ -49,6 +51,14 @@ pub const Slot = struct {
     first_mask: []const u32 = &.{},
     /// LatentLoop Soft Thinking per-slot state (inert when `TF_DSV41_SOFT_THINK=0`)
     soft: @import("soft_think.zig").SlotState = .{},
+
+    pub inline fn physPos(s: *const Slot, caller_pos: u64) u64 {
+        return @intCast(@as(i64, @intCast(caller_pos)) + s.alias_delta);
+    }
+
+    pub inline fn callerPos(s: *const Slot, phys_pos: u64) u64 {
+        return @intCast(@as(i64, @intCast(phys_pos)) - s.alias_delta);
+    }
 
     pub fn deinit(s: *Slot, a: std.mem.Allocator) void {
         s.kv.deinit();

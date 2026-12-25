@@ -285,9 +285,21 @@ pub const Target = struct {
         return self(ptr).setImages(slot, images);
     }
 
-    pub fn slotAdapterTag(t: *const Target, s: *const Slot) u64 {
+    pub fn baseAdapterTag(t: *const Target, s: *const Slot) u64 {
         if (!s.lora_on) return 0;
         return if (t.env.lora) |la| la.cache_tag else 0;
+    }
+
+    pub fn slotAdapterTag(t: *const Target, s: *const Slot) u64 {
+        const lora_tag = t.baseAdapterTag(s);
+        const soft_tag = s.soft.cfg.cacheTag();
+        if (soft_tag == 0) return lora_tag;
+        if (lora_tag == 0) return soft_tag;
+        var h = std.hash.XxHash64.init(0xD541_50F7_10DA_0001);
+        h.update(std.mem.asBytes(&lora_tag));
+        h.update(std.mem.asBytes(&soft_tag));
+        const out = h.final();
+        return if (out == 0 or out == lora_tag) out ^ 1 else out;
     }
 
     fn loraFn(ptr: *anyopaque, slot: u32, active: bool) void {
@@ -308,7 +320,21 @@ pub const Target = struct {
 
     fn resumedFn(ptr: *anyopaque, slot: u32) u64 {
         const t = self(ptr);
-        return if (slot < t.slots.len) t.slots[slot].resumed else 0;
+        if (slot >= t.slots.len) return 0;
+        const s = &t.slots[slot];
+        return s.callerPos(s.resumed);
+    }
+
+    fn validateHit(t: *const Target, h: snapshots.Store.Hit, ids_len: usize, images: []const vrows.Image) ?snapshots.Store.Hit {
+        if (h.aliased) {
+            const eff_i: i64 = @as(i64, @intCast(h.kv_len)) + @as(i64, @intCast(ids_len)) - @as(i64, @intCast(h.len));
+            if (images.len > 0 or eff_i <= 0 or eff_i >= t.opt.limit) return null;
+            return h;
+        }
+        for (images) |im| {
+            if (h.len > im.at and h.len < im.at + im.tokens) return null;
+        }
+        return h;
     }
 
     /// `ids` with each image position replaced by its virtual id (the prompt cache's and the Engram hash's view of it).
@@ -355,6 +381,7 @@ pub const Target = struct {
         if (ids_in.len == 0) return error.EmptyPrompt;
         if (ids_in.len >= t.opt.limit) return error.PastLimit;
         try prompt.checkReplayLen(c, t.opt.prompt, ids_in.len);
+        t.soft.beginPrompt(&s.soft);
         const images = s.images;
         s.images = &.{};
         defer t.a.free(images);
@@ -367,29 +394,34 @@ pub const Target = struct {
         const ids: []const u32 = vids orelse ids_in;
         for (ids) |id| if (id >= c.vocab and !prep.isVid(id)) return error.BadToken;
         t.tree.forget(slot);
-        // Check cache before pool placement so visible-transcript alias splices reserve capacity for the full spliced KV length.
-        // Entries are partitioned by `slotAdapterTag(s)` (0 = base, non-zero = LoRA adapter+scale namespace).
+        // Check cache before pool placement so visible-transcript / canonical-BPE alias splices reserve capacity for the full spliced KV length.
+        // Sequential lookup (`active_tag` first, `base_tag` only on miss) avoids holding a `Hit` `*Entry` across a second
+        // `best()` call that could evict RAM entries via `.sioq-kv` NVMe reload, and prioritizes soft-reasoning continuity.
         const use_cache = t.cache.on() and !s.prompt_rows_mode;
-        var hit = if (use_cache) t.cache.best(ids, t.slotAdapterTag(s)) else null;
-        if (hit) |h| {
-            // Visible-transcript alias hits splice the full cached thinking turn ahead of the new suffix;
-            // guard against exceeding the slot's context limit or crossing image spans.
-            if (h.aliased) {
-                if (images.len > 0 or h.kv_len + (ids.len - h.len) >= t.opt.limit) hit = null;
-            } else {
-                for (images) |im| if (h.len > im.at and h.len < im.at + im.tokens) {
-                    hit = null;
-                };
+        const active_tag = t.slotAdapterTag(s);
+        const base_tag = t.baseAdapterTag(s);
+        var hit: ?snapshots.Store.Hit = null;
+        if (use_cache) {
+            if (t.cache.best(ids, active_tag)) |ah| {
+                hit = t.validateHit(ah, ids.len, images);
+            }
+            if (hit == null and active_tag != base_tag) {
+                if (t.cache.best(ids, base_tag)) |bh| {
+                    hit = t.validateHit(bh, ids.len, images);
+                }
             }
         }
-        const effective_len: usize = if (hit) |h| if (h.aliased) h.kv_len + (ids.len - h.len) else ids.len else ids.len;
+        s.resumed_from_soft = if (hit) |h| (h.entry.adapter_tag != base_tag) else false;
+        const effective_len: usize = if (hit) |h|
+            if (h.aliased) @intCast(@as(i64, @intCast(h.kv_len)) + @as(i64, @intCast(ids.len)) - @as(i64, @intCast(h.len))) else ids.len
+        else
+            ids.len;
         try pooled.place(t, slot, effective_len);
         errdefer pooled.giveBackAll(t, slot);
         s.whole = false;
         s.open = false;
         s.rows = 0;
         s.hit_on = false;
-        t.soft.beginPrompt(&s.soft);
         t.pr.?.forget(&s.tail);
         t.stats.prompts += 1;
         const at: u32 = if (hit) |h| @intCast(if (h.aliased) h.kv_len else h.len) else 0;
@@ -404,7 +436,7 @@ pub const Target = struct {
         if (images.len > 0) s.image_rows = try vrows.Rows.build(t.a, t.env.device, &t.tower.?, images, @intCast(ids.len), t.opt.prompt.chunk, at);
         t.pr.?.images = if (s.image_rows) |*r| r else null;
         s.resumed = at;
-        s.alias_delta = @intCast(effective_len - ids.len);
+        s.alias_delta = @as(i64, @intCast(effective_len)) - @as(i64, @intCast(ids.len));
         s.tail.end = at;
         s.tail.done = at;
         s.hist.clearRetainingCapacity();
@@ -426,7 +458,8 @@ pub const Target = struct {
     pub fn keepAt(t: *Target, s: *Slot, end: u32) !void {
         t.pr.?.run(t.promptEnvFor(s), &s.kv, &s.tail, s.hist.items[0..end]) catch |e| return t.fail(e);
         t.ringTaps(s, end);
-        if (t.cache.on() and !s.prompt_rows_mode) t.cache.save(t.env.c, &s.kv, s.hist.items[0..end], s.ring, null, t.slotAdapterTag(s)) catch {};
+        const tag = if (s.resumed_from_soft) t.slotAdapterTag(s) else t.baseAdapterTag(s);
+        if (t.cache.on() and !s.prompt_rows_mode) t.cache.save(t.env.c, &s.kv, s.hist.items[0..end], s.ring, null, tag) catch {};
     }
 
     /// The taps rows the last prompt run wrote, its rows before `end`, into the ring.
@@ -468,7 +501,8 @@ pub const Target = struct {
         }
         // a thinking prompt is kept short of its <think> instead (keepPoints)
         const save_ok = t.cache.on() and !s.prompt_rows_mode;
-        if (save_ok and s.resumed < n and !endsWithThink(c, s.hist.items)) t.cache.save(c, &s.kv, s.hist.items, s.ring, logits, t.slotAdapterTag(s)) catch {};
+        const tag = if (s.resumed_from_soft) t.slotAdapterTag(s) else t.baseAdapterTag(s);
+        if (save_ok and s.resumed < n and !endsWithThink(c, s.hist.items)) t.cache.save(c, &s.kv, s.hist.items, s.ring, logits, tag) catch {};
         return choice;
     }
 
@@ -605,7 +639,7 @@ pub const Target = struct {
         for (group, choices) |g, out| {
             const s = &t.slots[g.slot];
             const n = g.tokens.len;
-            const phys_start = g.start + s.alias_delta;
+            const phys_start = s.physPos(g.start);
             if (!s.live) return error.SlotNotLive;
             if (phys_start != s.hist.items.len) return error.PositionMismatch;
             if (n == 0 or total + n > R or g.draws.len != n or out.len < n) return error.BadRows;
@@ -648,7 +682,7 @@ pub const Target = struct {
                     out[r] = pick.argmaxMasked(lg[(r0 + r) * V ..][0..V], row_mask);
                 }
             }
-            s.base = g.start + s.alias_delta;
+            s.base = s.physPos(g.start);
             s.rows = @intCast(n);
             s.open = true;
             s.after_prompt = false;
@@ -689,7 +723,7 @@ pub const Target = struct {
         var runs: [R]Run = undefined;
         for (group, runs[0..group.len]) |g, *r| {
             const s = &t.slots[g.slot];
-            const phys_start: usize = @intCast(g.start + s.alias_delta);
+            const phys_start: usize = @intCast(s.physPos(g.start));
             r.* = .{ .kv = &s.kv, .ids = g.tokens, .start = @intCast(phys_start), .lookback = s.hist.items[phys_start -| look..phys_start], .lora_on = s.lora_on };
         }
         return launch_.run(t, runs[0..group.len], group, rec);
@@ -741,7 +775,7 @@ pub const Target = struct {
         const c = t.env.c;
         const w = tapWidth(c);
         const end: u64 = if (s.open) s.base else s.hist.items.len;
-        const phys_start = start + s.alias_delta;
+        const phys_start = s.physPos(start);
         if (w == 0 or s.after_prompt or rows == 0 or phys_start + rows > end or phys_start + ringRows(c) < end) return null;
         const out = s.ptaps.slice(u16, @as(usize, rows) * w);
         for (0..rows) |i| @memcpy(out[i * w ..][0..w], s.ring[((phys_start + i) % ringRows(c)) * w ..][0..w]);
@@ -774,8 +808,10 @@ pub const Target = struct {
         t.soft.finishPrompt(&s.soft, slot);
         if (s.open) t.commitTaps(s, s.rows);
         s.open = false;
-        const save_ok = t.cache.on() and !s.prompt_rows_mode and !s.soft.had_soft_step;
-        if (s.whole and save_ok) t.cache.save(t.env.c, &s.kv, s.hist.items, s.ring, null, t.slotAdapterTag(s)) catch {};
+        const is_soft_state = s.soft.had_soft_step or s.resumed_from_soft;
+        const save_ok = t.cache.on() and !s.prompt_rows_mode and (!is_soft_state or s.soft.cfg.cacheTag() != 0);
+        const save_tag = if (is_soft_state) t.slotAdapterTag(s) else t.baseAdapterTag(s);
+        if (s.whole and save_ok) t.cache.save(t.env.c, &s.kv, s.hist.items, s.ring, null, save_tag) catch {};
     }
 
     /// The serial reference without lanes: the prompt, then one row a step, each drawn at its own position.

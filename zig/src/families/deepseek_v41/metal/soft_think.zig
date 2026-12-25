@@ -69,6 +69,9 @@ pub const Knobs = struct {
     spec_anchor: bool = true,
     spec_early: bool = false,
     spec_probe: bool = false,
+    /// When true (`TF_DSV41_SOFT_CACHE_KEEP=1`), save completed soft-thinking KV snapshots under an isolated non-zero
+    /// `adapter_tag` namespace so multi-turn tool calls hit full post-reply KV without polluting `SOFT_THINK=0` cache.
+    cache_keep: bool = false,
 
     fn boolean(s: []const u8) bool {
         for ([_][]const u8{ "0", "false", "off", "no" }) |x| if (std.ascii.eqlIgnoreCase(s, x)) return false;
@@ -160,6 +163,8 @@ pub const Knobs = struct {
             k.spec_early = boolean(s);
         } else if (is(key, "TF_DSV41_SOFT_SPEC_PROBE")) {
             k.spec_probe = boolean(s);
+        } else if (is(key, "TF_DSV41_SOFT_CACHE_KEEP")) {
+            k.cache_keep = boolean(s);
         }
     }
 
@@ -186,6 +191,7 @@ pub const Knobs = struct {
             .{ "TF_DSV41_SOFT_SPEC_ANCHOR", std.c.getenv("TF_DSV41_SOFT_SPEC_ANCHOR") },
             .{ "TF_DSV41_SOFT_SPEC_EARLY", std.c.getenv("TF_DSV41_SOFT_SPEC_EARLY") },
             .{ "TF_DSV41_SOFT_SPEC_PROBE", std.c.getenv("TF_DSV41_SOFT_SPEC_PROBE") },
+            .{ "TF_DSV41_SOFT_CACHE_KEEP", std.c.getenv("TF_DSV41_SOFT_CACHE_KEEP") },
         }) |v| if (v[1]) |text| out.set(v[0], std.mem.span(text));
         return out;
     }
@@ -215,6 +221,42 @@ pub const Knobs = struct {
 
     pub fn hasAdaptiveAlpha(k: Knobs) bool {
         return k.margin_range != null or k.step_decay != null;
+    }
+
+    /// Non-zero isolated prompt-cache namespace tag when `enabled`, `cache_keep`, and `alpha > 0`, else `0` (base discrete cache).
+    pub fn cacheTag(k: Knobs) u64 {
+        if (!k.enabled or !k.cache_keep or k.alpha <= 0.0) return 0;
+        var h = std.hash.XxHash64.init(0x50F7_CAC4_E000_0001);
+        h.update(std.mem.asBytes(&k.k));
+        h.update(std.mem.asBytes(&k.alpha));
+        h.update(std.mem.asBytes(&k.temp));
+        h.update(std.mem.asBytes(&k.rms_mode));
+        const lv: u32 = k.levels orelse 0;
+        h.update(std.mem.asBytes(&lv));
+        h.update(std.mem.asBytes(&k.mode));
+        const mm: f32 = k.margin_max orelse -1.0;
+        h.update(std.mem.asBytes(&mm));
+        const mr_lo: f32 = if (k.margin_range) |r| r.lo else -1.0;
+        const mr_hi: f32 = if (k.margin_range) |r| r.hi else -1.0;
+        h.update(std.mem.asBytes(&mr_lo));
+        h.update(std.mem.asBytes(&mr_hi));
+        const sd_st: u32 = if (k.step_decay) |r| r.start else 0;
+        const sd_en: u32 = if (k.step_decay) |r| r.end else 0;
+        h.update(std.mem.asBytes(&sd_st));
+        h.update(std.mem.asBytes(&sd_en));
+        const em: f32 = k.entropy_min orelse -1.0;
+        h.update(std.mem.asBytes(&em));
+        const cg: f32 = k.close_gap orelse -1.0;
+        h.update(std.mem.asBytes(&cg));
+        h.update(std.mem.asBytes(&k.close_min_steps));
+        const ug: u8 = @intFromBool(k.use_gpu);
+        h.update(std.mem.asBytes(&ug));
+        h.update(std.mem.asBytes(&k.spec_metric));
+        h.update(std.mem.asBytes(&k.spec_tau));
+        const sa: u8 = @intFromBool(k.spec_anchor);
+        h.update(std.mem.asBytes(&sa));
+        const tag = h.final();
+        return if (tag == 0) 1 else tag;
     }
 
     pub fn marginScale(k: Knobs, margin: f32) f32 {

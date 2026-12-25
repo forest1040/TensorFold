@@ -27,7 +27,7 @@ pub fn begin(ptr: *anyopaque, slot: u32, ids: []const u32) anyerror!iface.Target
     s.began = pr.prof.t0;
     s.mark = t.stats.launches;
     s.filling = true;
-    return .{ .at = s.resumed - s.alias_delta };
+    return .{ .at = s.callerPos(s.resumed) };
 }
 
 /// Prompt rows [start, end) through the encoder (its chunks from the begun position); the cone waits for `finish`.
@@ -36,9 +36,8 @@ pub fn piece(ptr: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64,
     const s = try begun(t, slot, ids);
     errdefer abandon(t, s, slot);
     useImages(t, s);
-    const delta: u64 = s.alias_delta;
-    const kv_start = start + delta;
-    const kv_end = end + delta;
+    const kv_start = s.physPos(start);
+    const kv_end = s.physPos(end);
     // a piece's end is never kept: a kept entry holds a state with the decoder's cone run (keepAt, `finish`)
     if (kv_start == kv_end and save and kv_start == s.tail.end) return;
     if (kv_start != s.tail.end or kv_end <= kv_start or kv_end >= s.hist.items.len) return error.NotAChain;
@@ -83,7 +82,7 @@ fn begun(t: *Target, slot: u32, ids: []const u32) !*Slot {
     if (slot >= t.slots.len) return error.NoSlot;
     const s = &t.slots[slot];
     if (!s.filling) return error.NotBegun;
-    if (ids.len + s.alias_delta != s.hist.items.len) return error.NotAChain;
+    if (s.physPos(ids.len) != s.hist.items.len) return error.NotAChain;
     return s;
 }
 

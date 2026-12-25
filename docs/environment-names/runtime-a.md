@@ -36,6 +36,7 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_DSV41_SLOT_DRAFT_GROUP` | tool, test | other |
 | `TF_DSV41_SMALL` | tool, test | other |
 | `TF_DSV41_SOFT_ALPHA` | release, tool, test | other |
+| `TF_DSV41_SOFT_CACHE_KEEP` | release, tool, test | other |
 | `TF_DSV41_SOFT_ENTROPY_MIN` | release, tool, test | other |
 | `TF_DSV41_SOFT_GPU` | release, tool, test | other |
 | `TF_DSV41_SOFT_HOT_FILE` | release, tool, test | loads |

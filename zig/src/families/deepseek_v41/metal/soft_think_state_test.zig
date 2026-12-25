@@ -398,3 +398,169 @@ test "soft_think Phase S5: needsFullHead zero-overhead outside <think>, continuo
     try testing.expect(!ss.wantsSpeculativeDraft());
     try testing.expect(!ss.shouldHoldCopies(&c, null));
 }
+
+test "soft_think cacheTag & snapshots isolation: TF_DSV41_SOFT_CACHE_KEEP isolates soft KV from discrete cache and hits tool turns" {
+    const snapshots = @import("snapshots.zig");
+    const a = testing.allocator;
+
+    // Default (`cache_keep = false`), disabled, or `alpha = 0` all use base namespace tag `0`
+    const k_def = (soft.Knobs{ .enabled = true, .mode = .speculative, .rms_mode = .pre }).resolved();
+    try testing.expectEqual(@as(u64, 0), k_def.cacheTag());
+    const k_off = soft.Knobs.fromKeyValues(k_def, "TF_DSV41_SOFT_THINK=0\nTF_DSV41_SOFT_CACHE_KEEP=1\n").resolved();
+    try testing.expectEqual(@as(u64, 0), k_off.cacheTag());
+    const k_a0 = soft.Knobs.fromKeyValues(k_def, "TF_DSV41_SOFT_ALPHA=0.0\nTF_DSV41_SOFT_CACHE_KEEP=1\n").resolved();
+    try testing.expectEqual(@as(u64, 0), k_a0.cacheTag());
+
+    // `TF_DSV41_SOFT_CACHE_KEEP=1` produces a deterministic non-zero tag partitioned by active soft parameters
+    const k_keep = soft.Knobs.fromKeyValues(k_def, "TF_DSV41_SOFT_CACHE_KEEP=1\n").resolved();
+    const soft_tag = k_keep.cacheTag();
+    try testing.expect(soft_tag != 0);
+    const k_exact = soft.Knobs.fromKeyValues(k_keep, "TF_DSV41_SOFT_SPEC_METRIC=exact\n").resolved();
+    try testing.expect(k_exact.cacheTag() != 0 and k_exact.cacheTag() != soft_tag);
+
+    // Verify `snapshots.Store` keeps soft-tagged post-reply KV 100% invisible to `SOFT_THINK=0` (`tag = 0`),
+    // while serving BOTH raw `reasoning_content` tool turns AND `<think>`-stripped visible-transcript turns,
+    // even when the system prompt (`tools_head`) contains literal `<think>` and `</think>` instruction tokens!
+    var st: snapshots.Store = .{ .a = a, .cap = 1 << 20 };
+    defer st.deinit();
+    st.eos_tok = c.eos;
+    st.user_tok = c.user;
+    st.assistant_tok = c.assistant;
+    st.think_open = c.think_open;
+    st.think_close = c.think_close;
+    st.max_slice = 32;
+
+    // System prompt at [0..5] mentions literal `c.think_open` and `c.think_close` (just like `template.zig` `tools_head`)!
+    const turn1_full = [_]u32{ 10, c.think_open, 11, c.think_close, 20, c.assistant, c.think_open, 51, 52, 53, c.think_close, 80, 81 };
+    const soft_kv = [_]u8{ 0x50, 0xF7, 0x11, 0x22 };
+    const taps = [_]u16{ 7, 8 };
+    try st.saveOwnedBytes(&turn1_full, try a.dupe(u8, &soft_kv), &taps, null, soft_tag);
+
+    // 1. `SOFT_THINK=0` (`tag = 0`) never sees the soft-mixed KV under either raw or stripped transcript
+    const turn2_with_reasoning = [_]u32{ 10, c.think_open, 11, c.think_close, 20, c.assistant, c.think_open, 51, 52, 53, c.think_close, 80, 81, c.user, 90, 91 };
+    const turn2_stripped = [_]u32{ 10, c.think_open, 11, c.think_close, 20, c.assistant, c.think_close, 80, 81, c.user, 90, 91 };
+    try testing.expectEqual(@as(?snapshots.Store.Hit, null), st.best(&turn2_with_reasoning, 0));
+    try testing.expectEqual(@as(?snapshots.Store.Hit, null), st.best(&turn2_stripped, 0));
+
+    // 2. `SOFT_THINK=1, SOFT_CACHE_KEEP=1` (`soft_tag`) hits 100% of Turn 1 on tool turns with `reasoning_content`
+    const h_raw = st.best(&turn2_with_reasoning, soft_tag).?;
+    try testing.expect(h_raw.exact and !h_raw.aliased and h_raw.len == turn1_full.len and h_raw.kv_len == turn1_full.len);
+    try testing.expectEqualSlices(u8, &soft_kv, h_raw.entry.bytes);
+
+    // 3. And also hits via visible-transcript alias when `reasoning_content` is omitted, preserving system-prompt `<think>`!
+    const h_alias = st.best(&turn2_stripped, soft_tag).?;
+    try testing.expect(h_alias.exact and h_alias.aliased and h_alias.len == 9 and h_alias.kv_len == turn1_full.len);
+}
+
+test "soft_think NVMe eviction lifetime & canonical BPE/DSML tool-turn alias regression" {
+    const snapshots = @import("snapshots.zig");
+    const core = @import("core");
+    const a = testing.allocator;
+
+    // Part A (SOFT_KV_CACHE_REVIEW_JA.md §5.1): Small RAM cache holding ONLY 1 entry + `.sioq-kv` NVMe DiskStore
+    // holding a shorter discrete `base_tag=0` entry (256 tokens so cold aligned prefix cut `256` reloads it).
+    // Sequential lookup (`active_tag` first; skip `base_tag` when `active_tag` hits!) guarantees `tryLoadDisk`
+    // never evicts/frees the selected `soft_tag` `*Entry` before restore completes!
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const disk_dir = path_buf[0..try tmp_dir.dir.realPath(testing.io, &path_buf)];
+
+    const soft_tag: u64 = 0x50F7_CAFE_0001;
+    var base_ids: [256]u32 = undefined;
+    for (&base_ids, 0..) |*x, idx| x.* = @intCast(100 + (idx % 50));
+    var soft_ids: [300]u32 = undefined;
+    @memcpy(soft_ids[0..256], &base_ids);
+    for (256..300) |idx| soft_ids[idx] = @intCast(200 + idx - 256);
+
+    const base_kv: [512]u8 = @splat(0xBA);
+    const soft_kv: [512]u8 = @splat(0x5F);
+    const taps = [_]u16{ 3, 4 };
+
+    // Single-entry RAM cap: `300 * 4 + 512 + 4 = 1716` fits 1 entry (< 3250 bytes for 2 entries)
+    var st: snapshots.Store = .{ .a = a, .cap = 2400, .disk_coalesce_tokens = 0 };
+    defer st.deinit();
+    st.disk = try core.sioq_kv.DiskStore.init(a, disk_dir, 64 << 20, false);
+
+    // 1. Save shorter `base_tag = 0` entry (persists to NVMe) and flush async disk writer
+    try st.saveOwnedBytes(&base_ids, try a.dupe(u8, &base_kv), &taps, null, 0);
+    st.disk.?.flush();
+    // 2. Save longer `soft_tag` entry -> evicts `base_tag` from tiny 1-entry RAM cache!
+    try st.saveOwnedBytes(&soft_ids, try a.dupe(u8, &soft_kv), &taps, null, soft_tag);
+    try testing.expectEqual(@as(usize, 1), st.entries.items.len);
+    try testing.expectEqual(soft_tag, st.entries.items[0].adapter_tag);
+
+    // 3. Query extending `soft_ids`: sequential lookup checks `soft_tag` FIRST, gets a valid hit,
+    //    and NEVER calls `best(..., 0)` (which would reload `base_ids` from NVMe and evict `soft_ids`!).
+    var query_soft: [306]u32 = undefined;
+    @memcpy(query_soft[0..300], &soft_ids);
+    for (300..306) |idx| query_soft[idx] = @intCast(90 + idx - 300);
+    const h_soft = st.best(&query_soft, soft_tag).?;
+    try testing.expectEqual(@as(usize, 300), h_soft.len);
+    try testing.expectEqualSlices(u8, &soft_kv, h_soft.entry.bytes);
+
+    // 4. On a new conversation (`query_new`, > max_slice=32 short of `soft_ids`) where `soft_tag` misses,
+    //    fallback `best(..., 0)` cleanly reloads `base_ids` from NVMe!
+    var query_new: [270]u32 = undefined;
+    @memcpy(query_new[0..256], &base_ids);
+    for (256..270) |idx| query_new[idx] = @intCast(70 + idx - 256);
+    try testing.expectEqual(@as(?snapshots.Store.Hit, null), st.best(&query_new, soft_tag));
+    const h_base_disk = st.best(&query_new, 0).?;
+    try testing.expectEqual(@as(usize, 256), h_base_disk.len);
+    try testing.expectEqualSlices(u8, &base_kv, h_base_disk.entry.bytes);
+
+    // Part B: Non-canonical BPE splits inside Soft Thinking `<think>` (`"e" + "r"` = [101, 114] vs canonical `"er"` = [256])
+    // AND `<think>`-omitted visible-transcript alias over the committed DeepSeek-V4.1 `mini_tokenizer` fixture!
+    const mini_with_bl = try std.mem.replaceOwned(
+        u8,
+        a,
+        host.serve.fixtures.mini_tokenizer,
+        "\"model\":",
+        "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false},\"decoder\":{\"type\":\"ByteLevel\"},\"model\":",
+    );
+    defer a.free(mini_with_bl);
+    var mini_tok = try host.tokenizer.parse(a, mini_with_bl);
+    defer mini_tok.deinit();
+
+    const m_bos = mini_tok.specialTokenId("<｜begin▁of▁sentence｜>").?;
+    const m_eos = mini_tok.specialTokenId("<｜end▁of▁sentence｜>").?;
+    const m_user = mini_tok.specialTokenId("<｜User｜>").?;
+    const m_asst = mini_tok.specialTokenId("<｜Assistant｜>").?;
+    const m_open = mini_tok.specialTokenId("<think>").?;
+    const m_close = mini_tok.specialTokenId("</think>").?;
+
+    var cst: snapshots.Store = .{
+        .a = a,
+        .cap = 1 << 20,
+        .eos_tok = m_eos,
+        .user_tok = m_user,
+        .assistant_tok = m_asst,
+        .think_open = m_open,
+        .think_close = m_close,
+        .tok = &mini_tok,
+    };
+    defer cst.deinit();
+
+    // Turn 1 raw tokens generated with non-canonical BPE splits `[101, 114]` ("e","r") + `[116, 104, 101]` ("t","h","e")
+    // inside `<think>`, instead of canonical `[256]` ("er") + `[263]` ("the")!
+    const raw_noncanon = [_]u32{ m_bos, m_user, 99, m_asst, m_open, 101, 114, 116, 104, 101, m_close, 99 };
+    try cst.saveOwnedBytes(&raw_noncanon, try a.dupe(u8, &soft_kv), &taps, null, soft_tag);
+
+    // Turn 2 client sends `reasoning_content: "erthe"`, `content: "c"`, encoded canonically by `HfText` as `[256, 263]`!
+    const turn2_canon = [_]u32{ m_bos, m_user, 99, m_asst, m_open, 256, 263, m_close, 99, m_eos, m_user, 97, m_asst, m_open };
+    try testing.expectEqual(@as(?snapshots.Store.Hit, null), cst.best(&turn2_canon, 0));
+    const h_canon = cst.best(&turn2_canon, soft_tag).?;
+    try testing.expect(h_canon.exact and h_canon.aliased);
+    try testing.expectEqual(@as(usize, 9), h_canon.len); // matched canonical prefix `[bos,user,99,asst,open,256,263,close,99]`
+    try testing.expectEqual(raw_noncanon.len, h_canon.kv_len); // restores full 12-token physical KV!
+
+    // And when `reasoning_content` is omitted on Turn 2 (`[bos,user,99,asst,close,99,...]`), `alias_ids` also hits!
+    const turn2_no_think = [_]u32{ m_bos, m_user, 99, m_asst, m_close, 99, m_eos, m_user, 97, m_asst, m_open };
+    const h_nothink = cst.best(&turn2_no_think, soft_tag).?;
+    try testing.expect(h_nothink.exact and h_nothink.aliased and h_nothink.len == 6 and h_nothink.kv_len == raw_noncanon.len);
+
+    // Already-canonical reply (`out.items == ids`) returns `canon_ids == null` cleanly (no double-free or leak)
+    const already_canon = [_]u32{ m_bos, m_user, 97, m_asst, m_open, 256, 263, m_close, 99 };
+    try cst.saveOwnedBytes(&already_canon, try a.dupe(u8, &base_kv), &taps, null, 0);
+    try testing.expectEqual(@as(?[]u32, null), cst.entries.items[1].canon_ids);
+}

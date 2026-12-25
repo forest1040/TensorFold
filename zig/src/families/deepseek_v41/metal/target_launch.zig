@@ -134,8 +134,9 @@ pub fn prefetchNext(t: *const Target, l: forward.Lookup, g: iface.Segment, out: 
     if (t.env.c.engram_layers.len == 0) return;
     var acc: usize = 0;
     while (acc + 1 < g.tokens.len and g.tokens[acc + 1] == out[acc]) acc += 1;
-    const hist = t.slots[g.slot].hist.items;
-    const at: usize = @min(@as(usize, @intCast(g.start + t.slots[g.slot].alias_delta + acc + 1)), hist.len);
+    const sl = &t.slots[g.slot];
+    const hist = sl.hist.items;
+    const at: usize = @min(@as(usize, @intCast(sl.physPos(g.start) + acc + 1)), hist.len);
     const look = t.env.c.engram_max_ngram - 1;
     forward.prefetchRows(&.{.{ .ids = out[acc..][0..1], .lookback = hist[at -| look..at] }}, l);
 }
@@ -150,8 +151,9 @@ pub fn prefetchNextBatch(t: *const Target, l: forward.Lookup, group: []const ifa
         if (n >= R) break;
         var acc: usize = 0;
         while (acc + 1 < g.tokens.len and g.tokens[acc + 1] == out[acc]) acc += 1;
-        const hist = t.slots[g.slot].hist.items;
-        const at: usize = @min(@as(usize, @intCast(g.start + t.slots[g.slot].alias_delta + acc + 1)), hist.len);
+        const sl = &t.slots[g.slot];
+        const hist = sl.hist.items;
+        const at: usize = @min(@as(usize, @intCast(sl.physPos(g.start) + acc + 1)), hist.len);
         pieces[n] = .{ .ids = out[acc..][0..1], .lookback = hist[at -| look..at] };
         n += 1;
     }
@@ -166,8 +168,9 @@ pub fn prefetchWarm(t: *const Target, l: forward.Lookup, items: []const iface.Wa
     var n: usize = 0;
     for (items) |w| {
         if (w.slot >= t.slots.len or w.ids.len == 0 or n >= R) continue;
-        const hist = t.slots[w.slot].hist.items;
-        const at: usize = @min(@as(usize, @intCast(w.start + t.slots[w.slot].alias_delta)), hist.len);
+        const sl = &t.slots[w.slot];
+        const hist = sl.hist.items;
+        const at: usize = @min(@as(usize, @intCast(sl.physPos(w.start))), hist.len);
         pieces[n] = .{ .ids = w.ids, .lookback = hist[at -| look..at] };
         n += 1;
     }

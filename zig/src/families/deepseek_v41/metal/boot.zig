@@ -90,6 +90,7 @@ pub const Boot = struct {
     kit: ?vision.Kit = null,
     vw: ?vw.Weights = null,
     lora: ?*lora_.Adapter = null,
+    tok: ?host.tokenizer.Tokenizer = null,
 
     /// The checkpoint in `dir` loaded and served by a `serve.Metal` (the caller's `serve_lanes.Served` closes it).
     pub fn open(a: Allocator, io: std.Io, dir: []const u8, o: Options) !*serve.Metal {
@@ -104,6 +105,7 @@ pub const Boot = struct {
         b.kit = null;
         b.vw = null;
         b.lora = null;
+        b.tok = null;
         b.c = try Config.readBound(a, io, dir, o.bound, o.small);
         const c = &b.c;
         const tail = o.stage_link != null;
@@ -201,8 +203,13 @@ pub const Boot = struct {
         const env: target_.Env = .{ .device = b.device, .queue = b.queue, .c = c, .p = &b.p, .tables = &b.tables, .s = &b.s, .model = b.w.view(), .lookup = lookup, .vision = if (b.vw) |*w| .{ .kit = &b.kit.?, .w = w } else null, .lora = b.lora };
         const markov_topk = try environment.read(u32, "TF_DSV41_MARKOV_TOPK", 64);
         const front_timing = try environment.read(bool, "TF_DSV41_3NODE_TIMING", false);
+        if (!tail and o.cache_bytes > 0) {
+            b.tok = host.tokenizer.loadTokenizer(io, a, dir) catch null;
+        }
+        errdefer if (b.tok) |*tk| tk.deinit();
         if (o.bound) |bn| try bn.referenced();
         const served = try serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null, .front = front }, .{ .slots = slots, .limit = limit, .drafts = o.drafts, .cache_bytes = if (tail) 0 else o.cache_bytes, .prompt = .{ .replay = replay }, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .front_timing = front_timing, .pool = ps, .markov_topk = markov_topk, .identity = try identity(a, io, dir, b.device, b.ds != null, o.bound) });
+        if (b.tok) |*tk| served.t.cache.tok = tk;
         front_owned = false;
         return served;
     }
@@ -336,6 +343,8 @@ pub const Boot = struct {
     fn close(ctx: *anyopaque) void {
         const b: *Boot = @ptrCast(@alignCast(ctx));
         b.closeEngram();
+        if (b.tok) |*tk| tk.deinit();
+        b.tok = null;
         if (b.lora) |la| {
             if (b.w.resident) |*wr| wr.removeNow(&.{ la.buf, la.scratch });
             la.deinit();

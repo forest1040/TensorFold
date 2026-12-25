@@ -442,10 +442,11 @@ pub const Metal = struct {
             if (m.parts.env.lora) |la| if (la.alias == null) return null;
             return m.radix_prefix;
         }
-        if (m.lora_radix_prefix) |lrp| return lrp;
-        // Dedicated LoRA mode (alias == null): single `m.radix_prefix` is LoRA-namespaced.
         if (m.parts.env.lora) |la| {
-            if (la.alias == null and adapter_tag == la.cache_tag) return m.radix_prefix;
+            if (adapter_tag == la.cache_tag) {
+                if (m.lora_radix_prefix) |lrp| return lrp;
+                if (la.alias == null) return m.radix_prefix;
+            }
         }
         return null;
     }

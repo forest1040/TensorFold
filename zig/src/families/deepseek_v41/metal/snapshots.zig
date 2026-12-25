@@ -2,8 +2,9 @@
 const std = @import("std");
 const mtl = @import("metal");
 const core = @import("core");
+const host = @import("dsv41");
 const sioq_kv = core.sioq_kv;
-const Config = @import("dsv41").config.Config;
+const Config = host.config.Config;
 const kv = @import("kv.zig");
 
 /// Strips balanced `<think> ... </think>` spans from `ids` to build visible-transcript alias keys (`ds4-entrpi #4`).
@@ -17,18 +18,37 @@ pub fn stripThinkingSpans(
     think_close: u32,
     keep_close: bool,
 ) !?[]u32 {
+    return stripAssistantThinkingSpans(a, ids, 0, think_open, think_close, keep_close);
+}
+
+/// Like `stripThinkingSpans`, but when `assistant_tok != 0` only strips `<think>...</think>` blocks immediately
+/// following `<｜Assistant｜>` (`ids[i - 1] == assistant_tok`) and bounded within that assistant turn, so literal
+/// `<think>` / `</think>` instructions inside system/tool schemas (`tools_head`) or user prompts are never touched.
+pub fn stripAssistantThinkingSpans(
+    a: std.mem.Allocator,
+    ids: []const u32,
+    assistant_tok: u32,
+    think_open: u32,
+    think_close: u32,
+    keep_close: bool,
+) !?[]u32 {
     if (ids.len < 2 or think_open == 0 or think_close == 0 or think_open == think_close) return null;
-    // Fast pre-scan: avoid allocation if there is no closed <think>...</think> span.
     var has_span = false;
     var scan: usize = 0;
     while (scan < ids.len) {
-        if (ids[scan] == think_open) {
-            if (std.mem.indexOfScalarPos(u32, ids, scan + 1, think_close)) |close_idx| {
+        const is_open = ids[scan] == think_open and (assistant_tok == 0 or (scan > 0 and ids[scan - 1] == assistant_tok));
+        if (is_open) {
+            const turn_limit = if (assistant_tok != 0)
+                (std.mem.indexOfScalarPos(u32, ids, scan + 1, assistant_tok) orelse ids.len)
+            else
+                ids.len;
+            if (std.mem.indexOfScalarPos(u32, ids[0..turn_limit], scan + 1, think_close)) |close_idx| {
                 has_span = true;
                 scan = close_idx + 1;
                 continue;
             }
-            break;
+            scan = turn_limit;
+            continue;
         }
         scan += 1;
     }
@@ -39,8 +59,13 @@ pub fn stripThinkingSpans(
     try out.ensureTotalCapacity(a, ids.len);
     var i: usize = 0;
     while (i < ids.len) {
-        if (ids[i] == think_open) {
-            if (std.mem.indexOfScalarPos(u32, ids, i + 1, think_close)) |close_idx| {
+        const is_open = ids[i] == think_open and (assistant_tok == 0 or (i > 0 and ids[i - 1] == assistant_tok));
+        if (is_open) {
+            const turn_limit = if (assistant_tok != 0)
+                (std.mem.indexOfScalarPos(u32, ids, i + 1, assistant_tok) orelse ids.len)
+            else
+                ids.len;
+            if (std.mem.indexOfScalarPos(u32, ids[0..turn_limit], i + 1, think_close)) |close_idx| {
                 if (keep_close) out.appendAssumeCapacity(think_close);
                 i = close_idx + 1;
                 continue;
@@ -59,6 +84,8 @@ pub fn stripThinkingSpans(
 /// One kept state: the slot after `ids` (every row run), and the choice's logits when it ended a prompt.
 pub const Entry = struct {
     ids: []u32,
+    /// Optional canonical BPE + DSML re-rendered transcript alias (matches Turn 2+ OpenAI client round-trip with `reasoning_content`).
+    canon_ids: ?[]u32 = null,
     /// Optional `<think>`-stripped visible-transcript alias (DeepSeek template form, keeping `</think>`).
     alias_ids: ?[]u32 = null,
     /// Optional `<think>...</think>`-stripped visible-transcript alias (generic client form, omitting `</think>`).
@@ -74,12 +101,14 @@ pub const Entry = struct {
     disk_persisted: bool = false,
 
     fn size(e: *const Entry) u64 {
-        const alias_b: u64 = (if (e.alias_ids) |al| al.len * 4 else 0) + (if (e.alias_bare_ids) |ab| ab.len * 4 else 0);
+        const canon_b: u64 = if (e.canon_ids) |cn| cn.len * 4 else 0;
+        const alias_b: u64 = canon_b + (if (e.alias_ids) |al| al.len * 4 else 0) + (if (e.alias_bare_ids) |ab| ab.len * 4 else 0);
         return e.ids.len * 4 + alias_b + e.bytes.len + e.taps.len * 2 + if (e.logits) |l| l.len * 4 else 0;
     }
 
     fn free(e: *Entry, a: std.mem.Allocator) void {
         a.free(e.ids);
+        if (e.canon_ids) |cn| a.free(cn);
         if (e.alias_ids) |al| a.free(al);
         if (e.alias_bare_ids) |ab| a.free(ab);
         a.free(e.bytes);
@@ -169,10 +198,14 @@ pub const Store = struct {
     kv_profile_crc32c: u32 = 0,
     engine_kv_abi_hash: u64 = 0,
     tokenizer_template_hash: u64 = 0,
+    eos_tok: u32 = 1,
     user_tok: u32 = 0,
+    assistant_tok: u32 = 128804,
     think_open: u32 = 128821,
     think_close: u32 = 128822,
-    /// Enable visible-transcript `<think>`-stripped alias keys (`ds4-entrpi #4`, TF_DSV41_THINK_ALIAS, default on).
+    /// Optional checkpoint tokenizer for canonical BPE + DSML assistant-turn alias indexing (`HfText.encodeMasked` parity).
+    tok: ?*const host.tokenizer.Tokenizer = null,
+    /// Enable visible-transcript `<think>`-stripped & canonical-BPE alias keys (`ds4-entrpi #4`, TF_DSV41_THINK_ALIAS, default on).
     think_alias: bool = true,
     max_slice: usize = 32,
     /// Coalesce non-blocking `.sioq-kv` disk saves whose token delta over an already-persisted prefix is `< 128` (`sinter #8`).
@@ -180,7 +213,9 @@ pub const Store = struct {
     disk_coalesced: u64 = 0,
 
     pub fn openDisk(st: *Store, c: *const Config, identity: u64) void {
+        st.eos_tok = c.eos;
         st.user_tok = c.user;
+        st.assistant_tok = c.assistant;
         st.think_open = c.think_open;
         st.think_close = c.think_close;
         if (std.c.getenv("TF_DSV41_THINK_ALIAS")) |ta_z| {
@@ -298,7 +333,7 @@ pub const Store = struct {
         return i;
     }
 
-    fn hitBetter(cand: Hit, cur: ?Hit) bool {
+    pub fn hitBetter(cand: Hit, cur: ?Hit) bool {
         const prev = cur orelse return true;
         if (cand.len != prev.len) return cand.len > prev.len;
         if (cand.aliased != prev.aliased) return !cand.aliased;
@@ -329,7 +364,7 @@ pub const Store = struct {
                 }
             }
             if (st.think_alias) {
-                inline for (.{ e.alias_ids, e.alias_bare_ids }) |maybe_alias| {
+                inline for (.{ e.canon_ids, e.alias_ids, e.alias_bare_ids }) |maybe_alias| {
                     if (maybe_alias) |al| {
                         if (al.len <= ids.len and commonPrefix(al, ids) == al.len) {
                             if (al.len < ids.len or e.logits != null) {
@@ -416,8 +451,10 @@ pub const Store = struct {
         st.tick += 1;
         e.* = .{ .ids = ids_copy, .key_tag = tag, .adapter_tag = adapter_tag, .bytes = bytes_copy, .taps = taps_copy, .logits = logits_copy, .tick = st.tick, .disk_persisted = true };
         if (st.think_alias) {
-            e.alias_ids = stripThinkingSpans(st.a, e.ids, st.think_open, st.think_close, true) catch null;
-            e.alias_bare_ids = stripThinkingSpans(st.a, e.ids, st.think_open, st.think_close, false) catch null;
+            e.canon_ids = st.canonicalizeAssistantSpans(st.a, e.ids) catch null;
+            const src_ids = e.canon_ids orelse e.ids;
+            e.alias_ids = stripAssistantThinkingSpans(st.a, src_ids, st.assistant_tok, st.think_open, st.think_close, true) catch null;
+            e.alias_bare_ids = stripAssistantThinkingSpans(st.a, src_ids, st.assistant_tok, st.think_open, st.think_close, false) catch null;
         }
         st.entries.append(st.a, e) catch {
             e.free(st.a);
@@ -498,7 +535,106 @@ pub const Store = struct {
         try st.saveOwnedBytes(ids, raw, ring, logits, adapter_tag);
     }
 
-    fn saveOwnedBytes(st: *Store, ids: []const u32, bytes_owned: []u8, ring: []const u16, logits: ?[]const f32, adapter_tag: u64) !void {
+    /// Builds the canonical OpenAI round-trip token sequence for `ids` by running `tools.parse` +
+    /// `template.renderProvenance` + `Tokenizer.encodeMasked` on each generated `<｜Assistant｜>` span.
+    /// Reconciles non-canonical BPE splits inside Soft Thinking `<think>`, provenance-masked added tokens
+    /// inside `reasoning_content`, and DSML `<｜DSML｜function_calls>` -> `<｜DSML｜ calls>` normalization.
+    /// Returns `null` when `ids` has no generated assistant reply or is already canonical (0 extra RAM).
+    pub fn canonicalizeAssistantSpans(st: *const Store, a: std.mem.Allocator, ids: []const u32) !?[]u32 {
+        const tok = st.tok orelse return null;
+        if (st.assistant_tok == 0 or ids.len < 3) return null;
+        var has_gen_turn = false;
+        var scan: usize = 0;
+        while (std.mem.indexOfScalarPos(u32, ids, scan, st.assistant_tok)) |a_pos| {
+            var end = a_pos + 1;
+            while (end < ids.len and ids[end] != st.eos_tok and ids[end] != st.user_tok and ids[end] != st.assistant_tok) : (end += 1) {}
+            const span = ids[a_pos + 1 .. end];
+            if (span.len > 1 or (span.len == 1 and span[0] != st.think_open)) {
+                has_gen_turn = true;
+                break;
+            }
+            scan = end;
+        }
+        if (!has_gen_turn) return null;
+
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const sa = arena.allocator();
+
+        var out: std.ArrayList(u32) = .empty;
+        defer out.deinit(a);
+        try out.ensureTotalCapacity(a, ids.len + 16);
+
+        const dummy_tools: host.serve.tools.Tools = .{ .names = &.{""}, .props = &.{null}, .unknown_calls = true };
+        var i: usize = 0;
+        while (i < ids.len) {
+            if (ids[i] != st.assistant_tok) {
+                try out.append(a, ids[i]);
+                i += 1;
+                continue;
+            }
+            try out.append(a, st.assistant_tok);
+            var end = i + 1;
+            while (end < ids.len and ids[end] != st.eos_tok and ids[end] != st.user_tok and ids[end] != st.assistant_tok) : (end += 1) {}
+            const span = ids[i + 1 .. end];
+            if (span.len == 0 or (span.len == 1 and span[0] == st.think_open)) {
+                try out.appendSlice(a, span);
+                i = end;
+                continue;
+            }
+
+            const started_with_think = (span[0] == st.think_open);
+            const body_ids = if (started_with_think) span[1..] else span;
+            const gen_text = tok.decode(sa, body_ids, false) catch return null;
+            const has_think_end = std.mem.indexOf(u8, gen_text, host.serve.tools.THINK_END) != null;
+            const rep = try host.serve.tools.parse(sa, gen_text, started_with_think, dummy_tools, .{});
+
+            const msg_obj = try host.json.newObject(sa);
+            try msg_obj.put(sa, "role", .{ .string = "assistant" });
+            try msg_obj.put(sa, "content", if (rep.content.len > 0) .{ .string = rep.content } else .null);
+            if (started_with_think and (rep.reasoning.len > 0 or has_think_end)) {
+                try msg_obj.put(sa, "reasoning_content", .{ .string = rep.reasoning });
+            } else {
+                try msg_obj.put(sa, "reasoning_content", .null);
+            }
+            if (rep.calls.len > 0) {
+                const calls_arr = try sa.alloc(host.json.Value, rep.calls.len);
+                for (rep.calls, 0..) |*call, ci| {
+                    const fn_obj = try host.json.newObject(sa);
+                    try fn_obj.put(sa, "name", .{ .string = call.name });
+                    try fn_obj.put(sa, "arguments", .{ .string = try call.arguments(sa) });
+                    const c_obj = try host.json.newObject(sa);
+                    try c_obj.put(sa, "id", .{ .string = call.id });
+                    try c_obj.put(sa, "type", .{ .string = "function" });
+                    try c_obj.put(sa, "function", .{ .object = fn_obj });
+                    calls_arr[ci] = .{ .object = c_obj };
+                }
+                try msg_obj.put(sa, "tool_calls", .{ .array = calls_arr });
+            }
+            const msgs_arr = try sa.alloc(host.json.Value, 1);
+            msgs_arr[0] = .{ .object = msg_obj };
+            var prob: host.serve.template.Problem = .{};
+            const rendered = host.serve.template.renderProvenance(
+                sa,
+                .{ .array = msgs_arr },
+                .{ .thinking = started_with_think, .drop_thinking = false, .add_generation_prompt = false },
+                &prob,
+            ) catch return null;
+            const enc = tok.encodeMasked(sa, rendered.text, rendered.spans) catch return null;
+            const a_off = std.mem.indexOfScalar(u32, enc, st.assistant_tok) orelse return null;
+            var end_off = enc.len;
+            if (end_off > a_off + 1 and enc[end_off - 1] == st.eos_tok) end_off -= 1;
+            if (started_with_think and !has_think_end and rep.calls.len == 0 and end_off > a_off + 1 and enc[end_off - 1] == st.think_close) {
+                end_off -= 1;
+            }
+            try out.appendSlice(a, enc[a_off + 1 .. end_off]);
+            i = end;
+        }
+        if (std.mem.eql(u32, out.items, ids)) return null;
+        return try out.toOwnedSlice(a);
+    }
+
+    pub fn saveOwnedBytes(st: *Store, ids: []const u32, bytes_owned: []u8, ring: []const u16, logits: ?[]const f32, adapter_tag: u64) !void {
         if (!st.on() or ids.len == 0) {
             st.a.free(bytes_owned);
             return;
@@ -515,13 +651,18 @@ pub const Store = struct {
             st.persistAsync(e, true);
             return;
         };
-        const alias_ids: ?[]u32 = if (st.think_alias) try stripThinkingSpans(st.a, ids, st.think_open, st.think_close, true) else null;
+        const canon_ids: ?[]u32 = if (st.think_alias) (st.canonicalizeAssistantSpans(st.a, ids) catch null) else null;
+        errdefer if (canon_ids) |cn| st.a.free(cn);
+        const alias_src = canon_ids orelse ids;
+        const alias_ids: ?[]u32 = if (st.think_alias) try stripAssistantThinkingSpans(st.a, alias_src, st.assistant_tok, st.think_open, st.think_close, true) else null;
         errdefer if (alias_ids) |al| st.a.free(al);
-        const alias_bare_ids: ?[]u32 = if (st.think_alias) try stripThinkingSpans(st.a, ids, st.think_open, st.think_close, false) else null;
+        const alias_bare_ids: ?[]u32 = if (st.think_alias) try stripAssistantThinkingSpans(st.a, alias_src, st.assistant_tok, st.think_open, st.think_close, false) else null;
         errdefer if (alias_bare_ids) |ab| st.a.free(ab);
-        const alias_bytes: u64 = (if (alias_ids) |al| al.len * 4 else 0) + (if (alias_bare_ids) |ab| ab.len * 4 else 0);
+        const canon_bytes: u64 = if (canon_ids) |cn| cn.len * 4 else 0;
+        const alias_bytes: u64 = canon_bytes + (if (alias_ids) |al| al.len * 4 else 0) + (if (alias_bare_ids) |ab| ab.len * 4 else 0);
         const size = ids.len * 4 + alias_bytes + bytes_owned.len + ring.len * 2 + if (logits) |l| l.len * 4 else 0;
         if (size > st.cap) {
+            if (canon_ids) |cn| st.a.free(cn);
             if (alias_ids) |al| st.a.free(al);
             if (alias_bare_ids) |ab| st.a.free(ab);
             st.a.free(bytes_owned);
@@ -536,6 +677,7 @@ pub const Store = struct {
         errdefer st.a.free(bytes_owned);
         e.* = .{
             .ids = try st.a.dupe(u32, ids),
+            .canon_ids = canon_ids,
             .alias_ids = alias_ids,
             .alias_bare_ids = alias_bare_ids,
             .key_tag = tag,

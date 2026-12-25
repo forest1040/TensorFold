@@ -30,3 +30,6 @@ pub const costs = @import("draft/costs.zig");
 pub const p2_head_markov = @import("p2_head_markov.zig");
 pub const lanes = @import("lanes");
 pub const api = @import("engine_api");
+pub const serve = @import("dsv41_serve");
+pub const json = @import("json");
+pub const tokenizer = @import("tokenizer");

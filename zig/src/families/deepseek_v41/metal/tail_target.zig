@@ -182,7 +182,7 @@ pub fn windowGroup(t: anytype, fs: *FrontState, group: []const iface.Segment, ch
     const c = t.env.c;
     const V: usize = c.vocab;
     const n: u32 = @intCast(g.tokens.len);
-    const phys_start = g.start + s.alias_delta;
+    const phys_start = s.physPos(g.start);
     if (!s.live) return error.SlotNotLive;
     if (phys_start != s.hist.items.len) return error.PositionMismatch;
     if (n == 0 or n > R or g.draws.len != n or out.len < n) return error.BadRows;
