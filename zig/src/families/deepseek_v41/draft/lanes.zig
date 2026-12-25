@@ -537,8 +537,7 @@ pub const Lanes = struct {
             const st = try x.get(r.stream);
             const carried = r.depth > 0 and !wide and @import("lane_copy_skip.zig").carries(x, r.stream);
             x.copy_skips += @intFromBool(carried);
-            const kept_n: u32 = if (r.rows) |p| @intCast(p.len) else 0;
-            const asks_now = r.depth > 0 and !wide and !carried and !x.target.skipDraft(st.slot, kept_n) and !st.autoskip.takeSkip(x.autoskip, requests.len);
+            const asks_now = r.depth > 0 and !wide and !carried and !x.target.skipDraft(st.slot, r.rows orelse &.{}) and !st.autoskip.takeSkip(x.autoskip, requests.len);
             var at = st.len;
             if (r.rows) |path| {
                 if (r.start != st.base) return error.PositionMismatch;

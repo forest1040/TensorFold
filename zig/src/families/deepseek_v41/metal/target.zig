@@ -216,18 +216,14 @@ pub const Target = struct {
         return c.dspark_targets.len * c.hidden;
     }
 
-    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .lora = loraFn, .admit = pooled.admit, .warm = warmFn, .first_mask = firstMask, .scored_prompt = scoredPrompt, .prompt_rows = promptRows, .skip_draft = skipDraftFn, .arm_allowed = armAllowedFn };
+    pub const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .lora = loraFn, .admit = pooled.admit, .warm = warmFn, .first_mask = firstMask, .scored_prompt = scoredPrompt, .prompt_rows = promptRows, .skip_draft = skipDraftFn, .arm_allowed = armAllowedFn };
     const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn, .lora = loraFn };
 
-    fn skipDraftFn(ptr: *anyopaque, slot: u32, kept_rows: u32) bool {
+    fn skipDraftFn(ptr: *anyopaque, slot: u32, path: []const u32) bool {
         const t = self(ptr);
         if (!t.soft.cfg.enabled or slot >= t.slots.len) return false;
         const s = &t.slots[slot];
-        const open_toks: ?[]const u32 = if (s.open and s.base + s.rows <= s.hist.items.len)
-            s.hist.items[@intCast(s.base)..][0..s.rows]
-        else
-            null;
-        return t.soft.shouldSkipDraft(&s.soft, t.env.c, open_toks, kept_rows);
+        return t.soft.shouldSkipDraft(&s.soft, t.env.c, if (s.open and path.len > 0) path[path.len - 1] else null);
     }
 
     fn armAllowedFn(ptr: *anyopaque, slot: u32) bool {
@@ -667,7 +663,8 @@ pub const Target = struct {
                 if (n == 1 and t.soft.cfg.close_gap != null) {
                     const words: usize = if (g.masks.len > 0) g.masks.len else 0;
                     const row_mask: []const u32 = if (words > 0) g.masks[0..words] else &.{};
-                    out[0] = t.soft.maybeEarlyClose(c, s.soft.in_think, s.soft.think_steps, lg[sr0 * V ..][0..V], row_mask, out[0]);
+                    const at = s.soft.kept.after(c, g.tokens[0]); // the engine may have forced another token than the last choice
+                    out[0] = t.soft.maybeEarlyClose(c, at.on, at.steps, lg[sr0 * V ..][0..V], row_mask, out[0]);
                 }
                 t.soft.observeWindowSegment(&s.soft, g.slot, c, t.env.model.top.embed, g.tokens, lg[sr0 * V ..][0 .. n * V], out[0..n]);
                 sr0 += n;
@@ -712,9 +709,7 @@ pub const Target = struct {
         if (path.len == 0 or path.len > s.rows) return error.NotAPath;
         s.open = false;
         const m: u32 = @intCast(path.len);
-        if (t.soft.cfg.enabled and s.base + s.rows <= s.hist.items.len) {
-            t.soft.applyKeptPrefix(&s.soft, t.env.c, s.hist.items[@intCast(s.base)..][0..s.rows], m);
-        }
+        t.soft.keepTo(&s.soft, t.env.c, path[path.len - 1]);
         t.commitTaps(s, m);
         if (m == s.rows) return;
         const len = s.base + m;

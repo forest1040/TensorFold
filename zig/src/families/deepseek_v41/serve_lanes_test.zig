@@ -12,6 +12,7 @@ const io = std.testing.io;
 
 test {
     _ = @import("serve_steps_test.zig");
+    _ = @import("phases_timed_test.zig");
     _ = @import("lanes").logprob;
 }
 

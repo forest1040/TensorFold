@@ -18,6 +18,7 @@ pub const Run = struct { kv: *const kv.Slot, ids: []const u32, start: u32, lookb
 
 /// One launch of the decode forward over the runs' rows, in order (at most R rows).
 pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*round_prof.Round) !void {
+    defer t.soft.beginLaunch(); // the staged rows are this launch's alone
     const e = t.env;
     const c = e.c;
     var pieces: [R]forward.Piece = undefined;

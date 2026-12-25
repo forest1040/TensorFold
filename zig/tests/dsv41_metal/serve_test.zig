@@ -15,6 +15,7 @@ pub const seed = 71;
 test {
     _ = @import("boot_test.zig");
     _ = @import("tree_test.zig");
+    _ = @import("soft_think_test.zig");
     _ = @import("serve_early_test.zig");
     _ = @import("steps_test.zig");
     _ = @import("steps_serve_test.zig");

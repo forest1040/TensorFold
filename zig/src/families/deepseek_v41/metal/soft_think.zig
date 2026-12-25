@@ -20,7 +20,8 @@ const Allocator = std.mem.Allocator;
 
 pub const max_k: usize = 32;
 pub const max_rows: usize = pipelines.max_rows;
-pub const max_slot_rows: usize = 16;
+/// staged CPU rows per slot: one per window row, then the pending mixture's own
+const cpu_seats: usize = max_rows + 1;
 
 pub const RmsMode = enum(u32) {
     none = 0,
@@ -610,19 +611,36 @@ pub const Launch = struct {
     }
 };
 
-/// Per-slot state tracking `<think>...</think>` region, candidate soft specs across verify windows, and cache flags.
+/// Thinking as of one token: inside `<think>`, and the reply's thinking tokens so far.
+pub const Think = struct {
+    on: bool = false,
+    steps: u32 = 0,
+
+    /// The state after `tok`.
+    pub fn after(t: Think, c: *const Config, tok: u32) Think {
+        if (tok == c.think_open) return .{ .on = true, .steps = t.steps };
+        if (tok == c.think_close) return .{ .on = false, .steps = t.steps };
+        return .{ .on = t.on, .steps = t.steps + @intFromBool(t.on) };
+    }
+};
+
+/// One slot's thinking state and mixtures: its last window's by row (a chain's or a tree's), and what its keep left.
 pub const SlotState = struct {
-    in_think: bool = false,
-    in_think_base: bool = false,
-    think_steps_base: u32 = 0,
-    think_steps: u32 = 0,
+    /// after the kept tokens: the next window's row 0 continues it with its real token, forced or chosen
+    kept: Think = .{},
+    /// `kept` and the choice after it, which the engine may still replace
+    next: Think = .{},
+    /// that choice's mixture (`rep_id`: the choice; mode 0: none)
+    pending: RowSpec = .{},
+    /// `pending` went into a launch of the open window
+    injected: bool = false,
     soft_steps: u64 = 0,
     had_soft_step: bool = false,
-    soft_pending: bool = false,
-    soft_active_row: u8 = 0,
-    window_choices: [max_slot_rows]u32 = @splat(0),
-    row_soft_valid: [max_slot_rows]bool = @splat(false),
-    saved_specs: [max_slot_rows]RowSpec = @splat(.{}),
+    /// the last window by row: the state after the row's token, its choice and that choice's mixture
+    n_rows: usize = 0,
+    rows: [max_rows]Think = @splat(.{}),
+    choices: [max_rows]u32 = @splat(0),
+    specs: [max_rows]RowSpec = @splat(.{}),
 
     pub fn reset(s: *SlotState) void {
         s.* = .{};
@@ -640,7 +658,10 @@ pub const Runtime = struct {
     dim: u32 = 0,
     mean_rms: f32 = 0.0,
     hot_file: ?[*:0]const u8 = null,
+    /// the launch being built, when one of its rows is soft (`target_launch.run` clears it: never the next launch's)
     active_launch: ?Launch = null,
+    /// rows staged for the launch being built
+    staged: usize = 0,
     total_soft_injections: u64 = 0,
 
     pub fn init(device: mtl.Device, c: *const Config, embed_ref: Ref, slots: u32) !Runtime {
@@ -669,7 +690,7 @@ pub const Runtime = struct {
         errdefer pipe.deinit();
 
         const specs_bytes = std.mem.alignForward(usize, max_rows * @sizeOf(RowSpec), 256);
-        const cpu_rows: usize = @max(@as(usize, slots), 1) * max_slot_rows;
+        const cpu_rows: usize = @max(@as(usize, slots), 1) * cpu_seats;
         const cpu_bytes = if (!cfg.use_gpu or force_full_alloc) cpu_rows * @as(usize, c.hidden) * 2 else 256;
         const buf = try device.buffer(specs_bytes + cpu_bytes, mtl.ResourceOptions.shared);
         errdefer buf.deinit();
@@ -776,7 +797,7 @@ pub const Runtime = struct {
             return .{ .mode = 0, .rep_id = rep_id };
         }
         if (!rt.cfg.use_gpu) {
-            const cpu_slot: usize = @as(usize, slot_idx) * max_slot_rows + row_idx;
+            const cpu_slot: usize = @as(usize, slot_idx) * cpu_seats + row_idx;
             if (cpu_slot < rt.cpu_row_Cap) {
                 const dst = rt.cpuVecRow(cpu_slot);
                 if (mixCpuF64(logits, embedSlice(c, embed_ref), c, rt.cfg, rep_id, rt.mean_rms, dst)) {
@@ -815,71 +836,74 @@ pub const Runtime = struct {
     ) void {
         ss.reset();
         if (!rt.cfg.enabled) return;
-        var in_think = promptEndsInOpenThink(c, prompt_ids);
-        if (choice == c.think_open) {
-            in_think = true;
-            ss.in_think = true;
-            ss.in_think_base = true;
-            return;
-        }
-        if (choice == c.think_close) {
-            ss.in_think = false;
-            ss.in_think_base = false;
-            return;
-        }
-        ss.in_think = in_think;
-        ss.in_think_base = in_think;
-        if (!in_think) return;
-
-        ss.think_steps = 1;
-        ss.think_steps_base = 1;
-        const sp = rt.buildRowSpec(slot_idx, 0, c, embed_ref, logits, choice);
-        ss.saved_specs[0] = sp;
-        ss.row_soft_valid[0] = (sp.mode != 0);
-        ss.soft_pending = ss.row_soft_valid[0];
-        ss.soft_active_row = 0;
+        ss.rows[0] = .{ .on = promptEndsInOpenThink(c, prompt_ids) };
+        ss.n_rows = 1;
+        rt.observeRow(ss, slot_idx, c, embed_ref, 0, logits, choice);
+        rt.keepTo(ss, c, 0);
     }
 
-    /// Before `target_launch.run`: stage `RowSpec`s for each row of `group`, consuming `soft_pending` on row 0 of each slot.
-    pub fn prepareLaunch(rt: *Runtime, slots: anytype, group: []const host.iface.Segment) void {
+    /// Start a launch's rows: none is soft until `stageRun` says so.
+    pub fn beginLaunch(rt: *Runtime) void {
         rt.active_launch = null;
-        if (!rt.cfg.enabled or rt.pipe == null or rt.buf == null) return;
-        const specs = rt.specsSlice();
-        var r0: usize = 0;
-        var any_soft = false;
-        for (group) |g| {
-            const s = &slots[g.slot];
-            const ss = &s.soft;
-            for (g.tokens, 0..) |tok, r| {
-                if (r == 0 and ss.soft_pending) {
-                    specs[r0 + r] = ss.saved_specs[ss.soft_active_row];
-                    specs[r0 + r].rep_id = tok;
-                    any_soft = any_soft or (specs[r0 + r].mode != 0);
-                    if (specs[r0 + r].mode != 0) {
-                        ss.had_soft_step = true;
-                        ss.soft_steps += 1;
-                        rt.total_soft_injections += 1;
-                    }
-                    ss.soft_pending = false;
-                } else {
-                    specs[r0 + r] = .{ .mode = 0, .rep_id = tok };
-                }
-            }
-            r0 += g.tokens.len;
-        }
-        if (any_soft) {
-            const b = rt.buf.?;
-            rt.active_launch = .{
-                .pipe = rt.pipe.?,
-                .specs = .{ .buf = b, .off = rt.specs_off },
-                .cpu_vecs = .{ .buf = b, .off = rt.cpu_vecs_off },
-            };
-        }
+        rt.staged = 0;
     }
 
-    /// After `windowGroup` picks `out[0..n]` for segment `g`.
-    pub fn observeWindowSegment(
+    /// The launch's next `ids.len` rows run on `ss`'s slot: the first is soft when it is the choice `pending` mixes for.
+    pub fn stageRun(rt: *Runtime, ss: *SlotState, ids: []const u32) void {
+        if (!rt.cfg.enabled or rt.pipe == null or rt.buf == null) return;
+        const specs = rt.specsSlice()[rt.staged..][0..ids.len];
+        for (specs, ids) |*sp, id| sp.* = .{ .rep_id = id };
+        rt.staged += ids.len;
+        if (ids.len == 0 or ss.pending.mode == 0 or ss.pending.rep_id != ids[0]) return;
+        specs[0] = ss.pending;
+        ss.injected = true;
+        ss.had_soft_step = true;
+        const b = rt.buf.?;
+        rt.active_launch = .{
+            .pipe = rt.pipe.?,
+            .specs = .{ .buf = b, .off = rt.specs_off },
+            .cpu_vecs = .{ .buf = b, .off = rt.cpu_vecs_off },
+        };
+    }
+
+    /// Before `target_launch.run`: stage the rows of `group`'s windows.
+    pub fn prepareLaunch(rt: *Runtime, slots: anytype, group: []const host.iface.Segment) void {
+        rt.beginLaunch();
+        for (group) |g| rt.stageRun(&slots[g.slot].soft, g.tokens);
+    }
+
+    /// A window's rows, each under its parent row (null: a chain), continue the kept state with their real tokens.
+    pub fn beginWindow(rt: *const Runtime, ss: *SlotState, c: *const Config, tokens: []const u32, parents: ?[]const i32) void {
+        if (!rt.cfg.enabled) return;
+        std.debug.assert(tokens.len > 0 and tokens.len <= max_rows);
+        ss.rows[0] = ss.kept.after(c, tokens[0]);
+        for (tokens[1..], 1..) |tok, r| {
+            const p: usize = if (parents) |ps| @intCast(ps[r]) else r - 1;
+            ss.rows[r] = ss.rows[p].after(c, tok);
+        }
+        ss.n_rows = tokens.len;
+    }
+
+    /// Row `row` chose `choice` from `logits`: its mixture is the next window's row 0 when this row is the last kept.
+    pub fn observeRow(
         rt: *const Runtime,
+        ss: *SlotState,
+        slot_idx: u32,
+        c: *const Config,
+        embed_ref: Ref,
+        row: usize,
+        logits: []const f32,
+        choice: u32,
+    ) void {
+        if (!rt.cfg.enabled) return;
+        ss.choices[row] = choice;
+        const soft = ss.rows[row].after(c, choice).on and isOrdinaryToken(c, choice);
+        ss.specs[row] = if (soft) rt.buildRowSpec(slot_idx, @intCast(row), c, embed_ref, logits, choice) else .{ .rep_id = choice };
+    }
+
+    /// After `windowGroup` picks `out[0..n]` for segment `g`: every row counts as kept until `keep` says otherwise.
+    pub fn observeWindowSegment(
+        rt: *Runtime,
         ss: *SlotState,
         slot_idx: u32,
         c: *const Config,
@@ -889,102 +913,46 @@ pub const Runtime = struct {
         choices: []const u32,
     ) void {
         if (!rt.cfg.enabled) return;
-        const n = seg_tokens.len;
         const V: usize = c.vocab;
-        std.debug.assert(n > 0 and n <= max_slot_rows and choices.len >= n);
-        ss.in_think_base = ss.in_think;
-        ss.think_steps_base = ss.think_steps;
-        @memcpy(ss.window_choices[0..n], choices[0..n]);
-        @memset(&ss.row_soft_valid, false);
-
-        var running_think = ss.in_think_base;
-        for (0..n) |r| {
-            if (r > 0) {
-                const dtok = seg_tokens[r];
-                if (dtok == c.think_open) running_think = true else if (dtok == c.think_close) running_think = false;
-            }
-            var after_choice = running_think;
-            const ch = choices[r];
-            if (ch == c.think_open) {
-                after_choice = true;
-            } else if (ch == c.think_close) {
-                after_choice = false;
-            } else if (after_choice and isOrdinaryToken(c, ch)) {
-                const sp = rt.buildRowSpec(slot_idx, @intCast(r), c, embed_ref, seg_logits[r * V ..][0..V], ch);
-                ss.saved_specs[r] = sp;
-                ss.row_soft_valid[r] = (sp.mode != 0);
-            }
-        }
-        rt.applyKeptPrefix(ss, c, seg_tokens, @intCast(n));
+        rt.beginWindow(ss, c, seg_tokens, null);
+        for (choices[0..seg_tokens.len], 0..) |ch, r| rt.observeRow(ss, slot_idx, c, embed_ref, r, seg_logits[r * V ..][0..V], ch);
+        rt.keepTo(ss, c, seg_tokens.len - 1);
     }
 
-    /// Re-evaluate exact state for kept prefix length `m` (`1 <= m <= rows`), discarding rejected draft rows `>= m`.
-    pub fn applyKeptPrefix(
-        rt: *const Runtime,
-        ss: *SlotState,
-        c: *const Config,
-        seg_tokens: []const u32,
-        m: u32,
-    ) void {
-        if (!rt.cfg.enabled or m == 0) return;
-        const mu: usize = @min(@as(usize, m), @min(seg_tokens.len, max_slot_rows));
-        var in_think = ss.in_think_base;
-        var steps = ss.think_steps_base;
-        for (1..mu) |r| {
-            const dtok = seg_tokens[r];
-            if (dtok == c.think_open) {
-                in_think = true;
-            } else if (dtok == c.think_close) {
-                in_think = false;
-            } else if (in_think) {
-                steps += 1;
-            }
+    /// The last window's kept rows end at `last`: the slot takes that row's state, choice and mixture.
+    pub fn keepTo(rt: *Runtime, ss: *SlotState, c: *const Config, last: usize) void {
+        if (!rt.cfg.enabled or last >= ss.n_rows) return;
+        if (ss.injected) {
+            ss.injected = false;
+            ss.soft_steps += 1;
+            rt.total_soft_injections += 1;
         }
-        const bonus = ss.window_choices[mu - 1];
-        if (bonus == c.think_open) {
-            in_think = true;
-            ss.soft_pending = false;
-        } else if (bonus == c.think_close) {
-            in_think = false;
-            ss.soft_pending = false;
-        } else if (in_think) {
-            steps += 1;
-            ss.soft_pending = ss.row_soft_valid[mu - 1];
-            ss.soft_active_row = @intCast(mu - 1);
-        } else {
-            ss.soft_pending = false;
-        }
-        ss.in_think = in_think;
-        ss.think_steps = steps;
+        ss.kept = ss.rows[last];
+        ss.next = ss.kept.after(c, ss.choices[last]);
+        ss.pending = ss.specs[last];
+        if (ss.pending.mode != 2) return;
+        // the next window's launches may write this row's staged vector before its last one reads it
+        const seat = @as(usize, ss.pending.cpu_slot) / cpu_seats * cpu_seats + max_rows;
+        @memcpy(rt.cpuVecRow(seat), rt.cpuVecRow(ss.pending.cpu_slot));
+        ss.pending.cpu_slot = @intCast(seat);
     }
 
-    /// Query whether DSpark drafting should be skipped on `slot` given `kept_rows` (`0` = use current slot state).
-    pub fn shouldSkipDraft(
-        rt: *const Runtime,
-        ss: *const SlotState,
-        c: *const Config,
-        open_seg_tokens: ?[]const u32,
-        kept_rows: u32,
-    ) bool {
+    /// Whether `slot` must not draft with DSpark; `last`: the open window's last kept row (null: its keep has run).
+    pub fn shouldSkipDraft(rt: *const Runtime, ss: *const SlotState, c: *const Config, last: ?usize) bool {
         if (!rt.cfg.enabled) return false;
-        if (kept_rows > 0) if (open_seg_tokens) |toks| {
-            var tmp = ss.*;
-            rt.applyKeptPrefix(&tmp, c, toks, kept_rows);
-            return switch (rt.cfg.mode) {
-                .plain, .segment => tmp.in_think or tmp.soft_pending,
-                .dynamic => tmp.soft_pending,
-            };
-        };
+        const open = if (last) |r| r < ss.n_rows else false;
+        const next = if (open) ss.rows[last.?].after(c, ss.choices[last.?]) else ss.next;
+        const soft = (if (open) ss.specs[last.?].mode else ss.pending.mode) != 0;
         return switch (rt.cfg.mode) {
-            .plain, .segment => ss.in_think or ss.soft_pending,
-            .dynamic => ss.soft_pending,
+            .plain, .segment => next.on or soft,
+            .dynamic => soft,
         };
     }
 
     /// Query whether `Early` behind-the-verify speculative drafter chaining is allowed on `slot`.
     pub fn armAllowed(rt: *const Runtime, ss: *const SlotState) bool {
         if (!rt.cfg.enabled) return true;
-        return !ss.in_think and !ss.soft_pending;
+        return !ss.next.on and ss.pending.mode == 0;
     }
 };
 
@@ -1068,8 +1036,8 @@ test "soft_think Test 1 & 2 & 3: ordinary vocab exclusion, alpha=0 bit-exact, k=
     try std.testing.expectEqualSlices(u16, embed[5 * D ..][0..D], &out_k1);
 
     // Test 3 & Phase 2 Metal GPU kernel parity across RMS = none, pre, post
-    const device = mtl.Device.default() orelse return;
-    const queue = device.queue() orelse return;
+    const device = mtl.Device.init() catch return error.SkipZigTest;
+    const queue = try device.queue();
     const embed_buf = try device.buffer(embed.len * 2, mtl.ResourceOptions.shared);
     defer embed_buf.deinit();
     @memcpy(embed_buf.contents()[0 .. embed.len * 2], std.mem.sliceAsBytes(&embed));
@@ -1169,28 +1137,25 @@ test "soft_think Test 4 & 6: <think>..</think> boundary, draft rejection rollbac
     try std.testing.expect(!promptEndsInOpenThink(&c, &.{ c.bos, c.user, 100, c.assistant }));
 
     // Draft rejection rollback test (Test 6):
-    // Suppose inside <think>, DSpark drafted [d0=10, d1=think_close, d2=20], and choices were [c0=11, c1=21, c2=22].
-    // Provisional full window (m=3) would have crossed think_close at d1 and exited `in_think`.
-    // When draft d1 is rejected (`keep` called with m=1), `in_think` MUST remain true and no state from d1/d2 may leak!
+    // Inside <think>, DSpark drafted [d1=think_close, d2=20] after d0=10; the choices were [c0=11, c1=21, c2=22].
+    // Provisional full window (m=3) would have crossed think_close at d1 and exited thinking.
+    // When draft d1 is rejected (`keep` called with row 0 alone), thinking MUST go on and no state from d1/d2 may leak!
+    const lg = try std.testing.allocator.alloc(f32, 3 * @as(usize, c.vocab));
+    defer std.testing.allocator.free(lg);
+    @memset(lg, 0.0);
     var rt: Runtime = .{ .cfg = .{ .enabled = true, .mode = .dynamic } };
-    var ss: SlotState = .{ .in_think = true, .in_think_base = true, .think_steps = 5, .think_steps_base = 5 };
-    const seg_tokens = [_]u32{ 10, c.think_close, 20 };
-    ss.window_choices[0] = 11;
-    ss.window_choices[1] = 21;
-    ss.window_choices[2] = 22;
-    ss.row_soft_valid[0] = true;
-    ss.row_soft_valid[1] = false;
-    ss.row_soft_valid[2] = false;
+    var ss: SlotState = .{ .kept = .{ .on = true, .steps = 4 } };
 
-    // Provisional m=3 crosses think_close -> in_think=false
-    rt.applyKeptPrefix(&ss, &c, &seg_tokens, 3);
-    try std.testing.expect(!ss.in_think);
-    try std.testing.expect(!ss.soft_pending);
+    // Provisional m=3 crosses think_close -> thinking is over
+    rt.observeWindowSegment(&ss, 0, &c, undefined, &.{ 10, c.think_close, 20 }, lg, &.{ 11, 21, 22 });
+    try std.testing.expect(!ss.next.on);
+    try std.testing.expectEqual(@as(u32, 0), ss.pending.mode);
 
-    // Rewind to kept m=1 (d1=think_close was rejected!) -> in_think=true, soft_pending=true on row 0!
-    rt.applyKeptPrefix(&ss, &c, &seg_tokens, 1);
-    try std.testing.expect(ss.in_think);
-    try std.testing.expect(ss.soft_pending);
-    try std.testing.expectEqual(@as(u8, 0), ss.soft_active_row);
-    try std.testing.expectEqual(@as(u32, 6), ss.think_steps);
+    // Rewind to kept m=1 (d1=think_close was rejected!) -> still thinking, row 0's mixture pending!
+    try std.testing.expect(rt.shouldSkipDraft(&ss, &c, 0));
+    rt.keepTo(&ss, &c, 0);
+    try std.testing.expect(ss.next.on);
+    try std.testing.expect(ss.pending.mode != 0);
+    try std.testing.expectEqual(@as(u32, 11), ss.pending.rep_id);
+    try std.testing.expectEqual(@as(u32, 6), ss.next.steps);
 }

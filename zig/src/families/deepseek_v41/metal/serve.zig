@@ -473,6 +473,8 @@ pub const Metal = struct {
         .first_mask = radixFirstMask,
         .scored_prompt = radixScoredPrompt,
         .prompt_rows = radixPromptRows,
+        .skip_draft = radixSkipDraft,
+        .arm_allowed = radixArmAllowed,
     };
 
     const radix_tail_vtable: iface.Target.VTable = .{
@@ -747,6 +749,14 @@ pub const Metal = struct {
         self(ctx).t.target().warm(asks);
     }
 
+    fn radixSkipDraft(ctx: *anyopaque, slot: u32, path: []const u32) bool {
+        return self(ctx).t.target().skipDraft(slot, path);
+    }
+
+    fn radixArmAllowed(ctx: *anyopaque, slot: u32) bool {
+        return self(ctx).t.target().armAllowed(slot);
+    }
+
     fn radixFirstMask(ctx: *anyopaque, slot: u32, bits: []const u32) void {
         const tg = self(ctx).t.target();
         if (tg.vtable.first_mask) |f| f(tg.ptr, slot, bits);
@@ -875,6 +885,14 @@ test "serve prompt-cache-dir: explicit flag beats TF_DSV41_PREFIX_DISK_DIR, blan
     try std.testing.expectEqualStrings("/var/cache/flag", resolvePromptCacheDirWithEnv("/var/cache/flag", "/var/cache/env").?);
     try std.testing.expectEqualStrings("/var/cache/env", resolvePromptCacheDirWithEnv(null, " /var/cache/env ").?);
     try std.testing.expectEqualStrings("/var/cache/env", resolvePromptCacheDirWithEnv("  ", "/var/cache/env").?);
+}
+
+test "serve radix target: every hook the plain target has passes through" {
+    inline for (@typeInfo(iface.Target.VTable).@"struct".field_names) |name| {
+        if (@typeInfo(@FieldType(iface.Target.VTable, name)) != .optional) continue;
+        errdefer std.debug.print("the prompt-cache wrapper drops {s}\n", .{name});
+        if (@field(target_.Target.full_vtable, name) != null) try std.testing.expect(@field(Metal.radix_full_vtable, name) != null);
+    }
 }
 
 test "serve radix snap blob: roundtrip encodes exact bytes, taps, and optional logits" {

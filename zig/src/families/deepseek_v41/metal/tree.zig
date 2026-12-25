@@ -194,6 +194,8 @@ pub const Tree = struct {
                     ci = 0;
                 }
             }
+            t.soft.beginLaunch();
+            for (whose[0..m], runs[0..m]) |w, g| t.soft.stageRun(&t.slots[trees[w[0]]].soft, g.ids);
             var rec = beginLaunch(t.prof, m, rows);
             t.launchRuns(runs[0..m], if (rec) |*r| r else null) catch |e| return t.fail(e);
             tr.stats.launches += 1;
@@ -212,6 +214,8 @@ pub const Tree = struct {
                     if (o.home[row] == w[1]) {
                         o.out[row] = got;
                         o.done[row] = true;
+                        const slot = trees[w[0]];
+                        t.soft.observeRow(&t.slots[slot].soft, slot, c, t.env.model.top.embed, row, lg[(r0 + i) * V ..][0..V], got);
                     }
                 }
                 if (ch.shadow) |j| {
@@ -259,6 +263,7 @@ pub const Tree = struct {
         for (o.chains[1..o.n_chains]) |ch| tr.sync(c, &tr.shadows.items[ch.shadow.?], &s.kv, g.slot, phys_start);
         try s.hist.appendSlice(t.a, o.chains[0].ids[0..o.chains[0].n]);
         s.high = @max(s.high, s.hist.items.len);
+        t.soft.beginWindow(&s.soft, c, g.tokens, g.parents);
     }
 
     /// A shadow for one of `slot`'s chains no pending tree holds: its own first, a free one, another slot's, a new one.
@@ -303,6 +308,7 @@ pub const Tree = struct {
         s.tail.end = @intCast(s.hist.items.len);
         s.tail.done = s.tail.end;
         s.whole = true;
+        t.soft.keepTo(&s.soft, t.env.c, o.chains[0].rows[o.chains[0].n - 1]);
         t.stats.windows += 1;
         t.stats.rows += o.rows;
         tr.stats.trees += 1;

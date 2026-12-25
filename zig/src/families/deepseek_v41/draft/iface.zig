@@ -79,14 +79,14 @@ pub const Target = struct {
         missed: ?*const fn (ptr: *anyopaque, slot: u32) ?sessions.store.Miss = null,
         /// Committed rows' taps for positions [start, start + rows), in order; null: not kept. null fn: none kept.
         history: ?*const fn (ptr: *anyopaque, slot: u32, start: u64, rows: u32) ?Taps = null,
-        /// Optional LatentLoop hook: true when DSpark drafting must be bypassed for `slot` at `kept_rows`.
-        skip_draft: ?*const fn (ptr: *anyopaque, slot: u32, kept_rows: u32) bool = null,
+        /// Optional LatentLoop hook: true when DSpark must not draft for `slot` after its open window keeps `path`.
+        skip_draft: ?*const fn (ptr: *anyopaque, slot: u32, path: []const u32) bool = null,
         /// Optional LatentLoop hook: false when behind-the-verify speculative drafter chaining is paused on `slot`.
         arm_allowed: ?*const fn (ptr: *anyopaque, slot: u32) bool = null,
     };
 
-    pub fn skipDraft(t: Target, slot: u32, kept_rows: u32) bool {
-        return if (t.vtable.skip_draft) |f| f(t.ptr, slot, kept_rows) else false;
+    pub fn skipDraft(t: Target, slot: u32, path: []const u32) bool {
+        return if (t.vtable.skip_draft) |f| f(t.ptr, slot, path) else false;
     }
 
     pub fn armAllowed(t: Target, slot: u32) bool {
