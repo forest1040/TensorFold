@@ -89,3 +89,27 @@ test "dsv41 snapshots: a reply cut in a tool call, or with text after one, gets 
         try testing.expectEqual(k.whole, canon != null);
     }
 }
+
+test "dsv41 snapshots: only a reply's own thinking is left out of the visible transcript" {
+    const u = 128803;
+    const s = 128804;
+    const open = 128821;
+    const close = 128822;
+    var st: snapshots.Store = .{ .a = a, .cap = 1 << 20, .user_tok = u, .assistant_tok = s, .think_open = open, .think_close = close };
+    defer st.deinit();
+    // the tools' instructions and the user both write the tags: neither is a reply's thinking
+    const asked = [_]u32{ 1, 2, open, 3, 4, open, 5, close, 6, u, 10, open, 11, close, 12 };
+    try testing.expectEqual(@as(?[]u32, null), (try keep(&st, &asked)).alias_ids);
+    const said = asked ++ [_]u32{ s, open, 50, 51, 52, close, 80, 81 };
+    _ = try keep(&st, &said);
+    const seen = asked ++ [_]u32{ s, close, 80, 81 };
+    const h = st.best(&(seen ++ [_]u32{ 90, 91, s, open }), 0).?;
+    try testing.expect(h.aliased and h.len == seen.len and h.kv_len == said.len);
+
+    // a reply cut while thinking ends with its turn: the next reply's </think> does not close it
+    const cut = [_]u32{ u, 20, s, open, 30, 31, u, 21, s, open, 40, 41, close, 99 };
+    const e = try keep(&st, &cut);
+    try testing.expectEqualSlices(u32, &.{ u, 20, s, open, 30, 31, u, 21, s, close, 99 }, e.alias_ids.?);
+    // so a conversation without those turns does not resume from it
+    if (st.best(&.{ u, 20, s, close, 99, u, 22 }, 0)) |other| try testing.expect(!other.aliased and other.len <= 3);
+}

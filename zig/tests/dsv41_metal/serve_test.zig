@@ -197,6 +197,8 @@ test "dsv41 metal serve: a kept prompt asked again without its earlier reasoning
             try testing.expectEqual(@as(u64, p.len), (try tg.begin(0, p)).at);
             got[0] = try tg.finish(0, p, null, p.len);
         } else got[0] = try tg.prefill(0, p, null, p.len);
+        // the rows it reports are the prompt's own, not the longer state's
+        try testing.expectEqual(if (at > 0) p.len else 0, tg.resumedRows(0));
         for (got[0..7], got[1..], p.len..) |tok, *next, pos| {
             var outs = [_][]u32{next[0..1]};
             try tg.window(&.{.{ .slot = 0, .start = pos, .tokens = &.{tok}, .parents = null, .draws = &.{pos + 1}, .sampling = null }}, &outs);
