@@ -81,6 +81,11 @@ pub fn stripAssistantThinkingSpans(
     return try out.toOwnedSlice(a);
 }
 
+/// TF_DSV41_CANON_ALIAS (default off): also find a reply by its text tokenized again, whatever tokens its state is of.
+pub fn canonAlias() !bool {
+    return @import("sys").environment.read(bool, "TF_DSV41_CANON_ALIAS", false);
+}
+
 /// One kept state: the slot after `ids` (every row run), and the choice's logits when it ended a prompt.
 pub const Entry = struct {
     ids: []u32,
@@ -203,9 +208,9 @@ pub const Store = struct {
     assistant_tok: u32 = 128804,
     think_open: u32 = 128821,
     think_close: u32 = 128822,
-    /// Optional checkpoint tokenizer for canonical BPE + DSML assistant-turn alias indexing (`HfText.encodeMasked` parity).
+    /// The checkpoint's tokenizer for canonical BPE + DSML reply keys (`canonAlias`); null: no such keys.
     tok: ?*const host.tokenizer.Tokenizer = null,
-    /// Enable visible-transcript `<think>`-stripped & canonical-BPE alias keys (`ds4-entrpi #4`, TF_DSV41_THINK_ALIAS, default on).
+    /// Enable visible-transcript `<think>`-stripped alias keys (`ds4-entrpi #4`, TF_DSV41_THINK_ALIAS, default on).
     think_alias: bool = true,
     max_slice: usize = 32,
     /// Coalesce non-blocking `.sioq-kv` disk saves whose token delta over an already-persisted prefix is `< 128` (`sinter #8`).
@@ -346,6 +351,11 @@ pub const Store = struct {
     /// (0 extra RAM, memcmp == 0), or `<think>`-stripped visible-transcript alias (`ds4-entrpi #4`).
     /// On RAM miss, checks the decoupled `.sioq-kv` NVMe tier and promotes cold hits.
     pub fn best(st: *Store, ids: []const u32, adapter_tag: u64) ?Hit {
+        return st.bestOf(ids, adapter_tag, st.think_alias);
+    }
+
+    /// As `best`; without `aliases` only states of the prompt's own tokens.
+    pub fn bestOf(st: *Store, ids: []const u32, adapter_tag: u64, aliases: bool) ?Hit {
         var out: ?Hit = null;
         for (st.entries.items) |e| {
             if (e.adapter_tag != adapter_tag) continue;
@@ -363,7 +373,7 @@ pub const Store = struct {
                     if (hitBetter(cand, out)) out = cand;
                 }
             }
-            if (st.think_alias) {
+            if (aliases) {
                 inline for (.{ e.canon_ids, e.alias_ids, e.alias_bare_ids }) |maybe_alias| {
                     if (maybe_alias) |al| {
                         if (al.len <= ids.len and commonPrefix(al, ids) == al.len) {
@@ -539,7 +549,7 @@ pub const Store = struct {
     /// `template.renderProvenance` + `Tokenizer.encodeMasked` on each generated `<｜Assistant｜>` span.
     /// Reconciles non-canonical BPE splits inside Soft Thinking `<think>`, provenance-masked added tokens
     /// inside `reasoning_content`, and DSML `<｜DSML｜function_calls>` -> `<｜DSML｜ calls>` normalization.
-    /// Returns `null` when `ids` has no generated assistant reply or is already canonical (0 extra RAM).
+    /// Returns `null` when `ids` has no generated assistant reply or is already canonical (0 extra RAM), or a reply's calls are not whole.
     pub fn canonicalizeAssistantSpans(st: *const Store, a: std.mem.Allocator, ids: []const u32) !?[]u32 {
         const tok = st.tok orelse return null;
         if (st.assistant_tok == 0 or ids.len < 3) return null;
@@ -549,7 +559,7 @@ pub const Store = struct {
             var end = a_pos + 1;
             while (end < ids.len and ids[end] != st.eos_tok and ids[end] != st.user_tok and ids[end] != st.assistant_tok) : (end += 1) {}
             const span = ids[a_pos + 1 .. end];
-            if (span.len > 1 or (span.len == 1 and span[0] != st.think_open)) {
+            if (span.len > @intFromBool(st.opensReply(span))) {
                 has_gen_turn = true;
                 break;
             }
@@ -577,17 +587,19 @@ pub const Store = struct {
             var end = i + 1;
             while (end < ids.len and ids[end] != st.eos_tok and ids[end] != st.user_tok and ids[end] != st.assistant_tok) : (end += 1) {}
             const span = ids[i + 1 .. end];
-            if (span.len == 0 or (span.len == 1 and span[0] == st.think_open)) {
+            const opened = @intFromBool(st.opensReply(span));
+            if (span.len == opened) {
                 try out.appendSlice(a, span);
                 i = end;
                 continue;
             }
 
             const started_with_think = (span[0] == st.think_open);
-            const body_ids = if (started_with_think) span[1..] else span;
+            const body_ids = span[opened..]; // the template writes a turn's opening `<think>` or `</think>` itself
             const gen_text = tok.decode(sa, body_ids, false) catch return null;
             const has_think_end = std.mem.indexOf(u8, gen_text, host.serve.tools.THINK_END) != null;
             const rep = try host.serve.tools.parse(sa, gen_text, started_with_think, dummy_tools, .{});
+            if (!host.serve.tools.wholeCalls(gen_text, rep)) return null;
 
             const msg_obj = try host.json.newObject(sa);
             try msg_obj.put(sa, "role", .{ .string = "assistant" });
@@ -632,6 +644,11 @@ pub const Store = struct {
         }
         if (std.mem.eql(u32, out.items, ids)) return null;
         return try out.toOwnedSlice(a);
+    }
+
+    /// The turn starts with the tag the template puts after `<｜Assistant｜>`: `<think>`, or `</think>` without thinking.
+    fn opensReply(st: *const Store, span: []const u32) bool {
+        return span.len > 0 and (span[0] == st.think_open or span[0] == st.think_close);
     }
 
     pub fn saveOwnedBytes(st: *Store, ids: []const u32, bytes_owned: []u8, ring: []const u16, logits: ?[]const f32, adapter_tag: u64) !void {

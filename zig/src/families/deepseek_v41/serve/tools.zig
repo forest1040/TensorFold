@@ -191,6 +191,15 @@ pub fn parse(a: Allocator, text: []const u8, thinking: bool, tools: Tools, ids: 
     return .{ .reasoning = sp.reasoning, .content = content, .calls = usable.items };
 }
 
+/// `rep` (`text` parsed) has all of the reply's calls block: every call and the block closed, and no text after it.
+pub fn wholeCalls(text: []const u8, rep: Reply) bool {
+    if (rep.calls.len == 0) return true; // the markup, if any, is still in the content
+    for (rep.calls) |c| if (!c.closed) return false;
+    const open = blockTag(text, 0, text.len, false) orelse return false;
+    const close = blockTag(text, open.end, text.len, true) orelse return false;
+    return pyStrip(text[close.end..]).len == 0;
+}
+
 /// Why a tools reply's DSML markup gave no usable call, with <= ``note_window`` bytes around its first tag (``note``).
 pub const Note = struct { at: usize, reason: []const u8, window: []const u8 };
 pub const note_window = 300;
@@ -239,6 +248,27 @@ pub fn window(s: []const u8, at: usize, max: usize) []const u8 {
         if (k + need > hi) hi = k;
     }
     return s[lo..hi];
+}
+
+test "a reply cut in its calls block, or with text after it, has parts its parsed calls leave out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools: Tools = .{ .names = &.{"f"}, .props = &.{null} };
+    const whole = "plan</think>Sure.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"x\" string=\"true\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    const Case = struct { text: []const u8, calls: usize, whole: bool };
+    for ([_]Case{
+        .{ .text = "plan</think>Sure.", .calls = 0, .whole = true },
+        .{ .text = whole, .calls = 1, .whole = true },
+        .{ .text = whole ++ "\n", .calls = 1, .whole = true },
+        .{ .text = whole ++ "\nDone.", .calls = 1, .whole = false },
+        .{ .text = whole[0 .. whole.len - "</｜DSML｜ calls>".len], .calls = 1, .whole = false },
+        .{ .text = whole[0..std.mem.indexOf(u8, whole, "1</").?], .calls = 1, .whole = false },
+    }) |k| {
+        const rep = try parse(a, k.text, true, tools, .{});
+        try std.testing.expectEqual(k.calls, rep.calls.len);
+        try std.testing.expectEqual(k.whole, wholeCalls(k.text, rep));
+    }
 }
 
 test "a thinking reply with two calls, streamed in pieces and parsed whole, gives the same arguments" {

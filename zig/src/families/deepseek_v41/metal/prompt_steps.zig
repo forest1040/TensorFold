@@ -16,7 +16,7 @@ pub fn begin(ptr: *anyopaque, slot: u32, ids: []const u32) anyerror!iface.Target
     const st = try t.startPrompt(slot, ids);
     errdefer pooled.giveBackAll(t, slot);
     const s = st.s;
-    if (st.hit) |h| if (h.exact and h.len == ids.len and !h.aliased) {
+    if (st.hit) |h| if (h.exact and h.len == ids.len) {
         s.hit.clearRetainingCapacity();
         try s.hit.appendSlice(t.a, h.entry.logits.?);
         s.hit_on = true;

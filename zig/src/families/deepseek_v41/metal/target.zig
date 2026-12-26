@@ -364,15 +364,22 @@ pub const Target = struct {
         errdefer pooled.giveBackAll(t, slot);
         const s = st.s;
         const prompt_ids = s.hist.items; // image positions carry their virtual ids
-        if (st.hit) |h| if (h.exact and h.len == ids.len and !h.aliased) return t.endPrompt(s, h.entry.logits.?, smp, draw);
+        if (st.hit) |h| if (h.exact and h.len == ids.len) return t.endPrompt(s, h.entry.logits.?, smp, draw);
         // states later prompts can resume from that share less than all of this one (kept as the prompt passes them)
         for (t.keepPoints(prompt_ids, s.resumed)) |end| if (end > 0) try t.keepAt(s, end);
         t.pr.?.run(t.promptEnvFor(s), &s.kv, &s.tail, prompt_ids) catch |e| return t.fail(e);
         return t.endPrompt(s, null, smp, draw);
     }
 
+    pub const Started = struct { s: *Slot, hit: ?snapshots.Store.Hit };
+
     /// A prompt's start on a free slot: a kept state that starts it (restored), else the slot cleared; ids recorded.
-    pub fn startPrompt(t: *Target, slot: u32, ids_in: []const u32) !struct { s: *Slot, hit: ?snapshots.Store.Hit } {
+    pub fn startPrompt(t: *Target, slot: u32, ids: []const u32) !Started {
+        return t.startFrom(slot, ids, false);
+    }
+
+    /// `own`: only a kept state of these very tokens, and none that soft thinking mixed (a KV export's rows).
+    fn startFrom(t: *Target, slot: u32, ids_in: []const u32, own: bool) !Started {
         if (slot >= t.slots.len) return error.NoSlot;
         try t.drainBehind();
         const s = &t.slots[slot];
@@ -398,15 +405,16 @@ pub const Target = struct {
         // Sequential lookup (`active_tag` first, `base_tag` only on miss) avoids holding a `Hit` `*Entry` across a second
         // `best()` call that could evict RAM entries via `.sioq-kv` NVMe reload, and prioritizes soft-reasoning continuity.
         const use_cache = t.cache.on() and !s.prompt_rows_mode;
-        const active_tag = t.slotAdapterTag(s);
         const base_tag = t.baseAdapterTag(s);
+        const active_tag = if (own) base_tag else t.slotAdapterTag(s);
+        const aliases = t.cache.think_alias and !own;
         var hit: ?snapshots.Store.Hit = null;
         if (use_cache) {
-            if (t.cache.best(ids, active_tag)) |ah| {
+            if (t.cache.bestOf(ids, active_tag, aliases)) |ah| {
                 hit = t.validateHit(ah, ids.len, images);
             }
             if (hit == null and active_tag != base_tag) {
-                if (t.cache.best(ids, base_tag)) |bh| {
+                if (t.cache.bestOf(ids, base_tag, aliases)) |bh| {
                     hit = t.validateHit(bh, ids.len, images);
                 }
             }
@@ -833,11 +841,11 @@ pub const Target = struct {
         const s = &t.slots[slot_idx];
         const prev_lora = s.lora_on;
         s.lora_on = if (t.env.lora) |la| (if (la.alias != null) lora_active else true) else false;
-        const adapter_tag = t.slotAdapterTag(s);
+        const adapter_tag = t.baseAdapterTag(s);
         defer s.lora_on = prev_lora;
 
         const t0 = @import("prompt_prof.zig").now();
-        const st = try t.startPrompt(slot_idx, ids);
+        const st = try t.startFrom(slot_idx, ids, true);
         defer {
             s.live = false;
             s.open = false;
@@ -845,7 +853,7 @@ pub const Target = struct {
             s.hist.clearRetainingCapacity();
             pooled.giveBackAll(t, slot_idx);
         }
-        const cache_hit = if (st.hit) |h| (h.exact and h.len == ids.len and !h.aliased) else false;
+        const cache_hit = if (st.hit) |h| (h.exact and h.len == ids.len) else false;
         if (!cache_hit) {
             t.pr.?.run(t.promptEnvFor(s), &s.kv, &s.tail, s.hist.items) catch |e| return t.fail(e);
             if (t.cache.on() and !s.prompt_rows_mode) {

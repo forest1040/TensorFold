@@ -420,3 +420,44 @@ test "dsv41 metal soft think: knobs that change at another prompt's start leave 
     }
     try testing.expectEqual(@as(u64, 9), a.state().soft_steps);
 }
+
+test "dsv41 metal soft think: a KV export is its own tokens' discrete state, whatever the cache holds" {
+    const cc = fs.config();
+    const p = try prompt();
+    defer gpa.free(p);
+    for ([_]bool{ true, false }) |soft| for ([_]bool{ false, true }) |busy| {
+        const m = try fs.open(gpa, io, seed, .{ .slots = 2, .drafts = false, .cache_bytes = 1 << 30 });
+        defer fs.close(m);
+        const t = m.t;
+        @constCast(t.env.c).think_close = close_id;
+        t.cache.assistant_tok = cc.assistant;
+        t.cache.think_open = cc.think_open;
+        t.cache.think_close = close_id;
+        if (soft) t.soft = try @TypeOf(t.soft).initWithKnobs(t.env.device, t.env.c, t.env.model.top.embed, 2, .{ .enabled = true, .alpha = 0.7, .mode = .segment, .cache_keep = true });
+        // a thinking reply is kept: mixed by soft thinking, else also found without its reasoning
+        var d = try Drive.start(m, p);
+        for (0..12) |_| try d.step(&.{d.out[0]}, null, &.{0});
+        try d.step(&.{close_id}, null, &.{0});
+        const said = try gpa.dupe(u32, t.slots[0].hist.items);
+        defer gpa.free(said);
+        t.target().release(0);
+        try testing.expectEqual(soft, t.cache.entries.items[t.cache.entries.items.len - 1].adapter_tag != 0);
+        const more = [_]u32{ 11, 12, 13, cc.user, 14, 15, 16, 17, cc.assistant, close_id };
+        const next = try std.mem.concat(gpa, u32, if (soft) &.{ said, &more } else &.{ p[0 .. p.len - 1], &.{close_id}, &more });
+        defer gpa.free(next);
+        if (busy) _ = try t.target().prefill(0, p, null, p.len); // the export then takes the slot that never ran
+        const got = try t.exportSioqKv(gpa, next, false, false);
+        defer gpa.free(got.data);
+        const f = try fs.open(gpa, io, seed, .{ .slots = 1, .drafts = false, .cache_bytes = 1 << 30 });
+        defer fs.close(f);
+        @constCast(f.t.env.c).think_close = close_id;
+        const want = try f.t.exportSioqKv(gpa, next, false, false);
+        defer gpa.free(want.data);
+        try testing.expectEqual(@as(u64, 0), got.adapter_tag);
+        try testing.expectEqualSlices(u8, want.data, got.data);
+        const kept = t.cache.bestOf(next, 0, false).?;
+        const fresh = f.t.cache.bestOf(next, 0, false).?;
+        try testing.expect(kept.len == next.len and fresh.len == next.len);
+        try testing.expectEqualSlices(f32, fresh.entry.logits.?, kept.entry.logits.?);
+    };
+}

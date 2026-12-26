@@ -20,6 +20,7 @@ const kv = @import("kv.zig");
 const admission = @import("load_admission.zig");
 const eng_st = @import("engram_safetensors.zig");
 const lora_ = @import("lora.zig");
+const snapshots = @import("snapshots.zig");
 
 const Config = host.config.Config;
 const eh = host.engram_host;
@@ -203,9 +204,7 @@ pub const Boot = struct {
         const env: target_.Env = .{ .device = b.device, .queue = b.queue, .c = c, .p = &b.p, .tables = &b.tables, .s = &b.s, .model = b.w.view(), .lookup = lookup, .vision = if (b.vw) |*w| .{ .kit = &b.kit.?, .w = w } else null, .lora = b.lora };
         const markov_topk = try environment.read(u32, "TF_DSV41_MARKOV_TOPK", 64);
         const front_timing = try environment.read(bool, "TF_DSV41_3NODE_TIMING", false);
-        if (!tail and o.cache_bytes > 0) {
-            b.tok = host.tokenizer.loadTokenizer(io, a, dir) catch null;
-        }
+        if (!tail and o.cache_bytes > 0 and try snapshots.canonAlias()) b.tok = try host.tokenizer.loadTokenizer(io, a, dir);
         errdefer if (b.tok) |*tk| tk.deinit();
         if (o.bound) |bn| try bn.referenced();
         const served = try serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null, .front = front }, .{ .slots = slots, .limit = limit, .drafts = o.drafts, .cache_bytes = if (tail) 0 else o.cache_bytes, .prompt = .{ .replay = replay }, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .front_timing = front_timing, .pool = ps, .markov_topk = markov_topk, .identity = try identity(a, io, dir, b.device, b.ds != null, o.bound) });
