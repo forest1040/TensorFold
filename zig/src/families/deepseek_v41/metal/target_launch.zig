@@ -76,8 +76,8 @@ fn screenQueryForGroup(group: []const iface.Segment) ?host.p2_head_markov.shortl
     var any_sampled = false;
     var need_top2 = false;
     for (group) |g| {
-        // Grammar masking can disallow the unmasked top-K, so fail closed to full BF16 logits.
-        if (g.masks.len > 0) return null;
+        // A grammar can disallow the unmasked top-K, and a logprob sums over every token: full BF16 logits.
+        if (g.masks.len > 0 or g.logprobs != null) return null;
         const q: SQ = if (g.sampling) |s| .{
             .temperature = @floatCast(s.temperature),
             .top_k = s.top_k,
