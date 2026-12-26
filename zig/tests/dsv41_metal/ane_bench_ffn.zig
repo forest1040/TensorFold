@@ -277,12 +277,14 @@ pub fn fidelity(rig: *const Rig) !void {
         const ane_hn2_sout = ane_hn2_buf.slice(u16, check_rows * H);
         const ane_hq2_sout = ane_hq2_buf.slice(u16, check_rows * H);
         const a_hn2_vs_exact = compareBf16ToF64(ane_hn2_sout, want_exact_f64);
+        const a_hn2_vs_actq = compareBf16ToF64(ane_hn2_sout, want_actq_f64); // served input against the model's own rule
         const a_hq2_vs_actq = compareBf16ToF64(ane_hq2_sout, want_actq_f64);
         const a_hq2_vs_exact = compareBf16ToF64(ane_hq2_sout, want_exact_f64);
 
         std.debug.print("  Metal SiOQ FP8   vs F64(unquantized x): max_abs_err={d:.6}, rel_L2={d:.6}\n", .{ m_vs_exact.max_abs, m_vs_exact.rel_l2 });
         std.debug.print("  Metal SiOQ FP8   vs F64(act_quant x)  : max_abs_err={d:.6}, rel_L2={d:.6}\n", .{ m_vs_actq.max_abs, m_vs_actq.rel_l2 });
-        std.debug.print("  ANE FP16 (hn2)   vs F64(unquantized x): max_abs_err={d:.6}, rel_L2={d:.6} (MORE ACCURATE than FP8 act_quant!)\n", .{ a_hn2_vs_exact.max_abs, a_hn2_vs_exact.rel_l2 });
+        std.debug.print("  ANE FP16 (hn2)   vs F64(unquantized x): max_abs_err={d:.6}, rel_L2={d:.6}\n", .{ a_hn2_vs_exact.max_abs, a_hn2_vs_exact.rel_l2 });
+        std.debug.print("  ANE FP16 (hn2)   vs F64(act_quant x)  : max_abs_err={d:.6}, rel_L2={d:.6}\n", .{ a_hn2_vs_actq.max_abs, a_hn2_vs_actq.rel_l2 });
         std.debug.print("  ANE FP16 (hq2)   vs F64(act_quant x)  : max_abs_err={d:.6}, rel_L2={d:.6}\n", .{ a_hq2_vs_actq.max_abs, a_hq2_vs_actq.rel_l2 });
         std.debug.print("  ANE FP16 (hq2)   vs F64(unquantized x): max_abs_err={d:.6}, rel_L2={d:.6}\n", .{ a_hq2_vs_exact.max_abs, a_hq2_vs_exact.rel_l2 });
 
@@ -296,7 +298,7 @@ pub fn fidelity(rig: *const Rig) !void {
             const pool = mtl.objc.Pool.push();
             defer pool.pop();
             const cb = queue.commandBuffer();
-            const e = cb.compute(.concurrent);
+            const e = cb.compute(.serial); // `pl.encode` has no barriers of its own
             const px: pl.Px = .{ .c = &c, .p = &pipes, .s = &p_scratch, .slot = &slot, .tables = &tables, .a = p0, .b = p0 + @as(u32, @intCast(check_rows)), .stop = .experts };
             const pio: pl.Io = .{ .x = .{ .buf = io_bufs[0] }, .pre = .{ .buf = io_bufs[2] }, .x_out = .{ .buf = io_bufs[1] }, .pre_out = .{ .buf = io_bufs[3] } };
             pl.encode(&px, e, &w, pio, .{ .k = p0, .o = p0, .compress = true }) catch |err| if (err != error.Stopped) return err;

@@ -153,7 +153,7 @@ test "Stage C: DeepSeek-V4.1 Metal vs ANE microbenchmark, accuracy & 1-layer ove
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = queue.commandBuffer();
-        const e = cb.compute(.concurrent);
+        const e = cb.compute(.serial); // `pl.encode` has no barriers of its own
         const px: pl.Px = .{ .c = &c, .p = &pipes, .s = &p_scratch, .slot = &slot, .tables = &tables, .a = p0, .b = p0 + max_rows, .stop = .ffn_in };
         const pio: pl.Io = .{ .x = .{ .buf = io_bufs[0] }, .pre = .{ .buf = io_bufs[2] }, .x_out = .{ .buf = io_bufs[1] }, .pre_out = .{ .buf = io_bufs[3] } };
         pl.encode(&px, e, &w, pio, .{ .k = p0, .o = p0, .compress = true }) catch |err| if (err != error.Stopped) return err;

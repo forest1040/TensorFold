@@ -76,7 +76,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
   block, with each 128-column block of activations quantized to int8 first; the default kernels there keep fp32
   activations. `TF_QWEN4_EXPERT_BLOCKS_CHECK=1` logs how many 16-bit words differ and refuses nothing.
 - `TF_DSV41_ANE_SHARED` (`1`): DeepSeek-V4.1 on Metal runs the shared expert of prompt chunks of at least
-  `TF_DSV41_ANE_MIN_ROWS` rows on the Neural Engine in fp16; `TF_DSV41_ANE_BINARY_POINT` changes its rounding.
+  `TF_DSV41_ANE_MIN_ROWS` rows on the Neural Engine in fp16, without the activation quantization Metal applies;
+  `TF_DSV41_ANE_BINARY_POINT` changes its rounding.
 - `TF_DSV41_CANON_ALIAS` (`1`): DeepSeek-V4.1 on Metal resumes a later turn from a kept reply whose text matches even
   where its tokens do not, so the state read is of other tokens than the prompt's.
 - `TF_DSV41_SOFT_THINK` (`1`, or set in the file `TF_DSV41_SOFT_HOT_FILE` names): DeepSeek-V4.1 on Metal feeds a
