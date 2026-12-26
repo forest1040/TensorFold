@@ -325,10 +325,15 @@ pub const Target = struct {
         return s.callerPos(s.resumed);
     }
 
-    fn validateHit(t: *const Target, h: snapshots.Store.Hit, ids_len: usize, images: []const vrows.Image) ?snapshots.Store.Hit {
+    fn validateHit(t: *const Target, slot: u32, h: snapshots.Store.Hit, ids_len: usize, images: []const vrows.Image) ?snapshots.Store.Hit {
         if (h.aliased) {
             const eff_i: i64 = @as(i64, @intCast(h.kv_len)) + @as(i64, @intCast(ids_len)) - @as(i64, @intCast(h.len));
             if (images.len > 0 or eff_i <= 0 or eff_i >= t.opt.limit) return null;
+            // Hidden rows must not consume the caller's generation budget.
+            if (t.max_new[slot]) |budget| {
+                const physical: u64 = @intCast(eff_i);
+                if (physical > ids_len and budget > t.opt.limit - physical) return null;
+            }
             return h;
         }
         for (images) |im| {
@@ -409,11 +414,11 @@ pub const Target = struct {
         var hit: ?snapshots.Store.Hit = null;
         if (use_cache) {
             if (t.cache.bestOf(ids, active_tag, aliases)) |ah| {
-                hit = t.validateHit(ah, ids.len, images);
+                hit = t.validateHit(slot, ah, ids.len, images);
             }
             if (hit == null and active_tag != base_tag) {
                 if (t.cache.bestOf(ids, base_tag, aliases)) |bh| {
-                    hit = t.validateHit(bh, ids.len, images);
+                    hit = t.validateHit(slot, bh, ids.len, images);
                 }
             }
         }

@@ -7,10 +7,10 @@ const pool_bufs = @import("pool_bufs.zig");
 const pipelines = @import("pipelines.zig");
 
 pub fn init(t: *Target) !void {
-    const setting = t.opt.pool orelse return;
     t.max_new = try t.a.alloc(?u64, t.opt.slots);
     errdefer t.a.free(t.max_new);
     @memset(t.max_new, null);
+    const setting = t.opt.pool orelse return;
     t.pool = try pool_.Pool.init(t.a, t.opt.slots, setting.blocks);
     errdefer t.pool.?.deinit();
     t.pbufs = try pool_bufs.Bufs.init(t.a, t.env.device, t.env.c, setting.blocks);
@@ -37,10 +37,10 @@ pub fn admit(ptr: *anyopaque, slot: u32, max_new: u64) void {
 
 /// The slot's run for a prompt of `n` ids, its max new tokens and a window of drafts; LaneMemory: not now.
 pub fn place(t: *Target, slot: u32, n: usize) !void {
-    const p = if (t.pool) |*x| x else return;
-    const s = &t.slots[slot];
     const mn = t.max_new[slot];
     t.max_new[slot] = null;
+    const p = if (t.pool) |*x| x else return;
+    const s = &t.slots[slot];
     giveBack(t, slot);
     const want = @min(t.opt.limit, @as(u64, n) +| (mn orelse t.opt.limit) +| pipelines.max_rows);
     const plan = p.take(slot, want) catch |e| {

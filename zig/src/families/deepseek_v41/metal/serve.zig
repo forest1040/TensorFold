@@ -194,7 +194,7 @@ pub const Metal = struct {
 
         var abi_hash: [32]u8 = undefined;
         var ah = std.crypto.hash.sha2.Sha256.init(.{});
-        ah.update("dsv41-metal-radix-prefix-v1");
+        ah.update("dsv41-metal-radix-prefix-v2");
         ah.update(std.mem.asBytes(&c.layers));
         ah.update(std.mem.asBytes(&c.head_dim));
         ah.update(std.mem.asBytes(&c.window));
@@ -630,13 +630,11 @@ pub const Metal = struct {
         for (m.t.cache.entries.items) |e| {
             if (e.adapter_tag != adapter_tag) continue;
             if (e.ids.len == 0 or e.ids.len > hist.len or !std.mem.eql(u32, e.ids, hist[0..e.ids.len])) continue;
-            const aligned_raw = (e.ids.len % pool.block) == 0;
-            const aligned_alias = if (e.alias_ids) |al| (al.len >= pool.block and (al.len % pool.block) == 0) else false;
-            if (!aligned_raw and !aligned_alias) continue;
+            // The disk format has no physical token list. Only persist the actual KV prefix.
+            if (e.ids.len % pool.block != 0) continue;
             const blob = encodeSnapBlob(m.a, e.bytes, e.taps, e.logits) catch continue;
             defer m.a.free(blob);
-            if (aligned_raw) _ = rp.insertSegment(e.ids, blob) catch {};
-            if (aligned_alias) _ = rp.insertSegment(e.alias_ids.?, blob) catch {};
+            _ = rp.insertSegment(e.ids, blob) catch {};
         }
 
         if (pin_slot) {
