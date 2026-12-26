@@ -225,30 +225,36 @@ pub fn mxfp4Head(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: 
     }
 }
 
+/// The rows one dispatch of `tf_dsv41_q2_s64_head` or `tf_dsv41_head_i8_screen` scores (their MAXR).
+const screen_rows = 16;
+
+/// A quantized head's score of every token for each of `rows` rows of x (bf16) into y, its kernel's rows at a time.
+fn screenHead(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, x: Ref, codes: Ref, scales: Ref, y: Ref, rows: u32, k: u32, n: u32, group: u32, threads: u32) void {
+    e.setPipeline(pipe);
+    bind(e, &.{ x, codes, scales, y });
+    var at: u32 = 0;
+    while (at < rows) : (at += screen_rows) {
+        e.setBuffer(x.buf, x.off + @as(usize, at) * k * 2, 0);
+        e.setBuffer(y.buf, y.off + @as(usize, at) * n * 4, 3);
+        e.setValue(extern struct { K: u32, N: u32, R: u32, groups: u32 }{ .K = k, .N = n, .R = @min(rows - at, screen_rows), .groups = k / group }, 4);
+        e.dispatchGroups(mtl.Size.of((n + 1) / 2, 1, 1), mtl.Size.of(threads, 1, 1));
+    }
+    e.barrier();
+}
+
 /// Wave 1 P2: Q2_S64 draft screen (165 MiB codes + f16 scales) followed by exact BF16 top-128 target rerank.
 pub fn q2S64HeadRerank(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w_q2: Ref, s_q2: Ref, target_bf16_head: Ref, y: Ref, rows: u32, k: u32, n: u32) void {
-    const args = extern struct { K: u32, N: u32, R: u32, groups: u32 }{ .K = k, .N = n, .R = rows, .groups = k / 64 };
-    e.setPipeline(p.q2_s64_head);
-    bind(e, &.{ x, w_q2, s_q2, y });
-    e.setValue(args, 4);
-    e.dispatchGroups(mtl.Size.of((n + 1) / 2, 1, 1), mtl.Size.of(128, 1, 1));
-    e.barrier();
+    screenHead(p.q2_s64_head, e, x, w_q2, s_q2, y, rows, k, n, 64, 128);
     e.setPipeline(p.bf16_head_rerank_top128);
     bind(e, &.{ x, target_bf16_head, y });
-    e.setValue(args, 3);
+    e.setValue(extern struct { K: u32, N: u32, R: u32, groups: u32 }{ .K = k, .N = n, .R = rows, .groups = k / 64 }, 3);
     e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
 }
 
 /// Wave 1 P2: Certified zero-KLD target lm_head screening (INT8 shadow + Cauchy-Schwarz exact BF16 survivor rescore).
 pub fn headI8ScreenRescore(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, q_i8: Ref, s_i8: Ref, c_bounds: Ref, w_bf16: Ref, y: Ref, rows: u32, k: u32, n: u32, top_k: u32, max_survivors: u32) void {
-    const groups = k / 32;
-    const sgs: u32 = @min(@max((groups + 31) / 32, 1), 5);
-    const args1 = extern struct { K: u32, N: u32, R: u32, groups: u32 }{ .K = k, .N = n, .R = rows, .groups = groups };
-    e.setPipeline(p.head_i8_screen);
-    bind(e, &.{ x, q_i8, s_i8, y });
-    e.setValue(args1, 4);
-    e.dispatchGroups(mtl.Size.of((n + 1) / 2, 1, 1), mtl.Size.of(32 * sgs, 1, 1));
-    e.barrier();
+    const sgs: u32 = @min(@max((k / 32 + 31) / 32, 1), 5);
+    screenHead(p.head_i8_screen, e, x, q_i8, s_i8, y, rows, k, n, 32, 32 * sgs);
     const args2 = extern struct { K: u32, N: u32, R: u32, top_k: u32, max_survivors: u32 }{ .K = k, .N = n, .R = rows, .top_k = top_k, .max_survivors = max_survivors };
     e.setPipeline(p.head_cs_rescore);
     bind(e, &.{ x, w_bf16, c_bounds, y });
@@ -361,4 +367,63 @@ test "P2 Metal shaders: fold & markov P2 pipelines compile cleanly and pass live
         // Top-1 reranked logit MUST match exact BF16 target head bit-for-bit!
         try std.testing.expectEqual(@as(u32, @bitCast(ref.items[0].logit)), @as(u32, @bitCast(gpu_q2[r * V + top_tok])));
     }
+}
+
+test "P2 Metal shaders: the INT8 and 2-bit head screens rank every row of a window, whatever the last one left" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const p2 = @import("dsv41").p2_head_markov;
+    const sl = p2.shortlist;
+    const dev = mtl.Device.init() catch return error.SkipZigTest;
+    defer dev.deinit();
+    const queue = try dev.queue();
+    defer queue.deinit();
+    var fp = try Pipelines.load(dev);
+    defer fp.deinit();
+    const V = 256;
+    const K = 128;
+    const most = 64;
+    var prng = std.Random.DefaultPrng.init(0x5C_4EE7);
+    const rnd = prng.random();
+    const w = try a.alloc(u16, V * K);
+    defer a.free(w);
+    for (w) |*b| b.* = sl.f32ToBf16Rne(rnd.floatNorm(f32) * 0.3);
+    var i8s = try sl.I8ShadowHead.buildFromBf16(a, w, V, K);
+    defer i8s.deinit(a);
+    var q2 = try p2.Q2S64Table.buildFromBf16(a, w, V, K);
+    defer q2.deinit(a);
+    const held = [_][]const u8{ std.mem.sliceAsBytes(w), std.mem.sliceAsBytes(i8s.q_codes), std.mem.sliceAsBytes(i8s.scales), std.mem.sliceAsBytes(i8s.c_bounds), std.mem.sliceAsBytes(q2.codes), std.mem.sliceAsBytes(q2.scales) };
+    var r: [held.len]Ref = undefined;
+    for (held, &r) |bytes, *to| {
+        to.* = .{ .buf = try dev.buffer(bytes.len, mtl.ResourceOptions.shared) };
+        @memcpy(to.buf.contents()[0..bytes.len], bytes);
+    }
+    defer for (r) |x| x.buf.deinit();
+    const bx = try dev.buffer(most * K * 2, mtl.ResourceOptions.shared);
+    defer bx.deinit();
+    const by = try dev.buffer(most * V * 4, mtl.ResourceOptions.shared);
+    defer by.deinit();
+    @memset(by.contents()[0 .. most * V * 4], 0);
+    const xs: []u16 = @alignCast(std.mem.bytesAsSlice(u16, bx.contents()[0 .. most * K * 2]));
+    const ys: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, by.contents()[0 .. most * V * 4]));
+    var wrong: [2]usize = @splat(0);
+    for ([_]u32{ most, 16, 17, 40, most }) |rows| for (&wrong, 0..) |*bad, two_bit| {
+        for (0..rows) |at| {
+            const near = rnd.uintLessThan(usize, V); // the row's best token, by a wide margin
+            for (xs[at * K ..][0..K], w[near * K ..][0..K]) |*x, b| x.* = sl.f32ToBf16Rne(sl.bf16ToF32(b) * 2.0 + rnd.floatNorm(f32) * 0.1);
+        }
+        const cb = queue.commandBuffer();
+        const e = cb.compute(.serial);
+        if (two_bit == 1) q2S64HeadRerank(&fp, e, .{ .buf = bx }, r[4], r[5], r[0], .{ .buf = by }, rows, K, V) else headI8ScreenRescore(&fp, e, .{ .buf = bx }, r[1], r[2], r[3], r[0], .{ .buf = by }, rows, K, V, 1, 1024);
+        e.end();
+        cb.commit();
+        cb.wait();
+        try std.testing.expect(cb.failure() == null);
+        for (0..rows) |at| {
+            const best = (try sl.evalFullBf16TopKRef(w, xs[at * K ..][0..K], V, 1, null)).items[0];
+            const row = ys[at * V ..][0..V];
+            bad.* += @intFromBool(std.mem.findMax(f32, row) != best.token_id or row[best.token_id] != best.logit);
+        }
+    };
+    try std.testing.expectEqual([2]usize{ 0, 0 }, wrong);
 }

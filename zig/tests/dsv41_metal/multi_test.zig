@@ -174,8 +174,8 @@ test "dsv41 metal multi-slot forward: rows of 2, 3 and 4 slots in one launch equ
     try testing.expectEqual(@as(usize, 0), bad);
 }
 
-/// A model with the tiny drafter's config and prompts of different lengths on its slots.
-fn rounds(m: *pkg.serve.Metal, packed_: bool, out: *std.ArrayList(u32)) !void {
+/// Four rounds of `n` rows a slot on a model with the tiny drafter's config and prompts of different lengths.
+fn rounds(comptime n: usize, m: *pkg.serve.Metal, packed_: bool, out: *std.ArrayList(u32)) !void {
     const a = testing.allocator;
     const tg = m.t.target();
     const lens = [4]usize{ 150, 211, 64, 333 };
@@ -185,16 +185,16 @@ fn rounds(m: *pkg.serve.Metal, packed_: bool, out: *std.ArrayList(u32)) !void {
     defer for (prompts) |p| a.free(p);
     for (0..4) |i| next[i] = try tg.prefill(@intCast(i), prompts[i], null, lens[i]);
     var pos = lens;
-    // verify rounds of one anchor and three drafts a slot; the keep cuts back a different number each time
+    // verify rounds of one anchor and n - 1 drafts a slot; the keep cuts back a different number each time
     for (0..4) |round| {
-        var toks: [4][4]u32 = undefined;
-        var draws: [4][4]u64 = undefined;
-        var chs: [4][4]u32 = undefined;
+        var toks: [4][n]u32 = undefined;
+        var draws: [4][n]u64 = undefined;
+        var chs: [4][n]u32 = undefined;
         var segs: [4]host.iface.Segment = undefined;
         var cs: [4][]u32 = undefined;
         for (0..4) |i| {
             toks[i][0] = next[i];
-            for (1..4) |j| toks[i][j] = @intCast((next[i] * 7 + j * 13 + round * 5 + i) % 200);
+            for (1..n) |j| toks[i][j] = @intCast((next[i] * 7 + j * 13 + round * 5 + i) % 200);
             for (&draws[i], 0..) |*d, j| d.* = pos[i] + 1 + j;
             segs[i] = .{ .slot = @intCast(i), .start = pos[i], .tokens = &toks[i], .parents = null, .draws = &draws[i], .sampling = null };
             cs[i] = &chs[i];
@@ -222,8 +222,8 @@ test "dsv41 metal multi-slot forward: a 4-slot DSpark verify round in one launch
     defer o1.deinit(a);
     var o2: std.ArrayList(u32) = .empty;
     defer o2.deinit(a);
-    try rounds(m1, true, &o1);
-    try rounds(m2, false, &o2);
+    try rounds(4, m1, true, &o1);
+    try rounds(4, m2, false, &o2);
     var st: usize = 0;
     for (m1.t.slots, m2.t.slots) |*x, *y| st += stateDiff(&x.kv, &y.kv);
     const same = std.mem.eql(u32, o1.items, o2.items);
@@ -232,4 +232,22 @@ test "dsv41 metal multi-slot forward: a 4-slot DSpark verify round in one launch
     try testing.expect(same);
     try testing.expectEqual(@as(usize, 0), st);
     try testing.expect(m1.t.stats.launches < m2.t.stats.launches);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "dsv41 metal multi-slot forward: 24 rows of 4 slots choose the same through the INT8 head screen as through the head" {
+    const a = testing.allocator;
+    var out: [2]std.ArrayList(u32) = @splat(.empty);
+    defer for (&out) |*o| o.deinit(a);
+    for (&out, [_]bool{ false, true }) |*o, screened| {
+        if (screened) _ = setenv("TF_DSV41_LM_HEAD_SCREEN", "1", 1);
+        defer _ = unsetenv("TF_DSV41_LM_HEAD_SCREEN");
+        const m = try fs.open(a, testing.io, 71, .{});
+        defer fs.close(m);
+        try testing.expectEqual(screened, m.t.env.model.top.head_screen != null);
+        try rounds(6, m, true, o);
+    }
+    try testing.expectEqualSlices(u32, out[0].items, out[1].items);
 }
