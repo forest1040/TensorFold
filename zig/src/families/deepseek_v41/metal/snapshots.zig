@@ -17,18 +17,38 @@ pub fn stripThinkingSpans(
     think_close: u32,
     keep_close: bool,
 ) !?[]u32 {
+    return stripAssistantThinkingSpans(a, ids, 0, think_open, think_close, keep_close);
+}
+
+/// Like `stripThinkingSpans`, but when `assistant_tok != 0` only strips `<think>...</think>` blocks immediately
+/// following `<｜Assistant｜>` (`ids[i - 1] == assistant_tok`) and bounded within that assistant turn, so literal
+/// `<think>` / `</think>` instructions inside system/tool schemas (`tools_head`) or user prompts are never touched.
+pub fn stripAssistantThinkingSpans(
+    a: std.mem.Allocator,
+    ids: []const u32,
+    assistant_tok: u32,
+    think_open: u32,
+    think_close: u32,
+    keep_close: bool,
+) !?[]u32 {
     if (ids.len < 2 or think_open == 0 or think_close == 0 or think_open == think_close) return null;
     // Fast pre-scan: avoid allocation if there is no closed <think>...</think> span.
     var has_span = false;
     var scan: usize = 0;
     while (scan < ids.len) {
-        if (ids[scan] == think_open) {
-            if (std.mem.indexOfScalarPos(u32, ids, scan + 1, think_close)) |close_idx| {
+        const is_open = ids[scan] == think_open and (assistant_tok == 0 or (scan > 0 and ids[scan - 1] == assistant_tok));
+        if (is_open) {
+            const turn_limit = if (assistant_tok != 0)
+                (std.mem.indexOfScalarPos(u32, ids, scan + 1, assistant_tok) orelse ids.len)
+            else
+                ids.len;
+            if (std.mem.indexOfScalarPos(u32, ids[0..turn_limit], scan + 1, think_close)) |close_idx| {
                 has_span = true;
                 scan = close_idx + 1;
                 continue;
             }
-            break;
+            scan = turn_limit;
+            continue;
         }
         scan += 1;
     }
@@ -39,8 +59,13 @@ pub fn stripThinkingSpans(
     try out.ensureTotalCapacity(a, ids.len);
     var i: usize = 0;
     while (i < ids.len) {
-        if (ids[i] == think_open) {
-            if (std.mem.indexOfScalarPos(u32, ids, i + 1, think_close)) |close_idx| {
+        const is_open = ids[i] == think_open and (assistant_tok == 0 or (i > 0 and ids[i - 1] == assistant_tok));
+        if (is_open) {
+            const turn_limit = if (assistant_tok != 0)
+                (std.mem.indexOfScalarPos(u32, ids, i + 1, assistant_tok) orelse ids.len)
+            else
+                ids.len;
+            if (std.mem.indexOfScalarPos(u32, ids[0..turn_limit], i + 1, think_close)) |close_idx| {
                 if (keep_close) out.appendAssumeCapacity(think_close);
                 i = close_idx + 1;
                 continue;
@@ -170,6 +195,7 @@ pub const Store = struct {
     engine_kv_abi_hash: u64 = 0,
     tokenizer_template_hash: u64 = 0,
     user_tok: u32 = 0,
+    assistant_tok: u32 = 128804,
     think_open: u32 = 128821,
     think_close: u32 = 128822,
     /// Enable visible-transcript `<think>`-stripped alias keys (`ds4-entrpi #4`, TF_DSV41_THINK_ALIAS, default on).
@@ -181,6 +207,7 @@ pub const Store = struct {
 
     pub fn openDisk(st: *Store, c: *const Config, identity: u64) void {
         st.user_tok = c.user;
+        st.assistant_tok = c.assistant;
         st.think_open = c.think_open;
         st.think_close = c.think_close;
         if (std.c.getenv("TF_DSV41_THINK_ALIAS")) |ta_z| {
@@ -416,8 +443,8 @@ pub const Store = struct {
         st.tick += 1;
         e.* = .{ .ids = ids_copy, .key_tag = tag, .adapter_tag = adapter_tag, .bytes = bytes_copy, .taps = taps_copy, .logits = logits_copy, .tick = st.tick, .disk_persisted = true };
         if (st.think_alias) {
-            e.alias_ids = stripThinkingSpans(st.a, e.ids, st.think_open, st.think_close, true) catch null;
-            e.alias_bare_ids = stripThinkingSpans(st.a, e.ids, st.think_open, st.think_close, false) catch null;
+            e.alias_ids = stripAssistantThinkingSpans(st.a, e.ids, st.assistant_tok, st.think_open, st.think_close, true) catch null;
+            e.alias_bare_ids = stripAssistantThinkingSpans(st.a, e.ids, st.assistant_tok, st.think_open, st.think_close, false) catch null;
         }
         st.entries.append(st.a, e) catch {
             e.free(st.a);
@@ -515,9 +542,9 @@ pub const Store = struct {
             st.persistAsync(e, true);
             return;
         };
-        const alias_ids: ?[]u32 = if (st.think_alias) try stripThinkingSpans(st.a, ids, st.think_open, st.think_close, true) else null;
+        const alias_ids: ?[]u32 = if (st.think_alias) try stripAssistantThinkingSpans(st.a, ids, st.assistant_tok, st.think_open, st.think_close, true) else null;
         errdefer if (alias_ids) |al| st.a.free(al);
-        const alias_bare_ids: ?[]u32 = if (st.think_alias) try stripThinkingSpans(st.a, ids, st.think_open, st.think_close, false) else null;
+        const alias_bare_ids: ?[]u32 = if (st.think_alias) try stripAssistantThinkingSpans(st.a, ids, st.assistant_tok, st.think_open, st.think_close, false) else null;
         errdefer if (alias_bare_ids) |ab| st.a.free(ab);
         const alias_bytes: u64 = (if (alias_ids) |al| al.len * 4 else 0) + (if (alias_bare_ids) |ab| ab.len * 4 else 0);
         const size = ids.len * 4 + alias_bytes + bytes_owned.len + ring.len * 2 + if (logits) |l| l.len * 4 else 0;
@@ -993,4 +1020,61 @@ test "P9 metal snapshots: <think> visible-transcript alias keys, <128-tok disk c
     // Once donor publishes snapshot, waiter wakes immediately
     coal.markPublished(1);
     try t.expectEqual(@as(?InflightCoalescer.Match, null), coal.findDonor(2, 0, tok_buf[0..350], 0, 102.0));
+}
+
+test "metal snapshots: stripAssistantThinkingSpans preserves tools_head literal <think> tags and bounds unclosed assistant turns" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    const think_open: u32 = 128821;
+    const think_close: u32 = 128822;
+    const asst: u32 = 128804;
+    const user: u32 = 128803;
+
+    // 1. System prompt with tools_head ("triggered by <think> ... inside <think>...</think> BEFORE any tool calls")
+    //    followed by user prompt and an assistant thinking + tool-call turn:
+    //    literal <think> / </think> tokens inside system/user text MUST stay untouched!
+    const sys_tools_prefix = [_]u32{ 1, 2, think_open, 3, 4, think_open, 5, think_close, 6, user, 10, think_open, 11, think_close, 12 };
+    const turn1_tool = sys_tools_prefix ++ [_]u32{ asst, think_open, 500, 501, 502, think_close, 80, 81 };
+
+    // System + user only (no assistant <think> turn yet) -> null (zero allocation)
+    try t.expectEqual(@as(?[]u32, null), try stripAssistantThinkingSpans(a, &sys_tools_prefix, asst, think_open, think_close, true));
+
+    const tool_alias = (try stripAssistantThinkingSpans(a, &turn1_tool, asst, think_open, think_close, true)).?;
+    defer a.free(tool_alias);
+    const expected_tool_alias = sys_tools_prefix ++ [_]u32{ asst, think_close, 80, 81 };
+    try t.expectEqualSlices(u32, &expected_tool_alias, tool_alias);
+
+    var st: Store = .{ .a = a, .cap = 1 << 20 };
+    defer st.deinit();
+    st.assistant_tok = asst;
+    st.think_open = think_open;
+    st.think_close = think_close;
+
+    const kv_bytes = [_]u8{ 0x42, 0x43, 0x44, 0x45 };
+    const taps = [_]u16{ 7, 8 };
+    try st.saveOwnedBytes(&turn1_tool, try a.dupe(u8, &kv_bytes), &taps, null, 0);
+
+    // Turn 2 with tool result appended after visible transcript (`drop_thinking=true` keeps `</think>`) hits via alias!
+    const turn2_tool = expected_tool_alias ++ [_]u32{ 90, 91, asst, think_open };
+    const hit = st.best(&turn2_tool, 0).?;
+    try t.expect(hit.aliased and hit.exact);
+    try t.expectEqual(expected_tool_alias.len, hit.len);
+    try t.expectEqual(turn1_tool.len, hit.kv_len);
+
+    // 2. Unclosed assistant <think> turn (e.g. finish_reason=length) followed by a later closed assistant <think> turn
+    //    must NOT bridge across the `<｜Assistant｜>` boundary and erase the intervening user/assistant tokens.
+    const multi_unclosed = [_]u32{
+        user, 20,
+        asst, think_open, 300, 301, // truncated before </think>
+        user, 21,
+        asst, think_open, 400, 401, think_close, 99,
+    };
+    const bounded = (try stripAssistantThinkingSpans(a, &multi_unclosed, asst, think_open, think_close, true)).?;
+    defer a.free(bounded);
+    try t.expectEqualSlices(
+        u32,
+        &[_]u32{ user, 20, asst, think_open, 300, 301, user, 21, asst, think_close, 99 },
+        bounded,
+    );
 }

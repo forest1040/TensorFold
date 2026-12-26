@@ -278,7 +278,7 @@ pub const Target = struct {
 
     fn resumedFn(ptr: *anyopaque, slot: u32) u64 {
         const t = self(ptr);
-        return if (slot < t.slots.len) t.slots[slot].resumed else 0;
+        return if (slot < t.slots.len) t.slots[slot].resumed -| t.slots[slot].alias_delta else 0;
     }
 
     /// `ids` with each image position replaced by its virtual id (the prompt cache's and the Engram hash's view of it).
