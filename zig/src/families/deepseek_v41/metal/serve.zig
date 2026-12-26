@@ -523,7 +523,7 @@ pub const Metal = struct {
         const s = &m.t.slots[slot];
         if (s.prompt_rows_mode) return;
         if (!m.t.cache.on()) return;
-        const adapter_tag = m.t.slotAdapterTag(s);
+        const adapter_tag = m.t.baseAdapterTag(s); // only discrete states go to disk, and a soft prompt starts from them
         const rp = m.radixPoolFor(adapter_tag) orelse return;
 
         var match = rp.matchPrefix(ids) catch return;
@@ -562,14 +562,9 @@ pub const Metal = struct {
                 if (e.tick < st.entries.items[old_idx].tick) old_idx = i;
             }
             const dropped = st.entries.swapRemove(old_idx);
-            const drop_sz: u64 = dropped.ids.len * 4 + dropped.bytes.len + dropped.taps.len * 2 + if (dropped.logits) |l| l.len * 4 else 0;
-            st.held -|= drop_sz;
+            st.held -|= dropped.size();
             if (st.arc) |*arc| arc.remove(dropped.key_tag);
-            st.a.free(dropped.ids);
-            st.a.free(dropped.bytes);
-            st.a.free(dropped.taps);
-            if (dropped.logits) |l| st.a.free(l);
-            st.a.destroy(dropped);
+            dropped.free(st.a);
         }
 
         const e = st.a.create(snapshots.Entry) catch return;
@@ -626,7 +621,7 @@ pub const Metal = struct {
         if (slot >= m.t.slots.len) return;
         const s = &m.t.slots[slot];
         if (s.prompt_rows_mode) return;
-        const adapter_tag = m.t.slotAdapterTag(s);
+        const adapter_tag = m.t.baseAdapterTag(s);
         const rp = m.radixPoolFor(adapter_tag) orelse return;
         const hist = s.hist.items;
         if (hist.len < pool.block) return;
@@ -659,7 +654,7 @@ pub const Metal = struct {
 
     fn radixPrefill(ctx: *anyopaque, slot: u32, ids: []const u32, smp: ?lanes_.Sampling, draw: u64) anyerror!u32 {
         const m = self(ctx);
-        const adapter_tag = if (slot < m.t.slots.len) m.t.slotAdapterTag(&m.t.slots[slot]) else 0;
+        const adapter_tag = if (slot < m.t.slots.len) m.t.baseAdapterTag(&m.t.slots[slot]) else 0;
         m.inflight.register(m.a, slot, adapter_tag, ids, monotonicSeconds()) catch {};
         defer m.inflight.unregister(m.a, slot);
         m.hydrateSnapshotFromRadix(slot, ids);
@@ -671,7 +666,7 @@ pub const Metal = struct {
 
     fn radixBegin(ctx: *anyopaque, slot: u32, ids: []const u32) anyerror!iface.Target.Begun {
         const m = self(ctx);
-        const adapter_tag = if (slot < m.t.slots.len) m.t.slotAdapterTag(&m.t.slots[slot]) else 0;
+        const adapter_tag = if (slot < m.t.slots.len) m.t.baseAdapterTag(&m.t.slots[slot]) else 0;
         m.inflight.register(m.a, slot, adapter_tag, ids, monotonicSeconds()) catch {};
         m.hydrateSnapshotFromRadix(slot, ids);
         return m.t.target().begin(slot, ids);

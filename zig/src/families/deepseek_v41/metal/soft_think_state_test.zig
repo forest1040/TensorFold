@@ -399,6 +399,35 @@ test "soft_think Phase S5: needsFullHead zero-overhead outside <think>, continuo
     try testing.expect(!ss.shouldHoldCopies(&c, null));
 }
 
+test "soft_think state: a reply that can mix no more drafts and screens as a discrete one, but for its early exit" {
+    var ss: soft.SlotState = .{ .cfg = .{ .enabled = true, .mode = .segment }, .kept = .{ .on = true, .steps = 7 }, .next = .{ .on = true, .steps = 8 } };
+    const Case = struct { temp: f32 = 0, decay: ?soft.StepRange = null, mixes: bool };
+    for ([_]Case{
+        .{ .mixes = true },
+        .{ .temp = 1.0, .mixes = true },
+        .{ .temp = 1.01, .mixes = false },
+        .{ .decay = .{ .start = 4, .end = 40 }, .mixes = true },
+        .{ .decay = .{ .start = 4, .end = 8 }, .mixes = false },
+    }) |k| for ([_]soft.SwitchMode{ .plain, .segment, .speculative }) |mode| {
+        ss.cfg.mode = mode;
+        ss.cfg.step_decay = k.decay;
+        ss.req_temp = k.temp;
+        try testing.expectEqual(k.mixes and mode != .speculative, ss.shouldSkipDraft(&c, null));
+        try testing.expectEqual(k.mixes, ss.shouldHoldCopies(&c, null));
+        try testing.expectEqual(k.mixes and mode == .speculative, ss.wantsSpeculativeDraft());
+        try testing.expectEqual(!k.mixes, ss.armAllowed());
+        try testing.expectEqual(k.mixes, ss.needsFullHead(&c, &.{ 50, 51 }));
+    };
+    // the early exit reads </think>'s logit from close_min_steps on, on any row of the window, and not after thinking
+    ss.cfg.close_gap = 1.0;
+    ss.req_temp = 1.2;
+    for ([_]u32{ 8, 9, 10 }) |least| {
+        ss.cfg.close_min_steps = least;
+        try testing.expectEqual(least <= 9, ss.needsFullHead(&c, &.{ 50, 51 }));
+        try testing.expect(!ss.needsFullHead(&c, &.{ c.think_close, 51 }));
+    }
+}
+
 test "soft_think cacheTag & snapshots isolation: TF_DSV41_SOFT_CACHE_KEEP isolates soft KV from discrete cache and hits tool turns" {
     const snapshots = @import("snapshots.zig");
     const a = testing.allocator;

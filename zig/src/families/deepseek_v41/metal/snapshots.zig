@@ -105,13 +105,13 @@ pub const Entry = struct {
     tick: u64 = 0,
     disk_persisted: bool = false,
 
-    fn size(e: *const Entry) u64 {
+    pub fn size(e: *const Entry) u64 {
         const canon_b: u64 = if (e.canon_ids) |cn| cn.len * 4 else 0;
         const alias_b: u64 = canon_b + (if (e.alias_ids) |al| al.len * 4 else 0) + (if (e.alias_bare_ids) |ab| ab.len * 4 else 0);
         return e.ids.len * 4 + alias_b + e.bytes.len + e.taps.len * 2 + if (e.logits) |l| l.len * 4 else 0;
     }
 
-    fn free(e: *Entry, a: std.mem.Allocator) void {
+    pub fn free(e: *Entry, a: std.mem.Allocator) void {
         a.free(e.ids);
         if (e.canon_ids) |cn| a.free(cn);
         if (e.alias_ids) |al| a.free(al);

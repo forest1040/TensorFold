@@ -833,6 +833,11 @@ pub const SlotState = struct {
         for (stops, ss.specs[0..stops.len]) |*stop, sp| stop.* = sp.mode != 0;
     }
 
+    /// Whether the choice after `at` can still be fed as a mixture; once false, it stays so for the request.
+    fn mayMix(ss: *const SlotState, at: Think) bool {
+        return at.on and ss.cfg.rowAlpha(0.0, at.steps + 1, ss.req_temp) != null;
+    }
+
     /// Whether `slot` must not draft with DSpark; `last`: the open window's last kept row (null: its keep has run).
     pub fn shouldSkipDraft(ss: *const SlotState, c: *const Config, last: ?usize) bool {
         if (!ss.cfg.enabled) return false;
@@ -840,7 +845,7 @@ pub const SlotState = struct {
         const next = if (open) ss.rows[last.?].after(c, ss.choices[last.?]) else ss.next;
         const soft = (if (open) ss.specs[last.?].mode else ss.pending.mode) != 0;
         return switch (ss.cfg.mode) {
-            .plain, .segment => next.on or soft,
+            .plain, .segment => ss.mayMix(next) or soft,
             .dynamic => soft,
             .speculative => false,
         };
@@ -852,9 +857,8 @@ pub const SlotState = struct {
         const open = if (last) |r| r < ss.n_rows else false;
         const next = if (open) ss.rows[last.?].after(c, ss.choices[last.?]) else ss.next;
         const soft = (if (open) ss.specs[last.?].mode else ss.pending.mode) != 0;
-        const active_think = next.on and ss.cfg.stepScale(next.steps + 1) > 0.0;
         return switch (ss.cfg.mode) {
-            .plain, .segment, .speculative => active_think or soft,
+            .plain, .segment, .speculative => ss.mayMix(next) or soft,
             .dynamic => soft,
         };
     }
@@ -863,18 +867,18 @@ pub const SlotState = struct {
     pub fn wantsSpeculativeDraft(ss: *const SlotState) bool {
         if (!ss.cfg.enabled or ss.cfg.mode != .speculative) return false;
         if (ss.pending.mode != 0) return true;
-        return ss.next.on and ss.cfg.stepScale(ss.next.steps + 1) > 0.0;
+        return ss.mayMix(ss.next);
     }
 
-    /// Whether `tokens` (a decode segment starting from `ss.kept`) has any row that may build an ordinary soft mixture;
-    /// when false (non-thinking requests, `</think>` and post-`</think>` answers, or after `step_decay.end`), INT8
-    /// `lm_head` `screenQueryForGroup` stays active at full discrete speed.
+    /// Whether a row of `tokens` (a window from `ss.kept`) reads more logits than its best: one that may mix, or one
+    /// late enough to leave thinking on `</think>`'s. When false, `lm_head` may run the INT8 screen.
     pub fn needsFullHead(ss: *const SlotState, c: *const Config, tokens: []const u32) bool {
         if (!ss.cfg.enabled) return false;
+        const closes = ss.cfg.close_gap != null and ss.kept.steps + tokens.len >= ss.cfg.close_min_steps;
         var th = ss.kept;
         for (tokens) |tok| {
             th = th.after(c, tok);
-            if (th.on and ss.cfg.stepScale(th.steps + 1) > 0.0) return true;
+            if (ss.mayMix(th) or (closes and th.on)) return true;
         }
         return false;
     }
@@ -935,7 +939,7 @@ pub const SlotState = struct {
     pub fn armAllowed(ss: *const SlotState) bool {
         if (!ss.cfg.enabled) return true;
         if (ss.cfg.mode == .speculative and ss.cfg.spec_early) return true;
-        return !ss.next.on and ss.pending.mode == 0;
+        return !ss.mayMix(ss.next) and ss.pending.mode == 0;
     }
 };
 

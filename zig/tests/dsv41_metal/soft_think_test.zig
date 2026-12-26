@@ -243,12 +243,15 @@ test "dsv41 metal soft think: drafted == draft:false through LaneHost, greedy an
     defer gpa.free(q);
     for (q[0 .. q.len - 2], 0..) |*id, i| id.* = @intCast(20 + i % 5); // a context that copies
     const hot: host.api.Sampling = .{ .seed = 77, .temperature = 0.7, .top_k = 0, .top_p = 1.0 };
-    const asks = [_]Ask{ .{ .prompt = p, .max = 72 }, .{ .prompt = q, .max = 72 }, .{ .prompt = q, .max = 72, .sampling = hot } };
+    var hotter = hot; // over the temperature that still mixes: drafted from its first thought on
+    hotter.temperature = 1.2;
+    const asks = [_]Ask{ .{ .prompt = p, .max = 72 }, .{ .prompt = q, .max = 72 }, .{ .prompt = q, .max = 72, .sampling = hot }, .{ .prompt = q, .max = 72, .sampling = hotter } };
     var plain_asks = asks;
     for (&plain_asks) |*k| k.drafts = false;
     const all: f32 = 1e6; // any row with this gap closes thinking at the first step the minimum allows
     const cases = [_]Knobs{
         .{ .enabled = true, .alpha = 0.7, .mode = .segment, .close_gap = all, .close_min_steps = 30 },
+        .{ .enabled = true, .alpha = 0.7, .mode = .segment, .step_decay = .{ .start = 4, .end = 12 }, .close_gap = all, .close_min_steps = 50 },
         .{ .enabled = true, .alpha = 0.7, .mode = .dynamic, .margin_max = 0.4 },
         .{ .enabled = true, .alpha = 0.7, .mode = .dynamic, .margin_max = 0.05, .close_gap = all, .close_min_steps = 41 },
     };
@@ -460,4 +463,73 @@ test "dsv41 metal soft think: a KV export is its own tokens' discrete state, wha
         try testing.expect(kept.len == next.len and fresh.len == next.len);
         try testing.expectEqualSlices(f32, fresh.entry.logits.?, kept.entry.logits.?);
     };
+}
+
+test "dsv41 metal soft think: with its states kept, a system prompt still comes back from disk after a restart" {
+    const cc = fs.config();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    // two questions after one system prompt of whole disk segments
+    const system = 2 * pkg.pool.block;
+    var asked: [2][]u32 = undefined;
+    for (&asked, 0..) |*p, i| {
+        p.* = try ff.ids(gpa, &cc, system + 60, 44);
+        for (p.*, 0..) |*id, at| id.* = if (at < system) id.* % 190 else @intCast(20 + i * 50 + at % 40);
+        p.*[system] = cc.user;
+        p.*[system + 58 ..][0..2].* = .{ cc.assistant, cc.think_open };
+    }
+    defer for (asked) |p| gpa.free(p);
+    const knobs: Knobs = .{ .enabled = true, .alpha = 0.7, .mode = .segment, .cache_keep = true };
+    var got: [3][1][]u32 = undefined;
+    for (&got, [_]usize{ 0, 1, 1 }, [_]bool{ true, true, false }, 0..) |*out, which, disk, at| {
+        const m = try fs.open(gpa, io, seed, .{ .slots = 1, .drafts = false, .cache_bytes = if (disk) 1 << 30 else 0, .cache_dir = if (disk) dir else null });
+        @constCast(m.t.env.c).think_close = close_id;
+        m.t.soft = try @TypeOf(m.t.soft).initWithKnobs(m.t.env.device, m.t.env.c, m.t.env.model.top.embed, 1, knobs);
+        const s = try serve_test.Served.open(gpa, io, m.model(), ".", null);
+        defer serve_test.Served.close(s);
+        var drafted: u64 = 0;
+        try serve_test.serve(s.engine(), &.{.{ .prompt = asked[which], .max = 24, .drafts = false }}, false, out, &drafted);
+        try testing.expectEqual(@as(u32, if (at == 1) system else 0), serve_test.cached_rows[0]);
+        try testing.expect(m.t.soft.total_soft_injections > 0);
+    }
+    defer for (&got) |*out| serve_test.freeAll(out);
+    try testing.expectEqualSlices(u32, got[2][0], got[1][0]);
+}
+
+test "dsv41 metal soft think: a prefix read from disk into a full cache leaves the kept states' bytes counted right" {
+    const cc = fs.config();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const system = 2 * pkg.pool.block;
+    var cap: u64 = 1 << 30;
+    // the first model finds a state's size; the second has room for one, so each prefix read from disk drops a reply's
+    for ([_]bool{ false, true }) |full| {
+        const m = try fs.open(gpa, io, seed, .{ .slots = 1, .drafts = false, .cache_bytes = cap, .cache_dir = dir });
+        const s = try serve_test.Served.open(gpa, io, m.model(), ".", null);
+        defer serve_test.Served.close(s);
+        m.t.cache.assistant_tok = cc.assistant;
+        m.t.cache.think_open = cc.think_open;
+        for ([_]u32{ 0, 1, 0 }) |which| {
+            const p = try ff.ids(gpa, &cc, system + 40, 80 + which);
+            defer gpa.free(p);
+            for (p) |*id| id.* %= 190;
+            p[system] = cc.user;
+            // an earlier thinking reply in the prompt: its kept state has the keys without it too
+            p[system + 10 ..][0..2].* = .{ cc.assistant, cc.think_open };
+            m.t.cache.think_close = p[system + 20];
+            var drafted: u64 = 0;
+            var got: [1][]u32 = undefined;
+            try serve_test.serve(s.engine(), &.{.{ .prompt = p, .max = 4, .drafts = false }}, false, &got, &drafted);
+            serve_test.freeAll(&got);
+            var held: u64 = 0;
+            for (m.t.cache.entries.items) |e| held += e.size();
+            try testing.expectEqual(held, m.t.cache.held);
+            if (full) try testing.expectEqual(@as(u32, system), serve_test.cached_rows[0]);
+        }
+        cap = 3 * m.t.cache.entries.items[0].size() / 2;
+    }
 }
