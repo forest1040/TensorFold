@@ -18,6 +18,7 @@ test {
     _ = @import("zerocopy_test.zig");
     _ = @import("metal4_test.zig");
     _ = @import("prompt_test.zig");
+    _ = @import("ane_test.zig");
     _ = @import("dspark_test.zig");
     _ = @import("early_test.zig");
     _ = @import("markov_test.zig");

@@ -684,8 +684,7 @@ fn moe(x: *const Px, e: *mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !v
     try cut(x, e, .shared);
 }
 
-/// Opt-in Stage D Hybrid Prefill MoE (`TF_DSV41_ANE_SHARED=1`): dispatches the Shared Expert FFN onto the
-/// 32-core Apple Neural Engine while the GPU executes `gate_w + route + routed experts` concurrently.
+/// The MoE with its shared expert on the Neural Engine, at the same time as the GPU's routed experts.
 fn moeAne(
     x: *const Px,
     e: *mtl.ComputeEncoder,

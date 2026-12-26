@@ -178,4 +178,5 @@ pub const rules = [_]Rule{
     .{ .name = "TF_DSV41_KV_Q5_HADAMARD", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (strictly opt-in Hadamard Q5 compressed KV + Sink-4/Win-128 + SIQKVMN1 channel-mean centering; default 0)" },
     .{ .name = "TF_DSV41_ANE_SHARED", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 offloads DeepSeek-V4.1 prefill Clamped-SwiGLU Shared Expert onto Apple Neural Engine in parallel with GPU routed experts; default 0)" },
     .{ .name = "TF_DSV41_ANE_MIN_ROWS", .scope = .metal, .kind = .u32, .min = 32, .max = 16384, .forms = "32..16384 minimum prefill chunk rows for TF_DSV41_ANE_SHARED dispatch (default 128)" },
+    .{ .name = "TF_DSV41_ANE_BINARY_POINT", .scope = .metal, .kind = .u32, .max = 31, .forms = "0 or 4..31 MIL ANEBinaryPoint Q(32-B).B accumulator fractional bits for TF_DSV41_ANE_SHARED (0 uses compiler default 16; 20 selects Q12.20)" },
 };

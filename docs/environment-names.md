@@ -75,6 +75,9 @@ equal the default path's, so replies and tokens can change. [Environment validat
 - `TF_QWEN4_EXPERT_BLOCKS` (`1`): Qwen4 TFP6 packs on Metal before M5 run the routed and shared experts by column
   block, with each 128-column block of activations quantized to int8 first; the default kernels there keep fp32
   activations. `TF_QWEN4_EXPERT_BLOCKS_CHECK=1` logs how many 16-bit words differ and refuses nothing.
+- `TF_DSV41_ANE_SHARED` (`1`): DeepSeek-V4.1 on Metal runs the shared expert of prompt chunks of at least
+  `TF_DSV41_ANE_MIN_ROWS` rows on the Neural Engine in fp16, without the activation quantization Metal applies;
+  `TF_DSV41_ANE_BINARY_POINT` changes its rounding.
 
 ## Variables
 
@@ -349,8 +352,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_ACCEPT_LOG` | tool, test | writes |
 | `TF_DSV41_ADMIT_CACHE_KEEP_GB` | tool, test | other |
 | `TF_DSV41_ADMIT_FREE_FLOOR_GIB` | tool, test | other |
-| `TF_DSV41_ANE_MIN_ROWS` | release, tool, test | other |
-| `TF_DSV41_ANE_SHARED` | release, tool, test | other, logs |
+| `TF_DSV41_ANE_MIN_ROWS` | tool, test | other |
+| `TF_DSV41_ANE_SHARED` | tool, test | other, logs |
 | `TF_DSV41_AOT_GUARD` | tool, test | other |
 | `TF_DSV41_AOT_TRACE` | tool, test | writes |
 | `TF_DSV41_ARENA` | tool, test | other |

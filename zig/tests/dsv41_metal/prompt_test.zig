@@ -394,3 +394,49 @@ test "dsv41 metal prompt: replay refuses short prompts, matches kept-length prom
         try testing.expect(store.best(hist[0..n_prompt], 1) != null);
     }
 }
+
+test "dsv41 metal prompt: a chunk run again after a failed Neural Engine evaluation == that chunk run once" {
+    const a = testing.allocator;
+    const f = try ff.Fwd.initWith(a, testing.io, fixture.promptConfig(), limit, 71);
+    defer f.deinit();
+    const c = &f.r.c;
+    const hist = try ff.ids(a, c, n_prompt, 72);
+    defer a.free(hist);
+    const Ane = pkg.ane_shared.SharedAne;
+    var bad: usize = 0;
+    for ([_]u32{ 64, 128, 300 }) |chunk| for ([_]bool{ false, true }) |decoder| {
+        var o = head_opts;
+        o.chunk = chunk;
+        var once = try Run.init(a, f, o, 0);
+        defer once.deinit();
+        var twice = try Run.init(a, f, o, 0);
+        defer twice.deinit();
+        // an offload no chunk is long enough for: every row runs on Metal and only its failure report is seen
+        var worker: @typeInfo(@FieldType(Ane, "inner")).pointer.child = undefined;
+        worker.failed = .init(false);
+        var ane: Ane = undefined;
+        ane.inner = &worker;
+        ane.active = .init(true);
+        ane.fallbacks = .init(0);
+        ane.min_rows = std.math.maxInt(u32);
+        twice.p.ane = &ane;
+        defer twice.p.ane = null;
+        // a second turn from an odd row: its first chunk reads the window rows and the compressor carry before it
+        for ([_]*Run{ &once, &twice }) |r| {
+            try r.p.run(env(f), &r.slot, &r.tail, hist[0..451]);
+            if (r == &twice and !decoder) worker.failed.store(true, .release);
+            try r.p.encode(env(f), &r.slot, &r.tail, hist, n_prompt);
+            if (r == &twice and decoder) worker.failed.store(true, .release);
+            try r.p.finish(env(f), &r.slot, &r.tail);
+        }
+        const d = runDiff(c, &twice, &once);
+        const td = tailDiff(&twice.tail, &once.tail);
+        const n = d[0] + d[1] + d[2] + td;
+        say(n == 0, "chunk {d}, {s} chunk run again: {d} logits, {d} taps, {d} state bytes, {d} tail bytes differ", .{ chunk, if (decoder) "a decoder" else "an encoder", d[0], d[1], d[2], td });
+        bad += n;
+        try testing.expectEqual(@as(u64, 1), ane.fallbacks.load(.monotonic));
+        try testing.expectEqualSlices(u32, &once.p.keys, &twice.p.keys);
+        try testing.expectEqualSlices(u32, &once.p.outs, &twice.p.outs);
+    };
+    try testing.expectEqual(@as(usize, 0), bad);
+}
