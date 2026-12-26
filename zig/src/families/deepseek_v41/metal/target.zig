@@ -308,15 +308,22 @@ pub const Target = struct {
         errdefer pooled.giveBackAll(t, slot);
         const s = st.s;
         const prompt_ids = s.hist.items; // image positions carry their virtual ids
-        if (st.hit) |h| if (h.exact and h.len == ids.len and !h.aliased) return t.endPrompt(s, h.entry.logits.?, smp, draw);
+        if (st.hit) |h| if (h.exact and h.len == ids.len) return t.endPrompt(s, h.entry.logits.?, smp, draw);
         // states later prompts can resume from that share less than all of this one (kept as the prompt passes them)
         for (t.keepPoints(prompt_ids, s.resumed)) |end| if (end > 0) try t.keepAt(s, end);
         t.pr.?.run(t.promptEnvFor(s), &s.kv, &s.tail, prompt_ids) catch |e| return t.fail(e);
         return t.endPrompt(s, null, smp, draw);
     }
 
+    pub const Started = struct { s: *Slot, hit: ?snapshots.Store.Hit };
+
     /// A prompt's start on a free slot: a kept state that starts it (restored), else the slot cleared; ids recorded.
-    pub fn startPrompt(t: *Target, slot: u32, ids_in: []const u32) !struct { s: *Slot, hit: ?snapshots.Store.Hit } {
+    pub fn startPrompt(t: *Target, slot: u32, ids_in: []const u32) !Started {
+        return t.startFrom(slot, ids_in, false);
+    }
+
+    /// `own`: only a state of `ids_in` itself (not a longer reasoning turn whose visible alias matches `ids_in`).
+    fn startFrom(t: *Target, slot: u32, ids_in: []const u32, own: bool) !Started {
         if (slot >= t.slots.len) return error.NoSlot;
         try t.drainBehind();
         const s = &t.slots[slot];
@@ -340,12 +347,17 @@ pub const Target = struct {
         // Check cache before pool placement so visible-transcript alias splices reserve capacity for the full spliced KV length.
         // Entries are partitioned by `slotAdapterTag(s)` (0 = base, non-zero = LoRA adapter+scale namespace).
         const use_cache = t.cache.on() and !s.prompt_rows_mode;
-        var hit = if (use_cache) t.cache.best(ids, t.slotAdapterTag(s)) else null;
+        var hit = if (use_cache) t.cache.bestOf(ids, t.slotAdapterTag(s), t.cache.think_alias and !own) else null;
         if (hit) |h| {
             // Visible-transcript alias hits splice the full cached thinking turn ahead of the new suffix;
-            // guard against exceeding the slot's context limit or crossing image spans.
+            // guard against exceeding the slot's context limit, generation budget, or crossing image spans.
             if (h.aliased) {
-                if (images.len > 0 or h.kv_len + (ids.len - h.len) >= t.opt.limit) hit = null;
+                const physical = h.kv_len + (ids.len - h.len);
+                if (images.len > 0 or physical >= t.opt.limit) {
+                    hit = null;
+                } else if (t.max_new[slot]) |budget| {
+                    if (physical > ids.len and budget > t.opt.limit - physical) hit = null;
+                }
             } else {
                 for (images) |im| if (h.len > im.at and h.len < im.at + im.tokens) {
                     hit = null;
@@ -753,7 +765,7 @@ pub const Target = struct {
         defer s.lora_on = prev_lora;
 
         const t0 = @import("prompt_prof.zig").now();
-        const st = try t.startPrompt(slot_idx, ids);
+        const st = try t.startFrom(slot_idx, ids, true);
         defer {
             s.live = false;
             s.open = false;
@@ -761,7 +773,7 @@ pub const Target = struct {
             s.hist.clearRetainingCapacity();
             pooled.giveBackAll(t, slot_idx);
         }
-        const cache_hit = if (st.hit) |h| (h.exact and h.len == ids.len and !h.aliased) else false;
+        const cache_hit = if (st.hit) |h| (h.exact and h.len == ids.len) else false;
         if (!cache_hit) {
             t.pr.?.run(t.promptEnvFor(s), &s.kv, &s.tail, s.hist.items) catch |e| return t.fail(e);
             if (t.cache.on() and !s.prompt_rows_mode) {

@@ -20,6 +20,7 @@ test {
     _ = @import("steps_serve_test.zig");
     _ = @import("vision_boot_test.zig");
     _ = @import("calib_test.zig");
+    _ = @import("serve_alias_test.zig");
 }
 
 /// Replies that have shown their first tokens so far (Box.first).
@@ -170,6 +171,44 @@ test "dsv41 metal serve: (a) concurrent == solo == serial, (b) drafted == draft:
     try testing.expectEqual([3]usize{ 0, 0, 0 }, bad);
     try testing.expect(drafted > 0 and m.t.stats.rewinds > 0);
     try testing.expectEqual(@as(u64, 0), plain_drafted);
+}
+
+test "dsv41 metal serve: a kept prompt asked again without its earlier reasoning gives the same reply, whole or in steps" {
+    const cc = fs.config();
+    const m = try fs.open(gpa, io, seed, .{ .slots = 1, .drafts = false, .cache_bytes = 1 << 30 });
+    defer fs.close(m);
+    const close: u32 = 202;
+    m.t.cache.think_open = cc.think_open;
+    m.t.cache.think_close = close;
+    m.t.cache.assistant_tok = cc.assistant;
+    const x = try ids(120, 9);
+    defer gpa.free(x);
+    for (x) |*id| id.* %= 190; // below the control tokens
+    const said = try std.mem.concat(gpa, u32, &.{ x[0..60], &.{ cc.assistant, cc.think_open }, x[60..80], &.{close}, x[80..90], &.{cc.user}, x[90..95], &.{ cc.assistant, close } });
+    defer gpa.free(said);
+    const seen = try std.mem.concat(gpa, u32, &.{ x[0..60], &.{ cc.assistant, close }, x[80..90], &.{cc.user}, x[90..95], &.{ cc.assistant, close } });
+    defer gpa.free(seen);
+    const tg = m.t.target();
+    var want: [8]u32 = undefined;
+    for ([_][]const u32{ said, seen, seen }, 0..) |p, at| {
+        const hits = m.t.stats.hits;
+        var got: [8]u32 = undefined;
+        if (at == 2) {
+            try testing.expectEqual(@as(u64, p.len), (try tg.begin(0, p)).at);
+            got[0] = try tg.finish(0, p, null, p.len);
+        } else got[0] = try tg.prefill(0, p, null, p.len);
+        // the rows it reports are the prompt's own, not the longer state's
+        try testing.expectEqual(if (at > 0) p.len else 0, tg.resumedRows(0));
+        for (got[0..7], got[1..], p.len..) |tok, *next, pos| {
+            var outs = [_][]u32{next[0..1]};
+            try tg.window(&.{.{ .slot = 0, .start = pos, .tokens = &.{tok}, .parents = null, .draws = &.{pos + 1}, .sampling = null }}, &outs);
+            try tg.keep(0, &.{0});
+        }
+        tg.release(0);
+        if (at == 0) want = got;
+        try testing.expectEqualSlices(u32, &want, &got);
+        try testing.expectEqual(@as(u64, @intFromBool(at > 0)), m.t.stats.hits - hits);
+    }
 }
 
 test "dsv41 metal serve: (c) prompt-cache hits (the same prompt, a later turn) == fresh runs" {

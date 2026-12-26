@@ -98,12 +98,12 @@ pub const Entry = struct {
     tick: u64 = 0,
     disk_persisted: bool = false,
 
-    fn size(e: *const Entry) u64 {
+    pub fn size(e: *const Entry) u64 {
         const alias_b: u64 = (if (e.alias_ids) |al| al.len * 4 else 0) + (if (e.alias_bare_ids) |ab| ab.len * 4 else 0);
         return e.ids.len * 4 + alias_b + e.bytes.len + e.taps.len * 2 + if (e.logits) |l| l.len * 4 else 0;
     }
 
-    fn free(e: *Entry, a: std.mem.Allocator) void {
+    pub fn free(e: *Entry, a: std.mem.Allocator) void {
         a.free(e.ids);
         if (e.alias_ids) |al| a.free(al);
         if (e.alias_bare_ids) |ab| a.free(ab);
@@ -338,6 +338,10 @@ pub const Store = struct {
     /// (0 extra RAM, memcmp == 0), or `<think>`-stripped visible-transcript alias (`ds4-entrpi #4`).
     /// On RAM miss, checks the decoupled `.sioq-kv` NVMe tier and promotes cold hits.
     pub fn best(st: *Store, ids: []const u32, adapter_tag: u64) ?Hit {
+        return st.bestOf(ids, adapter_tag, st.think_alias);
+    }
+
+    pub fn bestOf(st: *Store, ids: []const u32, adapter_tag: u64, aliases: bool) ?Hit {
         var out: ?Hit = null;
         for (st.entries.items) |e| {
             if (e.adapter_tag != adapter_tag) continue;
@@ -355,7 +359,7 @@ pub const Store = struct {
                     if (hitBetter(cand, out)) out = cand;
                 }
             }
-            if (st.think_alias) {
+            if (aliases) {
                 inline for (.{ e.alias_ids, e.alias_bare_ids }) |maybe_alias| {
                     if (maybe_alias) |al| {
                         if (al.len <= ids.len and commonPrefix(al, ids) == al.len) {
@@ -1077,4 +1081,20 @@ test "metal snapshots: stripAssistantThinkingSpans preserves tools_head literal 
         &[_]u32{ user, 20, asst, think_open, 300, 301, user, 21, asst, think_close, 99 },
         bounded,
     );
+
+    try st.saveOwnedBytes(&multi_unclosed, try a.dupe(u8, &kv_bytes), &taps, null, 0);
+    if (st.best(&.{ user, 20, asst, think_close, 99, user, 22 }, 0)) |other| {
+        try t.expect(!other.aliased and other.len <= 3);
+    }
+    const own_hit = st.bestOf(&turn2_tool, 0, false).?;
+    try t.expect(!own_hit.aliased and own_hit.len == 16 and own_hit.kv_len == 16);
+    st.max_slice = 0;
+    try t.expectEqual(@as(?Store.Hit, null), st.bestOf(&turn2_tool, 0, false));
+
+    // Entry.size() / Entry.free() account for and release alias slices on external eviction.
+    const dropped = st.entries.pop().?;
+    st.held -|= dropped.size();
+    if (st.arc) |*arc| arc.remove(dropped.key_tag);
+    dropped.free(st.a);
+    try t.expectEqual(st.entries.items[0].size(), st.held);
 }
