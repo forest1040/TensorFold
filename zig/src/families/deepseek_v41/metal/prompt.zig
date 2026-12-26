@@ -18,6 +18,7 @@ const pc = @import("prompt_chunk.zig");
 const pe = @import("prompt_engram.zig");
 const lora_ = @import("lora.zig");
 const ane_shared = @import("ane_shared.zig");
+const Rewind = @import("prompt_rewind.zig").Rewind;
 const Chunk = pc.Chunk;
 
 const Config = host.config.Config;
@@ -124,6 +125,8 @@ pub const Prompt = struct {
     ix: []i64 = &.{},
     /// optional Stage D Apple Neural Engine parallel Shared Expert runner (`TF_DSV41_ANE_SHARED=1`)
     ane: ?*ane_shared.SharedAne = null,
+    /// the state before the chunk being run, kept while the Neural Engine runs part of it
+    rewind: Rewind = .{},
 
     pub fn init(device: mtl.Device, c: *const Config, o: Opts, limit: u32) !Prompt {
         return initWith(device, c, o, limit, false);
@@ -156,6 +159,7 @@ pub const Prompt = struct {
 
     pub fn deinit(p: *Prompt) void {
         if (p.ane) |sh| sh.close();
+        p.rewind.deinit();
         p.s.deinit();
         p.b.deinit();
         std.heap.page_allocator.free(p.ix);
@@ -208,17 +212,8 @@ pub const Prompt = struct {
             defer pool.pop();
             const te = now();
             const filled = p.prof.prep_ns;
-            const ane_active = if (p.ane) |sh| sh.isActive() else false;
-            var carry_snap: [32]?[]u8 = @splat(null);
-            if (ane_active) {
-                for (0..@min(p.d, 32)) |li| {
-                    if (slot.regions[li].carry) |cb| {
-                        const bytes = 4 * @as(usize, env.c.head_dim) * 4;
-                        carry_snap[li] = std.heap.page_allocator.dupe(u8, cb.contents()[0..bytes]) catch null;
-                    }
-                }
-            }
-            defer for (&carry_snap) |*cs| if (cs.*) |buf| std.heap.page_allocator.free(buf);
+            const wrote = slot.regions[0..p.d];
+            const ane = try p.hold(wrote);
             var ch = try p.encoderChunk(env, slot, tail, a, b, cur, late);
             p.prof.enc_ns += (now() - te) - (p.prof.prep_ns - filled);
             var ahead: anyerror!void = {};
@@ -236,12 +231,8 @@ pub const Prompt = struct {
             const ran = ch.wait();
             p.prof.stall_ns += now() - t0;
             try ran;
-            if (p.ane) |sh| if (sh.checkAndDisableOnFailure()) {
-                for (0..@min(p.d, 32)) |li| {
-                    if (carry_snap[li]) |saved| if (slot.regions[li].carry) |cb| {
-                        @memcpy(cb.contents()[0..saved.len], saved);
-                    };
-                }
+            if (ane) |sh| if (sh.checkAndDisableOnFailure()) {
+                p.rewind.back(wrote);
                 var retry_ch = try p.encoderChunk(env, slot, tail, a, b, cur, null);
                 try retry_ch.wait();
                 ch = retry_ch;
@@ -255,6 +246,14 @@ pub const Prompt = struct {
             if (b == upto and nb > b) p.stage = .{ .tail = tail, .a = b, .b = nb, .set = 1 - cur };
             cur = 1 - cur;
         }
+    }
+
+    /// The regions a chunk is about to write, kept for its rerun while the Neural Engine is in use (null: it is not).
+    fn hold(p: *Prompt, regions: []const kv.Region) !?*ane_shared.SharedAne {
+        const sh = p.ane orelse return null;
+        if (!sh.isActive()) return null;
+        try p.rewind.take(regions);
+        return sh;
     }
 
     /// A cold chunk's first run of rows: 0 by default (chunk runs whole; Phase 3 A/B showed seg=30 regresses warm
@@ -497,13 +496,18 @@ pub const Prompt = struct {
         p.imageFlags(a, b);
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
+        const wrote = slot.regions[p.d..];
+        const ane = try p.hold(wrote);
+        const counts = .{ p.keys, p.outs };
         var ch: Chunk = .{};
         ch.open(env.queue);
         const done = p.decoderPass(env, slot, tail, &ch, a, b, wmin);
         if (done) |_| ch.close() else |_| ch.abandon();
         try done;
         try ch.wait();
-        if (p.ane) |sh| if (sh.checkAndDisableOnFailure()) {
+        if (ane) |sh| if (sh.checkAndDisableOnFailure()) {
+            p.rewind.back(wrote);
+            p.keys, p.outs = counts;
             var retry_ch: Chunk = .{};
             retry_ch.open(env.queue);
             const retry_done = p.decoderPass(env, slot, tail, &retry_ch, a, b, wmin);
