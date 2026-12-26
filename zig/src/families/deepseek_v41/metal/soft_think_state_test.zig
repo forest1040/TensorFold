@@ -328,7 +328,7 @@ test "soft_think knobs: a hot file read at one prompt's start leaves the replies
     defer testing.allocator.free(lg);
     var rt = runtime(.segment);
     rt.env = .{ .enabled = true, .k = 4 };
-    rt.hot_file = path.ptr;
+    rt.hot_file = path;
     var a = thinking(&rt, lg, 50);
     try testing.expect(a.cfg.enabled and a.cfg.alpha == 0.25 and a.cfg.k == 4);
     try tmp.dir.writeFile(io, .{ .sub_path = "hot", .data = "TF_DSV41_SOFT_THINK=0\n" });
@@ -377,8 +377,7 @@ test "soft_think Phase S5: needsFullHead zero-overhead outside <think>, continuo
     try testing.expectApproxEqAbs(@as(f32, 0.40), rt.cfg.rowAlpha(0.5, 1, 1.0).?, 1e-5);
     try testing.expectEqual(@as(?f32, null), rt.cfg.rowAlpha(0.5, 1, 1.2));
 
-    // 3. Smooth boundary judge: tiny residual mixture (`alpha=0.04`) vs snapped discrete (`mode=0`) passes smoothly,
-    //    whereas a genuine low-margin branch (`alpha=0.48`) vs overconfident discrete (`mode=0`) rejects!
+    // 3. a mixture nearly all its token passes against a discrete row; one at a low margin does not
     var near_sp: soft.RowSpec = .{ .mode = 1, .rep_id = 51, .k = 2, .alpha = 0.04 };
     near_sp.ids[0..2].* = .{ 51, 90 };
     near_sp.weights[0..2].* = .{ 0.65, 0.35 };
@@ -390,7 +389,7 @@ test "soft_think Phase S5: needsFullHead zero-overhead outside <think>, continuo
     branch_sp.weights[0..2].* = .{ 0.45, 0.55 };
     try testing.expect(!soft.spec.judge(rt.cfg, &branch_sp, &disc_sp, null, 64).pass);
 
-    // 4. Once `steps >= step_decay.end`, `needsFullHead`, `wantsSpeculativeDraft`, and `shouldHoldCopies` all return false
+    // 4. once the steps reach `step_decay.end`, no full head, no drafted mixtures and no held copies
     ss.kept = .{ .on = true, .steps = 7 };
     ss.next = .{ .on = true, .steps = 8 };
     ss.pending = .{ .mode = 0, .rep_id = 50 };
@@ -447,9 +446,7 @@ test "soft_think cacheTag & snapshots isolation: TF_DSV41_SOFT_CACHE_KEEP isolat
     const k_exact = soft.Knobs.fromKeyValues(k_keep, "TF_DSV41_SOFT_SPEC_METRIC=exact\n").resolved();
     try testing.expect(k_exact.cacheTag() != 0 and k_exact.cacheTag() != soft_tag);
 
-    // Verify `snapshots.Store` keeps soft-tagged post-reply KV 100% invisible to `SOFT_THINK=0` (`tag = 0`),
-    // while serving BOTH raw `reasoning_content` tool turns AND `<think>`-stripped visible-transcript turns,
-    // even when the system prompt (`tools_head`) contains literal `<think>` and `</think>` instruction tokens!
+    // a state kept under the soft tag never serves tag 0, but serves tool turns with and without their reasoning
     var st: snapshots.Store = .{ .a = a, .cap = 1 << 20 };
     defer st.deinit();
     st.eos_tok = c.eos;
@@ -459,7 +456,7 @@ test "soft_think cacheTag & snapshots isolation: TF_DSV41_SOFT_CACHE_KEEP isolat
     st.think_close = c.think_close;
     st.max_slice = 32;
 
-    // System prompt at [0..5] mentions literal `c.think_open` and `c.think_close` (just like `template.zig` `tools_head`)!
+    // the system prompt at 0..5 names <think> and </think> itself, as the template's `tools_head` does
     const turn1_full = [_]u32{ 10, c.think_open, 11, c.think_close, 20, c.assistant, c.think_open, 51, 52, 53, c.think_close, 80, 81 };
     const soft_kv = [_]u8{ 0x50, 0xF7, 0x11, 0x22 };
     const taps = [_]u16{ 7, 8 };
@@ -476,7 +473,7 @@ test "soft_think cacheTag & snapshots isolation: TF_DSV41_SOFT_CACHE_KEEP isolat
     try testing.expect(h_raw.exact and !h_raw.aliased and h_raw.len == turn1_full.len and h_raw.kv_len == turn1_full.len);
     try testing.expectEqualSlices(u8, &soft_kv, h_raw.entry.bytes);
 
-    // 3. And also hits via visible-transcript alias when `reasoning_content` is omitted, preserving system-prompt `<think>`!
+    // 3. and by the alias when the client leaves the reasoning out, the system prompt's own <think> kept
     const h_alias = st.best(&turn2_stripped, soft_tag).?;
     try testing.expect(h_alias.exact and h_alias.aliased and h_alias.len == 9 and h_alias.kv_len == turn1_full.len);
 }
@@ -486,10 +483,7 @@ test "soft_think NVMe eviction lifetime & canonical BPE/DSML tool-turn alias reg
     const core = @import("core");
     const a = testing.allocator;
 
-    // Part A (SOFT_KV_CACHE_REVIEW_JA.md §5.1): Small RAM cache holding ONLY 1 entry + `.sioq-kv` NVMe DiskStore
-    // holding a shorter discrete `base_tag=0` entry (256 tokens so cold aligned prefix cut `256` reloads it).
-    // Sequential lookup (`active_tag` first; skip `base_tag` when `active_tag` hits!) guarantees `tryLoadDisk`
-    // never evicts/frees the selected `soft_tag` `*Entry` before restore completes!
+    // a RAM cache of one entry over a disk store: looking up tag 0 must not evict the soft entry just found
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -519,8 +513,7 @@ test "soft_think NVMe eviction lifetime & canonical BPE/DSML tool-turn alias reg
     try testing.expectEqual(@as(usize, 1), st.entries.items.len);
     try testing.expectEqual(soft_tag, st.entries.items[0].adapter_tag);
 
-    // 3. Query extending `soft_ids`: sequential lookup checks `soft_tag` FIRST, gets a valid hit,
-    //    and NEVER calls `best(..., 0)` (which would reload `base_ids` from NVMe and evict `soft_ids`!).
+    // 3. a longer query finds the soft state first, so tag 0 is never looked up and nothing is reloaded over it
     var query_soft: [306]u32 = undefined;
     @memcpy(query_soft[0..300], &soft_ids);
     for (300..306) |idx| query_soft[idx] = @intCast(90 + idx - 300);
@@ -528,8 +521,7 @@ test "soft_think NVMe eviction lifetime & canonical BPE/DSML tool-turn alias reg
     try testing.expectEqual(@as(usize, 300), h_soft.len);
     try testing.expectEqualSlices(u8, &soft_kv, h_soft.entry.bytes);
 
-    // 4. On a new conversation (`query_new`, > max_slice=32 short of `soft_ids`) where `soft_tag` misses,
-    //    fallback `best(..., 0)` cleanly reloads `base_ids` from NVMe!
+    // 4. a new conversation misses the soft tag, and then tag 0's state comes back from the disk
     var query_new: [270]u32 = undefined;
     @memcpy(query_new[0..256], &base_ids);
     for (256..270) |idx| query_new[idx] = @intCast(70 + idx - 256);
@@ -538,8 +530,7 @@ test "soft_think NVMe eviction lifetime & canonical BPE/DSML tool-turn alias reg
     try testing.expectEqual(@as(usize, 256), h_base_disk.len);
     try testing.expectEqualSlices(u8, &base_kv, h_base_disk.entry.bytes);
 
-    // Part B: Non-canonical BPE splits inside Soft Thinking `<think>` (`"e" + "r"` = [101, 114] vs canonical `"er"` = [256])
-    // AND `<think>`-omitted visible-transcript alias over the committed DeepSeek-V4.1 `mini_tokenizer` fixture!
+    // a thinking span split unlike the tokenizer's own ("e" + "r" for "er"), and one the client leaves out
     const mini_with_bl = try std.mem.replaceOwned(
         u8,
         a,
@@ -570,12 +561,11 @@ test "soft_think NVMe eviction lifetime & canonical BPE/DSML tool-turn alias reg
     };
     defer cst.deinit();
 
-    // Turn 1 raw tokens generated with non-canonical BPE splits `[101, 114]` ("e","r") + `[116, 104, 101]` ("t","h","e")
-    // inside `<think>`, instead of canonical `[256]` ("er") + `[263]` ("the")!
+    // turn 1 as generated: "e" "r" and "t" "h" "e" where the tokenizer writes "er" and "the"
     const raw_noncanon = [_]u32{ m_bos, m_user, 99, m_asst, m_open, 101, 114, 116, 104, 101, m_close, 99 };
     try cst.saveOwnedBytes(&raw_noncanon, try a.dupe(u8, &soft_kv), &taps, null, soft_tag);
 
-    // Turn 2 client sends `reasoning_content: "erthe"`, `content: "c"`, encoded canonically by `HfText` as `[256, 263]`!
+    // turn 2 sends the reasoning "erthe" and the answer "c", which tokenize to 256 263
     const turn2_canon = [_]u32{ m_bos, m_user, 99, m_asst, m_open, 256, 263, m_close, 99, m_eos, m_user, 97, m_asst, m_open };
     try testing.expectEqual(@as(?snapshots.Store.Hit, null), cst.best(&turn2_canon, 0));
     const h_canon = cst.best(&turn2_canon, soft_tag).?;

@@ -50,7 +50,7 @@ pub const Chunk = struct {
         ch.closeWith(null);
     }
 
-    /// Metal 3 takes an event only while no encoder is open: `done` is set after the end, `ready` awaited before the start.
+    /// Metal 3 takes an event only between encoders: `done` after this one's end, `ready` before the next's start.
     fn closeWith(ch: *Chunk, done: ?Edge) void {
         ch.e.end();
         if (done) |d| ch.cbs[ch.n - 1].signal(d.event, d.value);

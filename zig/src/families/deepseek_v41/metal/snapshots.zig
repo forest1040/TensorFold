@@ -21,9 +21,7 @@ pub fn stripThinkingSpans(
     return stripAssistantThinkingSpans(a, ids, 0, think_open, think_close, keep_close);
 }
 
-/// Like `stripThinkingSpans`, but when `assistant_tok != 0` only strips `<think>...</think>` blocks immediately
-/// following `<｜Assistant｜>` (`ids[i - 1] == assistant_tok`) and bounded within that assistant turn, so literal
-/// `<think>` / `</think>` instructions inside system/tool schemas (`tools_head`) or user prompts are never touched.
+/// `stripThinkingSpans` of the spans that open a reply (after `assistant_tok`, unless 0): a prompt's own text stays.
 pub fn stripAssistantThinkingSpans(
     a: std.mem.Allocator,
     ids: []const u32,
@@ -89,7 +87,7 @@ pub fn canonAlias() !bool {
 /// One kept state: the slot after `ids` (every row run), and the choice's logits when it ended a prompt.
 pub const Entry = struct {
     ids: []u32,
-    /// Optional canonical BPE + DSML re-rendered transcript alias (matches Turn 2+ OpenAI client round-trip with `reasoning_content`).
+    /// the tokens a client's next turn sends for this state, when the tokenizer writes them otherwise
     canon_ids: ?[]u32 = null,
     /// Optional `<think>`-stripped visible-transcript alias (DeepSeek template form, keeping `</think>`).
     alias_ids: ?[]u32 = null,
@@ -545,11 +543,7 @@ pub const Store = struct {
         try st.saveOwnedBytes(ids, raw, ring, logits, adapter_tag);
     }
 
-    /// Builds the canonical OpenAI round-trip token sequence for `ids` by running `tools.parse` +
-    /// `template.renderProvenance` + `Tokenizer.encodeMasked` on each generated `<｜Assistant｜>` span.
-    /// Reconciles non-canonical BPE splits inside Soft Thinking `<think>`, provenance-masked added tokens
-    /// inside `reasoning_content`, and DSML `<｜DSML｜function_calls>` -> `<｜DSML｜ calls>` normalization.
-    /// Returns `null` when `ids` has no generated assistant reply or is already canonical (0 extra RAM), or a reply's calls are not whole.
+    /// `ids` as a client's next turn sends its replies back; null when that is `ids` itself or a reply is not whole.
     pub fn canonicalizeAssistantSpans(st: *const Store, a: std.mem.Allocator, ids: []const u32) !?[]u32 {
         const tok = st.tok orelse return null;
         if (st.assistant_tok == 0 or ids.len < 3) return null;

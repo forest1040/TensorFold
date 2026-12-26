@@ -1,21 +1,4 @@
-//! Opt-in Stage D Apple Neural Engine parallel Shared Expert offload for DeepSeek-V4.1 Prefill (`TF_DSV41_ANE_SHARED=1`).
-//!
-//! Design & Guarantees:
-//!   - Default OFF (`TF_DSV41_ANE_SHARED=0` or unset): `SharedAne.open` returns `null`, zero memory is allocated,
-//!     and `prompt_layer.zig` executes the stock Metal FP8 Shared Expert path completely untouched.
-//!   - Lossless FP8 -> FP16 Weights: every E4M3 x E8M0 weight of `shared[0]` (w1), `shared[2]` (w3), and `shared[1]` (w2)
-//!     converts to IEEE FP16 with 0.0 rounding error (10 mantissa bits vs E4M3's 3 mantissa bits).
-//!   - Clamped-SwiGLU Safety: DeepSeek-V4.1's `swiglu_limit = 10.0` (`g <= 10`, `-10 <= u <= 10`) is compiled directly
-//!     into the MIL `clip` graph, strictly bounding `silu(g) * u` in `[-100, +100]` (zero FP16 overflow risk).
-//!   - True Metal 3 & Metal 4 GPU || ANE Parallelism:
-//!     1. `submit`: packs `hn2 [R, H]` BF16 -> `ceil(R/128)` `IOSurface` FP16 `[H, 128]` planes, signals `sig_in` at
-//!        the command-buffer edge, and opens a fresh command buffer without `waitEvent`.
-//!     2. GPU immediately executes `gate_w + route + expertsMma` on all GPU cores while `mtl.ane_share.Share`'s
-//!        worker thread runs `Shared Expert` on the 32-core Apple Neural Engine simultaneously.
-//!     3. `waitAndJoin`: commits the GPU routed-expert command buffer without waiting, opens the next command buffer
-//!        gated on `waitFor(sig_out)`, and fuses `MOUT = bf16(YR + bf16(ANE_PLANE))` in one `dsv41_ane_join` launch.
-//!   - Graceful Fallback: any compile/load failure at startup falls back to Metal; any runtime evaluation failure
-//!     disables `active`, logs the fallback count, rewinds chunk carry state, and re-runs the chunk on Metal.
+//! TF_DSV41_ANE_SHARED: a prompt chunk's shared expert on the Neural Engine while the GPU runs the routed ones.
 const std = @import("std");
 const mtl = @import("metal");
 const ane = mtl.ane;
@@ -103,7 +86,7 @@ pub fn clampedSwigluMil(a: std.mem.Allocator, h: usize, c: usize, s: usize, lim:
     return clampedSwigluMilAt(a, h, c, s, lim, w1_off, w2_off, null);
 }
 
-/// MIL program for DeepSeek-V4.1 Clamped-SwiGLU Shared Expert FFN with optional explicit `ANEBinaryPoint` (`Q(32-B).B`, `B in 4..31`).
+/// The shared expert's program: FP16 weights, the clamped SwiGLU, and `binary_point` when set (4..31).
 pub fn clampedSwigluMilAt(a: std.mem.Allocator, h: usize, c: usize, s: usize, lim: f32, w1_off: usize, w2_off: usize, binary_point: ?u5) ![]u8 {
     var attr_buf: [256]u8 = undefined;
     const attr: []const u8 = if (binary_point) |bp|
@@ -214,8 +197,7 @@ pub const SharedAne = struct {
     active: std.atomic.Value(bool) = .init(true),
     fallbacks: std.atomic.Value(u64) = .init(0),
 
-    /// `ane_open`: compiles/loads all layers' Shared Expert programs onto ANE when `TF_DSV41_ANE_SHARED=1`.
-    /// Returns `null` when disabled or if initialization fails (graceful Metal fallback per §5).
+    /// The offload with every layer's program loaded; null when it is off or cannot open, and Metal runs the layers.
     pub fn open(
         a: std.mem.Allocator,
         device: mtl.Device,
@@ -340,8 +322,7 @@ pub const SharedAne = struct {
         }
     }
 
-    /// `ane_submit`: packs `hn2 [rows, H]` into `IOSurface` FP16 planes, signals the ANE worker at this CB's edge,
-    /// and opens the next CB behind the fence so GPU routed experts run in parallel with ANE.
+    /// Packs the rows into the Neural Engine's input and hands them over; the value its answer signals.
     pub fn submit(
         sh: *SharedAne,
         ch: *pc.Chunk,
@@ -374,8 +355,7 @@ pub const SharedAne = struct {
         return sigs[1];
     }
 
-    /// `ane_wait`: commits the GPU routed-expert CB (so it runs concurrently with ANE on both Metal 3 and Metal 4),
-    /// gates the newly opened CB on `sig_out`, and fuses `mout = bf16(yr + bf16(ane_plane))`.
+    /// The GPU's routed rows end here; the next buffer starts on the Neural Engine's answer and adds it to them.
     pub fn waitAndJoin(
         sh: *SharedAne,
         ch: *pc.Chunk,
@@ -408,8 +388,7 @@ pub const SharedAne = struct {
         }
     }
 
-    /// Checks whether the ANE worker recorded any evaluation error during the completed chunk.
-    /// If so, disables ANE for subsequent chunks and returns `true` so the caller rewinds & re-runs on Metal.
+    /// Whether an evaluation of the finished chunk failed: the offload is then off, and the caller runs it again.
     pub fn checkAndDisableOnFailure(sh: *SharedAne) bool {
         if (!sh.inner.failed.swap(false, .acq_rel)) return false;
         sh.active.store(false, .release);

@@ -423,18 +423,10 @@ pub const Pass = struct {
         for (asks) |a| {
             l.gpu = l.gpu and x.drawsOnGpu(a.params);
             any_topk = any_topk or x.needsTopK(a.params);
-            if (x.soft_target) |t| {
-                if (a.slot < t.slots.len and t.slots[a.slot].soft.wantsSpeculativeDraft()) {
-                    l.spec_soft = true;
-                }
-            }
+            if (x.soft_target) |t| l.spec_soft = l.spec_soft or (a.slot < t.slots.len and t.slots[a.slot].soft.wantsSpeculativeDraft());
         }
         l.use_topk = l.gpu and x.mk != null and x.mk.?.topk > 0 and any_topk;
-        if (l.spec_soft) {
-            if (x.soft_target) |t| {
-                l.spec_anchor = t.soft.stageDsparkAnchors(t.slots, asks, n, x.c.dspark_noise_token);
-            }
-        }
+        if (l.spec_soft) l.spec_anchor = x.soft_target.?.soft.stageDsparkAnchors(x.soft_target.?.slots, asks, n, x.c.dspark_noise_token);
         if (l.gpu) for (asks, 0..) |a, j| x.mk.?.writeAsk(j, a.params);
         if (x.hasQueued()) {
             const pool = mtl.objc.Pool.push();

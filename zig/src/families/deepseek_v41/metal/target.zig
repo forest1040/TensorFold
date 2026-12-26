@@ -401,9 +401,7 @@ pub const Target = struct {
         const ids: []const u32 = vids orelse ids_in;
         for (ids) |id| if (id >= c.vocab and !prep.isVid(id)) return error.BadToken;
         t.tree.forget(slot);
-        // Check cache before pool placement so visible-transcript / canonical-BPE alias splices reserve capacity for the full spliced KV length.
-        // Sequential lookup (`active_tag` first, `base_tag` only on miss) avoids holding a `Hit` `*Entry` across a second
-        // `best()` call that could evict RAM entries via `.sioq-kv` NVMe reload, and prioritizes soft-reasoning continuity.
+        // before the pool places the slot, since an alias changes its length; tag 0 last, as a lookup may evict a hit
         const use_cache = t.cache.on() and !s.prompt_rows_mode;
         const base_tag = t.baseAdapterTag(s);
         const active_tag = if (own) base_tag else t.slotAdapterTag(s);

@@ -32,7 +32,7 @@ pub const Slot = struct {
     image_rows: ?vrows.Rows = null,
     /// the rows the last prompt took from kept state
     resumed: u32 = 0,
-    /// P9 visible-transcript / canonical-BPE alias splice delta: `s.hist.items.len - caller_ids.len` (`0` for non-aliased prompts).
+    /// tokens the slot holds beyond the caller's, from resuming under an alias (0: none)
     alias_delta: i64 = 0,
     /// True when this slot restored a snapshot from an isolated Soft Thinking namespace (`adapter_tag != base_tag`).
     resumed_from_soft: bool = false,
