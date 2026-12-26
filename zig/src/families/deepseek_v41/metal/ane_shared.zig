@@ -368,8 +368,7 @@ pub const SharedAne = struct {
             e.*.dispatchThreads(mtl.Size.of(width, hidden, 1), mtl.Size.of(32, 8, 1));
         }
         e.*.updateFence(sh.inner.fence);
-        ch.cbs[ch.n - 1].signal(sh.inner.event, sigs[0]);
-        try ch.reopenKeepFlight(queue);
+        try ch.handOff(queue, .{ .event = sh.inner.event, .value = sigs[0] }, null);
         ch.e.waitForFence(sh.inner.fence);
         e.* = ch.e;
         return sigs[1];
@@ -392,8 +391,7 @@ pub const SharedAne = struct {
     ) !void {
         const used: u32 = (rows + width - 1) / width;
         e.*.updateFence(sh.inner.fence);
-        try ch.reopenKeepFlight(queue);
-        ch.cbs[ch.n - 1].waitFor(sh.inner.event, sig_out);
+        try ch.handOff(queue, null, .{ .event = sh.inner.event, .value = sig_out });
         ch.e.waitForFence(sh.inner.fence);
         e.* = ch.e;
         for (0..used) |sl| {

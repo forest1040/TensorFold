@@ -21,8 +21,16 @@ pub const Chunk = struct {
     /// constants the last encoded group added, the next split's size estimate
     last: usize = 0,
 
+    /// A shared event's value, set or waited for at a buffer's edge.
+    pub const Edge = struct { event: mtl.SharedEvent, value: u64 };
+
     pub fn open(ch: *Chunk, q: mtl.Queue) void {
+        ch.openAfter(q, null);
+    }
+
+    fn openAfter(ch: *Chunk, q: mtl.Queue, ready: ?Edge) void {
         ch.cbs[ch.n] = q.commandBuffer();
+        if (ready) |r| ch.cbs[ch.n].waitFor(r.event, r.value);
         ch.e = ch.cbs[ch.n].compute(.serial);
         ch.dispatch = .serial;
         ch.n += 1;
@@ -39,7 +47,13 @@ pub const Chunk = struct {
     }
 
     pub fn close(ch: *Chunk) void {
+        ch.closeWith(null);
+    }
+
+    /// Metal 3 takes an event only while no encoder is open: `done` is set after the end, `ready` awaited before the start.
+    fn closeWith(ch: *Chunk, done: ?Edge) void {
         ch.e.end();
+        if (done) |d| ch.cbs[ch.n - 1].signal(d.event, d.value);
         ch.at[ch.n - 1] = mtl.clock.seconds();
         ch.cbs[ch.n - 1].commit();
         ch.dispatch = .serial;
@@ -84,11 +98,11 @@ pub const Chunk = struct {
         ch.n -= m;
     }
 
-    /// Closes the open buffer and opens the next one, retiring only the oldest half if `n == cap` to preserve pipeline overlap.
-    pub fn reopenKeepFlight(ch: *Chunk, q: mtl.Queue) !void {
-        ch.close();
+    /// The open buffer closes setting `done`, the next opens after `ready`; a full set waits out only its oldest half.
+    pub fn handOff(ch: *Chunk, q: mtl.Queue, done: ?Edge, ready: ?Edge) !void {
+        ch.closeWith(done);
         if (ch.n == cap) try ch.retireOldest(cap / 2);
-        ch.open(q);
+        ch.openAfter(q, ready);
     }
 
     /// Splits the open buffer when its constants reach the watermark; returns true if reopened.

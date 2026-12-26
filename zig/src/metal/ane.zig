@@ -255,7 +255,8 @@ pub const Request = struct {
         defer pool.pop();
         var err: ?Id = null;
         if (!objc.msg(bool, r.model, "evaluateWithQoS:options:request:error:", .{ qos, dictionary(&.{}, &.{}), r.id, &err })) {
-            std.log.err("ANE evaluate: {s}", .{objc.errorText(err)});
+            // the caller reports it: it may run the same work on the GPU instead
+            std.log.warn("ANE evaluate: {s}", .{objc.errorText(err)});
             return error.Evaluate;
         }
     }

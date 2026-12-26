@@ -39,6 +39,7 @@ pub const moe = impl.moe;
 pub const forward = impl.forward;
 pub const round_prof = impl.round_prof;
 pub const prompt = impl.prompt;
+pub const prompt_chunk = impl.prompt_chunk;
 pub const prompt_layer = impl.prompt_layer;
 pub const prompt_scratch = impl.prompt_scratch;
 pub const dspark = impl.dspark;
